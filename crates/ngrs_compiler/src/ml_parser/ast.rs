@@ -5,8 +5,7 @@
 use crate::ml_parser::tokens::{InterpolatedAttributeToken, InterpolatedTextToken};
 use crate::util::ParseSourceSpan;
 
-// Placeholder for I18nMeta until the i18n module is fully implemented.
-pub type I18nMeta = String;
+pub use crate::i18n::i18n_ast::I18nMeta;
 
 // ---------------------------------------------------------------------------
 // AST Node types
