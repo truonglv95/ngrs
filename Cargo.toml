@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bins/*"]
+
+[workspace.package]
+authors = ["Truong Le"]
+categories = ["compilers", "web-programming"]
+keywords = ["angular", "compiler", "typescript"]
+license = "MIT"
+description = "Angular compiler in Rust"
+edition = "2024"
+rust-version = "1.85.0"
+
+[workspace.dependencies]
+# Internal
+ngrs_compiler = { path = "crates/ngrs_compiler" }
+ngrs_ngtsc = { path = "crates/ngrs_ngtsc" }
+
+# OXC — TypeScript parser & codegen infrastructure
+oxc_allocator = "0.132"
+oxc_ast = "0.132"
+oxc_parser = "0.132"
+oxc_codegen = "0.132"
+oxc_span = "0.132"
+oxc_semantic = "0.132"
+oxc_sourcemap = "6.0.1"
+oxc_diagnostics = "0.132"
+
+# Core
+rustc-hash = "2"
+indexmap = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Testing
+insta = "1.43"
+pretty_assertions = "1"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+too_many_lines = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+too_many_arguments = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

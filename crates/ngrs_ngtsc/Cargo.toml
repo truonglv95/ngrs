@@ -1,0 +1,32 @@
+[package]
+name = "ngrs_ngtsc"
+version = "0.1.0"
+description = "Angular ngtsc compiler in Rust — port of @angular/compiler-cli"
+authors.workspace = true
+categories.workspace = true
+keywords.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ngrs_compiler = { workspace = true }
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_span = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_diagnostics = { workspace = true }
+rustc-hash = { workspace = true }
+indexmap = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+pretty_assertions = { workspace = true }
+
+[lints]
+workspace = true

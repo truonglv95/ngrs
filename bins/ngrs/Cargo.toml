@@ -1,0 +1,20 @@
+[package]
+name = "ngrs"
+version = "0.1.0"
+description = "Angular compiler CLI in Rust"
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ngrs"
+path = "src/main.rs"
+
+[dependencies]
+ngrs_compiler = { workspace = true }
+ngrs_ngtsc = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true
