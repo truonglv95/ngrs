@@ -14,12 +14,22 @@ doctest = false
 
 [dependencies]
 ngrs_compiler = { workspace = true }
-oxc_allocator = { workspace = true }
-oxc_ast = { workspace = true }
-oxc_parser = { workspace = true }
-oxc_span = { workspace = true }
-oxc_semantic = { workspace = true }
-oxc_diagnostics = { workspace = true }
+
+# tsrs — full TypeScript compiler infrastructure
+tsrs_core = { workspace = true }
+tsrs_ast = { workspace = true }
+tsrs_parser = { workspace = true }
+tsrs_binder = { workspace = true }
+tsrs_checker = { workspace = true }
+tsrs_printer = { workspace = true }
+tsrs_sourcemap = { workspace = true }
+tsrs_diagnostics = { workspace = true }
+tsrs_vfs = { workspace = true }
+tsrs_tsoptions = { workspace = true }
+tsrs_compiler = { workspace = true }
+tsrs_transformers = { workspace = true }
+
+# Core
 rustc-hash = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }

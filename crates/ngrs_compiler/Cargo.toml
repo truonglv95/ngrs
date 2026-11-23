@@ -13,14 +13,14 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
-oxc_allocator = { workspace = true }
-oxc_ast = { workspace = true }
-oxc_parser = { workspace = true }
-oxc_codegen = { workspace = true }
-oxc_span = { workspace = true }
-oxc_semantic = { workspace = true }
-oxc_sourcemap = { workspace = true }
-oxc_diagnostics = { workspace = true }
+# tsrs — for TS AST output and JS codegen
+tsrs_core = { workspace = true }
+tsrs_ast = { workspace = true }
+tsrs_printer = { workspace = true }
+tsrs_sourcemap = { workspace = true }
+tsrs_diagnostics = { workspace = true }
+
+# Core
 rustc-hash = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }

@@ -9,22 +9,27 @@ keywords = ["angular", "compiler", "typescript"]
 license = "MIT"
 description = "Angular compiler in Rust"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.100.0"
 
 [workspace.dependencies]
 # Internal
 ngrs_compiler = { path = "crates/ngrs_compiler" }
 ngrs_ngtsc = { path = "crates/ngrs_ngtsc" }
 
-# OXC — TypeScript parser & codegen infrastructure
-oxc_allocator = "0.132"
-oxc_ast = "0.132"
-oxc_parser = "0.132"
-oxc_codegen = "0.132"
-oxc_span = "0.132"
-oxc_semantic = "0.132"
-oxc_sourcemap = "6.0.1"
-oxc_diagnostics = "0.132"
+# tsrs — TypeScript compiler in Rust (full type checker + parser + codegen)
+tsrs_core = "7.1.0-beta.tsrs4"
+tsrs_ast = "7.1.0-beta.tsrs4"
+tsrs_scanner = "7.1.0-beta.tsrs4"
+tsrs_parser = "7.1.0-beta.tsrs4"
+tsrs_binder = "7.1.0-beta.tsrs4"
+tsrs_checker = "7.1.0-beta.tsrs4"
+tsrs_printer = "7.1.0-beta.tsrs4"
+tsrs_sourcemap = "7.1.0-beta.tsrs4"
+tsrs_diagnostics = "7.1.0-beta.tsrs4"
+tsrs_vfs = "7.1.0-beta.tsrs4"
+tsrs_tsoptions = "7.1.0-beta.tsrs4"
+tsrs_compiler = "7.1.0-beta.tsrs4"
+tsrs_transformers = "7.1.0-beta.tsrs4"
 
 # Core
 rustc-hash = "2"
