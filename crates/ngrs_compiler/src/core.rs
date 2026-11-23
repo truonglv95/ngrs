@@ -222,6 +222,106 @@ pub enum R3CssSelectorPart {
 pub type R3CssSelector = Vec<R3CssSelectorPart>;
 pub type R3CssSelectorList = Vec<R3CssSelector>;
 
+fn parser_selector_to_simple_selector(
+    selector: &crate::directive_matching::CssSelector,
+) -> R3CssSelector {
+    let classes: R3CssSelector = if !selector.class_names.is_empty() {
+        let mut out = Vec::with_capacity(1 + selector.class_names.len());
+        out.push(R3CssSelectorPart::Flags(SelectorFlags::CLASS.bits()));
+        for cls in &selector.class_names {
+            out.push(R3CssSelectorPart::Str(cls.clone()));
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    let element_name = match selector.element.as_deref() {
+        Some(el) if el != "*" => el.to_string(),
+        _ => String::new(),
+    };
+
+    let mut result = Vec::with_capacity(1 + selector.attrs.len() + classes.len());
+    result.push(R3CssSelectorPart::Str(element_name));
+    for attr in &selector.attrs {
+        result.push(R3CssSelectorPart::Str(attr.clone()));
+    }
+    result.extend(classes);
+    result
+}
+
+fn parser_selector_to_negative_selector(
+    selector: &crate::directive_matching::CssSelector,
+) -> R3CssSelector {
+    let classes: R3CssSelector = if !selector.class_names.is_empty() {
+        let mut out = Vec::with_capacity(1 + selector.class_names.len());
+        out.push(R3CssSelectorPart::Flags(SelectorFlags::CLASS.bits()));
+        for cls in &selector.class_names {
+            out.push(R3CssSelectorPart::Str(cls.clone()));
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    if let Some(element) = &selector.element {
+        let mut out = Vec::with_capacity(2 + selector.attrs.len() + classes.len());
+        out.push(R3CssSelectorPart::Flags(
+            SelectorFlags::NOT | SelectorFlags::ELEMENT,
+        ));
+        out.push(R3CssSelectorPart::Str(element.clone()));
+        for attr in &selector.attrs {
+            out.push(R3CssSelectorPart::Str(attr.clone()));
+        }
+        out.extend(classes);
+        out
+    } else if !selector.attrs.is_empty() {
+        let mut out = Vec::with_capacity(1 + selector.attrs.len() + classes.len());
+        out.push(R3CssSelectorPart::Flags(
+            SelectorFlags::NOT | SelectorFlags::ATTRIBUTE,
+        ));
+        for attr in &selector.attrs {
+            out.push(R3CssSelectorPart::Str(attr.clone()));
+        }
+        out.extend(classes);
+        out
+    } else if !selector.class_names.is_empty() {
+        let mut out = Vec::with_capacity(1 + selector.class_names.len());
+        out.push(R3CssSelectorPart::Flags(
+            SelectorFlags::NOT | SelectorFlags::CLASS,
+        ));
+        for cls in &selector.class_names {
+            out.push(R3CssSelectorPart::Str(cls.clone()));
+        }
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+fn parser_selector_to_r3_selector(
+    selector: &crate::directive_matching::CssSelector,
+) -> R3CssSelector {
+    let mut positive = parser_selector_to_simple_selector(selector);
+    for not_selector in &selector.not_selectors {
+        positive.extend(parser_selector_to_negative_selector(not_selector));
+    }
+    positive
+}
+
+/// Parses a CSS selector string into an [`R3CssSelectorList`] matching `parseSelectorToR3Selector`
+/// in `@angular/compiler/src/core.ts`.
+pub fn parse_selector_to_r3_selector(selector: Option<&str>) -> R3CssSelectorList {
+    let Some(selector) = selector.filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    crate::directive_matching::CssSelector::parse(selector)
+        .unwrap_or_default()
+        .iter()
+        .map(parser_selector_to_r3_selector)
+        .collect()
+}
+
 /// Flags passed into template functions to determine which blocks (i.e. creation, update)
 /// should be executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

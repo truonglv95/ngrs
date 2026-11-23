@@ -81,6 +81,21 @@ impl<T: Into<LiteralValue>> From<T> for LiteralOrArray {
     }
 }
 
+impl From<crate::core::R3CssSelectorPart> for LiteralOrArray {
+    fn from(part: crate::core::R3CssSelectorPart) -> Self {
+        match part {
+            crate::core::R3CssSelectorPart::Str(s) => Self::Scalar(LiteralValue::String(s)),
+            crate::core::R3CssSelectorPart::Flags(f) => Self::Scalar(LiteralValue::Int(i64::from(f))),
+        }
+    }
+}
+
+impl<T: Into<LiteralOrArray>> From<Vec<T>> for LiteralOrArray {
+    fn from(items: Vec<T>) -> Self {
+        Self::Array(items.into_iter().map(Into::into).collect())
+    }
+}
+
 /// Converts a primitive or nested array value into an Output AST literal [`Expression`].
 pub fn as_literal(value: impl Into<LiteralOrArray>) -> Expression {
     match value.into() {
