@@ -15,7 +15,7 @@ pub const NGSP_UNICODE: char = '\u{E500}';
 /// into its unicode string representation.
 ///
 /// Returns `None` if the entity name is not recognized.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::match_same_arms)]
 pub fn decode_entity(name: &str) -> Option<&'static str> {
     match name {
         "AElig" => Some("\u{00C6}"),

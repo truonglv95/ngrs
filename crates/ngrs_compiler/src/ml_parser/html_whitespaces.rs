@@ -146,7 +146,7 @@ impl WhitespaceVisitor {
         &mut self,
         element: &ast::Element,
         context: &SiblingVisitorContext,
-    ) -> Option<ast::Node> {
+    ) -> ast::Node {
         let _ = context;
         if SKIP_WS_TRIM_TAGS.contains(element.name.as_str())
             || has_preserve_whitespaces_attr(&element.attrs)
@@ -172,7 +172,7 @@ impl WhitespaceVisitor {
                 comments: element.comments.clone(),
             };
 
-            Some(ast::Node::Element(new_element))
+            ast::Node::Element(new_element)
         } else {
             let new_children = visit_all_with_siblings(self, &element.children);
 
@@ -189,7 +189,7 @@ impl WhitespaceVisitor {
                 comments: element.comments.clone(),
             };
 
-            Some(ast::Node::Element(new_element))
+            ast::Node::Element(new_element)
         }
     }
 
@@ -228,13 +228,13 @@ impl WhitespaceVisitor {
                 // Trim leading
                 let first = &tokens[0];
                 if first.token_type == TokenType::Text && context.prev.is_none() {
-                    tokens[0] = transform_text_token(first, |s| trim_start_ws(s));
+                    tokens[0] = transform_text_token(first, trim_start_ws);
                 }
                 // Trim trailing (might be the same token)
                 let last_idx = tokens.len() - 1;
                 let last = &tokens[last_idx];
                 if last.token_type == TokenType::Text && context.next.is_none() {
-                    tokens[last_idx] = transform_text_token(last, |s| trim_end_ws(s));
+                    tokens[last_idx] = transform_text_token(last, trim_end_ws);
                 }
                 tokens
             } else {
@@ -265,7 +265,7 @@ impl WhitespaceVisitor {
         &mut self,
         expansion: &ast::Expansion,
         _context: &SiblingVisitorContext,
-    ) -> Option<ast::Node> {
+    ) -> ast::Node {
         self.icu_expansion_depth += 1;
         let new_cases = visit_all_with_siblings(self, &expansion.cases.iter().map(|c| ast::Node::ExpansionCase(c.clone())).collect::<Vec<_>>());
         self.icu_expansion_depth -= 1;
@@ -290,14 +290,14 @@ impl WhitespaceVisitor {
             i18n: expansion.i18n.clone(),
         };
 
-        Some(ast::Node::Expansion(new_expansion))
+        ast::Node::Expansion(new_expansion)
     }
 
     fn visit_expansion_case_impl(
         &mut self,
         expansion_case: &ast::ExpansionCase,
         _context: &SiblingVisitorContext,
-    ) -> Option<ast::Node> {
+    ) -> ast::Node {
         let new_expression = visit_all_with_siblings(self, &expansion_case.expression);
         let new_case = ast::ExpansionCase {
             value: expansion_case.value.clone(),
@@ -307,14 +307,14 @@ impl WhitespaceVisitor {
             exp_source_span: expansion_case.exp_source_span.clone(),
         };
 
-        Some(ast::Node::ExpansionCase(new_case))
+        ast::Node::ExpansionCase(new_case)
     }
 
     fn visit_block_impl(
         &mut self,
         block: &ast::Block,
         _context: &SiblingVisitorContext,
-    ) -> Option<ast::Node> {
+    ) -> ast::Node {
         let new_children = visit_all_with_siblings(self, &block.children);
         let new_block = ast::Block {
             name: block.name.clone(),
@@ -327,7 +327,7 @@ impl WhitespaceVisitor {
             i18n: block.i18n.clone(),
         };
 
-        Some(ast::Node::Block(new_block))
+        ast::Node::Block(new_block)
     }
 }
 
@@ -344,7 +344,7 @@ impl Visitor for WhitespaceVisitor {
         let prev = ctx.prev.clone();
         let next = ctx.next.clone();
         let fake_ctx = SiblingVisitorContext { prev, next };
-        self.visit_element_impl(element, &fake_ctx)
+        Some(self.visit_element_impl(element, &fake_ctx))
     }
 
     fn visit_attribute(
@@ -392,7 +392,7 @@ impl Visitor for WhitespaceVisitor {
         let prev = ctx.prev.clone();
         let next = ctx.next.clone();
         let fake_ctx = SiblingVisitorContext { prev, next };
-        self.visit_expansion_impl(expansion, &fake_ctx)
+        Some(self.visit_expansion_impl(expansion, &fake_ctx))
     }
 
     fn visit_expansion_case(
@@ -406,7 +406,7 @@ impl Visitor for WhitespaceVisitor {
         let prev = ctx.prev.clone();
         let next = ctx.next.clone();
         let fake_ctx = SiblingVisitorContext { prev, next };
-        self.visit_expansion_case_impl(expansion_case, &fake_ctx)
+        Some(self.visit_expansion_case_impl(expansion_case, &fake_ctx))
     }
 
     fn visit_block(
@@ -420,7 +420,7 @@ impl Visitor for WhitespaceVisitor {
         let prev = ctx.prev.clone();
         let next = ctx.next.clone();
         let fake_ctx = SiblingVisitorContext { prev, next };
-        self.visit_block_impl(block, &fake_ctx)
+        Some(self.visit_block_impl(block, &fake_ctx))
     }
 
     fn visit_block_parameter(
@@ -445,11 +445,10 @@ impl Visitor for WhitespaceVisitor {
         context: &mut dyn std::any::Any,
     ) -> Option<ast::Node> {
         // `visit_all_with_siblings` provides the necessary context.
-        if self.require_context && !context.is::<SiblingVisitorContext>() {
-            panic!(
-                "WhitespaceVisitor requires context. Visit via `visit_all_with_siblings` to get this context."
-            );
-        }
+        assert!(
+            !self.require_context || context.is::<SiblingVisitorContext>(),
+            "WhitespaceVisitor requires context. Visit via `visit_all_with_siblings` to get this context."
+        );
         None
     }
 }
@@ -483,7 +482,7 @@ fn transform_text_token(
     }
 }
 
-/// Trim leading whitespace characters (the WS_CHARS set, not `\u{00A0}`).
+/// Trim leading whitespace characters (the `WS_CHARS` set, not `\u{00A0}`).
 fn trim_start_ws(text: &str) -> String {
     text.trim_start_matches(is_ws_char).to_string()
 }

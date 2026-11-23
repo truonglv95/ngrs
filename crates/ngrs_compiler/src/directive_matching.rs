@@ -606,19 +606,18 @@ impl<T> SelectorMatcher<T> {
         list_context: Option<Arc<SelectorListContext>>,
     ) {
         let mut matcher: &mut SelectorMatcher<T> = self;
-        let selectable = SelectorContext::new(css_selector.clone(), callback_ctxt, list_context);
-        let element = css_selector.element.as_deref().unwrap_or("");
-        let class_names = &css_selector.class_names;
-        let attrs = &css_selector.attrs;
+        let element = css_selector.element.clone().unwrap_or_default();
+        let class_names = css_selector.class_names.clone();
+        let attrs = css_selector.attrs.clone();
+        let selectable = SelectorContext::new(css_selector, callback_ctxt, list_context);
 
         if !element.is_empty() {
             let is_terminal = attrs.is_empty() && class_names.is_empty();
             if is_terminal {
-                Self::add_terminal(&mut matcher.element_map, element, selectable);
+                Self::add_terminal(&mut matcher.element_map, &element, selectable);
                 return;
-            } else {
-                matcher = Self::add_partial(&mut matcher.element_partial_map, element);
             }
+            matcher = Self::add_partial(&mut matcher.element_partial_map, &element);
         }
 
         for (i, class_name) in class_names.iter().enumerate() {
@@ -626,9 +625,8 @@ impl<T> SelectorMatcher<T> {
             if is_terminal {
                 Self::add_terminal(&mut matcher.class_map, class_name, selectable);
                 return;
-            } else {
-                matcher = Self::add_partial(&mut matcher.class_partial_map, class_name);
             }
+            matcher = Self::add_partial(&mut matcher.class_partial_map, class_name);
         }
 
         let mut i = 0;
@@ -643,13 +641,12 @@ impl<T> SelectorMatcher<T> {
                     .or_default();
                 Self::add_terminal(terminal_values_map, value, selectable);
                 return;
-            } else {
-                let partial_values_map = matcher
-                    .attr_value_partial_map
-                    .entry(name.clone())
-                    .or_default();
-                matcher = Self::add_partial(partial_values_map, value);
             }
+            let partial_values_map = matcher
+                .attr_value_partial_map
+                .entry(name.clone())
+                .or_default();
+            matcher = Self::add_partial(partial_values_map, value);
             i += 2;
         }
     }
@@ -831,7 +828,7 @@ mod tests {
         for &(name, val) in attrs {
             selector.add_attribute(name, val);
         }
-        for c_name in classes.trim().split_whitespace() {
+        for c_name in classes.split_whitespace() {
             selector.add_class_name(c_name);
         }
         if classes.trim().is_empty() {

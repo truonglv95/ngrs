@@ -76,7 +76,7 @@ pub fn preparse_element(ast: &Element) -> PreparsedElement {
         } else if attr.name == NG_NON_BINDABLE_ATTR {
             non_bindable = true;
         } else if attr.name == NG_PROJECT_AS && !attr.value.is_empty() {
-            project_as = attr.value.clone();
+            project_as.clone_from(&attr.value);
         }
     }
 

@@ -278,7 +278,7 @@ impl Parser {
             &mut errors,
             0,
         );
-        let bindings = parser.parse_template_bindings(TemplateBindingIdentifier::new(
+        let bindings = parser.parse_template_bindings(&TemplateBindingIdentifier::new(
             template_key,
             AbsoluteSourceSpan::new(
                 absolute_key_offset,
@@ -607,7 +607,7 @@ impl Parser {
             let mut yielded = None;
             if chars::is_quote(code)
                 && (current_quote.is_none() || current_quote == Some(ch))
-                && escape_count % 2 == 0
+                && escape_count.is_multiple_of(2)
             {
                 current_quote = if current_quote.is_none() {
                     Some(ch)
@@ -723,11 +723,10 @@ impl<'a> ParseAST<'a> {
 
     fn span(&self, mut start: usize, artificial_end_index: Option<usize>) -> ParseSpan {
         let mut end_index = self.current_end_index();
-        if let Some(artificial) = artificial_end_index {
-            if artificial > end_index {
+        if let Some(artificial) = artificial_end_index
+            && artificial > end_index {
                 end_index = artificial;
             }
-        }
         if start > end_index {
             std::mem::swap(&mut start, &mut end_index);
         }
@@ -923,21 +922,18 @@ impl<'a> ParseAST<'a> {
             loop {
                 let name_start = self.input_index();
                 let mut full_span_end: Option<usize> = None;
-                let (name_id, name_span) = match self.expect_identifier_or_keyword() {
-                    Some(id) => {
-                        let ns = self.source_span(name_start, None);
-                        (id, ns)
-                    }
-                    None => {
-                        let end = if !self.at_eof() {
-                            self.next().index + self.offset
-                        } else {
-                            self.input.len() + self.offset
-                        };
-                        full_span_end = Some(end);
-                        let ns = ParseSpan::new(end, end).to_absolute(self.absolute_offset);
-                        (String::new(), ns)
-                    }
+                let (name_id, name_span) = if let Some(id) = self.expect_identifier_or_keyword() {
+                    let ns = self.source_span(name_start, None);
+                    (id, ns)
+                } else {
+                    let end = if !self.at_eof() {
+                        self.next().index + self.offset
+                    } else {
+                        self.input.len() + self.offset
+                    };
+                    full_span_end = Some(end);
+                    let ns = ParseSpan::new(end, end).to_absolute(self.absolute_offset);
+                    (String::new(), ns)
                 };
 
                 let mut args = Vec::new();
@@ -1434,8 +1430,8 @@ impl<'a> ParseAST<'a> {
                     }));
                 }
 
-                if !(self.consume_optional_character(chars::COMMA)
-                    && !self.next().is_character(chars::RBRACE))
+                if !self.consume_optional_character(chars::COMMA)
+                    || self.next().is_character(chars::RBRACE)
                 {
                     break;
                 }
@@ -1568,7 +1564,7 @@ impl<'a> ParseAST<'a> {
 
     fn parse_template_bindings(
         &mut self,
-        template_key: TemplateBindingIdentifier,
+        template_key: &TemplateBindingIdentifier,
     ) -> Vec<TemplateBinding> {
         let mut bindings = Vec::new();
         bindings.extend(self.parse_directive_keyword_bindings(template_key.clone()));

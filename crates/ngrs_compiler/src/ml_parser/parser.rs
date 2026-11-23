@@ -168,7 +168,7 @@ impl TreeBuilder {
             match self.peek().token_type {
                 TokenType::TagOpenStart | TokenType::IncompleteTagOpen => {
                     let token = self.advance();
-                    self.consume_element_start_tag(token, get_tag_definition);
+                    self.consume_element_start_tag(&token, get_tag_definition);
                 }
                 TokenType::TagClose => {
                     let token = self.advance();
@@ -178,27 +178,27 @@ impl TreeBuilder {
                     self.close_void_element(get_tag_definition);
                     let _token = self.advance();
                     let text_token = self.advance();
-                    self.consume_text(text_token, get_tag_definition);
+                    self.consume_text(&text_token, get_tag_definition);
                     self.advance_if(TokenType::CdataEnd);
                 }
                 TokenType::CommentStart => {
                     self.close_void_element(get_tag_definition);
                     let token = self.advance();
-                    self.consume_comment(token);
+                    self.consume_comment(&token);
                 }
                 TokenType::Text | TokenType::RawText | TokenType::EscapableRawText => {
                     self.close_void_element(get_tag_definition);
                     let token = self.advance();
-                    self.consume_text(token, get_tag_definition);
+                    self.consume_text(&token, get_tag_definition);
                 }
                 TokenType::ExpansionFormStart => {
                     let token = self.advance();
-                    self.consume_expansion(token, get_tag_definition);
+                    self.consume_expansion(&token, get_tag_definition);
                 }
                 TokenType::BlockOpenStart => {
                     self.close_void_element(get_tag_definition);
                     let token = self.advance();
-                    self.consume_block_open(token);
+                    self.consume_block_open(&token);
                 }
                 TokenType::BlockClose => {
                     self.close_void_element(get_tag_definition);
@@ -213,7 +213,7 @@ impl TreeBuilder {
                 TokenType::LetStart => {
                     self.close_void_element(get_tag_definition);
                     let token = self.advance();
-                    self.consume_let(token);
+                    self.consume_let(&token);
                 }
                 TokenType::IncompleteLet => {
                     self.close_void_element(get_tag_definition);
@@ -259,7 +259,7 @@ impl TreeBuilder {
         }
     }
 
-    fn consume_comment(&mut self, token: Token) {
+    fn consume_comment(&mut self, token: &Token) {
         let text = self.advance_if(TokenType::RawText);
         let end_token = self.advance_if(TokenType::CommentEnd);
 
@@ -282,7 +282,7 @@ impl TreeBuilder {
 
     fn consume_expansion(
         &mut self,
-        token: Token,
+        token: &Token,
         get_tag_definition: &dyn Fn(&str) -> &dyn TagDefinition,
     ) {
         let switch_value = self.advance();
@@ -437,7 +437,7 @@ impl TreeBuilder {
 
     fn consume_text(
         &mut self,
-        token: Token,
+        token: &Token,
         get_tag_definition: &dyn Fn(&str) -> &dyn TagDefinition,
     ) {
         let start_span = token.source_span.clone();
@@ -445,12 +445,12 @@ impl TreeBuilder {
         let mut tokens = vec![token.clone()];
 
         // Strip leading LF if parent ignores it
-        if !text.is_empty() && text.starts_with('\n') {
-            if let Some(parent) = self.get_container() {
-                if parent.children().is_empty() {
+        if !text.is_empty() && text.starts_with('\n')
+            && let Some(parent) = self.get_container()
+                && parent.children().is_empty() {
                     let should_ignore = match parent {
                         NodeContainer::Element(el) => get_tag_definition(&el.name).ignore_first_lf(),
-                        _ => false,
+                        NodeContainer::Block(_) => false,
                     };
                     if should_ignore {
                         text = text[1..].to_string();
@@ -461,8 +461,6 @@ impl TreeBuilder {
                         );
                     }
                 }
-            }
-        }
 
         let mut last_token = tokens[0].clone();
         while self.peek().token_type == TokenType::Interpolation
@@ -514,7 +512,7 @@ impl TreeBuilder {
 
     fn consume_element_start_tag(
         &mut self,
-        start_tag_token: Token,
+        start_tag_token: &Token,
         get_tag_definition: &dyn Fn(&str) -> &dyn TagDefinition,
     ) {
         let mut attrs = Vec::new();
@@ -523,7 +521,7 @@ impl TreeBuilder {
 
         let closest_parent = self.get_closest_element_like_parent_name();
         let full_name =
-            get_element_full_name(&start_tag_token, closest_parent.as_deref(), get_tag_definition);
+            get_element_full_name(start_tag_token, closest_parent.as_deref(), get_tag_definition);
         let tag_def = get_tag_definition(&full_name);
         let mut self_closing = false;
 
@@ -592,7 +590,7 @@ impl TreeBuilder {
             self.errors.push(TreeError::create(
                 Some(&full_name),
                 span,
-                format!("Opening tag \"{}\" not terminated.", full_name),
+                format!("Opening tag \"{full_name}\" not terminated."),
             ));
         }
     }
@@ -716,7 +714,7 @@ impl TreeBuilder {
         }
     }
 
-    fn consume_block_open(&mut self, token: Token) {
+    fn consume_block_open(&mut self, token: &Token) {
         let mut parameters = Vec::new();
 
         while self.peek().token_type == TokenType::BlockParameter {
@@ -775,10 +773,9 @@ impl TreeBuilder {
                     token.source_span,
                     format!(
                         "Unexpected closing block. The block may have been closed earlier. \
-                         Did you forget to close the <{}> element? \
+                         Did you forget to close the <{node_name}> element? \
                          If you meant to write the `}}` character, you should use the \"&#125;\" \
-                         HTML entity instead.",
-                        node_name
+                         HTML entity instead."
                     ),
                 ));
                 return;
@@ -843,14 +840,13 @@ impl TreeBuilder {
             Some(&block_name),
             span,
             format!(
-                "Incomplete block \"{}\". If you meant to write the @ character, \
-                 you should use the \"&#64;\" HTML entity instead.",
-                block_name
+                "Incomplete block \"{block_name}\". If you meant to write the @ character, \
+                 you should use the \"&#64;\" HTML entity instead."
             ),
         ));
     }
 
-    fn consume_let(&mut self, start_token: Token) {
+    fn consume_let(&mut self, start_token: &Token) {
         let name = start_token.parts[0].clone();
 
         if self.peek().token_type != TokenType::LetValue {
@@ -858,8 +854,7 @@ impl TreeBuilder {
                 Some(&start_token.parts[0]),
                 start_token.source_span.clone(),
                 format!(
-                    "Invalid @let declaration \"{}\". Declaration must have a value.",
-                    name
+                    "Invalid @let declaration \"{name}\". Declaration must have a value."
                 ),
             ));
             return;
@@ -871,8 +866,7 @@ impl TreeBuilder {
                 Some(&start_token.parts[0]),
                 start_token.source_span.clone(),
                 format!(
-                    "Unterminated @let declaration \"{}\". Declaration must be terminated with a semicolon.",
-                    name
+                    "Unterminated @let declaration \"{name}\". Declaration must be terminated with a semicolon."
                 ),
             ));
             return;
@@ -889,7 +883,7 @@ impl TreeBuilder {
 
         // Compute name span
         let start_text = start_token.source_span.to_string();
-        let start_offset = start_text.rfind(&name).map(|o| o as isize).unwrap_or(0);
+        let start_offset = start_text.rfind(&name).map_or(0, |o| o as isize);
         let name_start = start_token.source_span.start.move_by(start_offset);
         let name_span = ParseSourceSpan::new(name_start, start_token.source_span.end.clone());
 
@@ -907,14 +901,14 @@ impl TreeBuilder {
     fn consume_incomplete_let(&mut self, token: Token) {
         let name = token.parts.first().cloned().unwrap_or_default();
         let name_string = if !name.is_empty() {
-            format!(" \"{}\"", name)
+            format!(" \"{name}\"")
         } else {
             String::new()
         };
 
         if !name.is_empty() {
             let start_text = token.source_span.to_string();
-            let start_offset = start_text.rfind(&name).map(|o| o as isize).unwrap_or(0);
+            let start_offset = start_text.rfind(&name).map_or(0, |o| o as isize);
             let name_start = token.source_span.start.move_by(start_offset);
             let name_span = ParseSourceSpan::new(name_start, token.source_span.end.clone());
             let value_start = token.source_span.start.move_by(0);
@@ -933,9 +927,8 @@ impl TreeBuilder {
             if name.is_empty() { None } else { Some(&name) },
             token.source_span,
             format!(
-                "Incomplete @let declaration{}. \
-                 @let declarations must be written as `@let <name> = <value>;`",
-                name_string
+                "Incomplete @let declaration{name_string}. \
+                 @let declarations must be written as `@let <name> = <value>;`"
             ),
         ));
     }
@@ -965,10 +958,9 @@ impl TreeBuilder {
             get_tag_definition,
         ) {
             let err_msg = format!(
-                "Unexpected closing tag \"{}\". It may happen when the tag has already been \
+                "Unexpected closing tag \"{full_name}\". It may happen when the tag has already been \
                  closed by another tag. For more info see \
-                 https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
-                full_name
+                 https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"
             );
             self.errors
                 .push(TreeError::create(Some(&full_name), end_tag_token.source_span, err_msg));
@@ -1019,10 +1011,10 @@ impl TreeBuilder {
 
                 // Set end source span on the matched container, then pop and sync it
                 let node = &mut self.container_stack[stack_index];
-                node.set_end_source_span(end_source_span.clone());
                 if let Some(ref end_span) = end_source_span {
                     node.source_span_mut().end = end_span.end.clone();
                 }
+                node.set_end_source_span(end_source_span);
                 self.pop_top_and_sync();
 
                 return !unexpected_close_tag_detected;
@@ -1043,7 +1035,7 @@ impl TreeBuilder {
     }
 
     /// After popping the container stack, update the corresponding node in the
-    /// parent's children or root_nodes.
+    /// parent's children or `root_nodes`.
     fn update_node_in_tree(&mut self, stack_index: usize, updated_container: &NodeContainer) {
         let children = if stack_index == 0 {
             &mut self.root_nodes
@@ -1101,7 +1093,7 @@ fn get_tag_def_for_container<'a>(
 ) -> Option<&'a dyn TagDefinition> {
     match container {
         NodeContainer::Element(el) => Some(get_tag_definition(&el.name)),
-        _ => None,
+        NodeContainer::Block(_) => None,
     }
 }
 
@@ -1129,17 +1121,15 @@ fn get_prefix(
             .to_string()
     };
 
-    if prefix.is_empty() {
-        if let Some(parent) = parent_name {
+    if prefix.is_empty()
+        && let Some(parent) = parent_name {
             let (_, parent_tag_name) = split_ns_name(parent, false);
             let parent_tag_def = get_tag_definition(parent_tag_name);
-            if !parent_tag_def.prevent_namespace_inheritance() {
-                if let Some(ns) = get_ns_prefix(parent) {
+            if !parent_tag_def.prevent_namespace_inheritance()
+                && let Some(ns) = get_ns_prefix(parent) {
                     prefix = ns.to_string();
                 }
-            }
         }
-    }
 
     prefix
 }
@@ -1161,7 +1151,7 @@ fn decode_entity_in_interpolation(text: &str) -> String {
                 let entity = &rest[..semi_pos];
                 if let Some(decoded) = resolve_entity(entity) {
                     result.push_str(&decoded);
-                    for _ in 0..entity.len() + 1 {
+                    for _ in 0..=entity.len() {
                         chars.next();
                     }
                     continue;
@@ -1181,18 +1171,15 @@ fn resolve_entity(entity: &str) -> Option<String> {
     }
 
     if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
-        if let Ok(code) = u32::from_str_radix(hex, 16) {
-            if let Some(ch) = char::from_u32(code) {
+        if let Ok(code) = u32::from_str_radix(hex, 16)
+            && let Some(ch) = char::from_u32(code) {
                 return Some(ch.to_string());
             }
-        }
-    } else if let Some(dec) = entity.strip_prefix('#') {
-        if let Ok(code) = dec.parse::<u32>() {
-            if let Some(ch) = char::from_u32(code) {
+    } else if let Some(dec) = entity.strip_prefix('#')
+        && let Ok(code) = dec.parse::<u32>()
+            && let Some(ch) = char::from_u32(code) {
                 return Some(ch.to_string());
             }
-        }
-    }
 
     None
 }

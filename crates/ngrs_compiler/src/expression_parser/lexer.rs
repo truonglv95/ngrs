@@ -558,12 +558,11 @@ impl<'a> Scanner<'a> {
             self.advance();
             s.push_str(two);
         }
-        if let (Some(tc), Some(ts)) = (three_code, three) {
-            if self.peek == tc {
+        if let (Some(tc), Some(ts)) = (three_code, three)
+            && self.peek == tc {
                 self.advance();
                 s.push_str(ts);
             }
-        }
         new_operator_token(start, self.index, s)
     }
 

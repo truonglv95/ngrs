@@ -1,8 +1,8 @@
-//! # ngrs_ngtsc — Angular Compiler CLI in Rust
+//! # `ngrs_ngtsc` — Angular Compiler CLI in Rust
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/`. Responsible for:
-//! - Reading TypeScript source files (via OXC)
-//! - Analyzing Angular decorators (@Component, @Directive, etc.)
+//! - Reading TypeScript source files (via `tsrs`)
+//! - Analyzing Angular decorators (`@Component`, `@Directive`, etc.)
 //! - Orchestrating the compilation pipeline
 //! - Emitting transformed JavaScript output
 //!

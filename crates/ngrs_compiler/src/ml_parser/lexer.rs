@@ -280,8 +280,7 @@ fn unexpected_character_error_msg(char_code: u32) -> String {
 
 fn unknown_entity_error_msg(entity_src: &str) -> String {
     format!(
-        "Unknown entity \"{}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax",
-        entity_src
+        "Unknown entity \"{entity_src}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
     )
 }
 
@@ -345,13 +344,12 @@ fn js_parse_code_point(s: &str, radix: u32) -> Option<u32> {
     let valid_end = trimmed
         .char_indices()
         .find(|&(_, c)| !c.is_digit(radix))
-        .map(|(idx, _)| idx)
-        .unwrap_or(trimmed.len());
+        .map_or(trimmed.len(), |(idx, _)| idx);
     if valid_end == 0 {
         return None;
     }
     let val = u32::from_str_radix(&trimmed[..valid_end], radix).ok()?;
-    if val > 0x10FFFF {
+    if val > 0x0010_FFFF {
         return None;
     }
     Some(val)
@@ -616,9 +614,8 @@ impl<'a> EscapedCharacterCursor<'a> {
                         if let Some(combined) = self.try_consume_low_surrogate(code) {
                             self.base.state.peek = combined;
                             break;
-                        } else {
-                            self.internal_state = saved;
                         }
+                        self.internal_state = saved;
                     }
                     self.base.state.peek = code;
                 }
@@ -653,11 +650,10 @@ impl<'a> EscapedCharacterCursor<'a> {
                 self.base.state = self.internal_state;
                 // Loop in case the next character is also an escape sequence
                 continue;
-            } else {
-                // Escaped normal character
-                self.base.state.peek = self.internal_state.peek;
-                break;
             }
+            // Escaped normal character
+            self.base.state.peek = self.internal_state.peek;
+            break;
         }
         Ok(())
     }
@@ -945,7 +941,7 @@ where
             self.consume_with_interpolation(
                 TokenType::Text,
                 TokenType::Interpolation,
-                |this| this.is_text_end(),
+                Tokenizer::is_text_end,
                 |this| this.is_tag_start(),
             )?;
         }
@@ -1062,9 +1058,8 @@ where
                 } else if ch == CH_RPAREN && in_quote.is_none() {
                     if open_parens == 0 {
                         break;
-                    } else {
-                        open_parens -= 1;
                     }
+                    open_parens -= 1;
                 }
 
                 self.cursor.advance()?;
@@ -1559,7 +1554,7 @@ where
         } else {
             name_or_prefix_start
         };
-        let min_len = if prefix.is_empty() { 0 } else { 1 };
+        let min_len = isize::from(!prefix.is_empty());
         self.require_char_code_until_fn(end_predicate, min_len)?;
         let name = self.cursor.get_chars(&name_start);
         Ok((prefix, name))

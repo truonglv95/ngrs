@@ -655,7 +655,7 @@ fn parser_conditionals_and_literals() {
     if let AST::LiteralMap(map) = &shorthand.ast {
         match &map.keys[0] {
             LiteralMapKey::Property(p) => assert!(p.is_shorthand_initialized),
-            _ => panic!("expected property key"),
+            LiteralMapKey::Spread(_) => panic!("expected property key"),
         }
     } else {
         panic!("expected LiteralMap");
@@ -1206,15 +1206,6 @@ fn ast_visitor_transformer_and_binding_metadata() {
         }
     }
 
-    let ast = parse_binding("x.y()");
-    let mut collector = PathCollector { nodes: Vec::new() };
-    collector.visit(&ast.ast);
-    assert_eq!(collector.nodes.len(), 4);
-    assert!(matches!(collector.nodes[0], AST::Call(_)));
-    assert!(matches!(&collector.nodes[1], AST::PropertyRead(p) if p.name == "y"));
-    assert!(matches!(&collector.nodes[2], AST::PropertyRead(p) if p.name == "x"));
-    assert!(matches!(collector.nodes[3], AST::ImplicitReceiver(_)));
-
     struct RenameIdent;
     impl AstTransformer for RenameIdent {
         fn visit_property_read(&mut self, ast: &PropertyRead) -> AST {
@@ -1233,6 +1224,15 @@ fn ast_visitor_transformer_and_binding_metadata() {
             ))
         }
     }
+
+    let ast = parse_binding("x.y()");
+    let mut collector = PathCollector { nodes: Vec::new() };
+    collector.visit(&ast.ast);
+    assert_eq!(collector.nodes.len(), 4);
+    assert!(matches!(collector.nodes[0], AST::Call(_)));
+    assert!(matches!(&collector.nodes[1], AST::PropertyRead(p) if p.name == "y"));
+    assert!(matches!(&collector.nodes[2], AST::PropertyRead(p) if p.name == "x"));
+    assert!(matches!(collector.nodes[3], AST::ImplicitReceiver(_)));
 
     let transformed = RenameIdent.transform(&ast.ast);
     assert_eq!(serialize(&transformed), "renamedX.y()");

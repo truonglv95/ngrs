@@ -1066,7 +1066,7 @@ mod tests {
     where
         F: FnOnce(&mut BindingParser<'_>) -> R,
     {
-        let expr_parser = Parser::new(Lexer::default());
+        let expr_parser = Parser::new(Lexer);
         let registry = DomElementSchemaRegistry;
         let mut binding_parser = BindingParser::new(&expr_parser, &registry, Vec::new());
         f(&mut binding_parser)

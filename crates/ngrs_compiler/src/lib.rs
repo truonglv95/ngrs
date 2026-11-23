@@ -1,4 +1,4 @@
-//! # ngrs_compiler — Angular Template Compiler in Rust
+//! # `ngrs_compiler` — Angular Template Compiler in Rust
 //!
 //! Port of `@angular/compiler`. Responsible for:
 //! - Parsing Angular HTML templates and expressions

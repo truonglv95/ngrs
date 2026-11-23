@@ -68,7 +68,7 @@ fn is_animation_keyword(s: &str) -> bool {
     )
 }
 
-/// Limited shim for ShadowDOM CSS styling tailored to Angular's ViewEncapsulation.Emulated.
+/// Limited shim for `ShadowDOM` CSS styling tailored to Angular's ViewEncapsulation.Emulated.
 #[derive(Debug, Clone)]
 pub struct ShadowCss {
     pub strict_styling: bool,
@@ -741,7 +741,9 @@ impl SafeSelector {
                 let end = pos + 1 + rel_end + 1;
                 let idx = placeholders.len();
                 placeholders.push(selector[pos..end].to_string());
-                s1.push_str(&format!("__ph-{idx}__"));
+                s1.push_str("__ph-");
+                s1.push_str(&idx.to_string());
+                s1.push_str("__");
                 pos = end;
                 continue;
             }
@@ -762,7 +764,9 @@ impl SafeSelector {
                 let end = pos + 1 + next_ch.len_utf8();
                 let idx = placeholders.len();
                 placeholders.push(s1[pos..end].to_string());
-                s2.push_str(&format!("__esc-ph-{idx}__"));
+                s2.push_str("__esc-ph-");
+                s2.push_str(&idx.to_string());
+                s2.push_str("__");
                 pos = end;
                 continue;
             }
@@ -792,7 +796,9 @@ impl SafeSelector {
                     let idx = placeholders.len();
                     placeholders.push(format!("({exp})"));
                     s3.push_str(&s2[pos..name_end]);
-                    s3.push_str(&format!("__ph-{idx}__"));
+                    s3.push_str("__ph-");
+                    s3.push_str(&idx.to_string());
+                    s3.push_str("__");
                     pos = name_end + consumed;
                     continue;
                 }
@@ -1429,10 +1435,10 @@ fn match_paren_suffix(s: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn match_colon_host_context_at<'a>(
-    s: &'a str,
+fn match_colon_host_context_at(
+    s: &str,
     pos: usize,
-) -> Option<(&'a str, &'a str, usize)> {
+) -> Option<(&str, &str, usize)> {
     let rest = &s[pos..];
     let prefix_len = match_where_or_is_prefix(rest).unwrap_or(0);
     let (pseudo_prefix, hc_offset) = if prefix_len > 0
@@ -1847,9 +1853,8 @@ fn match_animation_decl_keyframe_at(
             let mut idx = 1usize;
             while idx < body.len() {
                 let rem = &body[idx..];
-                if rem.starts_with("\\\\") {
-                    idx += 2;
-                } else if rem.starts_with('\\') && rem[1..].starts_with(q_char) {
+                if rem.starts_with("\\\\") || (rem.starts_with('\\') && rem[1..].starts_with(q_char))
+                {
                     idx += 2;
                 } else {
                     let ch = rem.chars().next().unwrap();

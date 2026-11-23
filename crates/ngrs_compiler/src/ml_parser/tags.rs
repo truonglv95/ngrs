@@ -35,16 +35,13 @@ pub fn split_ns_name(element_name: &str, fatal: bool) -> (Option<&str>, &str) {
     let rest = &element_name[1..];
     match rest.find(':') {
         Some(0) | None => {
-            if fatal {
-                panic!(
-                    "Unsupported format \"{}\" expecting \":namespace:name\"",
-                    element_name
-                );
-            }
+            assert!(!fatal, 
+                "Unsupported format \"{element_name}\" expecting \":namespace:name\""
+            );
             (None, element_name)
         }
         Some(colon_idx) => {
-            let ns = &element_name[1..1 + colon_idx];
+            let ns = &element_name[1..=colon_idx];
             let name = &element_name[2 + colon_idx..];
             (Some(ns), name)
         }

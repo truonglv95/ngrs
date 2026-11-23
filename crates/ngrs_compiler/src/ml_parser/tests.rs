@@ -39,42 +39,42 @@ fn parse_html_with_options(
 fn expect_element(node: &Node) -> &ast::Element {
     match node {
         Node::Element(el) => el,
-        other => panic!("Expected Element, got {:?}", other),
+        other => panic!("Expected Element, got {other:?}"),
     }
 }
 
 fn expect_text(node: &Node) -> &ast::Text {
     match node {
         Node::Text(t) => t,
-        other => panic!("Expected Text, got {:?}", other),
+        other => panic!("Expected Text, got {other:?}"),
     }
 }
 
 fn expect_comment(node: &Node) -> &ast::Comment {
     match node {
         Node::Comment(c) => c,
-        other => panic!("Expected Comment, got {:?}", other),
+        other => panic!("Expected Comment, got {other:?}"),
     }
 }
 
 fn expect_block(node: &Node) -> &ast::Block {
     match node {
         Node::Block(b) => b,
-        other => panic!("Expected Block, got {:?}", other),
+        other => panic!("Expected Block, got {other:?}"),
     }
 }
 
 fn expect_let(node: &Node) -> &ast::LetDeclaration {
     match node {
         Node::LetDeclaration(l) => l,
-        other => panic!("Expected LetDeclaration, got {:?}", other),
+        other => panic!("Expected LetDeclaration, got {other:?}"),
     }
 }
 
 fn expect_expansion(node: &Node) -> &ast::Expansion {
     match node {
         Node::Expansion(e) => e,
-        other => panic!("Expected Expansion, got {:?}", other),
+        other => panic!("Expected Expansion, got {other:?}"),
     }
 }
 
@@ -529,7 +529,7 @@ fn named_and_numeric_entities_in_text_and_attributes() {
     assert_eq!(p.attrs[0].value, "\"&<>");
     assert_eq!(
         expect_text(&p.children[0]).value,
-        format!("& < {{ 😀 A a & b {}", NGSP_UNICODE)
+        format!("& < {{ 😀 A a & b {NGSP_UNICODE}")
     );
 }
 
@@ -668,7 +668,7 @@ fn blocks_switch_consecutive_cases_default_and_default_never() {
 
 #[test]
 fn blocks_defer_placeholder_loading_error_and_quoted_semicolons() {
-    let src = r#"@defer (when isReady; prefetch on idle) {<heavy-comp />} @placeholder (minimum 500ms) {<p>Placeholder</p>} @loading (after 100ms; minimum 1s) {<p>Loading...</p>} @error {<p>Failed</p>}"#;
+    let src = r"@defer (when isReady; prefetch on idle) {<heavy-comp />} @placeholder (minimum 500ms) {<p>Placeholder</p>} @loading (after 100ms; minimum 1s) {<p>Loading...</p>} @error {<p>Failed</p>}";
     let parsed = parse_html(src);
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
 

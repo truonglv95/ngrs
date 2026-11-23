@@ -58,14 +58,13 @@ pub fn format_js_number(n: f64) -> String {
     let abs = n.abs();
     if !(1e-6..1e21).contains(&abs) {
         let exp_str = format!("{n:e}");
-        if let Some((mantissa, exp)) = exp_str.split_once('e') {
-            if let Ok(exp_num) = exp.parse::<i32>() {
+        if let Some((mantissa, exp)) = exp_str.split_once('e')
+            && let Ok(exp_num) = exp.parse::<i32>() {
                 if exp_num >= 0 {
                     return format!("{mantissa}e+{exp_num}");
                 }
                 return format!("{mantissa}e{exp_num}");
             }
-        }
         return exp_str;
     }
     n.to_string()

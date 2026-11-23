@@ -109,7 +109,7 @@ impl Token {
     }
 }
 
-/// A token that is part of interpolated text: Text, Interpolation, or EncodedEntity.
+/// A token that is part of interpolated text: Text, Interpolation, or `EncodedEntity`.
 pub type InterpolatedTextToken = Token;
 
 /// A token that is part of an interpolated attribute value.
