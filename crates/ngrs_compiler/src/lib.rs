@@ -36,6 +36,7 @@
 
 pub mod chars;
 pub mod config;
+pub mod core;
 pub mod util;
 pub mod schema;
 pub mod ml_parser;
