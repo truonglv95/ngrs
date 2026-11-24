@@ -13,7 +13,7 @@ use tsrs_ast::Kind;
 use tsrs_compiler::Program;
 use tsrs_core::{CompilerOptions, ScriptTarget};
 
-use crate::test_helpers_2::{get_class_declaration, make_program};
+use crate::test_helpers::{get_class_declaration, make_program};
 
 const MODEL_API: InitializerApiFunction = InitializerApiFunction {
     function_name: "model",

@@ -439,7 +439,6 @@ macro_rules! input_signal_test {
     };
 }
 
-#[macro_export]
 macro_rules! register_input_signal_tests {
     ($mode:ident) => {
         input_signal_test!($mode, case_00_binding_via_attribute, strict_case_00_binding_via_attribute, 0);
@@ -475,4 +474,5 @@ macro_rules! register_input_signal_tests {
     };
 }
 
-invoke_input_signal_shard!();
+register_input_signal_tests!(basic);
+register_input_signal_tests!(strict);

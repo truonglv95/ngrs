@@ -21,7 +21,7 @@ use ngrs_ngtsc::transform::{AnalysisOutput, CompilationMode};
 use pretty_assertions::assert_eq;
 use tsrs_compiler::Program;
 
-use crate::test_helpers_2::{get_class_declaration, make_program};
+use crate::test_helpers::{get_class_declaration, make_program};
 
 fn analyze_ng_module(
     program: &'static Program,

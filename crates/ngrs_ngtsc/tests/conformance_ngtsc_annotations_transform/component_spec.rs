@@ -33,7 +33,7 @@ use pretty_assertions::assert_eq;
 use tsrs_ast::Node;
 use tsrs_core::P;
 
-use crate::test_helpers_2::{MakeProgramOutput, get_class_declaration, make_program};
+use crate::test_helpers::{MakeProgramOutput, get_class_declaration, make_program};
 
 type ResolveFn = Box<dyn Fn(&str) -> String>;
 type LoadFn = Box<dyn Fn(&str) -> String>;

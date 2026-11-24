@@ -11,7 +11,7 @@ use pretty_assertions::assert_eq;
 use tsrs_core::{CompilerOptions, NewLineKind, ScriptTarget, Tristate};
 use tsrs_printer::{PrintHandlers, PrinterOptions, new_printer};
 
-use crate::test_helpers_2::{get_class_declaration, make_program};
+use crate::test_helpers::{get_class_declaration, make_program};
 
 const CORE_DTS: &str = r"
 export declare function Input(...args: any[]): any;

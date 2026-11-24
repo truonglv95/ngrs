@@ -38,7 +38,7 @@ use tsrs_ast::Node;
 use tsrs_compiler::Program;
 use tsrs_core::P;
 
-use crate::test_helpers_2::{get_class_declaration, make_program};
+use crate::test_helpers::{get_class_declaration, make_program};
 
 struct TestReflectionHost<'a> {
     inner: TypeScriptReflectionHost<'a>,

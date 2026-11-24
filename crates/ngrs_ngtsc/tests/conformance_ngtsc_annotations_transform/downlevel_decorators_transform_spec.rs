@@ -18,7 +18,7 @@ use tsrs_core::{
 };
 use tsrs_printer::{EmitContext, PrintHandlers, PrinterOptions, new_emit_context, new_printer};
 
-use crate::test_helpers_1::{
+use crate::test_helpers::{
     create_vfs_program, dedent, emit_file_with_pre_transformed_sf, omit_leading_whitespace,
 };
 

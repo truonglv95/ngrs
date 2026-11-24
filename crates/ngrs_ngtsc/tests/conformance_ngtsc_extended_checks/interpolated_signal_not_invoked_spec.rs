@@ -264,8 +264,6 @@ macro_rules! function_instance_property_tests {
     };
 }
 
-select_interpolated_signal_shard!(
-    {
 #[test]
 fn binds_the_error_code_to_its_extended_template_diagnostic_name() {
     assert_eq!(
@@ -989,15 +987,11 @@ fn should_not_produce_a_warning_when_signal_is_an_arg() {
 }
 
 function_instance_property_tests!(fn_prop_name, "name");
-    },
-    {
 function_instance_property_tests!(fn_prop_length, "length");
 function_instance_property_tests!(fn_prop_prototype, "prototype");
 function_instance_property_tests!(fn_prop_set, "set");
 function_instance_property_tests!(fn_prop_update, "update");
 function_instance_property_tests!(fn_prop_as_readonly, "asReadonly");
-    },
-    {
 mod let_declarations {
     use ngrs_ngtsc::diagnostics::{ErrorCode, NgDiagnosticCategory, ng_error_code};
     use pretty_assertions::assert_eq;
@@ -1225,5 +1219,3 @@ use ngrs_ngtsc::core::NgCompilerOptions;
         assert_eq!(diags.len(), 0);
     }
 }
-    }
-);

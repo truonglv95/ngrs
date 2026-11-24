@@ -17,7 +17,7 @@ use tsrs_core::collections::OrderedMap;
 use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate};
 use tsrs_printer::{EmitContext, new_emit_context};
 
-use crate::test_helpers_1::{create_vfs_program, omit_leading_whitespace};
+use crate::test_helpers::{create_vfs_program, omit_leading_whitespace};
 
 const CORE_DTS: &str = r"
 declare global {

@@ -34,8 +34,6 @@ impl Drop for ResetParseHookGuard {
 
 // `arrow functions`
 
-select_diagnostics_shard!(
-    {
 #[test]
 fn should_report_duplicate_arrow_function_parameter_names() {
     let messages = diagnose(
@@ -888,8 +886,6 @@ class TestComponent {
         ]
     );
 }
-    },
-    {
 #[test]
 fn works_for_shorthand_property_declarations() {
     let messages = diagnose(
@@ -1740,5 +1736,3 @@ fn template_parse_failures_should_handle_non_error_failures_gracefully() {
         messages[0]
     );
 }
-    }
-);

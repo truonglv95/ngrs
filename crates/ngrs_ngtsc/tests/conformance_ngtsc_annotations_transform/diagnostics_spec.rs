@@ -10,7 +10,7 @@ use ngrs_ngtsc::reflection::TypeScriptReflectionHost;
 use pretty_assertions::assert_eq;
 use tsrs_compiler::Program;
 
-use crate::test_helpers_2::{get_variable_declaration, make_program};
+use crate::test_helpers::{get_variable_declaration, make_program};
 
 fn get_source_code(diag: &NgRelatedInformation) -> &str {
     let sf = diag.file.expect("expected relatedInformation file");

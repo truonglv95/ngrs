@@ -11,8 +11,5 @@ mod util;
 #[path = "conformance_typecheck_tcb/span_comments_spec.rs"]
 mod span_comments_spec;
 
-#[path = "conformance_typecheck_tcb/type_check_block_spec_1.rs"]
-mod type_check_block_spec_1;
-
-#[path = "conformance_typecheck_tcb/type_check_block_spec_2.rs"]
-mod type_check_block_spec_2;
+#[path = "conformance_typecheck_tcb/type_check_block_spec.rs"]
+mod type_check_block_spec;

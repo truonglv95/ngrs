@@ -12,7 +12,7 @@ use tsrs_core::{CompilerOptions, ModuleKind, NewLineKind, P, ScriptKind, ScriptT
 use tsrs_parser::parse_source_file;
 use tsrs_printer::{PrintHandlers, PrinterOptions, new_emit_context, new_printer};
 
-use crate::test_helpers_1::{create_vfs_program, omit_leading_whitespace};
+use crate::test_helpers::{create_vfs_program, omit_leading_whitespace};
 
 struct TestProgram {
     program: &'static Program,

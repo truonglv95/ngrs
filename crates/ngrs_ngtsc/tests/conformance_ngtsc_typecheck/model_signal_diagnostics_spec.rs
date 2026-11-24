@@ -694,7 +694,6 @@ macro_rules! model_signal_test {
     };
 }
 
-#[macro_export]
 macro_rules! register_model_signal_tests {
     ($mode:ident) => {
         model_signal_test!($mode, case_00_static_binding, strict_case_00_static_binding, 0);
@@ -741,4 +740,5 @@ macro_rules! register_model_signal_tests {
     };
 }
 
-invoke_model_signal_shard!();
+register_model_signal_tests!(basic);
+register_model_signal_tests!(strict);

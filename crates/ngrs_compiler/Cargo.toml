@@ -1,7 +1,7 @@
 [package]
 name = "ngrs_compiler"
 version = "0.1.0"
-description = "Angular template compiler in Rust — port of @angular/compiler"
+description = "Angular template compiler in Rust (@angular/compiler)"
 authors.workspace = true
 categories.workspace = true
 keywords.workspace = true
@@ -26,6 +26,7 @@ indexmap = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+tsrs_core = { workspace = true, features = ["plain-ptrs"] }
 insta = { workspace = true, features = ["glob"] }
 pretty_assertions = { workspace = true }
 

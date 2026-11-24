@@ -11,7 +11,7 @@ use ngrs_ngtsc::transform::{CompilationMode, CompileResult};
 use ngrs_ngtsc::util::typescript::node_start;
 use pretty_assertions::assert_eq;
 
-use crate::test_helpers_2::{get_class_declaration, make_program};
+use crate::test_helpers::{get_class_declaration, make_program};
 
 fn run_with_handler<R>(
     error_on_duplicate_prov: bool,

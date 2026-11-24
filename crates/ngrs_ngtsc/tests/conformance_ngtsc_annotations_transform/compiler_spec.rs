@@ -16,7 +16,7 @@ use tsrs_core::{
     CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate,
 };
 
-use crate::test_helpers_2::{MINIMAL_LIB_DTS, get_class_declaration};
+use crate::test_helpers::{MINIMAL_LIB_DTS, get_class_declaration};
 
 fn setup_fs() -> Arc<dyn FileSystem> {
     let fs = get_file_system();
