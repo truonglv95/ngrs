@@ -1,0 +1,893 @@
+//! Template type-checking context (`TypeCheckContextImpl`) orchestrating per-file `.ngtypecheck.ts`
+//! shim generation, inline TCBs, inline type constructors, DOM schema checks, and out-of-band
+//! diagnostics.
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/typecheck/src/context.ts`.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use ngrs_compiler::core::SchemaMetadata;
+use ngrs_compiler::render3::r3_ast::{self, HostElement};
+use ngrs_compiler::render3::view::t2_api::{
+    BoundTarget, HostTarget, Target, TargetBinder,
+};
+use ngrs_compiler::render3::view::t2_binder::R3TargetBinder;
+use ngrs_compiler::typecheck::api::{
+    TcbInputMapping, TypeCheckingConfig, TypeCtorFields, TypeCtorMetadata,
+};
+use ngrs_compiler::typecheck::generate_type_check_block;
+use ngrs_compiler::typecheck::oob::OutOfBandDiagnosticRecorder;
+use ngrs_compiler::typecheck::ops::TcbGenericContextBehavior;
+use ngrs_compiler::typecheck::schema::DomSchemaChecker;
+use ngrs_compiler::util::ParseSourceFile;
+use rustc_hash::FxHashSet;
+use tsrs_ast::{NodeId, SourceFile, get_source_file_of_node};
+use tsrs_core::P;
+
+use crate::diagnostics::{ErrorCode, make_diagnostic};
+use crate::file_system::AbsoluteFsPath;
+use crate::imports::{Reference, ReferenceEmitter};
+use crate::incremental::{ReusableTypeCheckData, source_file_to_abs_path};
+use crate::perf::{PerfEvent, PerfRecorder};
+use crate::program_driver::{FileUpdate, InliningMode};
+use crate::reflection::{ClassDeclaration, ReflectionHost};
+use crate::translator::{
+    ImportManager, preset_import_manager_force_namespace_imports, print_node_with_context,
+};
+use crate::util::node_start_and_width;
+
+use super::api::{
+    HostBindingsContext, TemplateContext, TemplateDiagnostic, TemplateId, TypeCheckBlockMetadata,
+    TypeCheckContext, TypeCheckableDirectiveMeta,
+};
+use super::diagnostics::get_template_diagnostics;
+use super::dom::DomSchemaCheckerImpl;
+use super::environment::Environment;
+use super::oob::{OutOfBandDiagnosticRecorderImpl, SourceFileLookupFn};
+use super::reference_emit_environment::ReferenceEmitEnvironment;
+use super::shim::TypeCheckShimGenerator;
+use super::source::{TemplateSourceManager, TypeCheckSourceResolver};
+use super::tcb_adapter::adapt_type_check_block_metadata;
+use super::tcb_util::{
+    TcbInliningRequirement, ensure_type_check_file_preparation_imports,
+    requires_inline_type_check_block,
+};
+use super::type_check_file::{TCB_FUNCTION_PREFIX, TypeCheckFile};
+use super::type_constructor::{generate_inline_type_ctor, requires_inline_type_ctor};
+
+/// Data tracked for each component/directive processed by the template type-checker.
+///
+/// Mirrors `TypeCheckData` in `@angular/compiler-cli/src/ngtsc/typecheck/src/context.ts`.
+#[derive(Clone)]
+pub struct TypeCheckData {
+    pub template: Option<Vec<r3_ast::Node>>,
+    pub bound_target: Rc<dyn BoundTarget<TypeCheckableDirectiveMeta>>,
+    pub template_parsing_diagnostics: Vec<TemplateDiagnostic>,
+    pub host_element: Option<HostElement>,
+}
+
+impl std::fmt::Debug for TypeCheckData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypeCheckData")
+            .field("has_template", &self.template.is_some())
+            .field(
+                "template_parsing_diagnostics",
+                &self.template_parsing_diagnostics,
+            )
+            .field("has_host_element", &self.host_element.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Finalized type-checking data for a single `.ngtypecheck.ts` shim file.
+#[derive(Debug, Clone)]
+pub struct ShimTypeCheckingData {
+    pub path: AbsoluteFsPath,
+    pub genesis_diagnostics: Vec<TemplateDiagnostic>,
+    pub has_inlines: bool,
+    pub data: IndexMap<TemplateId, TypeCheckData>,
+}
+
+/// Per-input-file type-checking state stored in [`super::checker::TemplateTypeCheckerImpl`] and
+/// reusable across incremental builds via [`ReusableTypeCheckData`].
+///
+/// Mirrors `FileTypeCheckingData` in `@angular/compiler-cli/src/ngtsc/typecheck/src/checker.ts`.
+#[derive(Debug, Clone)]
+pub struct FileTypeCheckingData {
+    pub has_inlines: bool,
+    pub source_manager: Rc<TemplateSourceManager>,
+    pub shim_data: IndexMap<AbsoluteFsPath, ShimTypeCheckingData>,
+    pub is_complete: bool,
+}
+
+impl Default for FileTypeCheckingData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileTypeCheckingData {
+    pub fn new() -> Self {
+        Self {
+            has_inlines: false,
+            source_manager: Rc::new(TemplateSourceManager::new()),
+            shim_data: IndexMap::new(),
+            is_complete: false,
+        }
+    }
+}
+
+impl ReusableTypeCheckData for FileTypeCheckingData {
+    fn has_inlines(&self) -> bool {
+        self.has_inlines
+    }
+}
+
+/// Host callbacks connecting a single [`TypeCheckContextImpl`] pass to [`super::checker::TemplateTypeCheckerImpl`].
+///
+/// Mirrors `TypeCheckingHost` in `@angular/compiler-cli/src/ngtsc/typecheck/src/context.ts`.
+pub trait TypeCheckingHost {
+    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Rc<TemplateSourceManager>;
+    fn should_check_class(&mut self, node: &ClassDeclaration) -> bool;
+    fn record_shim_data(&mut self, sf_path: &AbsoluteFsPath, data: ShimTypeCheckingData);
+    fn record_complete(&mut self, sf_path: &AbsoluteFsPath);
+}
+
+struct PendingShimData<'a> {
+    oob_recorder: OutOfBandDiagnosticRecorderImpl<'a>,
+    dom_schema_checker: DomSchemaCheckerImpl,
+    file: TypeCheckFile<'a>,
+    data: IndexMap<TemplateId, TypeCheckData>,
+    shim_diagnostics: Vec<TemplateDiagnostic>,
+}
+
+struct PendingFileTypeCheckingData<'a> {
+    has_inlines: bool,
+    source_manager: Rc<TemplateSourceManager>,
+    shim_data: IndexMap<AbsoluteFsPath, PendingShimData<'a>>,
+    source_file: Option<P<SourceFile>>,
+}
+
+enum InlineOp {
+    TypeCtor {
+        ref_: Reference<ClassDeclaration>,
+        split_point: usize,
+        meta: TypeCtorMetadata,
+    },
+    InlineTcb {
+        ref_: Reference<ClassDeclaration>,
+        split_point: usize,
+        meta: TypeCheckBlockMetadata,
+        shim_path: AbsoluteFsPath,
+    },
+}
+
+impl InlineOp {
+    fn split_point(&self) -> usize {
+        match self {
+            Self::TypeCtor { split_point, .. } | Self::InlineTcb { split_point, .. } => {
+                *split_point
+            }
+        }
+    }
+}
+
+struct TextPatch {
+    pos: usize,
+    delete_end: Option<usize>,
+    order: usize,
+    text: String,
+}
+
+fn apply_text_patches(original: &str, mut patches: Vec<TextPatch>) -> String {
+    if patches.is_empty() {
+        return original.to_owned();
+    }
+    patches.sort_by(|a, b| a.pos.cmp(&b.pos).then(a.order.cmp(&b.order)));
+
+    let mut out = String::with_capacity(original.len() + 256);
+    let mut cursor = 0usize;
+    for patch in patches {
+        let pos = patch.pos.min(original.len());
+        if pos > cursor {
+            out.push_str(&original[cursor..pos]);
+            cursor = pos;
+        }
+        out.push_str(&patch.text);
+        if let Some(del_end) = patch.delete_end {
+            let clamped_end = del_end.min(original.len());
+            if clamped_end > cursor {
+                cursor = clamped_end;
+            }
+        }
+    }
+    if cursor < original.len() {
+        out.push_str(&original[cursor..]);
+    }
+    out
+}
+
+/// Concrete [`TypeCheckContext`] collecting component templates & host bindings, generating
+/// `.ngtypecheck.ts` shim updates and inline TCB/type-constructor patches, and recording DOM
+/// schema & out-of-band diagnostics.
+///
+/// Mirrors `TypeCheckContextImpl` in `@angular/compiler-cli/src/ngtsc/typecheck/src/context.ts`.
+pub struct TypeCheckContextImpl<'a, 'h> {
+    config: TypeCheckingConfig,
+    use_case_sensitive_file_names: bool,
+    core_supports_signal_brand: bool,
+    source_file_lookup: Option<Rc<SourceFileLookupFn<'a>>>,
+    ref_emitter: &'a ReferenceEmitter<'a>,
+    reflector: &'a dyn ReflectionHost,
+    host: &'h mut dyn TypeCheckingHost,
+    inlining: InliningMode,
+    perf: &'a dyn PerfRecorder,
+    file_map: IndexMap<AbsoluteFsPath, PendingFileTypeCheckingData<'a>>,
+    op_map: IndexMap<P<SourceFile>, Vec<InlineOp>>,
+    type_ctor_pending: FxHashSet<NodeId>,
+}
+
+impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
+    /// Creates a new [`TypeCheckContextImpl`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: TypeCheckingConfig,
+        use_case_sensitive_file_names: bool,
+        source_file_lookup: Option<SourceFileLookupFn<'a>>,
+        ref_emitter: &'a ReferenceEmitter<'a>,
+        reflector: &'a dyn ReflectionHost,
+        host: &'h mut dyn TypeCheckingHost,
+        inlining: InliningMode,
+        perf: &'a dyn PerfRecorder,
+    ) -> Self {
+        assert!(
+            !(inlining == InliningMode::Error && config.use_inline_type_constructors),
+            "AssertionError: invalid inlining configuration (InliningMode::Error with use_inline_type_constructors = true)"
+        );
+
+        Self {
+            config,
+            use_case_sensitive_file_names,
+            core_supports_signal_brand: true,
+            source_file_lookup: source_file_lookup.map(Rc::new),
+            ref_emitter,
+            reflector,
+            host,
+            inlining,
+            perf,
+            file_map: IndexMap::new(),
+            op_map: IndexMap::new(),
+            type_ctor_pending: FxHashSet::default(),
+        }
+    }
+
+    /// Configures whether `@angular/core` in the current program exports
+    /// `ɵINPUT_SIGNAL_BRAND_WRITE_TYPE`.
+    #[must_use]
+    pub fn with_core_supports_signal_brand(mut self, supported: bool) -> Self {
+        self.core_supports_signal_brand = supported;
+        self
+    }
+
+    fn ensure_file_and_shim(
+        &mut self,
+        source_file: P<SourceFile>,
+    ) -> (AbsoluteFsPath, AbsoluteFsPath) {
+        let sf_path = source_file_to_abs_path(&source_file);
+        let shim_path = TypeCheckShimGenerator::shim_for(&sf_path);
+
+        if !self.file_map.contains_key(&sf_path) {
+            let source_manager = self.host.get_source_manager(&sf_path);
+            self.file_map.insert(
+                sf_path.clone(),
+                PendingFileTypeCheckingData {
+                    has_inlines: false,
+                    source_manager,
+                    shim_data: IndexMap::new(),
+                    source_file: Some(source_file),
+                },
+            );
+        }
+
+        let file_data = self.file_map.get_mut(&sf_path).expect("inserted file_data");
+        if !file_data.shim_data.contains_key(&shim_path) {
+            let resolver: Rc<dyn TypeCheckSourceResolver> =
+                Rc::clone(&file_data.source_manager) as Rc<dyn TypeCheckSourceResolver>;
+            let dom_schema_checker = DomSchemaCheckerImpl::new(Rc::clone(&resolver));
+            let oob_recorder = match &self.source_file_lookup {
+                Some(lookup) => {
+                    let lookup_rc = Rc::clone(lookup);
+                    OutOfBandDiagnosticRecorderImpl::with_source_file_lookup(
+                        resolver,
+                        move |name| lookup_rc(name),
+                    )
+                }
+                None => OutOfBandDiagnosticRecorderImpl::new(resolver),
+            };
+            let mut tcb_file = TypeCheckFile::new(
+                shim_path.clone(),
+                self.config.clone(),
+                self.ref_emitter,
+                self.use_case_sensitive_file_names,
+            );
+            tcb_file.env.core_supports_signal_brand = self.core_supports_signal_brand;
+            file_data.shim_data.insert(
+                shim_path.clone(),
+                PendingShimData {
+                    oob_recorder,
+                    dom_schema_checker,
+                    file: tcb_file,
+                    data: IndexMap::new(),
+                    shim_diagnostics: Vec::new(),
+                },
+            );
+        }
+
+        (sf_path, shim_path)
+    }
+
+    fn add_inline_type_ctor(
+        &mut self,
+        origin_sf_path: &AbsoluteFsPath,
+        dir_sf: P<SourceFile>,
+        dir_ref: Reference<ClassDeclaration>,
+        ctor_meta: TypeCtorMetadata,
+    ) {
+        if !self.type_ctor_pending.insert(dir_ref.node.id) {
+            return;
+        }
+        let class_like = dir_ref
+            .node
+            .class_like_node()
+            .unwrap_or(dir_ref.node.node);
+        let Some(end) = class_like.end().source_offset() else {
+            return;
+        };
+        let split_point = (end as usize).saturating_sub(1);
+        self.op_map.entry(dir_sf).or_default().push(InlineOp::TypeCtor {
+            ref_: dir_ref,
+            split_point,
+            meta: ctor_meta,
+        });
+        if let Some(file_data) = self.file_map.get_mut(origin_sf_path) {
+            file_data.has_inlines = true;
+        }
+    }
+
+    fn add_inline_type_check_block(
+        &mut self,
+        sf_path: &AbsoluteFsPath,
+        shim_path: AbsoluteFsPath,
+        sf: P<SourceFile>,
+        ref_: Reference<ClassDeclaration>,
+        meta: TypeCheckBlockMetadata,
+    ) {
+        let Some(end) = ref_.node.node.end().source_offset() else {
+            return;
+        };
+        self.op_map.entry(sf).or_default().push(InlineOp::InlineTcb {
+            ref_,
+            split_point: end as usize,
+            meta,
+            shim_path,
+        });
+        if let Some(file_data) = self.file_map.get_mut(sf_path) {
+            file_data.has_inlines = true;
+        }
+    }
+
+    fn execute_operations(
+        target_sf: P<SourceFile>,
+        ops_source_sf: P<SourceFile>,
+        ops: &[InlineOp],
+        import_manager: &mut ImportManager,
+        ref_emitter: &'a ReferenceEmitter<'a>,
+        reflector: &dyn ReflectionHost,
+        config: &TypeCheckingConfig,
+        core_supports_signal_brand: bool,
+        file_map: &mut IndexMap<AbsoluteFsPath, PendingFileTypeCheckingData<'a>>,
+    ) -> String {
+        let mut patches: Vec<TextPatch> = Vec::new();
+        let mut next_order = 100usize;
+        let ops_sf_path = source_file_to_abs_path(&ops_source_sf);
+
+        for op in ops {
+            let split_point = op.split_point();
+            let text = match op {
+                InlineOp::TypeCtor { ref_, meta, .. } => {
+                    let mut emit_env = ReferenceEmitEnvironment::new(
+                        std::mem::replace(
+                            import_manager,
+                            ImportManager::new(
+                                preset_import_manager_force_namespace_imports()
+                                    .with_single_quotes(true),
+                            ),
+                        ),
+                        ref_emitter,
+                        target_sf,
+                        None,
+                    );
+                    let code = generate_inline_type_ctor(&mut emit_env, &ref_.node, meta);
+                    *import_manager = emit_env.import_manager;
+                    code
+                }
+                InlineOp::InlineTcb {
+                    ref_,
+                    meta,
+                    shim_path,
+                    ..
+                } => {
+                    let copied_origin = (target_sf != ops_source_sf)
+                        .then(|| source_file_to_abs_path(&ops_source_sf));
+                    let temp_im = std::mem::replace(
+                        import_manager,
+                        ImportManager::new(
+                            preset_import_manager_force_namespace_imports()
+                                .with_single_quotes(true),
+                        ),
+                    );
+                    let mut env =
+                        Environment::new(config.clone(), temp_im, ref_emitter, target_sf, copied_origin)
+                            .with_core_supports_signal_brand(core_supports_signal_brand);
+                    let pos = ref_.node.node.pos().source_offset().unwrap_or(0);
+                    let fn_name = format!("{TCB_FUNCTION_PREFIX}_{pos}");
+                    let adapted = adapt_type_check_block_metadata(
+                        ref_,
+                        meta,
+                        &mut env,
+                        reflector,
+                        TcbGenericContextBehavior::CopyClassNodes,
+                    );
+                    let tcb_meta = adapted.as_tcb_meta();
+
+                    let fn_code = if let Some(pending_file) = file_map.get_mut(&ops_sf_path)
+                        && let Some(shim) = pending_file.shim_data.get_mut(shim_path)
+                    {
+                        generate_type_check_block(
+                            &mut env,
+                            &adapted.component,
+                            &fn_name,
+                            &tcb_meta,
+                            &mut shim.dom_schema_checker,
+                            &mut shim.oob_recorder,
+                        )
+                    } else {
+                        let mut noop_dom =
+                            ngrs_compiler::typecheck::schema::NoopDomSchemaChecker;
+                        let mut noop_oob =
+                            ngrs_compiler::typecheck::oob::NoopOutOfBandDiagnosticRecorder;
+                        generate_type_check_block(
+                            &mut env,
+                            &adapted.component,
+                            &fn_name,
+                            &tcb_meta,
+                            &mut noop_dom,
+                            &mut noop_oob,
+                        )
+                    };
+
+                    *import_manager = env.emit_env.import_manager;
+                    format!("\n{fn_code}")
+                }
+            };
+
+            patches.push(TextPatch {
+                pos: split_point,
+                delete_end: None,
+                order: next_order,
+                text,
+            });
+            next_order += 1;
+        }
+
+        if target_sf != ops_source_sf && core_supports_signal_brand {
+            let temp_im = std::mem::replace(
+                import_manager,
+                ImportManager::new(
+                    preset_import_manager_force_namespace_imports().with_single_quotes(true),
+                ),
+            );
+            let mut emit_env = ReferenceEmitEnvironment::new(temp_im, ref_emitter, target_sf, None);
+            ensure_type_check_file_preparation_imports(&mut emit_env);
+            *import_manager = emit_env.import_manager;
+        }
+
+        let finalized = import_manager.finalize();
+        if let Some(new_imports) = finalized.new_imports.get(target_sf.file_name()) {
+            for (idx, &new_imp) in new_imports.iter().enumerate() {
+                let mut printed = print_node_with_context(new_imp, Some(target_sf), None);
+                printed.push('\n');
+                patches.push(TextPatch {
+                    pos: 0,
+                    delete_end: None,
+                    order: idx,
+                    text: printed,
+                });
+            }
+        }
+
+        for (&old_bindings, &new_bindings) in &finalized.updated_imports {
+            if get_source_file_of_node(old_bindings) == Some(target_sf)
+                && let Some((start, width)) = node_start_and_width(old_bindings, Some(target_sf))
+            {
+                patches.push(TextPatch {
+                    pos: start as usize,
+                    delete_end: Some((start + width) as usize),
+                    order: next_order,
+                    text: print_node_with_context(new_bindings, Some(target_sf), None),
+                });
+                next_order += 1;
+            }
+        }
+
+        apply_text_patches(target_sf.text(), patches)
+    }
+
+    /// Finalizes all pending `.ngtypecheck.ts` shim files and inline `SourceFile` modifications,
+    /// reporting `ShimTypeCheckingData` to `self.host` and returning the `FileUpdate` map for
+    /// [`crate::program_driver::ProgramDriver::update_files`].
+    pub fn finalize(mut self) -> IndexMap<AbsoluteFsPath, FileUpdate> {
+        let mut updates = IndexMap::new();
+
+        if self.inlining == InliningMode::InlineOps {
+            let op_entries: Vec<(P<SourceFile>, Vec<InlineOp>)> = self
+                .op_map
+                .iter()
+                .map(|(&sf, _)| (sf, Vec::new()))
+                .collect();
+            let _ = op_entries;
+
+            let op_sfs: Vec<P<SourceFile>> = self.op_map.keys().copied().collect();
+            for original_sf in op_sfs {
+                if let Some(ops) = self.op_map.get(&original_sf) {
+                    let mut import_manager = ImportManager::new(
+                        preset_import_manager_force_namespace_imports().with_single_quotes(true),
+                    );
+                    let new_text = Self::execute_operations(
+                        original_sf,
+                        original_sf,
+                        ops,
+                        &mut import_manager,
+                        self.ref_emitter,
+                        self.reflector,
+                        &self.config,
+                        self.core_supports_signal_brand,
+                        &mut self.file_map,
+                    );
+                    updates.insert(
+                        source_file_to_abs_path(&original_sf),
+                        FileUpdate::inline(original_sf, new_text),
+                    );
+                }
+            }
+        }
+
+        let sf_paths: Vec<AbsoluteFsPath> = self.file_map.keys().cloned().collect();
+        for sf_path in sf_paths {
+            if self.inlining == InliningMode::CopySourceToTcb
+                && let Some(original_sf) = self
+                    .file_map
+                    .get(&sf_path)
+                    .and_then(|fd| fd.source_file)
+                && let Some(ops) = self.op_map.get(&original_sf)
+            {
+                let shim_paths: Vec<AbsoluteFsPath> = self
+                    .file_map
+                    .get(&sf_path)
+                    .map_or_else(Vec::new, |fd| fd.shim_data.keys().cloned().collect());
+
+                for shim_path in shim_paths {
+                    let context_file = self.file_map[&sf_path].shim_data[&shim_path]
+                        .file
+                        .env
+                        .context_file();
+                    let mut extracted_im = std::mem::replace(
+                        &mut self
+                            .file_map
+                            .get_mut(&sf_path)
+                            .unwrap()
+                            .shim_data
+                            .get_mut(&shim_path)
+                            .unwrap()
+                            .file
+                            .env
+                            .emit_env
+                            .import_manager,
+                        ImportManager::new(
+                            preset_import_manager_force_namespace_imports()
+                                .with_single_quotes(true),
+                        ),
+                    );
+                    let transformed_text = Self::execute_operations(
+                        context_file,
+                        original_sf,
+                        ops,
+                        &mut extracted_im,
+                        self.ref_emitter,
+                        self.reflector,
+                        &self.config,
+                        self.core_supports_signal_brand,
+                        &mut self.file_map,
+                    );
+                    let shim = self
+                        .file_map
+                        .get_mut(&sf_path)
+                        .unwrap()
+                        .shim_data
+                        .get_mut(&shim_path)
+                        .unwrap();
+                    shim.file.env.emit_env.import_manager = extracted_im;
+                    shim.file.set_source_content(transformed_text);
+                }
+            }
+
+            let Some(pending_file_data) = self.file_map.shift_remove(&sf_path) else {
+                continue;
+            };
+            let has_inlines = pending_file_data.has_inlines;
+
+            for (_, mut pending_shim_data) in pending_file_data.shim_data {
+                let sf_text = pending_shim_data.file.render();
+                let shim_file_name = pending_shim_data.file.file_name;
+
+                let mut genesis_diagnostics = pending_shim_data.shim_diagnostics;
+                genesis_diagnostics.extend(pending_shim_data.dom_schema_checker.into_diagnostics());
+                genesis_diagnostics.extend(pending_shim_data.oob_recorder.into_diagnostics());
+
+                self.host.record_shim_data(
+                    &sf_path,
+                    ShimTypeCheckingData {
+                        path: shim_file_name.clone(),
+                        genesis_diagnostics,
+                        has_inlines,
+                        data: pending_shim_data.data,
+                    },
+                );
+
+                updates.insert(shim_file_name, FileUpdate::shim(sf_text));
+            }
+        }
+
+        updates
+    }
+}
+
+impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
+    fn add_directive(
+        &mut self,
+        ref_: Reference<ClassDeclaration>,
+        binder: &R3TargetBinder<'_, TypeCheckableDirectiveMeta>,
+        schemas: Vec<SchemaMetadata>,
+        template_context: Option<TemplateContext>,
+        host_binding_context: Option<HostBindingsContext>,
+        is_standalone: bool,
+    ) {
+        if !self.host.should_check_class(&ref_.node) {
+            return;
+        }
+
+        let Some(source_file) = get_source_file_of_node(ref_.node.node) else {
+            return;
+        };
+        let (sf_path, shim_path) = self.ensure_file_and_shim(source_file);
+        let id = self.file_map[&sf_path]
+            .source_manager
+            .get_type_check_id(&ref_.node);
+
+        let mut template_parsing_diagnostics = Vec::new();
+        if let Some(tpl_ctx) = &template_context
+            && let Some(parse_errors) = &tpl_ctx.parse_errors
+        {
+            template_parsing_diagnostics.extend(get_template_diagnostics(
+                parse_errors,
+                &id,
+                &tpl_ctx.source_mapping,
+            ));
+        }
+
+        let target = Target {
+            template: template_context.as_ref().map(|t| t.nodes.clone()),
+            host: host_binding_context.as_ref().map(|h| HostTarget {
+                node: h.node.clone(),
+                directives: h.directives.clone(),
+            }),
+        };
+        let bound_target: Rc<dyn BoundTarget<TypeCheckableDirectiveMeta>> =
+            Rc::new(binder.bind(target));
+        let used_directives = bound_target.get_used_directives();
+
+        if self.inlining == InliningMode::InlineOps {
+            let mut pending_inline_ctors = Vec::new();
+            {
+                let shim_file = &self.file_map[&sf_path].shim_data[&shim_path].file;
+                for dir in &used_directives {
+                    if !dir.is_generic {
+                        continue;
+                    }
+                    if !requires_inline_type_ctor(&dir.r#ref.node, self.reflector, |r| {
+                        shim_file.can_reference_type(r)
+                    }) {
+                        continue;
+                    }
+                    let Some(dir_sf) = get_source_file_of_node(dir.r#ref.node.node) else {
+                        continue;
+                    };
+                    let tcb_inputs = ngrs_compiler::property_mapping::ClassPropertyMapping::from_entries(
+                        dir.inputs.iter().map(|e| {
+                            (
+                                e.class_property_name.clone(),
+                                TcbInputMapping {
+                                    class_property_name: e.class_property_name.clone(),
+                                    binding_property_name: e.binding_property_name.clone(),
+                                    is_signal: e.is_signal,
+                                    required: e.required,
+                                    transform_type: None,
+                                },
+                            )
+                        }),
+                    );
+                    pending_inline_ctors.push((
+                        dir_sf,
+                        dir.r#ref.clone(),
+                        TypeCtorMetadata {
+                            fn_name: "ngTypeCtor".to_owned(),
+                            body: !dir_sf.is_declaration_file(),
+                            fields: TypeCtorFields { inputs: tcb_inputs },
+                            coerced_input_fields: dir.coerced_input_fields.clone(),
+                        },
+                    ));
+                }
+            }
+            for (dir_sf, dir_ref, ctor_meta) in pending_inline_ctors {
+                self.add_inline_type_ctor(&sf_path, dir_sf, dir_ref, ctor_meta);
+            }
+        }
+
+        let mut used_dependencies: Vec<Reference<ClassDeclaration>> =
+            used_directives.iter().map(|d| d.r#ref.clone()).collect();
+        if let Some(tpl_ctx) = &template_context {
+            for pipe_name in bound_target.get_used_pipes() {
+                if let Some(pipe_meta) = tpl_ctx.pipes.get(&pipe_name) {
+                    used_dependencies.push(pipe_meta.r#ref.clone());
+                }
+            }
+        }
+
+        let inlining_requirement = {
+            let shim_file = &self.file_map[&sf_path].shim_data[&shim_path].file;
+            requires_inline_type_check_block(
+                &ref_,
+                &shim_file.env.emit_env,
+                &used_dependencies,
+                self.reflector,
+            )
+        };
+
+        {
+            let shim_data = self
+                .file_map
+                .get_mut(&sf_path)
+                .unwrap()
+                .shim_data
+                .get_mut(&shim_path)
+                .unwrap();
+            shim_data.data.insert(
+                id.clone(),
+                TypeCheckData {
+                    template: template_context.as_ref().map(|t| t.nodes.clone()),
+                    bound_target: Rc::clone(&bound_target),
+                    template_parsing_diagnostics,
+                    host_element: host_binding_context.as_ref().map(|h| h.node.clone()),
+                },
+            );
+        }
+
+        if self.inlining == InliningMode::Error
+            && inlining_requirement == TcbInliningRequirement::MustInline
+        {
+            let diag = make_diagnostic(
+                ErrorCode::InlineTcbRequired,
+                ref_.node.name_node,
+                "This component requires inline template type-checking, which is not supported by the current environment.",
+                None,
+            );
+            let shim_data = self
+                .file_map
+                .get_mut(&sf_path)
+                .unwrap()
+                .shim_data
+                .get_mut(&shim_path)
+                .unwrap();
+            shim_data.shim_diagnostics.push(TemplateDiagnostic {
+                diagnostic: diag,
+                source_file: Some(source_file),
+                type_check_id: id,
+                span: None,
+                error_code: Some(ErrorCode::InlineTcbRequired),
+            });
+            self.perf.event_count(PerfEvent::SkipGenerateTcbNoInline);
+            return;
+        }
+
+        {
+            let source_manager = &self.file_map[&sf_path].source_manager;
+            if let Some(tpl_ctx) = &template_context {
+                source_manager.capture_template_source(
+                    id.clone(),
+                    tpl_ctx.source_mapping.clone(),
+                    Arc::clone(&tpl_ctx.file),
+                );
+            }
+            if let Some(host_ctx) = &host_binding_context {
+                let host_parse_file = Arc::new(ParseSourceFile::new(
+                    source_file.text(),
+                    source_file.file_name(),
+                ));
+                source_manager.capture_host_bindings_mapping(
+                    id.clone(),
+                    host_ctx.source_mapping.clone(),
+                    host_parse_file,
+                );
+            }
+        }
+
+        let meta = TypeCheckBlockMetadata {
+            id,
+            bound_target,
+            pipes: template_context.as_ref().map(|t| t.pipes.clone()),
+            schemas,
+            is_standalone,
+            preserve_whitespaces: template_context
+                .as_ref()
+                .is_some_and(|t| t.preserve_whitespaces),
+        };
+
+        self.perf.event_count(PerfEvent::GenerateTcb);
+
+        if inlining_requirement != TcbInliningRequirement::None
+            && matches!(
+                self.inlining,
+                InliningMode::InlineOps | InliningMode::CopySourceToTcb
+            )
+        {
+            let shim_clone = shim_path.clone();
+            self.add_inline_type_check_block(&sf_path, shim_clone, source_file, ref_, meta);
+            if self.inlining == InliningMode::CopySourceToTcb {
+                let shim_data = self
+                    .file_map
+                    .get_mut(&sf_path)
+                    .unwrap()
+                    .shim_data
+                    .get_mut(&shim_path)
+                    .unwrap();
+                shim_data.file.set_copied_source_origin(source_file);
+            }
+        } else {
+            let behavior = if inlining_requirement
+                == TcbInliningRequirement::ShouldInlineForGenericBounds
+                && self.inlining == InliningMode::Error
+            {
+                TcbGenericContextBehavior::FallbackToAny
+            } else {
+                TcbGenericContextBehavior::UseEmitter
+            };
+            let shim_data = self
+                .file_map
+                .get_mut(&sf_path)
+                .unwrap()
+                .shim_data
+                .get_mut(&shim_path)
+                .unwrap();
+            shim_data.file.add_type_check_block(
+                &ref_,
+                &meta,
+                &mut shim_data.dom_schema_checker as &mut dyn DomSchemaChecker,
+                &mut shim_data.oob_recorder as &mut dyn OutOfBandDiagnosticRecorder,
+                behavior,
+                self.reflector,
+            );
+        }
+    }
+}

@@ -56,11 +56,14 @@ pub mod partial_evaluator;
 pub mod scope;
 pub mod validation;
 
-// Phase 4 & 5: Decorator Annotations, Type Checking, Core Pipeline, Transform, HMR & Source Maps
+// Phase 4 & 5: Decorator Annotations, Type Checking, Core Pipeline, Transform, HMR, Source Maps, Indexer, Docs & Shims
 pub mod annotations;
 pub mod core;
+pub mod docs;
 pub mod hmr;
 pub mod incremental;
+pub mod indexer;
+pub mod shims;
 pub mod sourcemaps;
 pub mod transform;
 pub mod translator;

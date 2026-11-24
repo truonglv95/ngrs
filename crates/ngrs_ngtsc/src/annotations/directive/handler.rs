@@ -34,7 +34,7 @@ use crate::perf::{PerfEvent, PerfRecorder};
 use crate::reflection::{
     ClassDeclaration, ClassMember, ClassMemberKind, Decorator, ReflectionHost,
 };
-use crate::scope::LocalModuleScopeRegistry;
+use crate::scope::{LocalModuleScopeRegistry, TypeCheckScopeLookup};
 
 use super::shared::{
     AnalysisOutput, CompilationMode, CompileResult, DecoratorHandler, DetectResult,
@@ -143,6 +143,7 @@ pub struct DirectiveDecoratorHandler<'a> {
     meta_registry: &'a dyn MetadataRegistry,
     meta_reader: &'a dyn MetadataReader,
     scope_registry: Option<&'a LocalModuleScopeRegistry<'a>>,
+    type_check_scope_registry: Option<&'a dyn TypeCheckScopeLookup>,
     injectable_registry: &'a dyn InjectableRegistry,
     ref_emitter: &'a ReferenceEmitter<'a>,
     references_registry: &'a dyn ReferencesRegistry,
@@ -178,6 +179,7 @@ impl<'a> DirectiveDecoratorHandler<'a> {
             meta_registry,
             meta_reader,
             scope_registry: None,
+            type_check_scope_registry: None,
             injectable_registry,
             ref_emitter,
             references_registry,
@@ -195,6 +197,17 @@ impl<'a> DirectiveDecoratorHandler<'a> {
     #[must_use]
     pub fn with_scope_registry(mut self, scope_registry: &'a LocalModuleScopeRegistry<'a>) -> Self {
         self.scope_registry = Some(scope_registry);
+        self
+    }
+
+    /// Attaches a [`TypeCheckScopeLookup`] enabling `DecoratorHandler::type_check` for directive
+    /// host bindings.
+    #[must_use]
+    pub fn with_type_check_scope_registry(
+        mut self,
+        type_check_scope_registry: &'a dyn TypeCheckScopeLookup,
+    ) -> Self {
+        self.type_check_scope_registry = Some(type_check_scope_registry);
         self
     }
 
@@ -629,6 +642,45 @@ impl DecoratorHandler for DirectiveDecoratorHandler<'_> {
     ) -> Result<ResolveResult<Self::Resolution>, FatalDiagnosticError> {
         let dir_sym = symbol.and_then(|s| s.downcast_ref::<DirectiveSymbol>());
         Ok(self.resolve_with_scope(node, analysis, dir_sym, self.scope_registry))
+    }
+
+    fn type_check(
+        &self,
+        ctx: &mut dyn std::any::Any,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) {
+        let Some(host_el) = self.create_type_check_host_element(node, analysis) else {
+            return;
+        };
+        let Some(tc_scope_reg) = self.type_check_scope_registry else {
+            return;
+        };
+        let Some(erased_ctx) = ctx.downcast_mut::<crate::typecheck::api::ErasedTypeCheckContext>()
+        else {
+            return;
+        };
+        let scope = tc_scope_reg.get_type_check_scope(&Reference::new(node.clone()));
+        if scope.is_poisoned && !self.options.use_poisoned_data {
+            return;
+        }
+        let binder = scope.create_target_binder();
+        let host_ctx = crate::typecheck::api::HostBindingsContext {
+            node: host_el,
+            directives: scope.directives_on_host.clone().unwrap_or_default(),
+            source_mapping: crate::typecheck::api::TemplateSourceMapping::Direct {
+                node: node.name_node,
+            },
+        };
+        erased_ctx.get_mut().add_directive(
+            Reference::new(node.clone()),
+            &binder,
+            scope.schemas.clone(),
+            None,
+            Some(host_ctx),
+            analysis.meta.is_standalone,
+        );
     }
 
     fn compile_full(

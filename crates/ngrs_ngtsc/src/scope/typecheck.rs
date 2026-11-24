@@ -350,6 +350,35 @@ where
     }
 }
 
+/// Object-safe trait providing [`TypeCheckScope`] and flattened [`DirectiveMeta`] lookups to
+/// [`crate::annotations::ComponentDecoratorHandler`] and
+/// [`crate::annotations::DirectiveDecoratorHandler`].
+pub trait TypeCheckScopeLookup {
+    fn get_type_check_scope(&self, ref_: &Reference<ClassDeclaration>) -> TypeCheckScope;
+    fn get_type_check_directive_metadata(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+    ) -> Option<DirectiveMeta>;
+}
+
+impl<S, M, H> TypeCheckScopeLookup for TypeCheckScopeRegistry<S, M, H>
+where
+    S: ComponentScopeReader,
+    M: MetadataReader,
+    H: HostDirectivesLookup,
+{
+    fn get_type_check_scope(&self, ref_: &Reference<ClassDeclaration>) -> TypeCheckScope {
+        Self::get_type_check_scope(self, ref_)
+    }
+
+    fn get_type_check_directive_metadata(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+    ) -> Option<DirectiveMeta> {
+        Self::get_type_check_directive_metadata(self, ref_)
+    }
+}
+
 fn apply_explicitly_deferred_directive(
     mut meta: DirectiveMeta,
     ref_: Reference<ClassDeclaration>,

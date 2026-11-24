@@ -11,7 +11,9 @@ use tsrs_core::{
 };
 
 use crate::cycles::CycleHandlingStrategy;
-use crate::diagnostics::{NgDiagnostic, NgDiagnosticCategory};
+use crate::diagnostics::{
+    ExtendedTemplateDiagnosticName, NgDiagnostic, NgDiagnosticCategory,
+};
 use crate::transform::CompilationMode;
 
 /// Severity label for configurable Angular template/extended diagnostics (`warning` | `error` | `suppress`).
@@ -65,6 +67,7 @@ pub struct ExtendedDiagnosticsChecks {
     pub nullish_coalescing_not_nullable: Option<DiagnosticCategoryLabel>,
     pub optional_chain_not_nullable: Option<DiagnosticCategoryLabel>,
     pub missing_control_flow_directive: Option<DiagnosticCategoryLabel>,
+    pub missing_structural_directive: Option<DiagnosticCategoryLabel>,
     pub missing_ng_for_of_let: Option<DiagnosticCategoryLabel>,
     pub text_attribute_not_binding: Option<DiagnosticCategoryLabel>,
     pub suffix_not_supported: Option<DiagnosticCategoryLabel>,
@@ -75,6 +78,10 @@ pub struct ExtendedDiagnosticsChecks {
     pub uninvoked_track_function: Option<DiagnosticCategoryLabel>,
     pub unused_standalone_imports: Option<DiagnosticCategoryLabel>,
     pub control_flow_preventing_content_projection: Option<DiagnosticCategoryLabel>,
+    pub unparenthesized_nullish_coalescing: Option<DiagnosticCategoryLabel>,
+    pub uninvoked_function_in_text_interpolation: Option<DiagnosticCategoryLabel>,
+    pub defer_trigger_misconfiguration: Option<DiagnosticCategoryLabel>,
+    pub numeric_css_property_requires_unit: Option<DiagnosticCategoryLabel>,
     pub extra: IndexMap<String, DiagnosticCategoryLabel>,
 }
 
@@ -86,19 +93,89 @@ pub struct ExtendedDiagnosticsConfig {
 }
 
 impl ExtendedDiagnosticsConfig {
+    /// Resolves the effective [`DiagnosticCategoryLabel`] for a specific
+    /// [`ExtendedTemplateDiagnosticName`], checking typed fields first, then `checks.extra` by
+    /// camelCase name, and falling back to `self.default_category`.
+    pub fn get_check_category(
+        &self,
+        name: ExtendedTemplateDiagnosticName,
+    ) -> DiagnosticCategoryLabel {
+        let typed = match name {
+            ExtendedTemplateDiagnosticName::InvalidBananaInBox => {
+                self.checks.invalid_banana_in_box
+            }
+            ExtendedTemplateDiagnosticName::NullishCoalescingNotNullable => {
+                self.checks.nullish_coalescing_not_nullable
+            }
+            ExtendedTemplateDiagnosticName::OptionalChainNotNullable => {
+                self.checks.optional_chain_not_nullable
+            }
+            ExtendedTemplateDiagnosticName::MissingControlFlowDirective => {
+                self.checks.missing_control_flow_directive
+            }
+            ExtendedTemplateDiagnosticName::MissingStructuralDirective => {
+                self.checks.missing_structural_directive
+            }
+            ExtendedTemplateDiagnosticName::TextAttributeNotBinding => {
+                self.checks.text_attribute_not_binding
+            }
+            ExtendedTemplateDiagnosticName::UninvokedFunctionInEventBinding => {
+                self.checks.uninvoked_function_in_event_binding
+            }
+            ExtendedTemplateDiagnosticName::MissingNgForOfLet => {
+                self.checks.missing_ng_for_of_let
+            }
+            ExtendedTemplateDiagnosticName::SuffixNotSupported => {
+                self.checks.suffix_not_supported
+            }
+            ExtendedTemplateDiagnosticName::SkipHydrationNotStatic => {
+                self.checks.skip_hydration_not_static
+            }
+            ExtendedTemplateDiagnosticName::InterpolatedSignalNotInvoked => {
+                self.checks.interpolated_signal_not_invoked
+            }
+            ExtendedTemplateDiagnosticName::ControlFlowPreventingContentProjection => {
+                self.checks.control_flow_preventing_content_projection
+            }
+            ExtendedTemplateDiagnosticName::UnusedLetDeclaration => {
+                self.checks.unused_let_declaration
+            }
+            ExtendedTemplateDiagnosticName::UninvokedTrackFunction => {
+                self.checks.uninvoked_track_function
+            }
+            ExtendedTemplateDiagnosticName::UnusedStandaloneImports => {
+                self.checks.unused_standalone_imports
+            }
+            ExtendedTemplateDiagnosticName::UnparenthesizedNullishCoalescing => {
+                self.checks.unparenthesized_nullish_coalescing
+            }
+            ExtendedTemplateDiagnosticName::UninvokedFunctionInTextInterpolation => {
+                self.checks.uninvoked_function_in_text_interpolation
+            }
+            ExtendedTemplateDiagnosticName::DeferTriggerMisconfiguration => {
+                self.checks.defer_trigger_misconfiguration
+            }
+            ExtendedTemplateDiagnosticName::NumericCssPropertyRequiresUnit => {
+                self.checks.numeric_css_property_requires_unit
+            }
+        };
+
+        typed
+            .or_else(|| self.checks.extra.get(name.as_str()).copied())
+            .unwrap_or(self.default_category)
+    }
+
     /// Resolves the effective [`DiagnosticCategoryLabel`] for `unusedStandaloneImports`.
     pub fn unused_standalone_imports_category(&self) -> DiagnosticCategoryLabel {
-        self.checks
-            .unused_standalone_imports
-            .unwrap_or(self.default_category)
+        self.get_check_category(ExtendedTemplateDiagnosticName::UnusedStandaloneImports)
     }
 
     /// Resolves the effective [`DiagnosticCategoryLabel`] for
     /// `controlFlowPreventingContentProjection`.
     pub fn control_flow_projection_category(&self) -> DiagnosticCategoryLabel {
-        self.checks
-            .control_flow_preventing_content_projection
-            .unwrap_or(self.default_category)
+        self.get_check_category(
+            ExtendedTemplateDiagnosticName::ControlFlowPreventingContentProjection,
+        )
     }
 }
 
@@ -159,6 +236,7 @@ pub struct NgCompilerOptions {
     pub external_runtime_styles: bool,
     pub legacy_optional_chaining: bool,
     pub enable_template_source_locations: bool,
+    pub enable_template_type_checker: bool,
 
     // ---- i18n Options ----
     pub enable_i18n_legacy_message_id_format: bool,
@@ -238,6 +316,7 @@ impl NgCompilerOptions {
             external_runtime_styles: false,
             legacy_optional_chaining: false,
             enable_template_source_locations: false,
+            enable_template_type_checker: false,
             enable_i18n_legacy_message_id_format: true,
             i18n_use_external_ids: true,
             i18n_in_locale: None,
@@ -301,7 +380,8 @@ impl NgCompilerOptions {
         TypeCheckingConfig {
             apply_template_context_guards: strict_templates,
             check_template_bodies,
-            always_check_schema_in_template_bodies: true,
+            always_check_schema_in_template_bodies: check_template_bodies
+                || self.annotate_for_closure_compiler,
             check_control_flow_bodies: strict_templates || self.full_template_type_check,
             check_type_of_input_bindings,
             honor_access_modifiers_for_input_bindings: self.strict_input_access_modifiers,
@@ -324,13 +404,13 @@ impl NgCompilerOptions {
                 .unwrap_or(strict_templates),
             use_context_generic_type: self.strict_context_generics.unwrap_or(strict_templates),
             strict_literal_types: self.strict_literal_types.unwrap_or(strict_templates),
-            enable_template_type_checker: false,
+            enable_template_type_checker: self.enable_template_type_checker,
             use_inline_type_constructors: true,
             control_flow_preventing_content_projection,
             unused_standalone_imports,
             allow_signals_in_two_way_bindings: true,
             allow_dom_event_assertion: !strict_templates,
-            check_unknown_elements: true,
+            check_unknown_elements: check_template_bodies,
             check_type_of_ng_template_bindings: strict_templates,
         }
     }

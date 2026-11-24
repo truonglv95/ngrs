@@ -18,7 +18,9 @@ pub use component_scope::CompoundComponentScopeReader;
 pub use dependency::{DtsModuleScopeResolver, MetadataDtsModuleScopeResolver};
 pub use local::{DeclarationData, LocalModuleScopeRegistry, LocalNgModuleData, RefEmitterHandle};
 pub use standalone::StandaloneComponentScopeReader;
-pub use typecheck::{HostDirectivesLookup, TypeCheckScope, TypeCheckScopeRegistry};
+pub use typecheck::{
+    HostDirectivesLookup, TypeCheckScope, TypeCheckScopeLookup, TypeCheckScopeRegistry,
+};
 pub use util::{
     NotStandaloneKind, get_diagnostic_node, make_not_standalone_diagnostic,
     make_unknown_component_deferred_import_diagnostic, make_unknown_component_import_diagnostic,

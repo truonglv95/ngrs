@@ -42,6 +42,7 @@ pub mod core;
 pub mod directive_matching;
 pub mod expression_parser;
 pub mod i18n;
+pub mod indexer;
 pub mod injectable_compiler_2;
 pub mod legacy_optional_chaining_default;
 pub mod ml_parser;

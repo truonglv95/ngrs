@@ -116,7 +116,7 @@ use crate::reflection::{
 use crate::resource::{ComponentResourceType, ResourceLoaderContext};
 use crate::scope::{
     ComponentScope, ComponentScopeReader, LocalModuleScopeRegistry,
-    NotStandaloneKind, StandaloneScopeDependency, get_diagnostic_node,
+    NotStandaloneKind, StandaloneScopeDependency, TypeCheckScopeLookup, get_diagnostic_node,
     make_not_standalone_diagnostic, make_unknown_component_deferred_import_diagnostic,
     make_unknown_component_import_diagnostic,
 };
@@ -305,6 +305,7 @@ pub struct ComponentDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn Reflec
     meta_reader: &'a dyn MetadataReader,
     scope_reader: &'a dyn ComponentScopeReader,
     scope_registry: &'a LocalModuleScopeRegistry<'a>,
+    type_check_scope_registry: Option<&'a dyn TypeCheckScopeLookup>,
     resource_registry: &'a ResourceRegistry,
     resource_loader: &'a dyn ComponentResourceLoader,
     module_resolver: &'a ModuleResolver,
@@ -364,6 +365,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             meta_reader,
             scope_reader,
             scope_registry,
+            type_check_scope_registry: None,
             resource_registry,
             resource_loader,
             module_resolver,
@@ -383,6 +385,42 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             preanalyze_template_cache: RefCell::new(HashMap::new()),
             preanalyze_styles_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Attaches a [`TypeCheckScopeLookup`] enabling `DecoratorHandler::type_check` and
+    /// `DecoratorHandler::index` on this handler.
+    #[must_use]
+    pub fn with_type_check_scope_registry(
+        mut self,
+        type_check_scope_registry: &'a dyn TypeCheckScopeLookup,
+    ) -> Self {
+        self.type_check_scope_registry = Some(type_check_scope_registry);
+        self
+    }
+
+    /// Constructs the [`ngrs_compiler::render3::r3_ast::HostElement`] AST for host-binding
+    /// type-checking on `node`, if enabled and applicable.
+    pub fn create_type_check_host_element(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+    ) -> Option<ngrs_compiler::render3::r3_ast::HostElement> {
+        if !self.options.type_check_host_bindings {
+            return None;
+        }
+        if !tsrs_ast::is_class_declaration(node.node)
+            || (analysis.is_poisoned && !self.options.use_poisoned_data)
+        {
+            return None;
+        }
+        ngrs_compiler::typecheck::create_host_element(
+            ngrs_compiler::typecheck::HostElementOwnerType::Component,
+            analysis.meta.directive.selector.as_deref(),
+            super::super::directive::shared::create_source_span(node.name_node),
+            &analysis.host_binding_nodes.host_object_literal_bindings,
+            &analysis.host_binding_nodes.host_binding_decorators,
+            &analysis.host_binding_nodes.host_listener_decorators,
+        )
     }
 
     #[inline]
@@ -2915,6 +2953,101 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         }
         let fallback_sym = ComponentDecoratorHandler::symbol(self, node, analysis);
         ComponentDecoratorHandler::resolve(self, node, analysis, &fallback_sym)
+    }
+
+    fn index(
+        &self,
+        context: &mut dyn std::any::Any,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) {
+        let Some(tc_scope_reg) = self.type_check_scope_registry else {
+            return;
+        };
+        if let Some(idx_ctx) = context.downcast_mut::<crate::indexer::NgtscIndexingContext>() {
+            let _ = idx_ctx.index_analyzed_component_with_lookup(
+                node,
+                analysis,
+                self.scope_reader,
+                tc_scope_reg,
+                self.options.use_poisoned_data,
+            );
+        }
+    }
+
+    fn type_check(
+        &self,
+        ctx: &mut dyn std::any::Any,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) {
+        if !tsrs_ast::is_class_declaration(node.node)
+            || (analysis.is_poisoned && !self.options.use_poisoned_data)
+        {
+            return;
+        }
+        let Some(tc_scope_reg) = self.type_check_scope_registry else {
+            return;
+        };
+        let Some(erased_ctx) = ctx.downcast_mut::<crate::typecheck::api::ErasedTypeCheckContext>()
+        else {
+            return;
+        };
+        let scope = tc_scope_reg.get_type_check_scope(&Reference::new(node.clone()));
+        if scope.is_poisoned && !self.options.use_poisoned_data {
+            return;
+        }
+
+        let binder = scope.create_target_binder();
+        let host_el = self.create_type_check_host_element(node, analysis);
+        let parse_errors = analysis.template.errors().map(<[_]>::to_vec);
+        let tpl_ctx = crate::typecheck::api::TemplateContext {
+            nodes: analysis.template.diag_nodes.clone(),
+            source_mapping: analysis.template.source_mapping.clone().into(),
+            file: std::sync::Arc::clone(&analysis.template.file),
+            parse_errors,
+            pipes: scope.pipes.clone(),
+            preserve_whitespaces: analysis
+                .template
+                .preserve_whitespaces()
+                .unwrap_or(self.options.default_preserve_whitespaces),
+        };
+        let host_ctx = host_el.map(|he| crate::typecheck::api::HostBindingsContext {
+            node: he,
+            directives: scope.directives_on_host.clone().unwrap_or_default(),
+            source_mapping: crate::typecheck::api::TemplateSourceMapping::Direct {
+                node: node.name_node,
+            },
+        });
+
+        erased_ctx.get_mut().add_directive(
+            Reference::new(node.clone()),
+            &binder,
+            scope.schemas.clone(),
+            Some(tpl_ctx),
+            host_ctx,
+            analysis.meta.directive.is_standalone,
+        );
+    }
+
+    fn extended_template_check(
+        &self,
+        component: &ClassDeclaration,
+        extended_template_checker: &mut dyn std::any::Any,
+    ) -> Vec<NgDiagnostic> {
+        let Some(erased) = extended_template_checker
+            .downcast_mut::<crate::typecheck::extended::ErasedExtendedTemplateChecker>()
+        else {
+            return Vec::new();
+        };
+        erased
+            .get_mut()
+            .get_diagnostics_for_component(component)
+            .into_iter()
+            .map(crate::typecheck::api::TemplateDiagnostic::into_ng_diagnostic)
+            .collect()
     }
 
     fn compile_full(

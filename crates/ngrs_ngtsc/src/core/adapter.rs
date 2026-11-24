@@ -235,6 +235,7 @@ impl SourceFileTypeIdentifier for NgtscCompilerAdapter {
         name.ends_with(".ngtypecheck.ts")
             || name.ends_with(".ngsummary.ts")
             || name.ends_with(".ngfactory.ts")
+            || crate::shims::is_shim(sf)
             || self.shim_paths.contains(name)
     }
 

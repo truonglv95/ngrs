@@ -42,6 +42,7 @@ use crate::diagnostics::{
     NgDiagnostic, NgDiagnosticMessageText, add_diagnostic_details,
     error_code_with_guide_from_diagnostic_code,
 };
+use crate::docs::{DocEntry, DocsExtractor};
 use crate::entry_point::{PrivateExportChecker, ReferenceGraph};
 use crate::file_system::testing::MockFileSystemPosix;
 use crate::file_system::{
@@ -56,19 +57,22 @@ use crate::imports::{
 };
 use crate::incremental::semantic_graph::SemanticDepGraphUpdater;
 use crate::incremental::{
-    IncrementalCompilation, IncrementalState, path_str_to_abs_path, source_file_to_abs_path,
+    IncrementalBuild, IncrementalCompilation, IncrementalState, path_str_to_abs_path,
+    source_file_to_abs_path,
 };
+use crate::indexer::{IndexedComponent, NgtscIndexingContext};
 use crate::metadata::{
     CompoundMetadataReader, CompoundMetadataRegistry, DirectiveMeta, DirectiveResources,
     DtsMetadataReader, ExportedProviderStatusResolver, LocalMetadataRegistry, MetadataReader,
-    NgModuleMeta, PipeMeta, ResourceRegistry,
+    NgModuleIndexImpl, NgModuleMeta, PipeMeta, ResourceRegistry,
 };
 use crate::partial_evaluator::{DependencyTracker as EvaluatorDepTracker, PartialEvaluator};
 use crate::perf::{NOOP_PERF_RECORDER, PerfPhase, PerfRecorder, noop_perf_recorder};
+use crate::program_driver::TsCreateProgramDriver;
 use crate::reflection::{ClassDeclaration, DeclarationNode, ReflectionHost, TypeScriptReflectionHost};
 use crate::scope::{
-    ComponentScopeReader, CompoundComponentScopeReader, LocalModuleScopeRegistry,
-    MetadataDtsModuleScopeResolver, StandaloneComponentScopeReader, TypeCheckScopeRegistry,
+    CompoundComponentScopeReader, LocalModuleScopeRegistry, MetadataDtsModuleScopeResolver,
+    StandaloneComponentScopeReader, TypeCheckScopeRegistry,
 };
 use crate::transform::{
     ClassRecord, CompilationMode, DtsTransformRegistry, IvyTransformOptions,
@@ -77,6 +81,12 @@ use crate::transform::{
     transform_dts_source_file,
 };
 use crate::translator::{default_translator_emit_context, print_node, print_source_file};
+use crate::typecheck::api::{
+    ErasedTypeCheckContext, OptimizeFor, ProgramTypeCheckAdapter, TemplateTypeChecker,
+    TypeCheckContext,
+};
+use crate::typecheck::extended::{ErasedExtendedTemplateChecker, ExtendedTemplateCheckerImpl};
+use crate::typecheck::{FileTypeCheckingData, TemplateTypeCheckerImpl};
 use crate::util::typescript::{get_source_file, is_dts_path};
 use crate::validation::{SimpleTemplateUsageTracker, SourceFileValidator};
 
@@ -96,6 +106,29 @@ declare global {
     interface IArguments {}
     interface Number {}
     interface Boolean {}
+    interface Symbol {}
+    interface SymbolConstructor {
+        readonly iterator: unique symbol;
+    }
+    var Symbol: SymbolConstructor;
+    interface IteratorYieldResult<TYield> {
+        done?: false;
+        value: TYield;
+    }
+    interface IteratorReturnResult<TReturn> {
+        done: true;
+        value: TReturn;
+    }
+    type IteratorResult<T, TReturn = any> = IteratorYieldResult<T> | IteratorReturnResult<TReturn>;
+    interface Iterator<T, TReturn = any, TNext = undefined> {
+        next(...args: [] | [TNext]): IteratorResult<T, TReturn>;
+    }
+    interface Iterable<T> {
+        [Symbol.iterator](): Iterator<T>;
+    }
+    interface IterableIterator<T> extends Iterator<T> {
+        [Symbol.iterator](): IterableIterator<T>;
+    }
     interface String {
         readonly length: number;
         toUpperCase(): string;
@@ -104,13 +137,43 @@ declare global {
     }
     interface Array<T> {
         readonly length: number;
+        [n: number]: T;
+        [Symbol.iterator](): IterableIterator<T>;
         push(...items: T[]): number;
         map<U>(callbackfn: (value: T, index: number, array: T[]) => U): U[];
     }
     interface ReadonlyArray<T> {
         readonly length: number;
+        readonly [n: number]: T;
+        [Symbol.iterator](): IterableIterator<T>;
     }
     interface RegExp {}
+    type Pick<T, K extends keyof T> = { [P in K]: T[P]; };
+    interface Event {
+        target: any;
+    }
+    interface HTMLElement {
+        addEventListener(name: string, cb: (e: Event) => any): any;
+    }
+    interface HTMLInputElement extends HTMLElement {
+        value: string;
+        checked: boolean;
+    }
+    interface HTMLButtonElement extends HTMLElement {
+        disabled: boolean;
+    }
+    interface HTMLDivElement extends HTMLElement {}
+    interface HTMLSpanElement extends HTMLElement {}
+    interface HTMLElementTagNameMap {
+        div: HTMLDivElement;
+        span: HTMLSpanElement;
+        input: HTMLInputElement;
+        button: HTMLButtonElement;
+    }
+    var document: {
+        createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K];
+        createElement(tag: string): HTMLElement;
+    };
     type ClassDecorator = <TFunction extends Function>(target: TFunction) => TFunction | void;
     type PropertyDecorator = (target: Object, propertyKey: string | symbol) => void;
     type MethodDecorator = <T>(target: Object, propertyKey: string | symbol, descriptor: any) => any;
@@ -141,32 +204,63 @@ export declare const CUSTOM_ELEMENTS_SCHEMA: any;
 export declare const NO_ERRORS_SCHEMA: any;
 export declare enum ChangeDetectionStrategy { OnPush = 0, Default = 1 }
 export declare enum ViewEncapsulation { Emulated = 0, None = 2, ShadowDom = 3, ExperimentalIsolatedShadowDom = 4 }
-export declare class EventEmitter<T = any> { emit(value?: T): void; }
+export declare class EventEmitter<T = any> {
+    emit(value?: T): void;
+    subscribe(next?: (value: T) => any): any;
+}
 export declare class InjectionToken<T = any> { constructor(desc: string, options?: any); }
 export interface PipeTransform { transform(value: any, ...args: any[]): any; }
 export interface ModuleWithProviders<T> { ngModule: any; providers?: any[]; }
+export declare const ɵINPUT_SIGNAL_BRAND_WRITE_TYPE: unique symbol;
+export interface Signal<T> {
+    (): T;
+}
+export interface WritableSignal<T> extends Signal<T> {
+    set(value: T): void;
+    update(updateFn: (value: T) => T): void;
+    asReadonly(): Signal<T>;
+}
+export interface InputSignalWithTransform<T, TransformT> extends Signal<T> {
+    [ɵINPUT_SIGNAL_BRAND_WRITE_TYPE]: TransformT;
+}
+export type InputSignal<T> = InputSignalWithTransform<T, T>;
+export interface ModelSignal<T> extends WritableSignal<T> {
+    [ɵINPUT_SIGNAL_BRAND_WRITE_TYPE]: T;
+}
+export interface OutputEmitterRef<T> {
+    subscribe(callback: (value: T) => void): { unsubscribe(): void };
+    emit(value: T): void;
+}
+export type ɵUnwrapDirectiveSignalInputs<Dir, Fields extends keyof Dir> = {
+    [P in Fields]: Dir[P] extends InputSignalWithTransform<any, infer WriteT> ? WriteT : Dir[P];
+};
+export type ɵUnwrapWritableSignal<T> = T extends WritableSignal<infer U> ? U : T;
+export declare function signal<T>(initialValue: T, options?: any): WritableSignal<T>;
+export declare function computed<T>(computation: () => T, options?: any): Signal<T>;
 export declare const input: {
-    <T>(initialValue?: T, opts?: any): () => T;
-    required<T>(opts?: any): () => T;
+    <T>(): InputSignal<T | undefined>;
+    <T>(initialValue: T, opts?: any): InputSignal<T>;
+    required<T>(opts?: any): InputSignal<T>;
 };
 export declare const model: {
-    <T>(initialValue?: T, opts?: any): any;
-    required<T>(opts?: any): any;
+    <T>(): ModelSignal<T | undefined>;
+    <T>(initialValue: T, opts?: any): ModelSignal<T>;
+    required<T>(opts?: any): ModelSignal<T>;
 };
-export declare function output<T = void>(opts?: any): any;
+export declare function output<T = void>(opts?: any): OutputEmitterRef<T>;
 export declare const viewChild: {
-    <T>(locator: any, opts?: any): () => T | undefined;
-    required<T>(locator: any, opts?: any): () => T;
+    <T>(locator: any, opts?: any): Signal<T | undefined>;
+    required<T>(locator: any, opts?: any): Signal<T>;
 };
-export declare function viewChildren<T>(locator: any, opts?: any): () => readonly T[];
+export declare function viewChildren<T>(locator: any, opts?: any): Signal<readonly T[]>;
 export declare const contentChild: {
-    <T>(locator: any, opts?: any): () => T | undefined;
-    required<T>(locator: any, opts?: any): () => T;
+    <T>(locator: any, opts?: any): Signal<T | undefined>;
+    required<T>(locator: any, opts?: any): Signal<T>;
 };
-export declare function contentChildren<T>(locator: any, opts?: any): () => readonly T[];
+export declare function contentChildren<T>(locator: any, opts?: any): Signal<readonly T[]>;
 export type ɵɵFactoryDeclaration<T, CtorDependencies> = any;
-export type ɵɵComponentDeclaration<T, Selector, ExportAs, Inputs, Outputs, Queries, NgContentSelectors, IsStandalone, HostDirectives, Signal> = any;
-export type ɵɵDirectiveDeclaration<T, Selector, ExportAs, Inputs, Outputs, Queries, IsStandalone, HostDirectives, Signal> = any;
+export type ɵɵComponentDeclaration<T, Selector, ExportAs, Inputs, Outputs, Queries, NgContentSelectors, IsStandalone, HostDirectives, Signal = false> = any;
+export type ɵɵDirectiveDeclaration<T, Selector, ExportAs, Inputs, Outputs, Queries, IsStandalone, HostDirectives, Signal = false> = any;
 export type ɵɵPipeDeclaration<T, Name, IsStandalone> = any;
 export type ɵɵInjectorDeclaration<T> = any;
 export type ɵɵNgModuleDeclaration<T, Declarations, Imports, Exports> = any;
@@ -231,7 +325,7 @@ pub enum CompiledClassMetadata {
 }
 
 /// Incremental state type alias used by [`NgCompiler`].
-pub type NgIncrementalState = IncrementalState<ClassRecord, ()>;
+pub type NgIncrementalState = IncrementalState<ClassRecord, FileTypeCheckingData>;
 
 /// Ticket describing how a new [`NgCompiler`] instance should be initialized (fresh compilation,
 /// incremental TypeScript compilation, or resource-only rebuild).
@@ -434,13 +528,51 @@ struct Layer3a<'a> {
 }
 
 struct Layer3b<'a> {
-    scope_reader: CompoundComponentScopeReader<'a>,
-    #[allow(dead_code)]
+    scope_reader: Rc<CompoundComponentScopeReader<'a>>,
     type_check_scope_registry: TypeCheckScopeRegistry<
-        &'a dyn ComponentScopeReader,
+        Rc<CompoundComponentScopeReader<'a>>,
         &'a dyn MetadataReader,
         &'a dyn MetadataReader,
     >,
+    incremental_adapter: TtcIncrementalAdapter<'a>,
+}
+
+struct TtcIncrementalAdapter<'a>(&'a IncrementalCompilation<ClassRecord, FileTypeCheckingData>);
+
+impl IncrementalBuild<ClassRecord, ()> for TtcIncrementalAdapter<'_> {
+    fn prior_analysis_for(&self, sf: P<SourceFile>) -> Option<Vec<ClassRecord>> {
+        self.0.prior_analysis_for(sf)
+    }
+
+    fn prior_type_checking_results_for(&self, _sf: P<SourceFile>) -> Option<()> {
+        None
+    }
+
+    fn record_successful_type_check(&self, _results: IndexMap<AbsoluteFsPath, ()>) {}
+}
+
+impl IncrementalBuild<(), FileTypeCheckingData> for TtcIncrementalAdapter<'_> {
+    fn prior_analysis_for(&self, _sf: P<SourceFile>) -> Option<Vec<()>> {
+        None
+    }
+
+    fn prior_type_checking_results_for(&self, sf: P<SourceFile>) -> Option<FileTypeCheckingData> {
+        self.0.prior_type_checking_results_for(sf)
+    }
+
+    fn record_successful_type_check(&self, results: IndexMap<AbsoluteFsPath, FileTypeCheckingData>) {
+        self.0.record_successful_type_check(results);
+    }
+}
+
+struct TraitCompilerTypeCheckAdapter<'a>(&'a TraitCompiler<'a>);
+
+impl ProgramTypeCheckAdapter for TraitCompilerTypeCheckAdapter<'_> {
+    fn type_check(&self, sf: P<SourceFile>, ctx: &mut dyn TypeCheckContext) {
+        ErasedTypeCheckContext::with(ctx, |erased| {
+            self.0.type_check(sf, erased);
+        });
+    }
 }
 
 struct Layer4<'a> {
@@ -448,8 +580,13 @@ struct Layer4<'a> {
     source_file_validator: SourceFileValidator<'a>,
 }
 
+struct Layer5 {
+    template_type_checker: Box<dyn TemplateTypeChecker + 'static>,
+}
+
 struct CompilationPipeline {
-    layer4: ManuallyDrop<Box<Layer4<'static>>>,
+    layer5: ManuallyDrop<Box<Layer5>>,
+    layer4: *mut Layer4<'static>,
     layer3b: *mut Layer3b<'static>,
     layer3a: *mut Layer3a<'static>,
     layer2: *mut Layer2<'static>,
@@ -460,11 +597,12 @@ struct CompilationPipeline {
 
 impl Drop for CompilationPipeline {
     fn drop(&mut self) {
-        // Drop strictly from top-most dependent layer (Layer4) down to base layer (Layer1).
+        // Drop strictly from top-most dependent layer (Layer5) down to base layer (Layer1).
         // SAFETY: Each pointer was created via `Box::into_raw` during `CompilationPipeline::build`
         // and no references in lower layers point into higher layers.
         unsafe {
-            ManuallyDrop::drop(&mut self.layer4);
+            ManuallyDrop::drop(&mut self.layer5);
+            drop(Box::from_raw(self.layer4));
             drop(Box::from_raw(self.layer3b));
             drop(Box::from_raw(self.layer3a));
             drop(Box::from_raw(self.layer2));
@@ -478,14 +616,14 @@ impl CompilationPipeline {
         program: &'static Program,
         adapter: *const dyn NgCompilerAdapter,
         options: &NgCompilerOptions,
-        incremental: *const IncrementalCompilation<ClassRecord, ()>,
+        incremental: *const IncrementalCompilation<ClassRecord, FileTypeCheckingData>,
         is_core: bool,
         perf: &'static dyn PerfRecorder,
     ) -> Self {
         // SAFETY: `adapter` and `incremental` live inside `NgCompiler` and outlive
         // `CompilationPipeline` (which is explicitly dropped before both in `NgCompiler::drop`).
         let adapter_ref: &'static dyn NgCompilerAdapter = unsafe { &*adapter };
-        let incremental_ref: &'static IncrementalCompilation<ClassRecord, ()> =
+        let incremental_ref: &'static IncrementalCompilation<ClassRecord, FileTypeCheckingData> =
             unsafe { &*incremental };
 
         let reflector = if options.compilation_mode == CompilationMode::Local {
@@ -664,18 +802,17 @@ impl CompilationPipeline {
             scope_reg_ref,
             standalone_dts_scope_resolver,
         );
-        let scope_reader = CompoundComponentScopeReader::new(vec![
+        let scope_reader = Rc::new(CompoundComponentScopeReader::new(vec![
             Box::new(standalone_scope_reader),
             Box::new(Rc::clone(&l3a.scope_registry)),
-        ]);
-        let type_check_scope_registry = TypeCheckScopeRegistry::from_readers(
-            scope_reg_ref as &'static dyn ComponentScopeReader,
-            meta_reader_dyn,
-        );
+        ]));
+        let type_check_scope_registry =
+            TypeCheckScopeRegistry::from_readers(Rc::clone(&scope_reader), meta_reader_dyn);
 
         let layer3b_ptr = Box::into_raw(Box::new(Layer3b {
             scope_reader,
             type_check_scope_registry,
+            incremental_adapter: TtcIncrementalAdapter(incremental_ref),
         }));
         let l3b: &'static Layer3b<'static> = unsafe { &*layer3b_ptr };
 
@@ -703,7 +840,7 @@ impl CompilationPipeline {
             &l2.evaluator,
             &l3a.meta_registry,
             meta_reader_dyn,
-            &l3b.scope_reader,
+            l3b.scope_reader.as_ref(),
             scope_reg_ref,
             &l1.resource_registry,
             adapter_ref.resource_loader(),
@@ -752,7 +889,8 @@ impl CompilationPipeline {
                 legacy_optional_chaining: options.legacy_optional_chaining,
                 enable_template_source_locations: options.enable_template_source_locations,
             },
-        );
+        )
+        .with_type_check_scope_registry(&l3b.type_check_scope_registry);
 
         let directive_handler = DirectiveDecoratorHandler::new(
             reflector_dyn,
@@ -783,7 +921,8 @@ impl CompilationPipeline {
                 legacy_optional_chaining: options.legacy_optional_chaining,
             },
         )
-        .with_scope_registry(scope_reg_ref);
+        .with_scope_registry(scope_reg_ref)
+        .with_type_check_scope_registry(&l3b.type_check_scope_registry);
 
         let pipe_handler = PipeDecoratorHandler::new(
             reflector_dyn,
@@ -852,7 +991,7 @@ impl CompilationPipeline {
 
         let tc_options = TraitCompilerOptions::new(&l1.dts_transforms)
             .with_perf(perf)
-            .with_incremental_build(incremental_ref)
+            .with_incremental_build(&l3b.incremental_adapter)
             .with_compile_non_exported_classes(options.compile_non_exported_classes)
             .with_compilation_mode(options.compilation_mode)
             .with_source_file_type_identifier(&l1.adapter_sf_type_id)
@@ -871,20 +1010,49 @@ impl CompilationPipeline {
             tc_options,
         );
 
+        let tc_config = options.to_type_checking_config();
         let source_file_validator = SourceFileValidator::new(
             reflector_dyn,
             &l1.import_tracker,
             Rc::clone(&l2.usage_tracker),
-            options.to_type_checking_config(),
+            tc_config.clone(),
         );
 
-        let layer4 = ManuallyDrop::new(Box::new(Layer4 {
+        let layer4_ptr = Box::into_raw(Box::new(Layer4 {
             trait_compiler,
             source_file_validator,
         }));
+        let l4: &'static Layer4<'static> = unsafe { &*layer4_ptr };
+
+        let program_driver =
+            TsCreateProgramDriver::from_program(program, vec!["ngtypecheck".to_owned()]);
+        let ng_module_index =
+            NgModuleIndexImpl::new(Rc::clone(&l1.meta_reader), Rc::clone(&l1.local_meta_registry));
+        let template_type_checker: Box<dyn TemplateTypeChecker + 'static> =
+            Box::new(TemplateTypeCheckerImpl::new(
+                program,
+                program_driver,
+                TraitCompilerTypeCheckAdapter(&l4.trait_compiler),
+                tc_config,
+                &l2.ref_emitter,
+                reflector_dyn,
+                adapter_ref.use_case_sensitive_file_names(),
+                &l3b.incremental_adapter,
+                Rc::clone(&l1.meta_reader),
+                Rc::clone(&l1.local_meta_registry),
+                ng_module_index,
+                Rc::clone(&l3b.scope_reader),
+                &l3b.type_check_scope_registry,
+                perf,
+            ));
+
+        let layer5 = ManuallyDrop::new(Box::new(Layer5 {
+            template_type_checker,
+        }));
 
         Self {
-            layer4,
+            layer5,
+            layer4: layer4_ptr,
             layer3b: layer3b_ptr,
             layer3a: layer3a_ptr,
             layer2: layer2_ptr,
@@ -903,6 +1071,16 @@ impl CompilationPipeline {
     fn l2(&self) -> &Layer2<'static> {
         unsafe { &*self.layer2 }
     }
+
+    #[inline]
+    fn l4(&self) -> &Layer4<'static> {
+        unsafe { &*self.layer4 }
+    }
+
+    #[inline]
+    fn l4_mut(&mut self) -> &mut Layer4<'static> {
+        unsafe { &mut *self.layer4 }
+    }
 }
 
 // ============================================================================
@@ -917,7 +1095,7 @@ pub struct NgCompiler {
     options: NgCompilerOptions,
     is_core: bool,
     pipeline: Option<CompilationPipeline>,
-    incremental: Box<IncrementalCompilation<ClassRecord, ()>>,
+    incremental: Box<IncrementalCompilation<ClassRecord, FileTypeCheckingData>>,
     adapter: Box<dyn NgCompilerAdapter>,
     ts_diagnostics_cache: FxHashMap<String, Vec<NgDiagnostic>>,
     global_ts_diagnostics_cached: Option<Vec<NgDiagnostic>>,
@@ -1093,7 +1271,7 @@ impl NgCompiler {
     fn ensure_pipeline(&mut self) -> &mut CompilationPipeline {
         if self.pipeline.is_none() {
             let adapter_ptr: *const dyn NgCompilerAdapter = &raw const *self.adapter;
-            let inc_ptr: *const IncrementalCompilation<ClassRecord, ()> =
+            let inc_ptr: *const IncrementalCompilation<ClassRecord, FileTypeCheckingData> =
                 &raw const *self.incremental;
             let built = CompilationPipeline::build(
                 self.program,
@@ -1130,7 +1308,7 @@ impl NgCompiler {
             entry_point_sf.is_some() && self.options.flat_module_out_file.is_some();
 
         let program = self.program;
-        let incremental_ptr: *const IncrementalCompilation<ClassRecord, ()> =
+        let incremental_ptr: *const IncrementalCompilation<ClassRecord, FileTypeCheckingData> =
             &raw const *self.incremental;
 
         let pipeline = self.ensure_pipeline();
@@ -1142,11 +1320,11 @@ impl NgCompiler {
 
         // 1. Analyze all non-.d.ts project files (`detect` -> `analyze` -> `symbol` -> `register`)
         for &sf in &project_files {
-            pipeline.layer4.trait_compiler.analyze_sync(sf);
+            pipeline.l4_mut().trait_compiler.analyze_sync(sf);
         }
 
         // 2. Whole-program resolution (`resolve` on all analyzed records)
-        pipeline.layer4.trait_compiler.resolve();
+        pipeline.l4_mut().trait_compiler.resolve();
 
         // 3. Populate `SimpleTemplateUsageTracker` from resolved `ComponentSymbol`s so
         //    `SourceFileValidator` (`UnusedStandaloneImportsRule`) knows every directive and pipe
@@ -1155,7 +1333,7 @@ impl NgCompiler {
             let l1 = unsafe { &*pipeline.layer1 };
             let l2 = unsafe { &*pipeline.layer2 };
             let meta_reader = l1.meta_reader.as_ref();
-            let analyzed_map = pipeline.layer4.trait_compiler.get_analyzed_records();
+            let analyzed_map = pipeline.l4().trait_compiler.get_analyzed_records();
             for class_records in analyzed_map.values() {
                 for class_rec in class_records {
                     for trait_rec in &class_rec.traits {
@@ -1211,7 +1389,7 @@ impl NgCompiler {
             inc.with_semantic_dep_graph_updater(|target| {
                 *target = swapped_updater;
             });
-            inc.record_successful_analysis(&pipeline.layer4.trait_compiler);
+            inc.record_successful_analysis(&pipeline.l4().trait_compiler);
         }
 
         pipeline.analyzed = true;
@@ -1223,7 +1401,9 @@ impl NgCompiler {
     /// 3. Angular decorator analysis, template, scope, cycle, provider, and `hostDirectives` diagnostics,
     /// 4. Private export diagnostics (`NG3001`),
     /// 5. Source-file validation diagnostics (`InitializerApiUsageRule`, `UnusedStandaloneImportsRule`,
-    ///    `ForbiddenRequiredInitializerInvocationRule`).
+    ///    `ForbiddenRequiredInitializerInvocationRule`),
+    /// 6. Template type-checking (`TemplateTypeChecker`) and extended template diagnostics
+    ///    (`ExtendedTemplateChecker`).
     pub fn get_diagnostics(&mut self) -> Vec<NgDiagnostic> {
         self.ensure_analyzed();
 
@@ -1241,9 +1421,13 @@ impl NgCompiler {
             all.extend(self.collect_ts_diagnostics_for_file(*sf));
         }
 
-        // Angular TraitCompiler + PrivateExport + SourceFileValidator diagnostics
-        if let Some(pipeline) = &self.pipeline {
-            for mut diag in pipeline.layer4.trait_compiler.diagnostics() {
+        let run_extended =
+            self.options.strict_templates || self.options.extended_diagnostics.is_some();
+        let options_snapshot = self.options.clone();
+
+        // Angular TraitCompiler + PrivateExport + SourceFileValidator + TemplateTypeChecker + ExtendedTemplateChecker diagnostics
+        if let Some(pipeline) = &mut self.pipeline {
+            for mut diag in pipeline.l4().trait_compiler.diagnostics() {
                 enrich_diagnostic_guide(&mut diag);
                 all.push(diag);
             }
@@ -1251,14 +1435,39 @@ impl NgCompiler {
                 enrich_diagnostic_guide(&mut diag);
                 all.push(diag);
             }
-            if self.options.compilation_mode != CompilationMode::Local {
+            if options_snapshot.compilation_mode != CompilationMode::Local {
                 for sf in &checked_files {
                     if let Some(val_diags) = pipeline
-                        .layer4
+                        .l4()
                         .source_file_validator
                         .get_diagnostics_for_file(*sf)
                     {
                         for mut diag in val_diags {
+                            enrich_diagnostic_guide(&mut diag);
+                            all.push(diag);
+                        }
+                    }
+
+                    let ttc = &mut *pipeline.layer5.template_type_checker;
+                    for tpl_diag in ttc.get_diagnostics_for_file(*sf, OptimizeFor::WholeProgram) {
+                        let mut diag = tpl_diag.into_ng_diagnostic();
+                        enrich_diagnostic_guide(&mut diag);
+                        all.push(diag);
+                    }
+
+                    if run_extended {
+                        let trait_compiler = unsafe { &(*pipeline.layer4).trait_compiler };
+                        let mut ext_checker =
+                            ExtendedTemplateCheckerImpl::new(ttc, &options_snapshot);
+                        let ext_diags = ErasedExtendedTemplateChecker::with(
+                            &mut ext_checker,
+                            |erased_ext| {
+                                trait_compiler.run_additional_checks(*sf, |clazz, handler| {
+                                    Some(handler.extended_template_check_erased(clazz, erased_ext))
+                                })
+                            },
+                        );
+                        for mut diag in ext_diags {
                             enrich_diagnostic_guide(&mut diag);
                             all.push(diag);
                         }
@@ -1270,7 +1479,8 @@ impl NgCompiler {
         deduplicate_diagnostics(all)
     }
 
-    /// Returns all TypeScript + Angular diagnostics originating in `file_name`.
+    /// Returns all TypeScript + Angular + template + extended template diagnostics originating in
+    /// `file_name`.
     pub fn get_diagnostics_for_file(&mut self, file_name: &str) -> Vec<NgDiagnostic> {
         self.ensure_analyzed();
 
@@ -1281,9 +1491,12 @@ impl NgCompiler {
         let target_name = sf.file_name();
 
         let mut file_diags = self.collect_ts_diagnostics_for_file(sf);
+        let run_extended =
+            self.options.strict_templates || self.options.extended_diagnostics.is_some();
+        let options_snapshot = self.options.clone();
 
-        if let Some(pipeline) = &self.pipeline {
-            for mut diag in pipeline.layer4.trait_compiler.diagnostics() {
+        if let Some(pipeline) = &mut self.pipeline {
+            for mut diag in pipeline.l4().trait_compiler.diagnostics() {
                 if diag.file.as_ref().is_some_and(|f| f.file_name() == target_name) {
                     enrich_diagnostic_guide(&mut diag);
                     file_diags.push(diag);
@@ -1295,15 +1508,41 @@ impl NgCompiler {
                     file_diags.push(diag);
                 }
             }
-            if self.options.compilation_mode != CompilationMode::Local
-                && let Some(val_diags) = pipeline
-                    .layer4
+            if options_snapshot.compilation_mode != CompilationMode::Local {
+                if let Some(val_diags) = pipeline
+                    .l4()
                     .source_file_validator
                     .get_diagnostics_for_file(sf)
-            {
-                for mut diag in val_diags {
+                {
+                    for mut diag in val_diags {
+                        enrich_diagnostic_guide(&mut diag);
+                        file_diags.push(diag);
+                    }
+                }
+
+                let ttc = &mut *pipeline.layer5.template_type_checker;
+                for tpl_diag in ttc.get_diagnostics_for_file(sf, OptimizeFor::SingleFile) {
+                    let mut diag = tpl_diag.into_ng_diagnostic();
                     enrich_diagnostic_guide(&mut diag);
                     file_diags.push(diag);
+                }
+
+                if run_extended {
+                    let trait_compiler = unsafe { &(*pipeline.layer4).trait_compiler };
+                    let mut ext_checker =
+                        ExtendedTemplateCheckerImpl::new(ttc, &options_snapshot);
+                    let ext_diags = ErasedExtendedTemplateChecker::with(
+                        &mut ext_checker,
+                        |erased_ext| {
+                            trait_compiler.run_additional_checks(sf, |clazz, handler| {
+                                Some(handler.extended_template_check_erased(clazz, erased_ext))
+                            })
+                        },
+                    );
+                    for mut diag in ext_diags {
+                        enrich_diagnostic_guide(&mut diag);
+                        file_diags.push(diag);
+                    }
                 }
             }
         }
@@ -1359,7 +1598,7 @@ impl NgCompiler {
 
                 let mut transformed = ivy_source_file_transformer(
                     sf,
-                    &mut pipeline.layer4.trait_compiler,
+                    &mut pipeline.l4_mut().trait_compiler,
                     &l1.reflector,
                     IvyTransformOptions {
                         import_rewriter: None,
@@ -1379,7 +1618,7 @@ impl NgCompiler {
                 if !emit_declaration_only {
                     transformed = alias_transform(
                         transformed,
-                        pipeline.layer4.trait_compiler.export_statements(),
+                        pipeline.l4().trait_compiler.export_statements(),
                         Some(emit_ctx),
                     );
 
@@ -1414,7 +1653,7 @@ impl NgCompiler {
 
         // Collect any compilation-time diagnostics added by handlers during `compile_full`/`compile_partial`/`compile_local`
         if let Some(pipeline) = &self.pipeline {
-            for mut diag in pipeline.layer4.trait_compiler.diagnostics() {
+            for mut diag in pipeline.l4().trait_compiler.diagnostics() {
                 enrich_diagnostic_guide(&mut diag);
                 emit_diagnostics.push(diag);
             }
@@ -1482,7 +1721,7 @@ impl NgCompiler {
                     if l2.alias_exports_in_dts {
                         transformed_dts = alias_transform(
                             transformed_dts,
-                            pipeline.layer4.trait_compiler.export_statements(),
+                            pipeline.l4().trait_compiler.export_statements(),
                             Some(emit_ctx),
                         );
                     }
@@ -1634,7 +1873,7 @@ impl NgCompiler {
         self.ensure_analyzed();
         let pipeline = self.pipeline.as_ref()?;
         let update_decl_node = pipeline
-            .layer4
+            .l4()
             .trait_compiler
             .compile_hmr_update_callback(class_decl.node, None)?;
         if let Some(hmr_sf) = get_source_file_of_node(update_decl_node) {
@@ -1642,6 +1881,57 @@ impl NgCompiler {
         } else {
             Some(print_node(update_decl_node))
         }
+    }
+
+    // ========================================================================
+    // Template Type Checker, Indexer & API Docs Convenience Methods
+    // ========================================================================
+
+    /// Ensures the compilation pipeline is analyzed and returns a mutable reference to the
+    /// [`TemplateTypeChecker`] for querying template diagnostics, symbols, types, and completions.
+    ///
+    /// Mirrors `NgCompiler.getTemplateTypeChecker()` in
+    /// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+    pub fn get_template_type_checker(&mut self) -> &mut dyn TemplateTypeChecker {
+        self.ensure_analyzed();
+        let pipeline = self.pipeline.as_mut().expect("pipeline initialized");
+        &mut *pipeline.layer5.template_type_checker
+    }
+
+    /// Indexes all resolved components in the program and returns a map from component
+    /// [`DeclarationNode`] to [`IndexedComponent`].
+    ///
+    /// Mirrors `NgCompiler.getIndexedComponents()` in
+    /// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+    pub fn get_indexed_components(
+        &mut self,
+    ) -> FxHashMap<DeclarationNode, IndexedComponent<DeclarationNode>> {
+        self.ensure_analyzed();
+        let Some(pipeline) = &self.pipeline else {
+            return FxHashMap::default();
+        };
+        let mut ctx = NgtscIndexingContext::new();
+        pipeline.l4().trait_compiler.index(&mut ctx);
+        ctx.generate_analysis().into_iter().collect()
+    }
+
+    /// Extracts public API documentation entries (`Vec<DocEntry>`) exported from `file_name`.
+    ///
+    /// Mirrors `NgCompiler.getApiDocumentation(...)` in
+    /// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+    pub fn extract_api_docs(&mut self, file_name: &str) -> Vec<DocEntry> {
+        let root_dir = self
+            .adapter
+            .root_dirs()
+            .first()
+            .map_or_else(|| self.adapter.get_current_directory(), |p| p.as_str().to_owned());
+        DocsExtractor::extract_from_compiler(
+            self,
+            file_name,
+            &root_dir,
+            &std::collections::HashSet::new(),
+        )
+        .map_or_else(|_| Vec::new(), |res| res.entries)
     }
 
     // ========================================================================
