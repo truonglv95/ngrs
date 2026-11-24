@@ -105,6 +105,7 @@ pub fn type_to_value(
 }
 
 /// Syntactic fallback for [`type_to_value`] when running over parsed [`SourceFile`]s without a [`Checker`].
+#[allow(clippy::implicit_hasher)]
 pub fn type_to_value_syntactic(
     type_node: Option<P<Node>>,
     source_files: &FxHashMap<String, P<SourceFile>>,

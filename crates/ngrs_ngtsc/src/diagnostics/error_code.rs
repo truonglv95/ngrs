@@ -173,7 +173,7 @@ define_error_codes! {
     /// Raised when a type in the `imports` of a component is a directive or pipe, but is not standalone.
     ComponentImportNotStandalone = (2011, guide: false),
 
-    /// Raised when a type in the `imports` of a component is not a directive, pipe, or NgModule.
+    /// Raised when a type in the `imports` of a component is not a directive, pipe, or `NgModule`.
     ComponentUnknownImport = (2012, guide: false),
 
     /// Raised when the compiler wasn't able to resolve the metadata of a host directive.
@@ -236,34 +236,34 @@ define_error_codes! {
     /// Raised when the compiler cannot parse a component's template.
     TemplateParseError = (5002, guide: false),
 
-    /// Raised when an NgModule contains an invalid reference in `declarations`.
+    /// Raised when an `NgModule` contains an invalid reference in `declarations`.
     NgModuleInvalidDeclaration = (6001, guide: false),
 
-    /// Raised when an NgModule contains an invalid type in `imports`.
+    /// Raised when an `NgModule` contains an invalid type in `imports`.
     NgModuleInvalidImport = (6002, guide: false),
 
-    /// Raised when an NgModule contains an invalid type in `exports`.
+    /// Raised when an `NgModule` contains an invalid type in `exports`.
     NgModuleInvalidExport = (6003, guide: false),
 
-    /// Raised when an NgModule contains a type in `exports` which is neither declared nor imported.
+    /// Raised when an `NgModule` contains a type in `exports` which is neither declared nor imported.
     NgModuleInvalidReexport = (6004, guide: false),
 
     /// Raised when a `ModuleWithProviders` with a missing generic type argument is passed into an `NgModule`.
     NgModuleModuleWithProvidersMissingGeneric = (6005, guide: false),
 
-    /// Raised when an NgModule exports multiple directives/pipes of the same name.
+    /// Raised when an `NgModule` exports multiple directives/pipes of the same name.
     NgModuleReexportNameCollision = (6006, guide: false),
 
-    /// Raised when a directive/pipe is part of the declarations of two or more NgModules.
+    /// Raised when a directive/pipe is part of the declarations of two or more `NgModules`.
     NgModuleDeclarationNotUnique = (6007, guide: false),
 
-    /// Raised when a standalone directive/pipe is part of the declarations of an NgModule.
+    /// Raised when a standalone directive/pipe is part of the declarations of an `NgModule`.
     NgModuleDeclarationIsStandalone = (6008, guide: false),
 
-    /// Raised when a standalone component is part of the bootstrap list of an NgModule.
+    /// Raised when a standalone component is part of the bootstrap list of an `NgModule`.
     NgModuleBootstrapIsStandalone = (6009, guide: false),
 
-    /// Indicates that an NgModule is declared with `id: module.id`.
+    /// Indicates that an `NgModule` is declared with `id: module.id`.
     WarnNgModuleIdUnnecessary = (6100, guide: true),
 
     /// An element name failed validation against the DOM schema.

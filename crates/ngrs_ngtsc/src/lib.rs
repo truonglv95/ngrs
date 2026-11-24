@@ -1,58 +1,67 @@
-//! # `ngrs_ngtsc` — Angular Compiler CLI in Rust
+//! # `ngrs_ngtsc` — Angular TypeScript Compiler in Rust
 //!
-//! Port of `@angular/compiler-cli/src/ngtsc/`. Responsible for:
-//! - Reading TypeScript source files (via `tsrs`)
-//! - Analyzing Angular decorators (`@Component`, `@Directive`, etc.)
-//! - Orchestrating the compilation pipeline
-//! - Emitting transformed JavaScript output
+//! Static analysis, metadata evaluation, scope resolution, validation, and Ivy code generation
+//! over `tsrs` TypeScript programs:
+//! - Virtual and OS file systems, `NgtscCompilerHost`, resource loading, logging, and perf tracing
+//! - TypeScript AST/type-checker reflection, import/alias emission, cycle analysis, and program drivers
+//! - Static partial evaluation, `.d.ts` + local metadata registries, `NgModule` & standalone scopes,
+//!   and source-file validation rules
+//! - Decorator analysis, template type-checking, AST transformation, and JS emission
 //!
 //! ## Architecture
 //!
 //! ```text
-//! TypeScript Source
-//!       │
-//!       ▼
-//! ┌─────────────┐
-//! │ reflection   │  Read decorators from TS AST
-//! └──────┬──────┘
+//! TypeScript Source (tsrs)
+//!        │
 //!        ▼
-//! ┌─────────────┐
-//! │ annotations  │  Analyze @Component, @Directive, @Pipe
-//! └──────┬──────┘
-//!        ▼
-//! ┌─────────────┐
-//! │ core         │  NgCompiler: analyze → resolve → emit
-//! └──────┬──────┘
-//!        ▼
-//! ┌─────────────┐
-//! │ transform    │  Insert ɵcmp, ɵdir, ɵfac into output
-//! └─────────────┘
+//! ┌──────────────────────────┐
+//! │ reflection & evaluator   │  Inspect decorators, DI params & static constants
+//! └────────────┬─────────────┘
+//!              ▼
+//! ┌──────────────────────────┐
+//! │ metadata & scope         │  Resolve local + .d.ts directives, pipes & modules
+//! └────────────┬─────────────┘
+//!              ▼
+//! ┌──────────────────────────┐
+//! │ validation & typecheck   │  Validate initializer APIs, imports & templates
+//! └────────────┬─────────────┘
+//!              ▼
+//! ┌──────────────────────────┐
+//! │ annotations & transform  │  Compile & emit Ivy definitions (ɵcmp, ɵdir, ɵfac)
+//! └──────────────────────────┘
 //! ```
 //!
 //! ## Reference
 //!
 //! Original source: `_submodules/angular/packages/compiler-cli/src/ngtsc/`
 
-pub mod core;
-pub mod annotations;
+// Phase 1: Foundation (File System, Diagnostics, Logging, Perf, Utilities, Resources)
+pub mod diagnostics;
+pub mod file_system;
+pub mod logging;
+pub mod perf;
+pub mod resource;
+pub mod util;
+
+// Phase 2: TypeScript Reflection, Imports, Cycles, Program Driver & Entry Points
+pub mod cycles;
+pub mod entry_point;
+pub mod imports;
+pub mod program_driver;
 pub mod reflection;
+
+// Phase 3: Partial Evaluator, Metadata, Scope Resolution & Source File Validation
+pub mod metadata;
 pub mod partial_evaluator;
 pub mod scope;
-pub mod metadata;
-pub mod imports;
+pub mod validation;
+
+// Phase 4 & 5: Decorator Annotations, Type Checking, Core Pipeline, Transform, HMR & Source Maps
+pub mod annotations;
+pub mod core;
+pub mod hmr;
+pub mod incremental;
+pub mod sourcemaps;
 pub mod transform;
 pub mod translator;
 pub mod typecheck;
-pub mod incremental;
-pub mod file_system;
-pub mod diagnostics;
-pub mod cycles;
-pub mod hmr;
-pub mod resource;
-pub mod sourcemaps;
-pub mod validation;
-pub mod util;
-pub mod logging;
-pub mod perf;
-pub mod program_driver;
-pub mod entry_point;

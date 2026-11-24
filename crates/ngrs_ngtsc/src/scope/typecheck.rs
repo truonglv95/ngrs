@@ -1,0 +1,365 @@
+//! Template type-checking scope resolution (`TypeCheckScope` and `TypeCheckScopeRegistry`).
+//!
+//! Builds flattened [`DirectiveMeta`] selector matchers, host directive lists, and pipe maps ready
+//! for `R3TargetBinder` and `ngrs_compiler::typecheck`.
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/scope/src/typecheck.ts`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use indexmap::{IndexMap, IndexSet};
+use ngrs_compiler::core::SchemaMetadata;
+use ngrs_compiler::directive_matching::{CssSelector, SelectorMatcher, SelectorlessMatcher};
+use ngrs_compiler::render3::view::t2_api::ForeignComponentMeta as T2ForeignComponentMeta;
+use ngrs_compiler::render3::view::t2_binder::R3TargetBinder;
+use ngrs_compiler::typecheck::api::{TcbDirectiveMetadata, TcbPipeMetadata};
+use rustc_hash::FxHashMap;
+
+use crate::imports::Reference;
+use crate::metadata::{
+    DirectiveMeta, ForeignComponentMeta, HostDirectivesResolver, MetadataReader, PipeMeta,
+    create_foreign_component_matcher, create_t2_foreign_component_matcher,
+    flatten_inherited_directive_metadata,
+};
+use crate::reflection::ClassDeclaration;
+
+use super::api::{ComponentScope, ComponentScopeReader, StandaloneScopeDependency};
+
+/// Scope consumed by template binding and TCB code generation for a component template.
+///
+/// Mirrors `TypeCheckScope` in `@angular/compiler-cli/src/ngtsc/scope/src/typecheck.ts`.
+#[derive(Debug, Clone)]
+pub struct TypeCheckScope {
+    /// [`SelectorMatcher`] populated with flattened directive metadata (and transitive host
+    /// directives) for all directives in scope.
+    pub matcher: Option<Rc<SelectorMatcher<Vec<DirectiveMeta>>>>,
+    /// [`SelectorlessMatcher`] populated with resolved foreign component metadata, if any.
+    pub foreign_matcher: Option<SelectorlessMatcher<ForeignComponentMeta>>,
+    /// [`SelectorlessMatcher`] projected to `ngrs_compiler`'s [`T2ForeignComponentMeta`] for direct
+    /// use with [`R3TargetBinder`].
+    pub t2_foreign_matcher: Option<SelectorlessMatcher<T2ForeignComponentMeta>>,
+    /// All directives available in the component's compilation scope.
+    pub directives: Vec<DirectiveMeta>,
+    /// Available pipes keyed by pipe template name (`@Pipe({ name })`).
+    pub pipes: IndexMap<String, PipeMeta>,
+    /// Active schemas (`CUSTOM_ELEMENTS_SCHEMA`, `NO_ERRORS_SCHEMA`, etc.).
+    pub schemas: Vec<SchemaMetadata>,
+    /// Whether the underlying compilation or export scope contained semantic errors.
+    pub is_poisoned: bool,
+    /// Flattened host directives + host metadata for the component itself, if available.
+    pub directives_on_host: Option<Vec<DirectiveMeta>>,
+}
+
+impl TypeCheckScope {
+    /// Constructs an [`R3TargetBinder`] directly over this [`TypeCheckScope`].
+    pub fn create_target_binder(&self) -> R3TargetBinder<'_, DirectiveMeta> {
+        R3TargetBinder::new(self.matcher.as_deref(), self.t2_foreign_matcher.as_ref())
+    }
+
+    /// Converts all directives in `self.matcher` into a [`SelectorMatcher<Vec<TcbDirectiveMetadata>>`]
+    /// ready for `ngrs_compiler::typecheck::generate_type_check_block`.
+    pub fn to_tcb_selector_matcher(&self) -> Option<SelectorMatcher<Vec<TcbDirectiveMetadata>>> {
+        self.matcher.as_ref()?;
+        let mut tcb_matcher = SelectorMatcher::new();
+        for dir in &self.directives {
+            let Some(selector) = dir.selector.as_deref() else {
+                continue;
+            };
+            if let Ok(parsed) = CssSelector::parse(selector) {
+                tcb_matcher.add_selectables(
+                    &parsed,
+                    vec![dir.to_default_tcb_directive_metadata()],
+                );
+            }
+        }
+        Some(tcb_matcher)
+    }
+
+    /// Converts `self.pipes` into an [`IndexMap<String, TcbPipeMetadata>`] ready for
+    /// `ngrs_compiler::typecheck::TcbTypeCheckBlockMetadata`.
+    pub fn to_tcb_pipes(&self) -> IndexMap<String, TcbPipeMetadata> {
+        let mut out = IndexMap::with_capacity(self.pipes.len());
+        for (name, pipe_meta) in &self.pipes {
+            if let Some(tcb_pipe) = pipe_meta.to_default_tcb_pipe_metadata() {
+                out.insert(name.clone(), tcb_pipe);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone)]
+struct CachedScopeCore {
+    matcher: Rc<SelectorMatcher<Vec<DirectiveMeta>>>,
+    directives: Vec<DirectiveMeta>,
+    pipes: IndexMap<String, PipeMeta>,
+    schemas: Vec<SchemaMetadata>,
+    is_poisoned: bool,
+}
+
+/// Computes and caches [`TypeCheckScope`]s and flattened [`DirectiveMeta`] for template type
+/// checking.
+///
+/// Mirrors `TypeCheckScopeRegistry` in `@angular/compiler-cli/src/ngtsc/scope/src/typecheck.ts`.
+pub struct TypeCheckScopeRegistry<S, M, H> {
+    scope_reader: S,
+    meta_reader: M,
+    host_directives_resolver: H,
+    flattened_directive_meta_cache: RefCell<FxHashMap<ClassDeclaration, DirectiveMeta>>,
+    scope_cache: RefCell<FxHashMap<ClassDeclaration, CachedScopeCore>>,
+}
+
+impl<S, Reader> TypeCheckScopeRegistry<S, Reader, Reader>
+where
+    S: ComponentScopeReader,
+    Reader: MetadataReader + Clone,
+{
+    /// Convenience constructor creating an internal [`HostDirectivesResolver`] from `meta_reader.clone()`.
+    pub fn from_readers(
+        scope_reader: S,
+        meta_reader: Reader,
+    ) -> TypeCheckScopeRegistry<S, Reader, Reader> {
+        Self {
+            scope_reader,
+            host_directives_resolver: meta_reader.clone(),
+            meta_reader,
+            flattened_directive_meta_cache: RefCell::new(FxHashMap::default()),
+            scope_cache: RefCell::new(FxHashMap::default()),
+        }
+    }
+}
+
+/// Trait abstracting [`HostDirectivesResolver`] so callers can pass either a borrowed or owned
+/// resolver (or any [`MetadataReader`]).
+pub trait HostDirectivesLookup {
+    fn resolve_host_directives(&self, meta: &DirectiveMeta) -> Vec<DirectiveMeta>;
+}
+
+impl<R: MetadataReader> HostDirectivesLookup for HostDirectivesResolver<R> {
+    fn resolve_host_directives(&self, meta: &DirectiveMeta) -> Vec<DirectiveMeta> {
+        self.resolve(meta)
+    }
+}
+
+impl<R: MetadataReader> HostDirectivesLookup for &HostDirectivesResolver<R> {
+    fn resolve_host_directives(&self, meta: &DirectiveMeta) -> Vec<DirectiveMeta> {
+        (*self).resolve(meta)
+    }
+}
+
+impl<R: MetadataReader> HostDirectivesLookup for R {
+    fn resolve_host_directives(&self, meta: &DirectiveMeta) -> Vec<DirectiveMeta> {
+        HostDirectivesResolver::new(self).resolve(meta)
+    }
+}
+
+impl<S, M, H> TypeCheckScopeRegistry<S, M, H>
+where
+    S: ComponentScopeReader,
+    M: MetadataReader,
+    H: HostDirectivesLookup,
+{
+    /// Creates a new [`TypeCheckScopeRegistry`].
+    pub fn new(scope_reader: S, meta_reader: M, host_directives_resolver: H) -> Self {
+        Self {
+            scope_reader,
+            meta_reader,
+            host_directives_resolver,
+            flattened_directive_meta_cache: RefCell::new(FxHashMap::default()),
+            scope_cache: RefCell::new(FxHashMap::default()),
+        }
+    }
+
+    /// Computes the [`TypeCheckScope`] for component `ref_`.
+    pub fn get_type_check_scope(&self, ref_: &Reference<ClassDeclaration>) -> TypeCheckScope {
+        let scope = self.scope_reader.get_scope_for_component(&ref_.node);
+        let host_meta = self.get_type_check_directive_metadata(ref_);
+        let directives_on_host = host_meta
+            .as_ref()
+            .map(|meta| self.combine_with_host_directives(meta));
+        let foreign_matcher = host_meta
+            .as_ref()
+            .and_then(|m| create_foreign_component_matcher(m.foreign_imports.as_deref()));
+        let t2_foreign_matcher = host_meta
+            .as_ref()
+            .and_then(|m| create_t2_foreign_component_matcher(m.foreign_imports.as_deref()));
+
+        let Some(scope) = scope else {
+            return TypeCheckScope {
+                matcher: None,
+                foreign_matcher,
+                t2_foreign_matcher,
+                directives: Vec::new(),
+                pipes: IndexMap::new(),
+                schemas: Vec::new(),
+                is_poisoned: false,
+                directives_on_host,
+            };
+        };
+
+        let cache_key = match &scope {
+            ComponentScope::NgModule(s) => s.ng_module.clone(),
+            ComponentScope::Standalone(s) => s.component.clone(),
+        };
+
+        if let Some(cached) = self.scope_cache.borrow().get(&cache_key).cloned() {
+            return TypeCheckScope {
+                matcher: Some(cached.matcher),
+                foreign_matcher,
+                t2_foreign_matcher,
+                directives: cached.directives,
+                pipes: cached.pipes,
+                schemas: cached.schemas,
+                is_poisoned: cached.is_poisoned,
+                directives_on_host,
+            };
+        }
+
+        let mut all_dependencies: Vec<StandaloneScopeDependency> = match &scope {
+            ComponentScope::NgModule(ng_scope) => ng_scope
+                .compilation
+                .dependencies
+                .iter()
+                .cloned()
+                .map(StandaloneScopeDependency::from)
+                .collect(),
+            ComponentScope::Standalone(st_scope) => {
+                let mut deps = st_scope.dependencies.clone();
+                deps.extend(
+                    st_scope
+                        .deferred_dependencies
+                        .iter()
+                        .cloned()
+                        .map(StandaloneScopeDependency::from),
+                );
+                deps
+            }
+        };
+
+        let matcher = Rc::new(self.get_selector_matcher(&all_dependencies));
+        let mut directives = Vec::new();
+        let mut pipes = IndexMap::new();
+
+        for dep in all_dependencies.drain(..) {
+            match dep {
+                StandaloneScopeDependency::Directive(dir) => {
+                    let resolved = self
+                        .get_type_check_directive_metadata(&dir.r#ref)
+                        .map(|ext| {
+                            apply_explicitly_deferred_directive(
+                                ext,
+                                dir.r#ref.clone(),
+                                dir.is_explicitly_deferred,
+                                dir.deferred_blocks.clone(),
+                            )
+                        })
+                        .unwrap_or(dir);
+                    directives.push(resolved);
+                }
+                StandaloneScopeDependency::Pipe(pipe) => {
+                    if let Some(name) = &pipe.name {
+                        pipes.insert(name.clone(), pipe);
+                    }
+                }
+                StandaloneScopeDependency::NgModule(_) => {}
+            }
+        }
+
+        let schemas = scope.schemas().to_vec();
+        let is_poisoned = scope.is_poisoned();
+
+        let core = CachedScopeCore {
+            matcher: Rc::clone(&matcher),
+            directives: directives.clone(),
+            pipes: pipes.clone(),
+            schemas: schemas.clone(),
+            is_poisoned,
+        };
+        self.scope_cache.borrow_mut().insert(cache_key, core);
+
+        TypeCheckScope {
+            matcher: Some(matcher),
+            foreign_matcher,
+            t2_foreign_matcher,
+            directives,
+            pipes,
+            schemas,
+            is_poisoned,
+            directives_on_host,
+        }
+    }
+
+    /// Returns flattened [`DirectiveMeta`] (merging base-class inputs/outputs/queries) for `ref_`.
+    pub fn get_type_check_directive_metadata(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+    ) -> Option<DirectiveMeta> {
+        if let Some(cached) = self
+            .flattened_directive_meta_cache
+            .borrow()
+            .get(&ref_.node)
+        {
+            return Some(cached.clone());
+        }
+
+        let meta = flatten_inherited_directive_metadata(&self.meta_reader, ref_)?;
+        self.flattened_directive_meta_cache
+            .borrow_mut()
+            .insert(ref_.node.clone(), meta.clone());
+        Some(meta)
+    }
+
+    fn get_selector_matcher(
+        &self,
+        all_dependencies: &[StandaloneScopeDependency],
+    ) -> SelectorMatcher<Vec<DirectiveMeta>> {
+        let mut matcher = SelectorMatcher::new();
+
+        for dep in all_dependencies {
+            let StandaloneScopeDependency::Directive(meta) = dep else {
+                continue;
+            };
+            let Some(selector) = meta.selector.as_deref() else {
+                continue;
+            };
+            let Some(ext_meta) = self.get_type_check_directive_metadata(&meta.r#ref) else {
+                continue;
+            };
+            let directive_meta = apply_explicitly_deferred_directive(
+                ext_meta,
+                meta.r#ref.clone(),
+                meta.is_explicitly_deferred,
+                meta.deferred_blocks.clone(),
+            );
+            if let Ok(parsed) = CssSelector::parse(selector) {
+                matcher.add_selectables(
+                    &parsed,
+                    self.combine_with_host_directives(&directive_meta),
+                );
+            }
+        }
+
+        matcher
+    }
+
+    fn combine_with_host_directives(&self, meta: &DirectiveMeta) -> Vec<DirectiveMeta> {
+        let mut combined = self.host_directives_resolver.resolve_host_directives(meta);
+        combined.push(meta.clone());
+        combined
+    }
+}
+
+fn apply_explicitly_deferred_directive(
+    mut meta: DirectiveMeta,
+    ref_: Reference<ClassDeclaration>,
+    is_explicitly_deferred: bool,
+    deferred_blocks: Option<IndexSet<String>>,
+) -> DirectiveMeta {
+    meta.r#ref = ref_;
+    if is_explicitly_deferred {
+        meta.is_explicitly_deferred = true;
+        meta.deferred_blocks = deferred_blocks;
+    }
+    meta
+}

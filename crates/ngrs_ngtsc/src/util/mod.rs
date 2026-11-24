@@ -138,8 +138,10 @@ mod tests {
         assert!(is_type_declaration(iface));
         assert!(is_declaration(iface));
 
-        let mut opts = CompilerOptions::default();
-        opts.root_dir = "./test-project-root".to_owned();
+        let opts = CompilerOptions {
+            root_dir: "./test-project-root".to_owned(),
+            ..Default::default()
+        };
         assert_eq!(
             get_root_dirs("/fs-root/projects", &opts, true),
             vec!["/fs-root/projects/test-project-root".to_owned()]

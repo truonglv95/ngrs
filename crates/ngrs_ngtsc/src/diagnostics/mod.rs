@@ -59,24 +59,24 @@ mod tests {
         assert_eq!(ErrorCode::DecoratorArgNotLiteral.code(), 1001);
         assert_eq!(ErrorCode::DecoratorArgNotLiteral.raw_value(), -1001);
         assert!(ErrorCode::DecoratorArgNotLiteral.has_guide());
-        assert_eq!(ng_error_code(ErrorCode::DecoratorArgNotLiteral), -991001);
+        assert_eq!(ng_error_code(ErrorCode::DecoratorArgNotLiteral), -991_001);
 
         assert_eq!(ErrorCode::DecoratorArityWrong.code(), 1002);
         assert_eq!(ErrorCode::DecoratorArityWrong.raw_value(), 1002);
         assert!(!ErrorCode::DecoratorArityWrong.has_guide());
-        assert_eq!(ng_error_code(ErrorCode::DecoratorArityWrong), -991002);
+        assert_eq!(ng_error_code(ErrorCode::DecoratorArityWrong), -991_002);
 
-        assert_eq!(ng_error_code(ErrorCode::ComponentNotStandalone), -992010);
-        assert_eq!(ng_error_code(ErrorCode::DirectiveNotStandalone), -992011);
-        assert_eq!(ng_error_code(ErrorCode::TemplateParseError), -995002);
-        assert_eq!(ng_error_code(ErrorCode::SchemaInvalidElement), -998001);
-        assert_eq!(ng_error_code(ErrorCode::SplitTwoWayBinding), -998007);
-        assert_eq!(ng_error_code(ErrorCode::MissingRequiredInputs), -998008);
-        assert_eq!(ng_error_code(ErrorCode::MissingRequiredInput), -998008);
-        assert_eq!(ng_error_code(ErrorCode::SuggestStrictTemplates), -9910001);
+        assert_eq!(ng_error_code(ErrorCode::ComponentNotStandalone), -992_010);
+        assert_eq!(ng_error_code(ErrorCode::DirectiveNotStandalone), -992_011);
+        assert_eq!(ng_error_code(ErrorCode::TemplateParseError), -995_002);
+        assert_eq!(ng_error_code(ErrorCode::SchemaInvalidElement), -998_001);
+        assert_eq!(ng_error_code(ErrorCode::SplitTwoWayBinding), -998_007);
+        assert_eq!(ng_error_code(ErrorCode::MissingRequiredInputs), -998_008);
+        assert_eq!(ng_error_code(ErrorCode::MissingRequiredInput), -998_008);
+        assert_eq!(ng_error_code(ErrorCode::SuggestStrictTemplates), -9_910_001);
         assert_eq!(
             ng_error_code(ErrorCode::DeferBlockInvalidNameParameter),
-            -9911102
+            -9_911_102
         );
     }
 
@@ -92,12 +92,12 @@ mod tests {
         );
 
         assert_eq!(
-            error_code_with_guide_from_diagnostic_code(-991001),
+            error_code_with_guide_from_diagnostic_code(-991_001),
             Some(ErrorCode::DecoratorArgNotLiteral)
         );
-        assert_eq!(error_code_with_guide_from_diagnostic_code(-991002), None);
+        assert_eq!(error_code_with_guide_from_diagnostic_code(-991_002), None);
         assert_eq!(
-            error_code_from_diagnostic_code(-991002),
+            error_code_from_diagnostic_code(-991_002),
             Some(ErrorCode::DecoratorArityWrong)
         );
         assert_eq!(error_code_from_diagnostic_code(2322), None);
@@ -175,7 +175,7 @@ mod tests {
             Some(vec![related]),
         );
 
-        assert_eq!(ng_diag.code, -991010);
+        assert_eq!(ng_diag.code, -991_010);
         assert_eq!(ng_diag.category, NgDiagnosticCategory::Error);
         assert_eq!(ng_diag.start, Some(16)); // skips leading spaces + block comment
         assert_eq!(ng_diag.length, Some(21)); // `export class MyCmp {}`
@@ -185,7 +185,7 @@ mod tests {
         );
 
         let ts_diag = ng_diag.to_ts_diagnostic();
-        assert_eq!(ts_diag.code(), -991010);
+        assert_eq!(ts_diag.code(), -991_010);
         assert_eq!(ts_diag.pos(), Some(16));
         assert_eq!(ts_diag.len(), Some(21));
         assert_eq!(ts_diag.message_chain().len(), 1);
@@ -230,7 +230,7 @@ mod tests {
         );
 
         let ng_diag = NgDiagnostic::from_parse_error(&parse_err, ErrorCode::TemplateParseError, None);
-        assert_eq!(ng_diag.code, -995002);
+        assert_eq!(ng_diag.code, -995_002);
         assert_eq!(ng_diag.category, NgDiagnosticCategory::Warning);
         assert_eq!(ng_diag.start, Some(8));
         assert_eq!(ng_diag.length, Some(6));
