@@ -416,7 +416,7 @@ fn build_external_or_indirect_template_diagnostic(
             ..Default::default()
         },
         template_text,
-        ScriptKind::Unknown,
+        ScriptKind::JS,
     );
 
     let mut related_information: Vec<NgRelatedInformation> = related_messages

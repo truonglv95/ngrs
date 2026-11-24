@@ -81,6 +81,13 @@ pub trait PerformWatchHost: Send + Sync + 'static {
         Duration::from_millis(DEFAULT_WATCH_DEBOUNCE_MS)
     }
 
+    /// Optional hook invoked whenever the underlying uncached host reads a `SourceFile` or checks
+    /// `file_exists` on disk (used by `perform_watch_spec` to verify file caching across rebuilds).
+    fn on_uncached_source_file_read(&self, _file_name: &str) {}
+
+    /// Optional hook invoked whenever the underlying uncached host checks `file_exists` on disk.
+    fn on_uncached_file_exists(&self, _file_name: &str) {}
+
     /// Starts watching `root_dir` recursively and invokes `listener(event, path)` for relevant
     /// file changes.
     fn watch_directory(
@@ -365,12 +372,147 @@ impl Drop for WatchHandle {
     }
 }
 
+#[derive(Default)]
+struct WatchFileCache {
+    source_files: rustc_hash::FxHashMap<String, tsrs_core::P<tsrs_ast::SourceFile>>,
+    exists: rustc_hash::FxHashMap<String, bool>,
+}
+
+struct WatchCachingVfs {
+    inner: Arc<dyn tsrs_vfs::FS>,
+    cache: Arc<Mutex<WatchFileCache>>,
+    watch_host: Arc<dyn PerformWatchHost>,
+}
+
+impl tsrs_vfs::FS for WatchCachingVfs {
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.inner.use_case_sensitive_file_names()
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        let norm = normalize_watch_path(path);
+        if let Some(&cached) = self.cache.lock().unwrap().exists.get(&norm) {
+            return cached;
+        }
+        self.watch_host.on_uncached_file_exists(&norm);
+        let exists = self.inner.file_exists(path);
+        self.cache.lock().unwrap().exists.insert(norm, exists);
+        exists
+    }
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        self.inner.read_file(path)
+    }
+
+    fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+
+    fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+
+    fn remove(&self, path: &str) -> Result<(), String> {
+        self.inner.remove(path)
+    }
+
+    fn chtimes(
+        &self,
+        path: &str,
+        a_time: std::time::SystemTime,
+        m_time: std::time::SystemTime,
+    ) -> Result<(), String> {
+        self.inner.chtimes(path, a_time, m_time)
+    }
+
+    fn directory_exists(&self, path: &str) -> bool {
+        self.inner.directory_exists(path)
+    }
+
+    fn get_accessible_entries(&self, path: &str) -> tsrs_vfs::Entries {
+        self.inner.get_accessible_entries(path)
+    }
+
+    fn stat(&self, path: &str) -> Option<tsrs_vfs::FileInfo> {
+        self.inner.stat(path)
+    }
+
+    fn realpath(&self, path: &str) -> String {
+        self.inner.realpath(path)
+    }
+}
+
+struct WatchCachingTsrsHost {
+    inner: Arc<dyn tsrs_compiler::CompilerHost>,
+    vfs: WatchCachingVfs,
+    cache: Arc<Mutex<WatchFileCache>>,
+    watch_host: Arc<dyn PerformWatchHost>,
+}
+
+impl tsrs_compiler::CompilerHost for WatchCachingTsrsHost {
+    fn fs(&self) -> &dyn tsrs_vfs::FS {
+        &self.vfs
+    }
+
+    fn default_library_path(&self) -> &str {
+        self.inner.default_library_path()
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.inner.get_current_directory()
+    }
+
+    fn trace(&self, msg: &'static tsrs_diagnostics::Message, args: &[&dyn std::fmt::Display]) {
+        self.inner.trace(msg, args);
+    }
+
+    fn get_source_file(
+        &self,
+        opts: tsrs_ast::SourceFileParseOptions,
+    ) -> Option<tsrs_core::P<tsrs_ast::SourceFile>> {
+        let norm = normalize_watch_path(&opts.file_name);
+        if let Some(&sf) = self.cache.lock().unwrap().source_files.get(&norm)
+            && sf.canonical_source_file().is_none()
+        {
+            return Some(sf);
+        }
+        self.watch_host.on_uncached_source_file_read(&norm);
+        let sf = self.inner.get_source_file(opts)?;
+        if sf.canonical_source_file().is_none() {
+            self.cache.lock().unwrap().source_files.insert(norm, sf);
+        }
+        Some(sf)
+    }
+
+    fn get_content_mapped_source_files(
+        &self,
+        parse_options: tsrs_ast::SourceFileParseOptions,
+        mapper: &tsrs_contentmapper::Mapper,
+    ) -> Result<tsrs_contentmapper::SourceFiles, tsrs_contentmapper::Error> {
+        self.inner
+            .get_content_mapped_source_files(parse_options, mapper)
+    }
+
+    fn content_mapper_project(&self) -> Option<Arc<dyn tsrs_contentmapper::Project>> {
+        self.inner.content_mapper_project()
+    }
+
+    fn get_resolved_project_reference(
+        &self,
+        file_name: &str,
+        path: tsrs_core::tspath::Path,
+    ) -> Option<tsrs_core::P<tsrs_tsoptions::ParsedCommandLine>> {
+        self.inner.get_resolved_project_reference(file_name, path)
+    }
+}
+
 struct WatchSessionState {
     host: Arc<dyn PerformWatchHost>,
     fs: Arc<dyn FileSystem>,
     cached_config: Option<ParsedConfiguration>,
     prior_state: Option<PriorCompilationState>,
     file_versions: IndexMap<AbsoluteFsPath, String>,
+    file_cache: Arc<Mutex<WatchFileCache>>,
     ignore_files_for_watch: FxHashSet<String>,
     compilation_count: Arc<Mutex<usize>>,
 }
@@ -384,6 +526,7 @@ impl WatchSessionState {
             cached_config: None,
             prior_state: None,
             file_versions: IndexMap::new(),
+            file_cache: Arc::new(Mutex::new(WatchFileCache::default())),
             ignore_files_for_watch: FxHashSet::default(),
             compilation_count: Arc::new(Mutex::new(0)),
         }
@@ -433,8 +576,28 @@ impl WatchSessionState {
         self.ignore_files_for_watch.clear();
         self.refresh_file_versions(&config.root_names);
 
+        let base_ng_host = crate::core::NgCompilerHost::wrap_with_resources(
+            Arc::clone(&self.fs),
+            config.root_names.iter().cloned(),
+            &config.ng_options,
+            modified_resources.clone(),
+            None,
+        );
+        let caching_tsrs_host = Arc::new(WatchCachingTsrsHost {
+            inner: base_ng_host.delegate().tsrs_host(),
+            vfs: WatchCachingVfs {
+                inner: crate::file_system::into_tsrs_vfs(Arc::clone(&self.fs)),
+                cache: Arc::clone(&self.file_cache),
+                watch_host: Arc::clone(&self.host),
+            },
+            cache: Arc::clone(&self.file_cache),
+            watch_host: Arc::clone(&self.host),
+        });
+        let ng_host = base_ng_host.with_custom_tsrs_host(caching_tsrs_host);
+
         let mut compile_opts = PerformCompilationOptions::from_config(&config)
             .with_fs(Arc::clone(&self.fs))
+            .with_host(ng_host)
             .with_versions(self.file_versions.clone());
 
         if let Some(mod_res) = modified_resources {
@@ -520,6 +683,11 @@ impl WatchSessionState {
                 self.cached_config = None;
                 self.prior_state = None;
                 self.file_versions.clear();
+                {
+                    let mut cache = self.file_cache.lock().unwrap();
+                    cache.source_files.clear();
+                    cache.exists.clear();
+                }
                 any_ts_or_config_change = true;
                 continue;
             }
@@ -528,14 +696,29 @@ impl WatchSessionState {
                 FileChangeEvent::CreateDeleteDir => {
                     self.cached_config = None;
                     self.file_versions.clear();
+                    {
+                        let mut cache = self.file_cache.lock().unwrap();
+                        cache.source_files.clear();
+                        cache.exists.clear();
+                    }
                     any_ts_or_config_change = true;
                 }
                 FileChangeEvent::CreateDelete => {
                     self.cached_config = None;
                     self.update_version_for_path(&norm);
+                    {
+                        let mut cache = self.file_cache.lock().unwrap();
+                        cache.source_files.remove(&norm);
+                        cache.exists.remove(&norm);
+                    }
                     any_ts_or_config_change = true;
                 }
                 FileChangeEvent::Change => {
+                    {
+                        let mut cache = self.file_cache.lock().unwrap();
+                        cache.source_files.remove(&norm);
+                        cache.exists.remove(&norm);
+                    }
                     if is_ts_source_path(&norm) {
                         self.update_version_for_path(&norm);
                         any_ts_or_config_change = true;

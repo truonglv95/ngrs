@@ -514,11 +514,18 @@ mod tests {
         );
         assert_eq!(
             evaluate(
-                "const double = (n: number) => n * 2; const obj = { double };",
+                "function double(n: number) { return n * 2; } const obj = { double };",
                 "obj.double(21)"
             ),
             ResolvedValue::from(42.0)
         );
+        assert!(matches!(
+            evaluate(
+                "const double = (n: number) => n * 2; const obj = { double };",
+                "obj.double(21)"
+            ),
+            ResolvedValue::Dynamic(_)
+        ));
     }
 
     #[test]

@@ -624,7 +624,7 @@ impl<'a> TraitCompiler<'a> {
                 continue;
             };
             for tr in &record.traits {
-                if tr.state != TraitState::Resolved {
+                if tr.state != TraitState::Resolved || tr.resolution.is_none() {
                     continue;
                 }
                 let Some(analysis) = tr.analysis.as_ref() else {
@@ -676,7 +676,7 @@ impl<'a> TraitCompiler<'a> {
     pub fn index(&self, ctx: &mut dyn Any) {
         for (clazz, record) in &self.classes {
             for tr in &record.traits {
-                if tr.state != TraitState::Resolved {
+                if tr.state != TraitState::Resolved || tr.resolution.is_none() {
                     continue;
                 }
                 let Some(analysis) = tr.analysis.as_ref() else {
@@ -761,7 +761,6 @@ impl<'a> TraitCompiler<'a> {
             .and_then(|ctx| ctx.most_original(Some(clazz)))
             .unwrap_or(clazz);
 
-        let current_cls = self.reflector.as_class_declaration(clazz)?;
         let original_cls = self.reflector.as_class_declaration(original)?;
         let record = self.classes.get(&original_cls)?;
 
@@ -783,23 +782,23 @@ impl<'a> TraitCompiler<'a> {
 
             let compiled = match self.compilation_mode {
                 CompilationMode::Local => handler.compile_local_erased(
-                    &current_cls,
+                    &original_cls,
                     analysis,
                     tr.resolution.as_ref(),
                     constant_pool,
                 ),
                 CompilationMode::Partial => handler
-                    .compile_partial_erased(&current_cls, analysis, tr.resolution.as_ref())
+                    .compile_partial_erased(&original_cls, analysis, tr.resolution.as_ref())
                     .unwrap_or_else(|| {
                         handler.compile_full_erased(
-                            &current_cls,
+                            &original_cls,
                             analysis,
                             tr.resolution.as_ref(),
                             constant_pool,
                         )
                     }),
                 CompilationMode::Full => handler.compile_full_erased(
-                    &current_cls,
+                    &original_cls,
                     analysis,
                     tr.resolution.as_ref(),
                     constant_pool,

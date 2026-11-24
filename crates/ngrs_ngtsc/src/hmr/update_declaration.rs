@@ -4,7 +4,6 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/hmr/src/update_declaration.ts`.
 
 use indexmap::IndexMap;
-use ngrs_compiler::output::JsEmitter;
 use ngrs_compiler::output::output_ast::{
     AstTransformer, DeclareFunctionStmt, Expression, ExternalExpr, Statement, WrappedNodeExpr,
     variable,
@@ -125,10 +124,31 @@ pub fn get_hmr_update_declaration(
         unreachable!("DeclareFunctionStmt transforms to DeclareFunctionStmt");
     };
 
-    let js_fn = JsEmitter::new().emit_statements(&[Statement::DeclareFunction(
-        rewritten_callback.clone(),
-    )]);
-    let export_default_source = if let Some(rest) = js_fn.strip_prefix("function ") {
+    let mut import_manager = crate::imports::ImportManager::default();
+    let context_sf = get_source_file_of_node(declaration.node).unwrap_or_else(|| {
+        let fallback_name = if declaration.source_file_path.is_empty() {
+            format!("/{}.hmr.ts", meta.class_name)
+        } else {
+            declaration.source_file_path.clone()
+        };
+        parse_source_file(
+            SourceFileParseOptions {
+                file_name: fallback_name.clone(),
+                path: Path::new(&fallback_name),
+                ..Default::default()
+            },
+            "",
+            ScriptKind::TS,
+        )
+    });
+    let translated_fn = crate::translator::translate_statement(
+        context_sf,
+        &Statement::DeclareFunction(rewritten_callback.clone()),
+        &mut import_manager,
+        crate::translator::TranslatorOptions::default(),
+    );
+    let js_fn = crate::translator::print_node(translated_fn);
+    let export_default_source = if let Some(rest) = js_fn.trim_start().strip_prefix("function ") {
         format!("export default function {rest}")
     } else {
         format!("export default {js_fn}")
@@ -154,11 +174,13 @@ pub fn get_hmr_update_declaration(
         .find(|n| n.kind() == Kind::FunctionDeclaration)
         .unwrap_or_else(|| parsed_sf.as_node());
 
+    let source_text = crate::transform::emit_ivy_js(parsed_sf, None, None);
+
     HmrUpdateDeclaration {
         function_name: rewritten_callback.name.clone(),
         statement: rewritten_callback,
         ts_node,
-        source_text: export_default_source,
+        source_text,
     }
 }
 

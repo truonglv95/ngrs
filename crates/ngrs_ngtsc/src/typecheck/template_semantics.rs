@@ -7,7 +7,6 @@
 
 use ngrs_compiler::expression_parser::ast::{
     AST, Binary, ParsedEventType, PropertyRead, RecursiveAstVisitor, Unary, unwrap_write_target,
-    walk_ast,
 };
 use ngrs_compiler::render3::r3_ast::{
     self, BoundEvent, LetDeclaration, RecursiveVisitor, Variable, walk_nodes,
@@ -114,7 +113,7 @@ impl ExpressionSemanticsVisitor<'_, '_> {
         {
             self.check_for_illegal_write_in_two_way_binding(top_read);
         }
-        walk_ast(self, &self.event.handler.ast);
+        self.visit(&self.event.handler.ast);
     }
 
     fn is_implicit_or_this_receiver(ast: &PropertyRead) -> bool {
@@ -248,8 +247,8 @@ impl RecursiveAstVisitor for ExpressionSemanticsVisitor<'_, '_> {
         {
             self.check_for_illegal_write_in_event_binding(lhs_read);
         }
-        walk_ast(self, &ast.left);
-        walk_ast(self, &ast.right);
+        self.visit(&ast.left);
+        self.visit(&ast.right);
     }
 
     fn visit_unary(&mut self, ast: &Unary) {
@@ -258,6 +257,6 @@ impl RecursiveAstVisitor for ExpressionSemanticsVisitor<'_, '_> {
         {
             self.check_for_illegal_write_in_event_binding(target_read);
         }
-        walk_ast(self, &ast.expr);
+        self.visit(&ast.expr);
     }
 }

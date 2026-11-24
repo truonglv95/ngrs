@@ -444,14 +444,26 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                     let fn_code = if let Some(pending_file) = file_map.get_mut(&ops_sf_path)
                         && let Some(shim) = pending_file.shim_data.get_mut(shim_path)
                     {
-                        generate_type_check_block(
+                        let code = generate_type_check_block(
                             &mut env,
                             &adapted.component,
                             &fn_name,
                             &tcb_meta,
                             &mut shim.dom_schema_checker,
                             &mut shim.oob_recorder,
-                        )
+                        );
+                        for mut fatal in env.emit_env.fatal_errors.drain(..) {
+                            fatal.node = ref_.node.name_node;
+                            let diag = fatal.to_diagnostic();
+                            shim.shim_diagnostics.push(TemplateDiagnostic {
+                                diagnostic: diag,
+                                source_file: Some(ops_source_sf),
+                                type_check_id: meta.id.clone(),
+                                span: None,
+                                error_code: Some(fatal.code),
+                            });
+                        }
+                        code
                     } else {
                         let mut noop_dom =
                             ngrs_compiler::typecheck::schema::NoopDomSchemaChecker;
@@ -881,6 +893,17 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 behavior,
                 self.reflector,
             );
+            for mut fatal in shim_data.file.env.emit_env.fatal_errors.drain(..) {
+                fatal.node = ref_.node.name_node;
+                let diag = fatal.to_diagnostic();
+                shim_data.shim_diagnostics.push(TemplateDiagnostic {
+                    diagnostic: diag,
+                    source_file: Some(source_file),
+                    type_check_id: meta.id.clone(),
+                    span: None,
+                    error_code: Some(fatal.code),
+                });
+            }
         }
     }
 }

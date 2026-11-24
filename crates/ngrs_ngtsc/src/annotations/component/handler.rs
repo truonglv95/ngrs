@@ -51,6 +51,10 @@ use tsrs_ast::{
 use tsrs_core::P;
 use tsrs_core::tspath::get_canonical_file_name;
 
+use super::super::directive::shared::{
+    DirectiveMetadataResult, ExtractDirectiveConfig, extract_directive_metadata,
+    get_directive_undecorated_metadata_extractor,
+};
 use super::super::ng_module::handler::{
     AnalysisOutput, AsReflectionHost, CompilationMode, CompileResult, DecoratorHandler,
     DetectResult, HandlerPrecedence, InjectableClassRegistry, InjectableMeta,
@@ -77,8 +81,8 @@ use super::symbol::{
     ComponentSymbol, SemanticReference, extract_semantic_type_parameters,
 };
 use super::util::{
-    ExtractedDirectiveOutcome, collect_legacy_animation_names, compile_input_transform_fields,
-    extract_class_debug_info, extract_component_directive_metadata, extract_foreign_imports_from_ast,
+    collect_legacy_animation_names, compile_input_transform_fields,
+    extract_class_debug_info, extract_foreign_imports_from_ast,
     extract_host_binding_resources, get_directive_diagnostics, legacy_animation_trigger_resolver,
     num_to_change_detection_strategy, num_to_view_encapsulation,
     resolve_encapsulation_enum_value_locally, resolve_enum_value, resolve_imported_file,
@@ -602,35 +606,38 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         let default_selector = self
             .element_schema_registry
             .get_default_component_element_name();
-        let directive_outcome = extract_component_directive_metadata(
+        let extract_cfg = ExtractDirectiveConfig {
+            is_core: self.options.is_core,
+            annotate_for_closure_compiler: self.options.annotate_for_closure_compiler,
+            compilation_mode: self.options.compilation_mode,
+            default_selector: Some(default_selector.to_owned()),
+            strict_standalone: self.options.strict_standalone,
+            implicit_standalone_value: self.options.implicit_standalone_value,
+            emit_declaration_only: self.options.emit_declaration_only,
+            legacy_optional_chaining: self.options.legacy_optional_chaining,
+        };
+        let directive_outcome = extract_directive_metadata(
             node,
             decorator,
-            self.reflector,
+            self.reflector.as_reflection_host(),
             self.import_tracker,
             self.evaluator,
             self.ref_emitter,
             self.references_registry,
-            self.options.is_core,
-            self.options.annotate_for_closure_compiler,
-            self.options.compilation_mode,
-            Some(default_selector),
-            self.options.strict_standalone,
-            self.options.implicit_standalone_value,
-            self.options.emit_declaration_only,
-            self.options.legacy_optional_chaining,
+            &extract_cfg,
         )?;
 
         let dir_data = match directive_outcome {
-            ExtractedDirectiveOutcome::JitForced => {
+            DirectiveMetadataResult::JitForced => {
                 self.jit_declaration_registry.add(node.clone());
                 return Ok(AnalysisOutput::default());
             }
-            ExtractedDirectiveOutcome::Analyzed(data) => *data,
+            DirectiveMetadataResult::Extracted(data) => *data,
         };
 
-        let mut diagnostics: Vec<NgDiagnostic> = dir_data.diagnostics.unwrap_or_default();
+        let mut diagnostics: Vec<NgDiagnostic> = dir_data.diagnostics;
         let mut is_poisoned = false;
-        let component = dir_data.decorator_fields;
+        let component = dir_data.decorator;
         let directive_meta = dir_data.metadata;
 
         // 1. Encapsulation & ChangeDetection
@@ -838,7 +845,13 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             .preanalyze_styles_cache
             .borrow_mut()
             .remove(&node.node);
-        let host_binding_resources = extract_host_binding_resources(&dir_data.host_binding_nodes);
+        let host_binding_nodes = super::metadata::HostBindingNodes {
+            host_object_literal_bindings: dir_data.host_binding_nodes.host_object_literal_bindings,
+            host_binding_decorators: dir_data.host_binding_nodes.host_binding_decorators,
+            host_listener_decorators: dir_data.host_binding_nodes.host_listener_decorators,
+            raw_nodes: dir_data.host_binding_nodes.raw_nodes,
+        };
+        let host_binding_resources = extract_host_binding_resources(&host_binding_nodes);
 
         let extracted_res = extract_component_resources(
             node,
@@ -959,14 +972,31 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
 
         // 13. Class metadata & debug info
         let class_metadata = if self.options.include_class_metadata {
-            extract_class_metadata(
+            let undecorated_extractor = get_directive_undecorated_metadata_extractor(
+                self.reflector.as_reflection_host(),
+                self.import_tracker,
+            );
+            let undecorated_err: RefCell<Option<FatalDiagnosticError>> = RefCell::new(None);
+            let res = extract_class_metadata(
                 node,
                 self.reflector,
                 self.options.is_core,
                 self.options.annotate_for_closure_compiler,
                 |dec| transform_decorator_resources(dec, &component, &styles, &template),
-                |_| None,
-            )?
+                |member| match undecorated_extractor(member) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if undecorated_err.borrow().is_none() {
+                            *undecorated_err.borrow_mut() = Some(e);
+                        }
+                        None
+                    }
+                },
+            )?;
+            if let Some(err) = undecorated_err.into_inner() {
+                return Err(err);
+            }
+            res
         } else {
             None
         };
@@ -1036,7 +1066,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 decorator: Some(decorator.node),
                 host_directives: dir_data.host_directives,
                 raw_host_directives: dir_data.raw_host_directives,
-                host_binding_nodes: dir_data.host_binding_nodes,
+                host_binding_nodes,
             }),
             diagnostics: (!diagnostics.is_empty()).then_some(diagnostics),
             is_standalone,
@@ -1150,6 +1180,49 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                          symbols present in this file.",
                         None,
                     ));
+                }
+                if self.options.compilation_mode != CompilationMode::Local
+                    && let Some(scope_val) = self.scope_reader.get_scope_for_component(node)
+                {
+                    let mut ignored_diags = Vec::new();
+                    let resolved_deps = self.resolve_component_dependencies(
+                        node,
+                        context,
+                        analysis,
+                        &scope_val,
+                        &mut ignored_diags,
+                    );
+                    if let Ok(declarations) = self.component_dependencies_to_declarations(
+                        node,
+                        context,
+                        &resolved_deps.all_dependencies,
+                        &resolved_deps.whole_template_used,
+                        &resolved_deps.pipes,
+                    ) && let Some(updater) = self.semantic_dep_graph_updater
+                    {
+                        let mut updater_mut = updater.borrow_mut();
+                        let mut used_dirs: Vec<SemanticReference> = Vec::new();
+                        let mut used_pipes: Vec<SemanticReference> = Vec::new();
+                        for decl in declarations.values() {
+                            match decl {
+                                AnyUsedType::Directive(d) => {
+                                    used_dirs.push(updater_mut.get_semantic_reference(
+                                        d.r#ref.node.clone(),
+                                        &d.meta.r#type,
+                                    ));
+                                }
+                                AnyUsedType::Pipe(p) => {
+                                    used_pipes.push(updater_mut.get_semantic_reference(
+                                        p.r#ref.node.clone(),
+                                        &p.meta.r#type,
+                                    ));
+                                }
+                                AnyUsedType::NgModule(_) => {}
+                            }
+                        }
+                        symbol.set_used_directives(used_dirs);
+                        symbol.set_used_pipes(used_pipes);
+                    }
                 }
                 return Ok(ResolveResult {
                     reexports: None,
@@ -2404,7 +2477,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                         self.register_deferrable_candidate(
                             component_class_decl,
                             elem,
-                            false,
+                            true,
                             &all_deferred_decls,
                             eagerly_used_decls,
                             resolution_data,
@@ -2423,7 +2496,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                                     self.register_deferrable_candidate(
                                         component_class_decl,
                                         elem,
-                                        false,
+                                        true,
                                         &all_deferred_decls,
                                         eagerly_used_decls,
                                         resolution_data,

@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use tsrs_core::{CompilerOptions, Tristate};
 use tsrs_tsoptions::parse_command_line;
 
-use crate::core::NgCompilerOptions;
+use crate::core::{NgCompilerHost, NgCompilerOptions, NgCustomTransformers};
 use crate::diagnostics::{NgDiagnostic, NgDiagnosticCategory};
 use crate::extract_i18n::main_xi18n;
 use crate::file_system::{FileSystem, NgtscCompilerHost};
 use crate::perform_compile::{
-    EmitFlags, ParsedConfiguration, PerformCompilationOptions, active_file_system,
-    exit_code_from_result, format_diagnostics_with_base_path, infer_base_path,
+    EmitFlags, ParsedConfiguration, PerformCompilationOptions, PriorCompilationState,
+    active_file_system, exit_code_from_result, format_diagnostics_with_base_path, infer_base_path,
     parse_i18n_translation_action, perform_compilation, read_configuration_with_fs,
 };
 use crate::perform_watch::{FsPerformWatchHost, PerformWatchHost, perform_watch_compilation};
@@ -467,13 +467,75 @@ fn main_with_config_internal(
 /// Helper returning `(exit_code, diagnostics)` without writing to `stderr`, mirroring
 /// `mainDiagnosticsForTest` in `@angular/compiler-cli/src/main.ts`.
 pub fn main_diagnostics_for_test(args: &[String]) -> (i32, Vec<NgDiagnostic>) {
+    main_diagnostics_for_test_with_options(args, None, None, None, None)
+}
+
+/// Extended test entrypoint mirroring `main` / `mainDiagnosticsForTest` in
+/// `@angular/compiler-cli/src/main.ts` with optional custom [`NgCompilerHost`] builder,
+/// [`NgCustomTransformers`], incremental [`PriorCompilationState`] reuse slot, and
+/// `modified_resource_files`!
+#[allow(clippy::implicit_hasher)]
+pub fn main_diagnostics_for_test_with_options(
+    args: &[String],
+    host_builder: Option<&dyn Fn(&ParsedConfiguration) -> NgCompilerHost>,
+    custom_transformers: Option<NgCustomTransformers>,
+    program_reuse: Option<&mut Option<PriorCompilationState>>,
+    modified_resource_files: Option<rustc_hash::FxHashSet<String>>,
+) -> (i32, Vec<NgDiagnostic>) {
+    let mut ignored_reuse_prog = None;
+    main_diagnostics_for_test_with_reuse_program(
+        args,
+        host_builder,
+        custom_transformers,
+        program_reuse,
+        modified_resource_files,
+        &mut ignored_reuse_prog,
+    )
+}
+
+/// Extended test entrypoint that also captures `NgCompiler::get_current_program()` (`getReuseTsProgram()`).
+#[allow(clippy::implicit_hasher)]
+pub fn main_diagnostics_for_test_with_reuse_program(
+    args: &[String],
+    host_builder: Option<&dyn Fn(&ParsedConfiguration) -> NgCompilerHost>,
+    custom_transformers: Option<NgCustomTransformers>,
+    mut program_reuse: Option<&mut Option<PriorCompilationState>>,
+    modified_resource_files: Option<rustc_hash::FxHashSet<String>>,
+    last_reuse_program: &mut Option<&'static tsrs_compiler::Program>,
+) -> (i32, Vec<NgDiagnostic>) {
     let parsed = read_ngc_command_line_and_configuration(args);
     if !parsed.config.errors.is_empty() {
         let code = exit_code_from_result(&parsed.config.errors);
         return (code, parsed.config.errors);
     }
-    let res = perform_compilation(PerformCompilationOptions::from_config(&parsed.config));
+    let mut opts = PerformCompilationOptions::from_config(&parsed.config);
+    if let Some(build_host) = host_builder {
+        opts = opts.with_host(build_host(&parsed.config));
+    }
+    if let Some(transformers) = custom_transformers {
+        opts = opts.with_custom_transformers(transformers);
+    }
+    if let Some(mod_res) = modified_resource_files {
+        opts = opts.with_modified_resource_files(mod_res);
+    }
+    if let Some(slot) = program_reuse.as_deref_mut()
+        && let Some(prior) = slot.take()
+    {
+        opts = opts.with_prior_state(prior);
+    }
+    let res = perform_compilation(opts);
     let code = exit_code_from_result(&res.diagnostics);
+    if let Some(compiler) = res.compiler {
+        *last_reuse_program = Some(compiler.get_current_program());
+        if let Some(slot) = program_reuse {
+            *slot = Some(PriorCompilationState {
+                program: compiler.program(),
+                state: compiler.incremental_state(),
+                versions: None,
+                reuse_program: false,
+            });
+        }
+    }
     (code, res.diagnostics)
 }
 

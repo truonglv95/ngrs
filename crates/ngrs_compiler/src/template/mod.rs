@@ -94,8 +94,8 @@ mod tests {
 
         let root = job.root();
         let create_ops: Vec<&ir::CreateOp> = root.create.iter().collect();
-        // ElementStart, TwoWayListener, Listener, Text(""), ElementEnd
-        assert_eq!(create_ops.len(), 5);
+        // ElementStart, TwoWayListener, Listener, I18nAttributes, Text(""), ElementEnd
+        assert_eq!(create_ops.len(), 6);
 
         let start_xref = match create_ops[0] {
             ir::CreateOp::ElementStart(el) => {
@@ -112,14 +112,15 @@ mod tests {
 
         assert!(matches!(create_ops[1], ir::CreateOp::TwoWayListener(tw) if tw.name == "valueChange"));
         assert!(matches!(create_ops[2], ir::CreateOp::Listener(l) if l.name == "click" && !l.host_listener));
-        let text_xref = match create_ops[3] {
+        assert!(matches!(create_ops[3], ir::CreateOp::I18nAttributes(a) if a.target == start_xref));
+        let text_xref = match create_ops[4] {
             ir::CreateOp::Text(t) => {
                 assert_eq!(t.initial_value, "");
                 t.xref
             }
             other => panic!("expected Text, got {other:?}"),
         };
-        assert!(matches!(create_ops[4], ir::CreateOp::ElementEnd(end) if end.xref == start_xref));
+        assert!(matches!(create_ops[5], ir::CreateOp::ElementEnd(end) if end.xref == start_xref));
 
         let update_ops: Vec<&ir::UpdateOp> = root.update.iter().collect();
         // id="main", [title]="pageTitle", [style.width.px]="w", [(value)]="val", InterpolateText

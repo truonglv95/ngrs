@@ -226,13 +226,13 @@ where
                 .collect(),
             ComponentScope::Standalone(st_scope) => {
                 let mut deps = st_scope.dependencies.clone();
-                deps.extend(
-                    st_scope
-                        .deferred_dependencies
-                        .iter()
-                        .cloned()
-                        .map(StandaloneScopeDependency::from),
-                );
+                let mut seen: indexmap::IndexSet<ClassDeclaration> =
+                    deps.iter().map(|d| d.ref_().node.clone()).collect();
+                for def_dep in &st_scope.deferred_dependencies {
+                    if seen.insert(def_dep.ref_().node.clone()) {
+                        deps.push(StandaloneScopeDependency::from(def_dep.clone()));
+                    }
+                }
                 deps
             }
         };

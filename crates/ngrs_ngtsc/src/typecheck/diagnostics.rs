@@ -394,7 +394,8 @@ pub fn translate_diagnostic(
     let start = diagnostic.pos()?;
     let full_mapping = get_source_mapping(file, start, resolver, true)?;
 
-    let ng_from_ts = NgDiagnostic::from_ts_diagnostic(diagnostic);
+    let mut ng_from_ts = NgDiagnostic::from_ts_diagnostic(diagnostic);
+    restore_call_argument_elaboration_chain(file, start, diagnostic.len().unwrap_or(0), &mut ng_from_ts);
     let deprecated_info = ng_from_ts.reports_deprecated.then(|| DeprecatedDiagnosticInfo {
         reports_deprecated: true,
         related_messages: ng_from_ts.related_information.clone(),
@@ -458,4 +459,243 @@ pub fn get_template_diagnostics(
             )
         })
         .collect()
+}
+
+/// Validates `angularCompilerOptions` compatibility with `strictTemplates` and
+/// `extendedDiagnostics`, producing 1:1 Angular configuration diagnostics (`NG4003`, `NG4004`,
+/// `NG4005`).
+///
+/// Mirrors `verifyCompatibleTypeCheckOptions` in
+/// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+pub fn verify_compatible_type_check_options_json(
+    raw_ng_opts: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<NgDiagnostic> {
+    const ALLOWED_CATEGORIES: &[&str] = &["warning", "error", "suppress"];
+
+    let mut diagnostics = Vec::new();
+    let Some(ext_val) = raw_ng_opts.get("extendedDiagnostics") else {
+        return diagnostics;
+    };
+    let Some(ext_obj) = ext_val.as_object() else {
+        return diagnostics;
+    };
+
+    if raw_ng_opts.get("strictTemplates").and_then(serde_json::Value::as_bool) == Some(false) {
+        let msg = [
+            "Angular compiler option \"extendedDiagnostics\" is configured, however \"strictTemplates\" is disabled.",
+            "",
+            "Using \"extendedDiagnostics\" requires that \"strictTemplates\" is also enabled.",
+            "",
+            "One of the following actions is required:",
+            "1. Remove \"strictTemplates: false\" to enable it.",
+            "2. Remove \"extendedDiagnostics\" configuration to disable them.",
+        ]
+        .join("\n");
+        diagnostics.push(make_typecheck_config_diagnostic(
+            ErrorCode::ConfigExtendedDiagnosticsImpliesStrictTemplates,
+            msg,
+        ));
+    }
+
+    if let Some(default_cat) = ext_obj
+        .get("defaultCategory")
+        .and_then(serde_json::Value::as_str)
+        && !default_cat.is_empty()
+        && !ALLOWED_CATEGORIES.contains(&default_cat)
+    {
+        let msg = format!(
+            "Angular compiler option \"extendedDiagnostics.defaultCategory\" has an unknown diagnostic category: \"{default_cat}\".\n\nAllowed diagnostic categories are:\n{}",
+            ALLOWED_CATEGORIES.join("\n")
+        );
+        diagnostics.push(make_typecheck_config_diagnostic(
+            ErrorCode::ConfigExtendedDiagnosticsUnknownCategoryLabel,
+            msg,
+        ));
+    }
+
+    if let Some(checks_obj) = ext_obj.get("checks").and_then(serde_json::Value::as_object) {
+        let supported_names: Vec<&str> = super::extended::SUPPORTED_DIAGNOSTIC_NAMES
+            .iter()
+            .copied()
+            .map(crate::diagnostics::ExtendedTemplateDiagnosticName::as_str)
+            .collect();
+
+        for (check_name, cat_val) in checks_obj {
+            if !supported_names.contains(&check_name.as_str()) {
+                let msg = format!(
+                    "Angular compiler option \"extendedDiagnostics.checks\" has an unknown check: \"{check_name}\".\n\nAllowed check names are:\n{}",
+                    supported_names.join("\n")
+                );
+                diagnostics.push(make_typecheck_config_diagnostic(
+                    ErrorCode::ConfigExtendedDiagnosticsUnknownCheck,
+                    msg,
+                ));
+            }
+
+            let cat_str = cat_val.as_str().unwrap_or_default();
+            if !ALLOWED_CATEGORIES.contains(&cat_str) {
+                let msg = format!(
+                    "Angular compiler option \"extendedDiagnostics.checks['{check_name}']\" has an unknown diagnostic category: \"{cat_str}\".\n\nAllowed diagnostic categories are:\n{}",
+                    ALLOWED_CATEGORIES.join("\n")
+                );
+                diagnostics.push(make_typecheck_config_diagnostic(
+                    ErrorCode::ConfigExtendedDiagnosticsUnknownCategoryLabel,
+                    msg,
+                ));
+            }
+        }
+    }
+
+    diagnostics
+}
+
+fn make_typecheck_config_diagnostic(code: ErrorCode, message: String) -> NgDiagnostic {
+    NgDiagnostic {
+        category: NgDiagnosticCategory::Error,
+        code: ng_error_code(code),
+        file: None,
+        file_name: None,
+        start: None,
+        length: None,
+        message_text: NgDiagnosticMessageText::Flat(message),
+        related_information: Vec::new(),
+        source: "ngtsc",
+        reports_unnecessary: false,
+        reports_deprecated: false,
+    }
+}
+
+/// TypeScript 7 (`tsrs_checker`) elides the outer `TS2345` (`Argument of type '{0}' is not
+/// assignable to parameter of type '{1}'.`) wrapper when the inner elaboration is `TS2739`,
+/// `TS2740`, or `TS2741` (`Type '{0}' is missing ... from type '{1}'` / `Property '{0}' is missing
+/// in type '{1}' but required in type '{2}'.`). TypeScript 5.x (used by Angular) preserves `TS2345`
+/// as the head of a `DiagnosticMessageChain` whenever the error node is a call argument.
+fn restore_call_argument_elaboration_chain(
+    file: P<SourceFile>,
+    start: u32,
+    len: u32,
+    diag: &mut NgDiagnostic,
+) {
+    if !matches!(diag.code, 2739..=2741) {
+        return;
+    }
+    if !is_direct_call_argument_at_span(file.as_node(), start, start.saturating_add(len)) {
+        return;
+    }
+
+    let head_msg = match &diag.message_text {
+        NgDiagnosticMessageText::Flat(s) => s.as_str(),
+        NgDiagnosticMessageText::Chain(c) => c.message_text.as_str(),
+    };
+    let Some((src_ty, dst_ty)) = extract_missing_props_source_and_target(diag.code, head_msg)
+    else {
+        return;
+    };
+
+    let outer_text =
+        format!("Argument of type '{src_ty}' is not assignable to parameter of type '{dst_ty}'.");
+    let inner_chain = match std::mem::replace(
+        &mut diag.message_text,
+        NgDiagnosticMessageText::Flat(String::new()),
+    ) {
+        NgDiagnosticMessageText::Flat(text) => crate::diagnostics::NgDiagnosticMessageChain {
+            message_text: text,
+            category: diag.category,
+            code: diag.code,
+            next: Vec::new(),
+        },
+        NgDiagnosticMessageText::Chain(chain) => chain,
+    };
+
+    diag.code = 2345;
+    diag.message_text = NgDiagnosticMessageText::Chain(crate::diagnostics::NgDiagnosticMessageChain {
+        message_text: outer_text,
+        category: diag.category,
+        code: 2345,
+        next: vec![inner_chain],
+    });
+}
+
+fn extract_missing_props_source_and_target(code: i32, msg: &str) -> Option<(String, String)> {
+    if matches!(code, 2739 | 2740) {
+        let rest = msg.strip_prefix("Type '")?;
+        let (src, after_src) = rest.split_once("' is missing the following properties from type '")?;
+        let (dst, _) = after_src.split_once("':")?;
+        Some((src.to_owned(), dst.to_owned()))
+    } else if code == 2741 {
+        let (_, after_prop) = msg.split_once("' is missing in type '")?;
+        let (src, after_src) = after_prop.split_once("' but required in type '")?;
+        let dst = after_src.strip_suffix("'.").unwrap_or(after_src);
+        Some((src.to_owned(), dst.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn is_direct_call_argument_at_span(root: P<tsrs_ast::Node>, start: u32, end: u32) -> bool {
+    let mut found = false;
+    visit_for_call_arg(root, start, end, &mut found);
+    found
+}
+
+fn visit_for_call_arg(node: P<tsrs_ast::Node>, start: u32, end: u32, found: &mut bool) {
+    if *found {
+        return;
+    }
+    if tsrs_ast::is_call_expression(node) {
+        let ce = node.as_call_expression();
+        for &arg in ce.arguments().nodes() {
+            let mut cur = arg;
+            loop {
+                if node_matches_trimmed_span(cur, start, end) {
+                    *found = true;
+                    return;
+                }
+                if tsrs_ast::is_parenthesized_expression(cur) {
+                    cur = cur.as_parenthesized_expression().expression();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    node.for_each_child(&mut |child| {
+        visit_for_call_arg(child, start, end, found);
+        *found
+    });
+}
+
+fn node_matches_trimmed_span(node: P<tsrs_ast::Node>, start: u32, end: u32) -> bool {
+    let (Some(raw_pos), Some(raw_end)) = (node.pos().source_offset(), node.end().source_offset())
+    else {
+        return false;
+    };
+    let trimmed = trim_leading_ws_in_sf(node, raw_pos);
+    trimmed == start && raw_end == end
+}
+
+fn trim_leading_ws_in_sf(node: P<tsrs_ast::Node>, raw_pos: u32) -> u32 {
+    let Some(sf) = get_source_file(node) else {
+        return raw_pos;
+    };
+    let bytes = sf.text().as_bytes();
+    let mut p = raw_pos as usize;
+    while p < bytes.len() {
+        if bytes[p].is_ascii_whitespace() {
+            p += 1;
+        } else if p + 1 < bytes.len() && bytes[p] == b'/' && bytes[p + 1] == b'*' {
+            p += 2;
+            while p + 1 < bytes.len() && !(bytes[p] == b'*' && bytes[p + 1] == b'/') {
+                p += 1;
+            }
+            if p + 1 < bytes.len() {
+                p += 2;
+            } else {
+                p = bytes.len();
+            }
+        } else {
+            break;
+        }
+    }
+    p as u32
 }

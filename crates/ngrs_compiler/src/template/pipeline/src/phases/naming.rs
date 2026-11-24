@@ -425,7 +425,7 @@ fn name_update_op(
 
 fn get_variable_name(variable: &mut ir::SemanticVariable, state: &mut NamingState) -> String {
     if let Some(existing) = variable.name() {
-        return existing.to_string();
+        return existing;
     }
 
     let generated = match variable {

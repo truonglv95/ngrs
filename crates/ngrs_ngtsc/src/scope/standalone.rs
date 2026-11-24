@@ -276,6 +276,9 @@ where
     D: DtsModuleScopeResolver,
 {
     fn get_scope_for_component(&self, clazz: &ClassDeclaration) -> Option<ComponentScope> {
+        if let Some(mod_scope) = self.local_module_reader.get_scope_for_component(clazz) {
+            return Some(mod_scope);
+        }
         self.get_standalone_scope(clazz)
             .map(ComponentScope::Standalone)
     }

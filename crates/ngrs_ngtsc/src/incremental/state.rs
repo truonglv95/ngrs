@@ -49,6 +49,10 @@ pub struct AnalyzedIncrementalState<AnalysisT = (), FileTypeCheckDataT = ()> {
 
     /// Map of source file paths to their file versions as seen in this compilation.
     pub versions: Option<IndexMap<AbsoluteFsPath, String>>,
+
+    /// Rendered `.ngtypecheck.ts` shim contents captured from the latest type-check program so
+    /// subsequent incremental builds can carry unchanged TCB shims forward in-memory.
+    pub type_check_shim_texts: IndexMap<AbsoluteFsPath, String>,
 }
 
 /// Incremental state for a compilation that has not yet completed its own analysis, carrying
@@ -108,6 +112,16 @@ impl<AnalysisT, FileTypeCheckDataT> IncrementalState<AnalysisT, FileTypeCheckDat
         match self {
             Self::Delta(delta) => Some(delta),
             _ => None,
+        }
+    }
+
+    /// Returns any rendered `.ngtypecheck.ts` shim texts persisted from the last analyzed build.
+    #[inline]
+    pub fn prior_type_check_shim_texts(&self) -> Option<&IndexMap<AbsoluteFsPath, String>> {
+        match self {
+            Self::Analyzed(state) => Some(&state.type_check_shim_texts),
+            Self::Delta(delta) => Some(&delta.last_analyzed_state.type_check_shim_texts),
+            Self::Fresh => None,
         }
     }
 }

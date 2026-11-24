@@ -106,6 +106,7 @@ impl HostElementOwnerType {
 
 /// Creates a [`HostElement`] AST node representing the host element of a component or directive,
 /// returning `None` if there are no valid bindings or listeners to check.
+#[allow(clippy::needless_pass_by_value)]
 pub fn create_host_element(
     r#type: HostElementOwnerType,
     selector: Option<&str>,
@@ -123,16 +124,19 @@ pub fn create_host_element(
 
     for binding in host_object_literal_bindings {
         let bp = parser.get_or_insert_with(|| BindingParser::new(&expr_parser, &schema, Vec::new()));
-        create_node_from_host_literal_property(binding, bp, &mut bindings, &mut listeners);
+        let norm_binding = normalize_host_literal_binding(binding);
+        create_node_from_host_literal_property(&norm_binding, bp, &mut bindings, &mut listeners);
     }
 
     for decorator in host_binding_decorators {
-        create_node_from_binding_decorator(decorator, &mut bindings);
+        let norm_dec = normalize_host_binding_decorator(decorator);
+        create_node_from_binding_decorator(&norm_dec, &mut bindings);
     }
 
     for decorator in host_listener_decorators {
         let bp = parser.get_or_insert_with(|| BindingParser::new(&expr_parser, &schema, Vec::new()));
-        create_node_from_listener_decorator(decorator, bp, &mut listeners);
+        let norm_dec = normalize_host_listener_decorator(decorator);
+        create_node_from_listener_decorator(&norm_dec, bp, &mut listeners);
     }
 
     if bindings.is_empty() && listeners.is_empty() {
@@ -154,7 +158,13 @@ pub fn create_host_element(
         tag_names.push(r#type.fallback_tag_name().to_string());
     }
 
-    Some(HostElement::new(tag_names, bindings, listeners, name_span))
+    let norm_name_span = trim_leading_ts_trivia_span(&name_span);
+    Some(HostElement::new(
+        tag_names,
+        bindings,
+        listeners,
+        norm_name_span,
+    ))
 }
 
 /// Creates a guard expression string used in `if` statements to distinguish TCB statements
@@ -707,4 +717,277 @@ fn replace_span_after(
             }
         }
     }
+}
+
+/// Normalizes a [`HostObjectLiteralBinding`] so spans extracted from `@Component` (`node.pos()..node.end()`
+/// including leading trivia and outer string quotes) match `@Directive` (`getStart()+1 .. getEnd()-1`).
+fn normalize_host_literal_binding(binding: &HostObjectLiteralBinding) -> HostObjectLiteralBinding {
+    HostObjectLiteralBinding {
+        key: normalize_source_node(&binding.key),
+        value: normalize_source_node(&binding.value),
+        source_span: trim_leading_ts_trivia_span(&binding.source_span),
+    }
+}
+
+/// Normalizes a [`HostBindingDecorator`] for consistent unquoted string spans and trivia-trimmed spans.
+fn normalize_host_binding_decorator(decorator: &HostBindingDecorator) -> HostBindingDecorator {
+    HostBindingDecorator {
+        member_name: normalize_static_source_node(&decorator.member_name),
+        member_span: trim_leading_ts_trivia_span(&decorator.member_span),
+        arguments: decorator
+            .arguments
+            .iter()
+            .map(normalize_source_node)
+            .collect(),
+        decorator_span: trim_leading_ts_trivia_span(&decorator.decorator_span),
+    }
+}
+
+/// Normalizes a [`HostListenerDecorator`], including unpacking `@Component`'s array literal
+/// second argument (`['$event', ...]`) when passed as a single `SourceNode::Unspecified`.
+fn normalize_host_listener_decorator(decorator: &HostListenerDecorator) -> HostListenerDecorator {
+    let arguments = if decorator.arguments.len() == 1
+        && let SourceNode::Unspecified { source_span } = &decorator.arguments[0]
+        && let Some(unpacked) = try_unpack_array_literal_span(source_span)
+    {
+        unpacked
+    } else {
+        decorator
+            .arguments
+            .iter()
+            .map(normalize_source_node)
+            .collect()
+    };
+
+    HostListenerDecorator {
+        event_name: decorator.event_name.as_ref().map(normalize_source_node),
+        member_name: normalize_static_source_node(&decorator.member_name),
+        member_span: trim_leading_ts_trivia_span(&decorator.member_span),
+        arguments,
+        decorator_span: trim_leading_ts_trivia_span(&decorator.decorator_span),
+    }
+}
+
+fn normalize_source_node(node: &SourceNode) -> SourceNode {
+    match node {
+        SourceNode::Static(s) => SourceNode::Static(normalize_static_source_node(s)),
+        SourceNode::Unspecified { source_span } => SourceNode::Unspecified {
+            source_span: trim_leading_ts_trivia_span(source_span),
+        },
+    }
+}
+
+fn normalize_static_source_node(node: &StaticSourceNode) -> StaticSourceNode {
+    let file_content = &node.source_span.start.file.content;
+    let raw_start = node.source_span.start.offset;
+    let raw_end = node.source_span.end.offset;
+
+    if raw_end > file_content.len() || raw_start >= raw_end {
+        return node.clone();
+    }
+
+    match node.kind {
+        StaticSourceNodeKind::Identifier => StaticSourceNode {
+            kind: node.kind,
+            source: node.source.clone(),
+            text: node.text.clone(),
+            source_span: trim_leading_ts_trivia_span(&node.source_span),
+        },
+        StaticSourceNodeKind::String => {
+            // `DirectiveDecoratorHandler` already strips outer quotes (`source.len() == span_len + 2`).
+            if node.source.len() == (raw_end - raw_start) + 2 {
+                return node.clone();
+            }
+            let slice = &file_content[raw_start..raw_end];
+            let trivia_len = leading_ts_trivia_len(slice);
+            let trimmed = &slice[trivia_len..];
+            let bytes = trimmed.as_bytes();
+            if bytes.len() >= 2 {
+                let first = bytes[0];
+                let last = bytes[bytes.len() - 1];
+                if matches!(first, b'\'' | b'"' | b'`') && first == last {
+                    let inner_start = node.source_span.start.move_by((trivia_len + 1) as isize);
+                    let inner_end = node.source_span.end.move_by(-1);
+                    let inner_full_start = inner_start.clone();
+                    return StaticSourceNode {
+                        kind: StaticSourceNodeKind::String,
+                        source: trimmed.to_owned(),
+                        text: node.text.clone(),
+                        source_span: ParseSourceSpan::with_full_start(
+                            inner_start,
+                            inner_end,
+                            inner_full_start,
+                            node.source_span.details.clone(),
+                        ),
+                    };
+                }
+            }
+            node.clone()
+        }
+    }
+}
+
+fn trim_leading_ts_trivia_span(span: &ParseSourceSpan) -> ParseSourceSpan {
+    let file_content = &span.start.file.content;
+    let raw_start = span.start.offset;
+    let raw_end = span.end.offset;
+    if raw_end > file_content.len() || raw_start >= raw_end {
+        return span.clone();
+    }
+    let trivia = leading_ts_trivia_len(&file_content[raw_start..raw_end]);
+    if trivia == 0 {
+        return span.clone();
+    }
+    let new_start = span.start.move_by(trivia as isize);
+    let new_full_start = new_start.clone();
+    ParseSourceSpan::with_full_start(
+        new_start,
+        span.end.clone(),
+        new_full_start,
+        span.details.clone(),
+    )
+}
+
+fn leading_ts_trivia_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => {
+                i += 1;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                if i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i = bytes.len();
+                }
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+fn try_unpack_array_literal_span(span: &ParseSourceSpan) -> Option<Vec<SourceNode>> {
+    let trimmed_span = trim_leading_ts_trivia_span(span);
+    let file_content = &trimmed_span.start.file.content;
+    let raw_start = trimmed_span.start.offset;
+    let raw_end = trimmed_span.end.offset;
+    if raw_end > file_content.len() || raw_start >= raw_end {
+        return None;
+    }
+    let slice = &file_content[raw_start..raw_end];
+    let trimmed_end_slice = slice.trim_end();
+    if !trimmed_end_slice.starts_with('[') || !trimmed_end_slice.ends_with(']') {
+        return None;
+    }
+
+    let inner = &trimmed_end_slice[1..trimmed_end_slice.len() - 1];
+    let inner_base_offset = 1usize;
+    let bytes = inner.as_bytes();
+    let mut elements: Vec<(usize, usize)> = Vec::new();
+    let mut elem_start = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(b);
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                elements.push((elem_start, i));
+                elem_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    elements.push((elem_start, bytes.len()));
+
+    let mut out = Vec::new();
+    for (rel_s, rel_e) in elements {
+        let raw_elem = &inner[rel_s..rel_e];
+        let lead = leading_ts_trivia_len(raw_elem);
+        let after_lead = &raw_elem[lead..];
+        let trimmed_elem = after_lead.trim_end();
+        if trimmed_elem.is_empty() {
+            continue;
+        }
+        let elem_rel_start = inner_base_offset + rel_s + lead;
+        let elem_rel_end = elem_rel_start + trimmed_elem.len();
+        let eb = trimmed_elem.as_bytes();
+        if eb.len() >= 2
+            && matches!(eb[0], b'\'' | b'"' | b'`')
+            && eb[0] == eb[eb.len() - 1]
+            && !trimmed_elem.contains("${")
+        {
+            let inner_s = trimmed_span.start.move_by((elem_rel_start + 1) as isize);
+            let inner_e = trimmed_span.start.move_by((elem_rel_end - 1) as isize);
+            out.push(SourceNode::Static(StaticSourceNode {
+                kind: StaticSourceNodeKind::String,
+                source: trimmed_elem.to_owned(),
+                text: unescape_js_string_literal(&trimmed_elem[1..trimmed_elem.len() - 1]),
+                source_span: ParseSourceSpan::new(inner_s, inner_e),
+            }));
+        } else {
+            let s_loc = trimmed_span.start.move_by(elem_rel_start as isize);
+            let e_loc = trimmed_span.start.move_by(elem_rel_end as isize);
+            out.push(SourceNode::Unspecified {
+                source_span: ParseSourceSpan::new(s_loc, e_loc),
+            });
+        }
+    }
+    Some(out)
+}
+
+fn unescape_js_string_literal(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    other => out.push(other),
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

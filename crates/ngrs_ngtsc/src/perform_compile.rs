@@ -26,6 +26,12 @@ use tsrs_tsoptions::{
     new_tsconfig_source_file_from_file_path, parse_json_source_file_config_file_content,
 };
 
+pub use crate::core::{
+    DEFAULT_TS_VERSION, MAX_TS_VERSION, MIN_TS_VERSION, NgCustomTransformers, check_version,
+    compare_numbers, compare_versions, current_type_script_version, is_version_between,
+    restore_type_script_version_for_testing, set_type_script_version_for_testing, to_numbers,
+    verify_supported_type_script_version,
+};
 use crate::core::{
     CompilationTicket, DiagnosticCategoryLabel, ExtendedDiagnosticsChecks,
     ExtendedDiagnosticsConfig, I18nTranslationAction, NgCompiler, NgCompilerHost,
@@ -276,6 +282,35 @@ pub(crate) fn active_file_system() -> Arc<dyn FileSystem> {
     }
 }
 
+/// Cache storing parsed `"angularCompilerOptions"` maps for extended `tsconfig` files across
+/// [`read_configuration_with_cache`] calls, mirroring TypeScript's `extendedConfigCache: ts.MapLike<ts.ExtendedConfigCacheEntry>`.
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedConfigCache {
+    entries: Arc<std::sync::Mutex<rustc_hash::FxHashMap<AbsoluteFsPath, JsonMap<String, JsonValue>>>>,
+}
+
+impl ExtendedConfigCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub fn invalidate(&self, path: &AbsoluteFsPath) {
+        self.entries.lock().unwrap().remove(path);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().unwrap().is_empty()
+    }
+}
+
 /// Reads and parses `tsconfig.json` (supporting JSONC comments & trailing commas, single and array
 /// `"extends"` chains, `compilerOptions`, and `"angularCompilerOptions"` /
 /// `"bazelOptions.angularCompilerOptions"`) using the active [`FileSystem`].
@@ -296,6 +331,45 @@ pub fn read_configuration_with_fs(
     existing_ts_options: Option<&CompilerOptions>,
     existing_ng_options: Option<&NgCompilerOptions>,
     fs: &Arc<dyn FileSystem>,
+) -> ParsedConfiguration {
+    read_configuration_with_cache_and_overrides(
+        project,
+        existing_ts_options,
+        existing_ng_options,
+        None,
+        fs,
+        None,
+    )
+}
+
+/// Variant of [`read_configuration`] accepting an [`ExtendedConfigCache`] and optional explicit
+/// JSON key-value overrides (`existingOptions` in TypeScript, including explicit `false` booleans).
+pub fn read_configuration_with_cache(
+    project: &str,
+    existing_ts_options: Option<&CompilerOptions>,
+    existing_ng_options: Option<&NgCompilerOptions>,
+    fs: &Arc<dyn FileSystem>,
+    extended_config_cache: Option<&ExtendedConfigCache>,
+) -> ParsedConfiguration {
+    read_configuration_with_cache_and_overrides(
+        project,
+        existing_ts_options,
+        existing_ng_options,
+        None,
+        fs,
+        extended_config_cache,
+    )
+}
+
+/// Full-featured variant of [`read_configuration`] supporting both [`ExtendedConfigCache`] and an
+/// explicit JSON override map (`existingOptions` in `readConfiguration(project, existingOptions)`).
+pub fn read_configuration_with_cache_and_overrides(
+    project: &str,
+    existing_ts_options: Option<&CompilerOptions>,
+    existing_ng_options: Option<&NgCompilerOptions>,
+    existing_ng_json_overrides: Option<&JsonMap<String, JsonValue>>,
+    fs: &Arc<dyn FileSystem>,
+    extended_config_cache: Option<&ExtendedConfigCache>,
 ) -> ParsedConfiguration {
     let ProjectFileAndBasePath {
         project_file,
@@ -361,13 +435,19 @@ pub fn read_configuration_with_fs(
 
     // Parse JSONC and recursively merge `"angularCompilerOptions"` from base -> leaf!
     let mut visited = FxHashSet::default();
+    let mut has_explicit_files_list = false;
     let merged_ng_json = match parse_jsonc(&raw_text) {
-        Ok(root_val) => read_angular_compiler_options_map(
-            &project_file,
-            &root_val,
-            &**fs,
-            &mut visited,
-        ),
+        Ok(root_val) => {
+            has_explicit_files_list = root_val.get("files").is_some();
+            read_angular_compiler_options_map(
+                &project_file,
+                &root_val,
+                &**fs,
+                &mut visited,
+                extended_config_cache,
+                false,
+            )
+        }
         Err(json_err) => {
             if errors.is_empty() {
                 errors.push(create_cli_diagnostic(
@@ -382,10 +462,60 @@ pub fn read_configuration_with_fs(
 
     let mut flags_meta = ExtraEmitFlagsConfig::default();
     let mut ng_options = NgCompilerOptions::with_ts_options(P::new(ts_options.clone()));
-    apply_angular_compiler_options_json(&merged_ng_json, &mut ng_options, &mut flags_meta, &mut errors);
+    // In `@angular/compiler-cli` (`compiler.ts:1066`: `options.strictTemplates !== false`),
+    // `strictTemplates` defaults to `true` unless explicitly set to `false` in `tsconfig`.
+    ng_options.strict_templates = true;
+    apply_angular_compiler_options_json(
+        &merged_ng_json,
+        &mut ng_options,
+        &mut ts_options,
+        &mut flags_meta,
+        &mut errors,
+        &base_path,
+        &**fs,
+    );
 
     if let Some(existing_ng) = existing_ng_options {
         overlay_existing_ng_options(&mut ng_options, existing_ng);
+    }
+    if let Some(json_overrides) = existing_ng_json_overrides {
+        apply_angular_compiler_options_json(
+            json_overrides,
+            &mut ng_options,
+            &mut ts_options,
+            &mut flags_meta,
+            &mut errors,
+            &base_path,
+            &**fs,
+        );
+    }
+
+    // Re-apply explicit CLI `existing_ts_options` over any TS keys inside `angularCompilerOptions`.
+    if let Some(existing_ts) = existing_ts_options {
+        if existing_ts.no_emit != Tristate::Unknown {
+            ts_options.no_emit = existing_ts.no_emit;
+        }
+        if !existing_ts.out_dir.is_empty() {
+            ts_options.out_dir.clone_from(&existing_ts.out_dir);
+        }
+        if !existing_ts.root_dir.is_empty() {
+            ts_options.root_dir.clone_from(&existing_ts.root_dir);
+        }
+        if existing_ts.declaration != Tristate::Unknown {
+            ts_options.declaration = existing_ts.declaration;
+        }
+        if existing_ts.emit_declaration_only != Tristate::Unknown {
+            ts_options.emit_declaration_only = existing_ts.emit_declaration_only;
+        }
+        if existing_ts.source_map != Tristate::Unknown {
+            ts_options.source_map = existing_ts.source_map;
+        }
+        if existing_ts.no_lib != Tristate::Unknown {
+            ts_options.no_lib = existing_ts.no_lib;
+        }
+        if existing_ts.single_threaded != Tristate::Unknown {
+            ts_options.single_threaded = existing_ts.single_threaded;
+        }
     }
 
     // Keep `ng_options.ts_options` synchronized with the final `ts_options`.
@@ -394,6 +524,8 @@ pub fn read_configuration_with_fs(
     {
         ts_options.single_threaded = existing_ng_options.unwrap().ts_options.single_threaded;
     }
+    ng_options.skip_metadata_emit = flags_meta.skip_metadata_emit;
+    ng_options.skip_template_codegen = flags_meta.skip_template_codegen;
     ng_options.ts_options = P::new(ts_options.clone());
 
     let mut emit_flags = EmitFlags::Default;
@@ -404,11 +536,14 @@ pub fn read_configuration_with_fs(
         emit_flags.remove(EmitFlags::Codegen);
     }
 
-    errors.extend(ng_options.validate_options());
+    let mut root_names = parsed_cmd.file_names().to_vec();
+    if !has_explicit_files_list {
+        root_names.sort();
+    }
 
     ParsedConfiguration {
         project: project_file,
-        root_names: parsed_cmd.file_names().to_vec(),
+        root_names,
         ts_options,
         ng_options,
         emit_flags,
@@ -432,7 +567,16 @@ fn read_angular_compiler_options_map(
     config: &JsonValue,
     fs: &dyn FileSystem,
     visited: &mut FxHashSet<AbsoluteFsPath>,
+    extended_config_cache: Option<&ExtendedConfigCache>,
+    is_extended_file: bool,
 ) -> JsonMap<String, JsonValue> {
+    if is_extended_file
+        && let Some(cache) = extended_config_cache
+        && let Some(cached_map) = cache.entries.lock().unwrap().get(config_file).cloned()
+    {
+        return cached_map;
+    }
+
     if !visited.insert(config_file.clone()) {
         return JsonMap::new();
     }
@@ -458,13 +602,28 @@ fn read_angular_compiler_options_map(
         let Some(ext_path) = resolve_extended_config_path(config_file, ext_spec, fs) else {
             continue;
         };
+        if let Some(cache) = extended_config_cache
+            && let Some(cached_ext) = cache.entries.lock().unwrap().get(&ext_path).cloned()
+        {
+            for (k, v) in cached_ext {
+                merged.insert(k, v);
+            }
+            continue;
+        }
         let Ok(ext_text) = fs.read_file(&ext_path) else {
             continue;
         };
         let Ok(ext_json) = parse_jsonc(&ext_text) else {
             continue;
         };
-        let inherited = read_angular_compiler_options_map(&ext_path, &ext_json, fs, visited);
+        let inherited = read_angular_compiler_options_map(
+            &ext_path,
+            &ext_json,
+            fs,
+            visited,
+            extended_config_cache,
+            true,
+        );
         // Shallow top-level key merge from base -> leaf (matching `{...prevOptions, ...options}` in `perform_compile.ts`!).
         for (k, v) in inherited {
             merged.insert(k, v);
@@ -475,6 +634,14 @@ fn read_angular_compiler_options_map(
         for (k, v) in own {
             merged.insert(k.clone(), v.clone());
         }
+    }
+
+    if is_extended_file && let Some(cache) = extended_config_cache {
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .insert(config_file.clone(), merged.clone());
     }
 
     visited.remove(config_file);
@@ -574,13 +741,20 @@ fn resolve_extended_config_path(
     None
 }
 
-/// Deserializes all standard `"angularCompilerOptions"` JSON keys into [`NgCompilerOptions`].
+/// Deserializes all standard `"angularCompilerOptions"` JSON keys into [`NgCompilerOptions`] (and
+/// mirrors any TypeScript compiler option keys into `ts_options` to match Angular's flat
+/// `{...config.options, ...angularCompilerOptions}` merge!).
 fn apply_angular_compiler_options_json(
     map: &JsonMap<String, JsonValue>,
     opts: &mut NgCompilerOptions,
+    ts_opts: &mut CompilerOptions,
     flags_meta: &mut ExtraEmitFlagsConfig,
     errors: &mut Vec<NgDiagnostic>,
+    base_path: &AbsoluteFsPath,
+    fs: &dyn FileSystem,
 ) {
+    let bool_to_tristate = |b: bool| if b { Tristate::True } else { Tristate::False };
+
     for (key, value) in map {
         match key.as_str() {
             "compilationMode" => {
@@ -606,13 +780,37 @@ fn apply_angular_compiler_options_json(
                 }
             }
             "flatModuleOutFile" => {
-                if let Some(s) = value.as_str() {
+                if value.is_null() {
+                    opts.flat_module_out_file = None;
+                } else if let Some(s) = value.as_str() {
                     opts.flat_module_out_file = (!s.is_empty()).then(|| s.to_owned());
                 }
             }
             "flatModuleId" => {
-                if let Some(s) = value.as_str() {
+                if value.is_null() {
+                    opts.flat_module_id = None;
+                } else if let Some(s) = value.as_str() {
                     opts.flat_module_id = (!s.is_empty()).then(|| s.to_owned());
+                }
+            }
+            "flatModulePrivateSymbolPrefix" => {
+                if let Some(s) = value.as_str() {
+                    opts.flat_module_private_symbol_prefix = Some(s.to_owned());
+                }
+            }
+            "generateDeepReexports" => {
+                if let Some(b) = value.as_bool() {
+                    opts.generate_deep_reexports = b;
+                }
+            }
+            "_useHostForImportGeneration" => {
+                if let Some(b) = value.as_bool() {
+                    opts.use_host_for_import_generation = b;
+                }
+            }
+            "_useHostForImportAndAliasGeneration" => {
+                if let Some(b) = value.as_bool() {
+                    opts.use_host_for_import_and_alias_generation = b;
                 }
             }
             "generateExtraImportsInLocalMode" | "_generateExtraImportsInLocalMode" => {
@@ -657,6 +855,7 @@ fn apply_angular_compiler_options_json(
             "strictTemplates" => {
                 if let Some(b) = value.as_bool() {
                     opts.strict_templates = b;
+                    opts.strict_templates_explicit = Some(b);
                 }
             }
             "fullTemplateTypeCheck" => {
@@ -749,7 +948,7 @@ fn apply_angular_compiler_options_json(
                     opts.implicit_standalone_value = Some(b);
                 }
             }
-            "forbidOrphanRendering" => {
+            "forbidOrphanRendering" | "forbidOrphanComponents" => {
                 if let Some(b) = value.as_bool() {
                     opts.forbid_orphan_rendering = b;
                 }
@@ -774,6 +973,11 @@ fn apply_angular_compiler_options_json(
                     opts.enable_template_type_checker = b;
                 }
             }
+            "_experimentalAllowEmitDeclarationOnly" => {
+                if let Some(b) = value.as_bool() {
+                    opts.experimental_allow_emit_declaration_only = b;
+                }
+            }
             "enableI18nLegacyMessageIdFormat" => {
                 if let Some(b) = value.as_bool() {
                     opts.enable_i18n_legacy_message_id_format = b;
@@ -789,7 +993,7 @@ fn apply_angular_compiler_options_json(
                     opts.i18n_in_locale = Some(s.to_owned());
                 }
             }
-            "i18nInFormat" => {
+            "i18nInFormat" | "i18nFormatIn" => {
                 if let Some(s) = value.as_str() {
                     opts.i18n_in_format = Some(s.to_owned());
                 }
@@ -845,7 +1049,17 @@ fn apply_angular_compiler_options_json(
                     opts.trace_performance = Some(s.to_owned());
                 }
             }
-            "isCore" | "_isCore" => {
+            "_angularCoreVersion" => {
+                if let Some(s) = value.as_str() {
+                    opts.angular_core_version = Some(s.to_owned());
+                }
+            }
+            "debug" => {
+                if let Some(b) = value.as_bool() {
+                    opts.debug = Some(b);
+                }
+            }
+            "isCore" | "_isCore" | "_isAngularCoreCompilation" => {
                 if let Some(b) = value.as_bool() {
                     opts.is_core = Some(b);
                 }
@@ -863,6 +1077,117 @@ fn apply_angular_compiler_options_json(
             "skipTemplateCodegen" => {
                 if let Some(b) = value.as_bool() {
                     flags_meta.skip_template_codegen = b;
+                }
+            }
+            // Mirror TS compiler options placed inside `angularCompilerOptions` (`{...config.options, ...angularCompilerOptions}`)
+            "noImplicitAny" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.no_implicit_any = bool_to_tristate(b);
+                }
+            }
+            "strictNullChecks" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.strict_null_checks = bool_to_tristate(b);
+                }
+            }
+            "strict" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.strict = bool_to_tristate(b);
+                }
+            }
+            "noImplicitReturns" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.no_implicit_returns = bool_to_tristate(b);
+                }
+            }
+            "noFallthroughCasesInSwitch" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.no_fallthrough_cases_in_switch = bool_to_tristate(b);
+                }
+            }
+            "declaration" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.declaration = bool_to_tristate(b);
+                }
+            }
+            "emitDeclarationOnly" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.emit_declaration_only = bool_to_tristate(b);
+                }
+            }
+            "sourceMap" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.source_map = bool_to_tristate(b);
+                }
+            }
+            "inlineSources" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.inline_sources = bool_to_tristate(b);
+                }
+            }
+            "inlineSourceMap" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.inline_source_map = bool_to_tristate(b);
+                }
+            }
+            "importHelpers" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.import_helpers = bool_to_tristate(b);
+                }
+            }
+            "experimentalDecorators" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.experimental_decorators = bool_to_tristate(b);
+                }
+            }
+            "emitDecoratorMetadata" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.emit_decorator_metadata = bool_to_tristate(b);
+                }
+            }
+            "useDefineForClassFields" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.use_define_for_class_fields = bool_to_tristate(b);
+                }
+            }
+            "preserveSymlinks" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.preserve_symlinks = bool_to_tristate(b);
+                }
+            }
+            "skipLibCheck" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.skip_lib_check = bool_to_tristate(b);
+                }
+            }
+            "noEmit" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.no_emit = bool_to_tristate(b);
+                }
+            }
+            "diagnostics" => {
+                if let Some(b) = value.as_bool() {
+                    ts_opts.diagnostics = bool_to_tristate(b);
+                }
+            }
+            "rootDir" => {
+                if let Some(s) = value.as_str() {
+                    ts_opts.root_dir = fs.resolve(&[base_path.as_str(), s]).into_string();
+                }
+            }
+            "outDir" => {
+                if let Some(s) = value.as_str() {
+                    ts_opts.out_dir = fs.resolve(&[base_path.as_str(), s]).into_string();
+                }
+            }
+            "rootDirs" => {
+                if let Some(arr) = value.as_array() {
+                    ts_opts.root_dirs = Some(
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(|s| fs.resolve(&[base_path.as_str(), s]).into_string())
+                            .collect(),
+                    );
                 }
             }
             _ => {}
@@ -1173,6 +1498,32 @@ fn overlay_existing_ng_options(target: &mut NgCompilerOptions, existing: &NgComp
         target
             .trace_performance
             .clone_from(&existing.trace_performance);
+    }
+    if existing.angular_core_version.is_some() {
+        target
+            .angular_core_version
+            .clone_from(&existing.angular_core_version);
+    }
+    if existing.debug.is_some() {
+        target.debug = existing.debug;
+    }
+    if existing.generate_deep_reexports != defaults.generate_deep_reexports {
+        target.generate_deep_reexports = existing.generate_deep_reexports;
+    }
+    if existing.use_host_for_import_generation != defaults.use_host_for_import_generation {
+        target.use_host_for_import_generation = existing.use_host_for_import_generation;
+    }
+    if existing.use_host_for_import_and_alias_generation
+        != defaults.use_host_for_import_and_alias_generation
+    {
+        target.use_host_for_import_and_alias_generation =
+            existing.use_host_for_import_and_alias_generation;
+    }
+    if existing.experimental_allow_emit_declaration_only
+        != defaults.experimental_allow_emit_declaration_only
+    {
+        target.experimental_allow_emit_declaration_only =
+            existing.experimental_allow_emit_declaration_only;
     }
     if existing.is_core.is_some() {
         target.is_core = existing.is_core;
@@ -1715,6 +2066,7 @@ pub struct PerformCompilationOptions {
     pub modified_resource_files: Option<FxHashSet<String>>,
     pub versions: Option<IndexMap<AbsoluteFsPath, String>>,
     pub gather_diagnostics: Option<fn(&mut NgCompiler) -> Vec<NgDiagnostic>>,
+    pub custom_transformers: Option<NgCustomTransformers>,
 }
 
 impl PerformCompilationOptions {
@@ -1732,12 +2084,25 @@ impl PerformCompilationOptions {
             modified_resource_files: None,
             versions: None,
             gather_diagnostics: None,
+            custom_transformers: None,
         }
     }
 
     #[must_use]
     pub fn with_fs(mut self, fs: Arc<dyn FileSystem>) -> Self {
         self.fs = Some(fs);
+        self
+    }
+
+    #[must_use]
+    pub fn with_host(mut self, host: NgCompilerHost) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    #[must_use]
+    pub fn with_custom_transformers(mut self, transformers: NgCustomTransformers) -> Self {
+        self.custom_transformers = Some(transformers);
         self
     }
 
@@ -1804,6 +2169,21 @@ pub fn perform_compilation_from_config(config: &ParsedConfiguration) -> PerformC
 /// Mirrors `performCompilation` in `@angular/compiler-cli/src/perform_compile.ts`.
 pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompilationResult {
     let outcome = catch_unwind(AssertUnwindSafe(move || {
+        // First, check whether the current TS version is supported (`program.ts:60-62`).
+        if !opts.ng_options.disable_type_script_version_check
+            && let Err(msg) = verify_supported_type_script_version()
+        {
+            return PerformCompilationResult {
+                diagnostics: vec![create_cli_diagnostic(
+                    NgDiagnosticCategory::Error,
+                    UNKNOWN_ERROR_CODE,
+                    msg,
+                )],
+                compiler: None,
+                emit_result: None,
+            };
+        }
+
         // MANDATORY TSRS SAFETY RULE #1:
         // Default to `single_threaded: Tristate::True` unless multi-threading was explicitly
         // requested via `single_threaded == Tristate::False`!
@@ -1818,7 +2198,8 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
 
         let fs = opts.fs.take().unwrap_or_else(active_file_system);
         let modified_res_clone = opts.modified_resource_files.clone();
-        let host = opts.host.take().unwrap_or_else(|| {
+        let has_custom_host = opts.host.is_some();
+        let mut host = opts.host.take().unwrap_or_else(|| {
             NgCompilerHost::wrap_with_resources(
                 Arc::clone(&fs),
                 opts.root_names.iter().cloned(),
@@ -1848,9 +2229,22 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
                 (prior.program, ticket)
             }
             Some(prior) => {
+                let versions = opts.versions.take().or(prior.versions);
+                if let Some(shims) = prior.state.prior_type_check_shim_texts()
+                    && !shims.is_empty()
+                {
+                    host.set_prior_shim_texts(shims.clone());
+                }
+                if !has_custom_host {
+                    let reuse_host = Arc::new(ReuseUnchangedSourceFilesHost {
+                        inner: host.effective_tsrs_host(),
+                        old_program: prior.program,
+                        fs: Arc::clone(&fs),
+                    });
+                    host = host.with_custom_tsrs_host(reuse_host);
+                }
                 let new_program = create_program_for_options(&host, opts.ng_options.ts_options);
                 let adapter = host.create_adapter(new_program, &opts.ng_options);
-                let versions = opts.versions.take().or(prior.versions);
                 let ticket = incremental_from_state_ticket(
                     prior.program,
                     prior.state,
@@ -1918,7 +2312,7 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
                 Vec::new(),
                 HashMap::new(),
                 opts.ng_options.i18n_out_locale.clone(),
-                opts.ng_options.preserve_whitespaces,
+                opts.ng_options.i18n_preserve_significant_whitespace,
             );
             compiler.xi18n(&mut bundle);
 
@@ -1973,11 +2367,40 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
         let emit_dts =
             opts.emit_flags.contains(EmitFlags::DTS) && opts.ts_options.get_emit_declarations();
 
-        let mut emit_res = compiler.emit_with_options(opts.force_emit, emit_js, emit_dts);
+        let mut emit_res = compiler.emit_with_custom_transformers(
+            opts.force_emit,
+            emit_js,
+            emit_dts,
+            opts.custom_transformers.as_ref(),
+        );
         for (k, v) in combined_emitted_files {
             emit_res.emitted_files.insert(k, v);
         }
-        all_diagnostics.extend(emit_res.diagnostics.iter().cloned());
+        let mut existing_keys: FxHashSet<(i32, Option<String>, Option<u32>, Option<u32>, String)> =
+            all_diagnostics
+                .iter()
+                .map(|d| {
+                    (
+                        d.code,
+                        d.file.map(|f| f.file_name().to_owned()),
+                        d.start,
+                        d.length,
+                        d.flatten_message(),
+                    )
+                })
+                .collect();
+        for diag in &emit_res.diagnostics {
+            let key = (
+                diag.code,
+                diag.file.map(|f| f.file_name().to_owned()),
+                diag.start,
+                diag.length,
+                diag.flatten_message(),
+            );
+            if existing_keys.insert(key) {
+                all_diagnostics.push(diag.clone());
+            }
+        }
 
         PerformCompilationResult {
             diagnostics: all_diagnostics,
@@ -2006,6 +2429,74 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
                 emit_result: None,
             }
         }
+    }
+}
+
+/// `tsrs_compiler::CompilerHost` wrapper reusing `P<SourceFile>` AST instances from `old_program`
+/// whenever the file on disk has identical contents, preserving `P<SourceFile>` pointer identity
+/// for `IncrementalCompilation::incremental`!
+struct ReuseUnchangedSourceFilesHost {
+    inner: Arc<dyn tsrs_compiler::CompilerHost>,
+    old_program: &'static Program,
+    fs: Arc<dyn FileSystem>,
+}
+
+impl tsrs_compiler::CompilerHost for ReuseUnchangedSourceFilesHost {
+    fn fs(&self) -> &dyn tsrs_vfs::FS {
+        self.inner.fs()
+    }
+
+    fn default_library_path(&self) -> &str {
+        self.inner.default_library_path()
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.inner.get_current_directory()
+    }
+
+    fn trace(&self, msg: &'static tsrs_diagnostics::Message, args: &[&dyn std::fmt::Display]) {
+        self.inner.trace(msg, args);
+    }
+
+    fn get_source_file(
+        &self,
+        opts: tsrs_ast::SourceFileParseOptions,
+    ) -> Option<P<tsrs_ast::SourceFile>> {
+        if let Some(old_sf) = self.old_program.get_source_file_by_path(&opts.path)
+            && old_sf.canonical_source_file().is_none()
+        {
+            if opts.file_name.starts_with("bundled:///") {
+                return Some(old_sf);
+            }
+            let abs = self.fs.resolve(&[opts.file_name.as_str()]);
+            if let Ok(disk_text) = self.fs.read_file(&abs)
+                && disk_text == old_sf.text()
+            {
+                return Some(old_sf);
+            }
+        }
+        self.inner.get_source_file(opts)
+    }
+
+    fn get_content_mapped_source_files(
+        &self,
+        parse_options: tsrs_ast::SourceFileParseOptions,
+        mapper: &tsrs_contentmapper::Mapper,
+    ) -> Result<tsrs_contentmapper::SourceFiles, tsrs_contentmapper::Error> {
+        self.inner
+            .get_content_mapped_source_files(parse_options, mapper)
+    }
+
+    fn content_mapper_project(&self) -> Option<Arc<dyn tsrs_contentmapper::Project>> {
+        self.inner.content_mapper_project()
+    }
+
+    fn get_resolved_project_reference(
+        &self,
+        file_name: &str,
+        path: tsrs_core::tspath::Path,
+    ) -> Option<P<tsrs_tsoptions::ParsedCommandLine>> {
+        self.inner.get_resolved_project_reference(file_name, path)
     }
 }
 

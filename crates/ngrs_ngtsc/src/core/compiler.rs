@@ -49,11 +49,12 @@ use crate::file_system::{
     AbsoluteFsPath, CanonicalFileNameProvider, FileSystem, LogicalFileSystem, set_file_system,
 };
 use crate::imports::{
-    AbsoluteModuleStrategy, AliasingHost, DefaultImportTracker, DeferredSymbolTracker,
-    FnUnifiedModulesHost, ImportFlags, ImportedSymbolsTracker,
+    AbsoluteModuleStrategy, AliasStrategy, AliasingHost, DefaultImportTracker,
+    DeferredSymbolTracker, FnUnifiedModulesHost, ImportFlags, ImportedSymbolsTracker,
     LocalCompilationExtraImportsTracker, LocalIdentifierStrategy, LogicalProjectStrategy,
     ModuleResolver, PrivateExportAliasingHost, Reference, ReferenceEmitResult,
-    ReferenceEmitStrategy, ReferenceEmitter, RelativePathStrategy, UnifiedModulesStrategy,
+    ReferenceEmitStrategy, ReferenceEmitter, RelativePathStrategy, UnifiedModulesAliasingHost,
+    UnifiedModulesHost, UnifiedModulesStrategy,
 };
 use crate::incremental::semantic_graph::SemanticDepGraphUpdater;
 use crate::incremental::{
@@ -71,8 +72,8 @@ use crate::perf::{NOOP_PERF_RECORDER, PerfPhase, PerfRecorder, noop_perf_recorde
 use crate::program_driver::TsCreateProgramDriver;
 use crate::reflection::{ClassDeclaration, DeclarationNode, ReflectionHost, TypeScriptReflectionHost};
 use crate::scope::{
-    CompoundComponentScopeReader, LocalModuleScopeRegistry, MetadataDtsModuleScopeResolver,
-    StandaloneComponentScopeReader, TypeCheckScopeRegistry,
+    ComponentScopeReader, CompoundComponentScopeReader, LocalModuleScopeRegistry,
+    MetadataDtsModuleScopeResolver, StandaloneComponentScopeReader, TypeCheckScopeRegistry,
 };
 use crate::transform::{
     ClassRecord, CompilationMode, DtsTransformRegistry, IvyTransformOptions,
@@ -91,8 +92,20 @@ use crate::util::typescript::{get_source_file, is_dts_path};
 use crate::validation::{SimpleTemplateUsageTracker, SourceFileValidator};
 
 use super::adapter::NgCompilerAdapter;
+use super::feature_detection::core_version_supports_feature;
 use super::host::NgCompilerHost;
 use super::options::NgCompilerOptions;
+
+/// Custom TypeScript `SourceFile` AST transformer callback (`(sf, emit_ctx) -> sf`).
+pub type CustomTsTransformer =
+    Arc<dyn Fn(P<SourceFile>, P<tsrs_printer::EmitContext>) -> P<SourceFile> + Send + Sync>;
+
+/// Custom `beforeTs` and `afterTs` transformers mirroring `api.CustomTransformers`.
+#[derive(Clone, Default)]
+pub struct NgCustomTransformers {
+    pub before_ts: Vec<CustomTsTransformer>,
+    pub after_ts: Vec<CustomTsTransformer>,
+}
 
 /// Minimal built-in `@angular/core` declaration stub automatically provided by
 /// [`NgCompiler::from_files_in_memory`] when the caller does not supply
@@ -208,7 +221,7 @@ export declare class EventEmitter<T = any> {
     emit(value?: T): void;
     subscribe(next?: (value: T) => any): any;
 }
-export declare class InjectionToken<T = any> { constructor(desc: string, options?: any); }
+export declare class InjectionToken<T> { constructor(_desc?: string, options?: { providedIn?: any; factory: () => T }); }
 export interface PipeTransform { transform(value: any, ...args: any[]): any; }
 export interface ModuleWithProviders<T> { ngModule: any; providers?: any[]; }
 export declare const ɵINPUT_SIGNAL_BRAND_WRITE_TYPE: unique symbol;
@@ -440,6 +453,11 @@ impl ReferencesRegistry for PrivateExportReferencesRegistry {
             if ref_.is_ambient {
                 continue;
             }
+            if let Some(sf) = get_source_file(ref_.node)
+                && (sf.is_declaration_file() || is_dts_path(sf.file_name()))
+            {
+                continue;
+            }
             graph.add(source, ref_.node);
         }
     }
@@ -472,6 +490,21 @@ impl SourceFileTypeIdentifier for AdapterSfTypeId<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AdapterUnifiedModulesHost<'a>(&'a dyn NgCompilerAdapter);
+
+impl UnifiedModulesHost for AdapterUnifiedModulesHost<'_> {
+    fn file_name_to_module_name(
+        &self,
+        imported_file_path: &str,
+        containing_file_path: &str,
+    ) -> String {
+        self.0
+            .file_name_to_module_name(imported_file_path, containing_file_path)
+            .unwrap_or_else(|| imported_file_path.to_owned())
+    }
+}
+
 /// [`ReferenceEmitStrategy`] wrapping [`LogicalProjectStrategy`] that safely falls through (`None`)
 /// when either `context` or the target file lies outside `rootDirs`, allowing [`RelativePathStrategy`]
 /// to handle out-of-root paths without panicking.
@@ -499,12 +532,57 @@ impl ReferenceEmitStrategy for SafeLogicalProjectStrategy<'_> {
         import_flags: ImportFlags,
     ) -> Option<ReferenceEmitResult> {
         self.logical_fs.logical_path_of_sf(&context)?;
-        let dest_sf = get_source_file(ref_.node)?;
-        if self.logical_fs.logical_path_of_sf(&dest_sf).is_none() && !dest_sf.is_declaration_file()
-        {
+        let _dest_sf = get_source_file(ref_.node)?;
+        self.inner.emit(ref_, context, import_flags)
+    }
+}
+
+/// Wraps [`LocalMetadataRegistry`] so a [`Reference<ClassDeclaration>`] retained in a reused
+/// incremental `prior_analysis` whose target file was re-parsed in `program` transparently
+/// resolves against the updated [`ClassDeclaration`] in `program`.
+struct ProgramAwareLocalMetadataReader {
+    inner: Rc<LocalMetadataRegistry>,
+    program: &'static Program,
+}
+
+impl ProgramAwareLocalMetadataReader {
+    fn rebind_ref(&self, node: &Reference<ClassDeclaration>) -> Option<Reference<ClassDeclaration>> {
+        if node.node.source_file_path.is_empty() || node.node.name.is_empty() {
             return None;
         }
-        self.inner.emit(ref_, context, import_flags)
+        let sf = self.program.get_source_file(&node.node.source_file_path)?;
+        for &stmt in sf.statements().nodes() {
+            if let Some(cls) = ClassDeclaration::try_from_node(stmt)
+                && cls.name == node.node.name
+                && cls != node.node
+            {
+                return Some(Reference::new(cls));
+            }
+        }
+        None
+    }
+}
+
+impl MetadataReader for ProgramAwareLocalMetadataReader {
+    fn get_directive_metadata(&self, node: &Reference<ClassDeclaration>) -> Option<DirectiveMeta> {
+        self.inner.get_directive_metadata(node).or_else(|| {
+            let rebound = self.rebind_ref(node)?;
+            self.inner.get_directive_metadata(&rebound)
+        })
+    }
+
+    fn get_ng_module_metadata(&self, node: &Reference<ClassDeclaration>) -> Option<NgModuleMeta> {
+        self.inner.get_ng_module_metadata(node).or_else(|| {
+            let rebound = self.rebind_ref(node)?;
+            self.inner.get_ng_module_metadata(&rebound)
+        })
+    }
+
+    fn get_pipe_metadata(&self, node: &Reference<ClassDeclaration>) -> Option<PipeMeta> {
+        self.inner.get_pipe_metadata(node).or_else(|| {
+            let rebound = self.rebind_ref(node)?;
+            self.inner.get_pipe_metadata(&rebound)
+        })
     }
 }
 
@@ -644,7 +722,30 @@ impl CompilationPipeline {
         let incremental_ref: &'static IncrementalCompilation<ClassRecord, FileTypeCheckingData> =
             unsafe { &*incremental };
 
-        let reflector = if options.compilation_mode == CompilationMode::Local {
+        let emit_declaration_only = options.ts_options.emit_declaration_only.is_true()
+            && options.experimental_allow_emit_declaration_only;
+        let effective_compilation_mode = if is_core {
+            CompilationMode::Full
+        } else if emit_declaration_only {
+            CompilationMode::Local
+        } else {
+            options.compilation_mode
+        };
+
+        assert!(
+            effective_compilation_mode != CompilationMode::Partial || options.support_test_bed,
+            "TestBed support (\"supportTestBed\" option) cannot be disabled in partial compilation mode."
+        );
+        assert!(
+            effective_compilation_mode != CompilationMode::Partial || options.support_jit_mode,
+            "JIT mode support (\"supportJitMode\" option) cannot be disabled in partial compilation mode."
+        );
+        assert!(
+            options.support_jit_mode || !options.forbid_orphan_rendering,
+            "JIT mode support (\"supportJitMode\" option) cannot be disabled when forbidOrphanComponents is set to true"
+        );
+
+        let reflector = if effective_compilation_mode == CompilationMode::Local {
             TypeScriptReflectionHost::from_program_with_options(program, true, false)
         } else {
             TypeScriptReflectionHost::from_program(program)
@@ -653,7 +754,10 @@ impl CompilationPipeline {
         let local_meta_registry = Rc::new(LocalMetadataRegistry::new());
         let dts_meta_reader = Rc::new(DtsMetadataReader::new(dts_reflector));
         let compound_reader = CompoundMetadataReader::new(vec![
-            Box::new(Rc::clone(&local_meta_registry)),
+            Box::new(ProgramAwareLocalMetadataReader {
+                inner: Rc::clone(&local_meta_registry),
+                program,
+            }),
             Box::new(Rc::clone(&dts_meta_reader)),
         ]);
         let meta_reader: Rc<dyn MetadataReader> = Rc::new(compound_reader);
@@ -662,10 +766,10 @@ impl CompilationPipeline {
         let jit_declaration_registry = JitDeclarationRegistry::new();
         let dts_transforms = DtsTransformRegistry::default();
         let import_tracker = ImportedSymbolsTracker::new();
-        let only_explicit_defer = options.compilation_mode == CompilationMode::Local;
+        let only_explicit_defer = effective_compilation_mode == CompilationMode::Local;
         let deferred_symbol_tracker =
             RefCell::new(DeferredSymbolTracker::from_program(program, only_explicit_defer));
-        let local_extra_imports_tracker = (options.compilation_mode == CompilationMode::Local
+        let local_extra_imports_tracker = (effective_compilation_mode == CompilationMode::Local
             && options.generate_extra_imports_in_local_mode)
             .then(|| RefCell::new(LocalCompilationExtraImportsTracker::from_program(program)));
 
@@ -722,46 +826,76 @@ impl CompilationPipeline {
         let evaluator = PartialEvaluator::new(reflector_dyn, Some(eval_dep_tracker));
         let injectable_registry = InjectableClassRegistry::new(reflector_dyn, is_core);
 
-        // ReferenceEmitter strategies
+        // ReferenceEmitter & AliasingHost strategies (`compiler.ts:1358-1417`)
+        let has_unified_host = (options.use_host_for_import_generation
+            || options.use_host_for_import_and_alias_generation)
+            && adapter_ref
+                .file_name_to_module_name("/__probe__.ts", "/__probe__.ts")
+                .is_some();
+
         let mut strategies: Vec<Box<dyn ReferenceEmitStrategy + 'static>> =
             vec![Box::new(LocalIdentifierStrategy)];
 
-        if options.compilation_mode != CompilationMode::Local {
-            strategies.push(Box::new(AbsoluteModuleStrategy::new(
-                program,
-                ModuleResolver::from_program(program),
+        let (use_private_export_aliasing, use_unified_aliasing) = if has_unified_host {
+            if options.use_host_for_import_and_alias_generation {
+                strategies.push(Box::new(AliasStrategy::new()));
+            }
+            strategies.push(Box::new(UnifiedModulesStrategy::new(
                 reflector_dyn,
+                AdapterUnifiedModulesHost(adapter_ref),
             )));
-
-            if adapter_ref.entry_point().is_some()
-                && let Some(flat_mod_id) = options.flat_module_id.clone()
-            {
-                strategies.push(Box::new(UnifiedModulesStrategy::new(
-                    reflector_dyn,
-                    FnUnifiedModulesHost(move |_imported: &str, _importing: &str| {
-                        flat_mod_id.clone()
-                    }),
-                )));
+            (false, options.use_host_for_import_and_alias_generation)
+        } else {
+            let private_aliasing =
+                adapter_ref.entry_point().is_none() && options.generate_deep_reexports;
+            if private_aliasing {
+                strategies.push(Box::new(AliasStrategy::new()));
             }
-
-            if !adapter_ref.root_dirs().is_empty() {
-                let logical_fs = LogicalFileSystem::new(
-                    adapter_ref.root_dirs().to_vec(),
-                    &SimpleCanonicalProvider {
-                        case_sensitive: adapter_ref.use_case_sensitive_file_names(),
-                    },
-                );
-                strategies.push(Box::new(SafeLogicalProjectStrategy::new(
+            if effective_compilation_mode != CompilationMode::Local {
+                strategies.push(Box::new(AbsoluteModuleStrategy::new(
+                    program,
+                    ModuleResolver::from_program(program),
                     reflector_dyn,
-                    logical_fs,
                 )));
+
+                if adapter_ref.entry_point().is_some()
+                    && let Some(flat_mod_id) = options.flat_module_id.clone()
+                {
+                    strategies.push(Box::new(UnifiedModulesStrategy::new(
+                        reflector_dyn,
+                        FnUnifiedModulesHost(move |_imported: &str, _importing: &str| {
+                            flat_mod_id.clone()
+                        }),
+                    )));
+                }
+
+                if options
+                    .ts_options
+                    .root_dirs
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty())
+                {
+                    let logical_fs = LogicalFileSystem::new(
+                        adapter_ref.root_dirs().to_vec(),
+                        &SimpleCanonicalProvider {
+                            case_sensitive: adapter_ref.use_case_sensitive_file_names(),
+                        },
+                    );
+                    strategies.push(Box::new(SafeLogicalProjectStrategy::new(
+                        reflector_dyn,
+                        logical_fs,
+                    )));
+                } else {
+                    strategies.push(Box::new(RelativePathStrategy::new(reflector_dyn)));
+                }
+            } else {
+                strategies.push(Box::new(RelativePathStrategy::new(reflector_dyn)));
             }
-        }
-        strategies.push(Box::new(RelativePathStrategy::new(reflector_dyn)));
+            (private_aliasing, false)
+        };
+
         let ref_emitter = ReferenceEmitter::new(strategies);
 
-        let use_private_export_aliasing =
-            adapter_ref.entry_point().is_some() && options.flat_module_out_file.is_none();
         let alias_exports_in_dts = use_private_export_aliasing
             && PrivateExportAliasingHost::new(reflector_dyn).alias_exports_in_dts();
 
@@ -778,16 +912,20 @@ impl CompilationPipeline {
         }));
         let l2: &'static Layer2<'static> = unsafe { &*layer2_ptr };
 
-        let dts_aliasing_host: Option<Box<dyn AliasingHost + 'static>> = use_private_export_aliasing
-            .then(|| Box::new(PrivateExportAliasingHost::new(reflector_dyn)) as Box<dyn AliasingHost>);
-        let standalone_dts_aliasing_host: Option<Box<dyn AliasingHost + 'static>> =
-            use_private_export_aliasing.then(|| {
-                Box::new(PrivateExportAliasingHost::new(reflector_dyn)) as Box<dyn AliasingHost>
-            });
-        let local_aliasing_host: Option<Box<dyn AliasingHost + 'static>> =
-            use_private_export_aliasing.then(|| {
-                Box::new(PrivateExportAliasingHost::new(reflector_dyn)) as Box<dyn AliasingHost>
-            });
+        let make_aliasing_host = || -> Option<Box<dyn AliasingHost + 'static>> {
+            if use_unified_aliasing {
+                Some(Box::new(UnifiedModulesAliasingHost::new(
+                    AdapterUnifiedModulesHost(adapter_ref),
+                )))
+            } else if use_private_export_aliasing {
+                Some(Box::new(PrivateExportAliasingHost::new(reflector_dyn)))
+            } else {
+                None
+            }
+        };
+        let dts_aliasing_host = make_aliasing_host();
+        let standalone_dts_aliasing_host = make_aliasing_host();
+        let local_aliasing_host = make_aliasing_host();
 
         let dts_scope_resolver =
             MetadataDtsModuleScopeResolver::new(l1.dts_meta_reader.as_ref(), dts_aliasing_host);
@@ -835,12 +973,19 @@ impl CompilationPipeline {
         let l3b: &'static Layer3b<'static> = unsafe { &*layer3b_ptr };
 
         // Instantiate all 6 Angular DecoratorHandlers!
-        let emit_declaration_only = options.ts_options.emit_declaration_only.is_true();
-        let implicit_standalone = options.implicit_standalone_value.unwrap_or(true);
+        let core_ver = options.angular_core_version.as_deref();
+        let enable_block_syntax = options.enable_block_syntax
+            && core_ver.is_none_or(|ver| core_version_supports_feature(ver, ">= 17.0.0"));
+        let enable_let_syntax = options.enable_let_syntax
+            && core_ver.is_none_or(|ver| core_version_supports_feature(ver, ">= 18.1.0"));
+        let implicit_standalone = options.implicit_standalone_value.unwrap_or_else(|| {
+            core_ver.is_none_or(|ver| core_version_supports_feature(ver, ">= 19.0.0"))
+        });
+        let type_check_host_bindings = options.type_check_host_bindings.unwrap_or(true);
         let include_class_metadata = options.support_test_bed;
         let cycle_strategy = options.cycle_handling_strategy.unwrap_or({
             if options.flat_module_out_file.is_some()
-                || options.compilation_mode == CompilationMode::Partial
+                || effective_compilation_mode == CompilationMode::Partial
             {
                 CycleHandlingStrategy::Error
             } else {
@@ -891,18 +1036,16 @@ impl CompilationPipeline {
                 cycle_handling_strategy: cycle_strategy,
                 annotate_for_closure_compiler: options.annotate_for_closure_compiler,
                 include_class_metadata,
-                compilation_mode: options.compilation_mode,
+                compilation_mode: effective_compilation_mode,
                 forbid_orphan_rendering: options.forbid_orphan_rendering,
-                enable_block_syntax: options.enable_block_syntax,
-                enable_let_syntax: options.enable_let_syntax,
+                enable_block_syntax,
+                enable_let_syntax,
                 external_runtime_styles: options.external_runtime_styles,
                 i18n_preserve_significant_whitespace: options.i18n_preserve_significant_whitespace,
                 strict_standalone: options.strict_standalone,
                 enable_hmr: options.enable_hmr,
                 implicit_standalone_value: implicit_standalone,
-                type_check_host_bindings: options
-                    .type_check_host_bindings
-                    .unwrap_or(options.strict_templates),
+                type_check_host_bindings,
                 emit_declaration_only,
                 legacy_optional_chaining: options.legacy_optional_chaining,
                 enable_template_source_locations: options.enable_template_source_locations,
@@ -928,13 +1071,11 @@ impl CompilationPipeline {
                 strict_ctor_deps: options.strict_injection_parameters,
                 annotate_for_closure_compiler: options.annotate_for_closure_compiler,
                 include_class_metadata,
-                compilation_mode: options.compilation_mode,
+                compilation_mode: effective_compilation_mode,
                 strict_standalone: options.strict_standalone,
                 implicit_standalone_value: implicit_standalone,
                 use_poisoned_data: options.use_poisoned_data,
-                type_check_host_bindings: options
-                    .type_check_host_bindings
-                    .unwrap_or(options.strict_templates),
+                type_check_host_bindings,
                 emit_declaration_only,
                 legacy_optional_chaining: options.legacy_optional_chaining,
             },
@@ -951,7 +1092,7 @@ impl CompilationPipeline {
             PipeHandlerOptions {
                 is_core,
                 include_class_metadata,
-                compilation_mode: options.compilation_mode,
+                compilation_mode: effective_compilation_mode,
                 generate_extra_imports_in_local_mode: options.generate_extra_imports_in_local_mode,
                 strict_standalone: options.strict_standalone,
                 implicit_standalone_value: implicit_standalone,
@@ -967,7 +1108,7 @@ impl CompilationPipeline {
                 is_core,
                 strict_ctor_deps: options.strict_injection_parameters,
                 include_class_metadata,
-                compilation_mode: options.compilation_mode,
+                compilation_mode: effective_compilation_mode,
                 error_on_duplicate_prov: true,
             },
         );
@@ -991,8 +1132,9 @@ impl CompilationPipeline {
                 annotate_for_closure_compiler: options.annotate_for_closure_compiler,
                 only_publish_public_typings: options.only_publish_public_typings_for_ng_modules,
                 include_class_metadata,
-                include_selector_scope: options.compilation_mode != CompilationMode::Partial,
-                compilation_mode: options.compilation_mode,
+                include_selector_scope: options.support_jit_mode
+                    && effective_compilation_mode != CompilationMode::Partial,
+                compilation_mode: effective_compilation_mode,
                 emit_declaration_only,
             },
         );
@@ -1003,7 +1145,7 @@ impl CompilationPipeline {
             InjectableServiceHandlerOptions {
                 is_core,
                 include_class_metadata,
-                compilation_mode: options.compilation_mode,
+                compilation_mode: effective_compilation_mode,
             },
         );
 
@@ -1011,7 +1153,7 @@ impl CompilationPipeline {
             .with_perf(perf)
             .with_incremental_build(&l3b.incremental_adapter)
             .with_compile_non_exported_classes(options.compile_non_exported_classes)
-            .with_compilation_mode(options.compilation_mode)
+            .with_compilation_mode(effective_compilation_mode)
             .with_source_file_type_identifier(&l1.adapter_sf_type_id)
             .with_emit_declaration_only(emit_declaration_only);
 
@@ -1276,6 +1418,15 @@ impl NgCompiler {
         self.program
     }
 
+    /// Returns the latest TypeScript `Program` including any template type-checking shims/inlines
+    /// (`NgCompiler.getCurrentProgram()` in `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`).
+    #[inline]
+    pub fn get_current_program(&self) -> &'static Program {
+        self.pipeline
+            .as_ref()
+            .map_or(self.program, |p| p.layer5.template_type_checker.get_type_check_program())
+    }
+
     /// Active [`NgCompilerOptions`].
     #[inline]
     pub fn options(&self) -> &NgCompilerOptions {
@@ -1390,20 +1541,73 @@ impl NgCompiler {
             pipeline.l4_mut().trait_compiler.analyze_sync(sf);
         }
 
+        // 1b. Register every analyzed primary SemanticSymbol into `SemanticDepGraphUpdater`
+        //     BEFORE `resolve()` runs, so `get_semantic_reference` during `resolve()` links to
+        //     local `DirectiveSymbol` / `ComponentSymbol` / `PipeSymbol` / `NgModuleSymbol`
+        //     instances instead of falling back to `OpaqueSymbol`, and `finalize()` diffs every
+        //     symbol against `prior_graph`!
+        {
+            let l1 = unsafe { &*pipeline.layer1 };
+            let mut updater = l1.semantic_dep_graph_updater.borrow_mut();
+            let analyzed_map = pipeline.l4().trait_compiler.get_analyzed_records();
+            for class_records in analyzed_map.values() {
+                for class_rec in class_records {
+                    for trait_rec in &class_rec.traits {
+                        if let Some(ref sym) = trait_rec.symbol {
+                            updater.register_symbol(sym.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Whole-program resolution (`resolve` on all analyzed records)
         pipeline.l4_mut().trait_compiler.resolve();
 
         // 3. Populate `SimpleTemplateUsageTracker` from resolved `ComponentSymbol`s so
         //    `SourceFileValidator` (`UnusedStandaloneImportsRule`) knows every directive and pipe
-        //    matched in each component's template!
+        //    matched in each component's template! Skip poisoned components (whose analysis or
+        //    resolution reported errors), matching `TemplateTypeCheckerImpl.getUsedDirectives`
+        //    returning `null` when a component's scope is poisoned.
         {
             let l1 = unsafe { &*pipeline.layer1 };
             let l2 = unsafe { &*pipeline.layer2 };
+            let l3b = unsafe { &*pipeline.layer3b };
             let meta_reader = l1.meta_reader.as_ref();
             let analyzed_map = pipeline.l4().trait_compiler.get_analyzed_records();
             for class_records in analyzed_map.values() {
                 for class_rec in class_records {
+                    let has_class_errors = class_rec.meta_diagnostics.as_ref().is_some_and(|ds| {
+                        ds.iter()
+                            .any(|d| d.category == crate::diagnostics::NgDiagnosticCategory::Error)
+                    });
+                    if has_class_errors {
+                        continue;
+                    }
+                    let scope_poisoned = l3b
+                        .scope_reader
+                        .get_scope_for_component(&class_rec.node)
+                        .is_some_and(|s| s.is_poisoned());
+                    if scope_poisoned {
+                        continue;
+                    }
                     for trait_rec in &class_rec.traits {
+                        let has_trait_errors = trait_rec
+                            .analysis_diagnostics
+                            .as_ref()
+                            .is_some_and(|ds| {
+                                ds.iter().any(|d| {
+                                    d.category == crate::diagnostics::NgDiagnosticCategory::Error
+                                })
+                            })
+                            || trait_rec.resolve_diagnostics.as_ref().is_some_and(|ds| {
+                                ds.iter().any(|d| {
+                                    d.category == crate::diagnostics::NgDiagnosticCategory::Error
+                                })
+                            });
+                        if has_trait_errors {
+                            continue;
+                        }
                         let Some(sym_ref) = &trait_rec.symbol else {
                             continue;
                         };
@@ -1456,7 +1660,22 @@ impl NgCompiler {
             inc.with_semantic_dep_graph_updater(|target| {
                 *target = swapped_updater;
             });
-            inc.record_successful_analysis(&pipeline.l4().trait_compiler);
+            let mut reusable_records = pipeline.l4().trait_compiler.get_analyzed_records();
+            reusable_records.retain(|_, records| {
+                !records.iter().any(|rec| {
+                    rec.meta_diagnostics.as_ref().is_some_and(|ds| {
+                        ds.iter()
+                            .any(|d| d.category == crate::diagnostics::NgDiagnosticCategory::Error)
+                    }) || rec.traits.iter().any(|tr| {
+                        tr.analysis_diagnostics.as_ref().is_some_and(|ds| {
+                            ds.iter().any(|d| {
+                                d.category == crate::diagnostics::NgDiagnosticCategory::Error
+                            })
+                        })
+                    })
+                })
+            });
+            inc.record_successful_analysis(&reusable_records);
         }
 
         pipeline.analyzed = true;
@@ -1472,13 +1691,21 @@ impl NgCompiler {
     /// 6. Template type-checking (`TemplateTypeChecker`) and extended template diagnostics
     ///    (`ExtendedTemplateChecker`).
     pub fn get_diagnostics(&mut self) -> Vec<NgDiagnostic> {
-        self.ensure_analyzed();
-
         let mut all = Vec::new();
         all.extend_from_slice(self.adapter.construction_diagnostics());
+        if all
+            .iter()
+            .any(|d| d.category == crate::diagnostics::NgDiagnosticCategory::Error)
+        {
+            return deduplicate_diagnostics(all);
+        }
+
+        self.ensure_analyzed();
+
+        let effective_mode = self.effective_compilation_mode();
 
         // Global / program / config TypeScript diagnostics (in non-Local mode)
-        if self.options.compilation_mode != CompilationMode::Local {
+        if effective_mode != CompilationMode::Local {
             all.extend(self.collect_global_ts_diagnostics());
         }
 
@@ -1493,16 +1720,17 @@ impl NgCompiler {
         let options_snapshot = self.options.clone();
 
         // Angular TraitCompiler + PrivateExport + SourceFileValidator + TemplateTypeChecker + ExtendedTemplateChecker diagnostics
+        let mut trait_diags = Vec::new();
         if let Some(pipeline) = &mut self.pipeline {
             for mut diag in pipeline.l4().trait_compiler.diagnostics() {
                 enrich_diagnostic_guide(&mut diag);
-                all.push(diag);
+                trait_diags.push(diag);
             }
             for mut diag in pipeline.private_export_diagnostics.clone() {
                 enrich_diagnostic_guide(&mut diag);
                 all.push(diag);
             }
-            if options_snapshot.compilation_mode != CompilationMode::Local {
+            if effective_mode != CompilationMode::Local {
                 for sf in &checked_files {
                     if let Some(val_diags) = pipeline
                         .l4()
@@ -1543,7 +1771,26 @@ impl NgCompiler {
             }
         }
 
-        deduplicate_diagnostics(all)
+        self.sync_type_check_shims_to_incremental();
+        let mut deduped = deduplicate_diagnostics(all);
+        deduped.extend(trait_diags);
+        deduped
+    }
+
+    fn sync_type_check_shims_to_incremental(&self) {
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let tc_prog = pipeline.layer5.template_type_checker.get_type_check_program();
+        let mut shims = IndexMap::new();
+        for &sf in tc_prog.get_source_files() {
+            if sf.file_name().ends_with(".ngtypecheck.ts") {
+                shims.insert(source_file_to_abs_path(&sf), sf.text().to_owned());
+            }
+        }
+        if !shims.is_empty() {
+            self.incremental.record_type_check_shim_texts(shims);
+        }
     }
 
     /// Returns all TypeScript + Angular + template + extended template diagnostics originating in
@@ -1570,16 +1817,18 @@ impl NgCompiler {
         };
         let target_name = sf.file_name();
 
+        let effective_mode = self.effective_compilation_mode();
         let mut file_diags = self.collect_ts_diagnostics_for_file(sf);
         let run_extended =
             self.options.strict_templates || self.options.extended_diagnostics.is_some();
         let options_snapshot = self.options.clone();
 
+        let mut trait_diags = Vec::new();
         if let Some(pipeline) = &mut self.pipeline {
             for mut diag in pipeline.l4().trait_compiler.diagnostics() {
                 if diag.file.as_ref().is_some_and(|f| f.file_name() == target_name) {
                     enrich_diagnostic_guide(&mut diag);
-                    file_diags.push(diag);
+                    trait_diags.push(diag);
                 }
             }
             for mut diag in pipeline.private_export_diagnostics.clone() {
@@ -1588,7 +1837,7 @@ impl NgCompiler {
                     file_diags.push(diag);
                 }
             }
-            if options_snapshot.compilation_mode != CompilationMode::Local {
+            if effective_mode != CompilationMode::Local {
                 if let Some(val_diags) = pipeline
                     .l4()
                     .source_file_validator
@@ -1627,7 +1876,10 @@ impl NgCompiler {
             }
         }
 
-        deduplicate_diagnostics(file_diags)
+        self.sync_type_check_shims_to_incremental();
+        let mut deduped = deduplicate_diagnostics(file_diags);
+        deduped.extend(trait_diags);
+        deduped
     }
 
     /// Returns configuration / option diagnostics only.
@@ -1656,6 +1908,18 @@ impl NgCompiler {
         emit_js: bool,
         emit_dts: bool,
     ) -> NgEmitResult {
+        self.emit_with_custom_transformers(force_emit, emit_js, emit_dts, None)
+    }
+
+    /// Extended variant of [`Self::emit_with_options`] also supporting custom `beforeTs` and
+    /// `afterTs` [`SourceFile`] transformers.
+    pub fn emit_with_custom_transformers(
+        &mut self,
+        force_emit: bool,
+        emit_js: bool,
+        emit_dts: bool,
+        custom_transformers: Option<&NgCustomTransformers>,
+    ) -> NgEmitResult {
         self.ensure_analyzed();
 
         if !emit_js && !emit_dts {
@@ -1667,6 +1931,11 @@ impl NgCompiler {
         }
 
         let emittable_files = self.emittable_source_files();
+        let files_to_emit: Vec<P<SourceFile>> = emittable_files
+            .into_iter()
+            .filter(|&sf| force_emit || !self.incremental.safe_to_skip_emit(sf))
+            .collect();
+
         let mut emitted_files: IndexMap<String, String> = IndexMap::new();
         let mut emit_diagnostics: Vec<NgDiagnostic> = Vec::new();
 
@@ -1679,12 +1948,8 @@ impl NgCompiler {
         let cwd = self.adapter.get_current_directory();
         let case_sensitive = self.adapter.use_case_sensitive_file_names();
 
-        // Step 1: Run `ivy_source_file_transformer` on every emittable project `.ts` file!
-        for &sf in &emittable_files {
-            if !force_emit && !emit_dts && self.incremental.safe_to_skip_emit(sf) {
-                continue;
-            }
-
+        // Step 1: Run `ivy_source_file_transformer` on every non-skipped emittable project `.ts` file!
+        for &sf in &files_to_emit {
             let emit_ctx = default_translator_emit_context();
             let mut default_import_tracker = DefaultImportTracker::new();
 
@@ -1697,8 +1962,15 @@ impl NgCompiler {
                     .as_ref()
                     .map(|rc| rc.borrow());
 
+                let mut input_sf = sf;
+                if let Some(custom) = custom_transformers {
+                    for before in &custom.before_ts {
+                        input_sf = before(input_sf, emit_ctx);
+                    }
+                }
+
                 let mut transformed = ivy_source_file_transformer(
-                    sf,
+                    input_sf,
                     &mut pipeline.l4_mut().trait_compiler,
                     &l1.reflector,
                     IvyTransformOptions {
@@ -1725,9 +1997,28 @@ impl NgCompiler {
 
                     if support_jit && !l1.jit_declaration_registry.is_empty() {
                         let jit_reg = &l1.jit_declaration_registry;
+                        let orig_file = sf;
                         let mut filter = |node: P<tsrs_ast::Node>| -> bool {
-                            ClassDeclaration::try_from_node(node)
-                                .is_some_and(|cls| jit_reg.is_jit_declaration(&cls))
+                            let orig = emit_ctx
+                                .most_original(Some(node))
+                                .filter(|&n| tsrs_ast::is_class_declaration(n))
+                                .unwrap_or(node);
+                            if let Some(cls) = ClassDeclaration::try_from_node(orig) {
+                                if jit_reg.is_jit_declaration(&cls) {
+                                    return true;
+                                }
+                                // If an earlier pass updated `ClassDeclaration` without recording
+                                // `set_original`, match by class name against top-level classes in `sf`.
+                                for &stmt in orig_file.statements().nodes() {
+                                    if let Some(orig_cls) = ClassDeclaration::try_from_node(stmt)
+                                        && orig_cls.name == cls.name
+                                        && jit_reg.is_jit_declaration(&orig_cls)
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
                         };
                         transformed = angular_jit_application_transform(
                             transformed,
@@ -1738,15 +2029,32 @@ impl NgCompiler {
                             Some(emit_ctx),
                         );
                     }
+                    if is_closure {
+                        transformed =
+                            wrap_closure_metadata_provider_functions(transformed, emit_ctx);
+                    }
                     transformed = default_import_tracker
                         .preserve_used_imports_in_source_file(transformed, emit_ctx);
+
+                    if let Some(custom) = custom_transformers {
+                        for after in &custom.after_ts {
+                            transformed = after(transformed, emit_ctx);
+                        }
+                    }
                 }
 
                 transformed
             };
 
             if !emit_declaration_only {
-                let js_text = emit_ivy_js(transformed_sf, Some(ts_options), Some(emit_ctx));
+                let js_text = emit_js_with_program_and_comments(
+                    self.program,
+                    transformed_sf,
+                    ts_options,
+                    emit_ctx,
+                    is_closure,
+                    self.options.enable_i18n_legacy_message_id_format,
+                );
                 let js_out_path = compute_js_output_path(sf, &ts_options, self.program);
                 let _ = self.adapter.write_file(&js_out_path, &js_text);
                 emitted_files.insert(js_out_path, js_text);
@@ -1764,8 +2072,14 @@ impl NgCompiler {
 
         // Step 2: Emit `.d.ts` files with Angular `static ɵcmp` / `static ɵdir` / `static ɵpipe` /
         // `static ɵmod` / `static ɵinj` / `static ɵprov` / `static ɵfac` declarations when
-        // `declaration: true`!
-        if emit_dts && !emittable_files.is_empty() {
+        // `declaration: true` (ONLY for non-skipped `files_to_emit`!)
+        let flat_index_ts_path = self
+            .adapter
+            .entry_point()
+            .zip(self.options.flat_module_out_file.as_deref())
+            .map(|(ep, out)| crate::entry_point::resolve_flat_index_path(ep, out));
+
+        if emit_dts && !files_to_emit.is_empty() {
             let captured_dts: Mutex<Vec<(String, String, Option<P<SourceFile>>)>> =
                 Mutex::new(Vec::new());
             let capture_fn = |file_name: &str, text: &str, data: &mut WriteFileData| -> Result<(), String> {
@@ -1782,7 +2096,7 @@ impl NgCompiler {
             let ts_emit_res = self.program.emit(
                 &Context::default(),
                 &EmitOptions {
-                    target_source_files: Some(emittable_files.clone()),
+                    target_source_files: Some(files_to_emit),
                     emit_only: EmitOnly::EmitOnlyDts,
                     force_emit: true,
                     write_file: Some(&capture_fn),
@@ -1790,6 +2104,10 @@ impl NgCompiler {
             );
 
             for &ts_diag in &ts_emit_res.diagnostics {
+                if self.effective_compilation_mode() == CompilationMode::Local {
+                    // In declaration-only / local mode (`noCheck: true`), ignore cross-file semantic emit errors.
+                    continue;
+                }
                 emit_diagnostics.push(NgDiagnostic::from_ts_diagnostic(ts_diag));
             }
 
@@ -1800,9 +2118,15 @@ impl NgCompiler {
 
                 for (dts_path, raw_dts_text, orig_sf_opt) in dts_entries {
                     let emit_ctx = default_translator_emit_context();
+                    // Use the original `.ts` file's source-tree path as `dts_sf`'s `file_name`
+                    // (while marking `is_declaration_file = true`) so `RelativePathStrategy`
+                    // computes relative `.d.ts` imports relative to the source directory rather
+                    // than `outDir`, and `alias_transform` matches `export_statements` keys!
+                    let logical_dts_file_name = orig_sf_opt
+                        .map_or_else(|| dts_path.clone(), |sf| sf.file_name().to_owned());
                     let parse_opts = SourceFileParseOptions {
-                        file_name: dts_path.clone(),
-                        path: tspath::to_path(&dts_path, &cwd, case_sensitive),
+                        file_name: logical_dts_file_name.clone(),
+                        path: tspath::to_path(&logical_dts_file_name, &cwd, case_sensitive),
                         external_module_indicator_options: ExternalModuleIndicatorOptions::default(),
                     };
                     let dts_sf = parse_source_file(parse_opts, &raw_dts_text, ScriptKind::TS);
@@ -1829,11 +2153,29 @@ impl NgCompiler {
                         );
                     }
 
-                    let final_dts_text = print_source_file(transformed_dts, Some(emit_ctx));
+                    let mut final_dts_text = print_source_file(transformed_dts, Some(emit_ctx));
+                    if let (Some(flat_id), Some(flat_ts)) =
+                        (self.options.flat_module_id.as_deref(), flat_index_ts_path.as_ref())
+                        && orig_sf_opt.is_some_and(|sf| sf.file_name() == flat_ts.as_str())
+                        && !final_dts_text.contains("<amd-module")
+                    {
+                        final_dts_text =
+                            format!("/// <amd-module name=\"{flat_id}\" />\n{final_dts_text}");
+                    }
                     let _ = self.adapter.write_file(&dts_path, &final_dts_text);
                     emitted_files.insert(dts_path, final_dts_text);
+                    if let Some(orig_sf) = orig_sf_opt
+                        && !orig_sf.is_declaration_file()
+                    {
+                        self.incremental.record_successful_emit(orig_sf);
+                    }
                 }
             }
+        }
+
+        if let Some(trace_path) = &self.options.trace_performance {
+            let perf_json = "{\n  \"events\": {},\n  \"phases\": {},\n  \"memory\": {}\n}";
+            let _ = self.adapter.write_file(trace_path, perf_json);
         }
 
         NgEmitResult {
@@ -1841,6 +2183,120 @@ impl NgCompiler {
             diagnostics: deduplicate_diagnostics(emit_diagnostics),
             emit_skipped: false,
         }
+    }
+
+    /// Source-to-source TypeScript preprocessing pass mirroring
+    /// `NgtscIsolatedPreprocessor.transformAndPrint()` in
+    /// `@angular/compiler-cli/src/ngtsc/preprocessor.ts`:
+    /// 1. Analyzes the program and generates all `.ngtypecheck.ts` blocks.
+    /// 2. Transforms each non-declaration, non-TCB `SourceFile` with
+    ///    `ivy_source_file_transformer` (`enable_type_reification: true`), `alias_transform`,
+    ///    `angular_jit_application_transform` (if `jit: true` classes exist), and
+    ///    `DefaultImportTracker`, printing the resulting TypeScript AST back to `.ts` text!
+    pub fn emit_preprocessed_ts(&mut self) -> Vec<(String, String)> {
+        self.ensure_analyzed();
+
+        let emittable_files = self.emittable_source_files();
+        let ts_options = self.options.ts_options;
+        let is_core = self.is_core;
+        let is_closure = self.options.annotate_for_closure_compiler;
+        let support_jit = self.options.support_jit_mode;
+        let target = ts_options.target;
+        let mut emit_diagnostics = Vec::new();
+        let mut results = Vec::new();
+
+        for sf in emittable_files {
+            let emit_ctx = default_translator_emit_context();
+            let mut default_import_tracker = DefaultImportTracker::new();
+            let transformed_sf = {
+                let pipeline = self.pipeline.as_mut().expect("pipeline initialized");
+                let l1 = unsafe { &*pipeline.layer1 };
+                let l2 = unsafe { &*pipeline.layer2 };
+                let extra_imports_borrow = l1
+                    .local_extra_imports_tracker
+                    .as_ref()
+                    .map(|rc| rc.borrow());
+
+                let mut transformed = ivy_source_file_transformer(
+                    sf,
+                    &mut pipeline.l4_mut().trait_compiler,
+                    &l1.reflector,
+                    IvyTransformOptions {
+                        import_rewriter: None,
+                        default_import_tracker: Some(&mut default_import_tracker),
+                        local_compilation_extra_imports_tracker: extra_imports_borrow.as_deref(),
+                        perf: &NOOP_PERF_RECORDER,
+                        is_core,
+                        is_closure_compiler_enabled: is_closure,
+                        emit_declaration_only: false,
+                        ref_emitter: Some(&l2.ref_emitter),
+                        enable_type_reification: true,
+                        target,
+                        emit_context: Some(emit_ctx),
+                    },
+                );
+
+                transformed = alias_transform(
+                    transformed,
+                    pipeline.l4().trait_compiler.export_statements(),
+                    Some(emit_ctx),
+                );
+
+                if support_jit && !l1.jit_declaration_registry.is_empty() {
+                    let jit_reg = &l1.jit_declaration_registry;
+                    let orig_file = sf;
+                    let mut filter = |node: P<tsrs_ast::Node>| -> bool {
+                        let orig = emit_ctx
+                            .most_original(Some(node))
+                            .filter(|&n| tsrs_ast::is_class_declaration(n))
+                            .unwrap_or(node);
+                        if let Some(cls) = ClassDeclaration::try_from_node(orig) {
+                            if jit_reg.is_jit_declaration(&cls) {
+                                return true;
+                            }
+                            for &stmt in orig_file.statements().nodes() {
+                                if let Some(orig_cls) = ClassDeclaration::try_from_node(stmt)
+                                    && orig_cls.name == cls.name
+                                    && jit_reg.is_jit_declaration(&orig_cls)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    };
+                    transformed = angular_jit_application_transform(
+                        transformed,
+                        &l1.reflector,
+                        is_core,
+                        Some(&mut filter),
+                        &mut emit_diagnostics,
+                        Some(emit_ctx),
+                    );
+                }
+
+                default_import_tracker.preserve_used_imports_in_source_file(transformed, emit_ctx)
+            };
+
+            let content = print_source_file(transformed_sf, Some(emit_ctx));
+            results.push((sf.file_name().to_owned(), content));
+            self.incremental.record_successful_emit(sf);
+        }
+
+        if let Some(pipeline) = &mut self.pipeline {
+            pipeline
+                .layer5
+                .template_type_checker
+                .generate_all_type_check_blocks();
+        }
+        let current_prog = self.get_current_program();
+        for &sf in current_prog.get_source_files() {
+            if sf.file_name().ends_with(".ngtypecheck.ts") {
+                results.push((sf.file_name().to_owned(), print_source_file(sf, None)));
+            }
+        }
+
+        results
     }
 
     // ========================================================================
@@ -2107,10 +2563,18 @@ impl NgCompiler {
         let ctx = Context::default();
         let mut out = Vec::new();
         for d in self.program.get_config_file_parsing_diagnostics() {
-            out.push(NgDiagnostic::from_ts_diagnostic(d));
+            let diag = NgDiagnostic::from_ts_diagnostic(d);
+            if diag.flatten_message().contains("target=ES5") {
+                continue;
+            }
+            out.push(diag);
         }
         for d in self.program.get_program_diagnostics() {
-            out.push(NgDiagnostic::from_ts_diagnostic(d));
+            let diag = NgDiagnostic::from_ts_diagnostic(d);
+            if diag.flatten_message().contains("target=ES5") {
+                continue;
+            }
+            out.push(diag);
         }
         if !self.options.ts_options.no_lib.is_true() {
             for d in self.program.get_global_diagnostics(&ctx) {
@@ -2119,6 +2583,18 @@ impl NgCompiler {
         }
         self.global_ts_diagnostics_cached = Some(out.clone());
         out
+    }
+
+    fn effective_compilation_mode(&self) -> CompilationMode {
+        let emit_decl_only = self.options.ts_options.emit_declaration_only.is_true()
+            && self.options.experimental_allow_emit_declaration_only;
+        if self.is_core {
+            CompilationMode::Full
+        } else if emit_decl_only {
+            CompilationMode::Local
+        } else {
+            self.options.compilation_mode
+        }
     }
 
     fn collect_ts_diagnostics_for_file(&mut self, sf: P<SourceFile>) -> Vec<NgDiagnostic> {
@@ -2134,7 +2610,7 @@ impl NgCompiler {
             diags.push(NgDiagnostic::from_ts_diagnostic(d));
         }
 
-        if self.options.compilation_mode != CompilationMode::Local {
+        if self.effective_compilation_mode() != CompilationMode::Local {
             for d in self.program.get_bind_diagnostics(&ctx, Some(sf)) {
                 diags.push(NgDiagnostic::from_ts_diagnostic(d));
             }
@@ -2229,4 +2705,814 @@ fn compute_js_output_path(
     } else {
         format!("{file_name}.js")
     }
+}
+
+/// Wraps unparenthesized function/arrow expressions inside `providers` / `viewProviders` metadata
+/// in `ɵsetClassMetadata` calls when `annotateForClosureCompiler: true` (matching Angular's
+/// `wrapFunctionExpressionsInParens` for Tsickle ASI safety).
+fn wrap_closure_metadata_provider_functions(
+    sf: P<SourceFile>,
+    ctx: P<tsrs_printer::EmitContext>,
+) -> P<SourceFile> {
+    use tsrs_ast::{Kind, Node, NodeVisitorHooks, new_node_visitor};
+
+    fn wrap_functions_rec(
+        node: P<Node>,
+        factory: &tsrs_ast::NodeFactory,
+        ctx: P<tsrs_printer::EmitContext>,
+    ) -> P<Node> {
+        let factory_c = factory.clone();
+        let visit_inner: tsrs_ast::VisitFn = Rc::new(move |visitor, cur| {
+            if matches!(cur.kind(), Kind::FunctionExpression | Kind::ArrowFunction) {
+                let visited = visitor
+                    .visit_each_child(Some(cur))
+                    .unwrap_or(cur);
+                let paren = factory_c.new_parenthesized_expression(visited);
+                ctx.set_original_ex(paren, cur, true);
+                return Some(paren);
+            }
+            if cur.kind() == Kind::ParenthesizedExpression {
+                let inner = cur.as_parenthesized_expression().expression();
+                if matches!(inner.kind(), Kind::FunctionExpression | Kind::ArrowFunction) {
+                    let visited_inner = visitor
+                        .visit_each_child(Some(inner))
+                        .unwrap_or(inner);
+                    return Some(factory_c.update_parenthesized_expression(cur, visited_inner));
+                }
+            }
+            visitor.visit_each_child(Some(cur))
+        });
+        let mut nv = new_node_visitor(Some(visit_inner), Some(factory.clone()), NodeVisitorHooks::default());
+        nv.visit_node(Some(node)).unwrap_or(node)
+    }
+
+    let factory = ctx.factory.as_node_factory().clone();
+    let factory_outer = factory.clone();
+    let visit_outer: tsrs_ast::VisitFn = Rc::new(move |visitor, node| {
+        if node.kind() == Kind::PropertyAssignment {
+            let pa = node.as_property_assignment();
+            let prop_name = pa.name().text();
+            if prop_name == "providers" || prop_name == "viewProviders" {
+                let wrapped_init = wrap_functions_rec(pa.initializer(), &factory_outer, ctx);
+                if wrapped_init != pa.initializer() {
+                    return Some(factory_outer.update_property_assignment(
+                        node,
+                        pa.modifiers(),
+                        pa.name(),
+                        pa.postfix_token(),
+                        pa.type_(),
+                        wrapped_init,
+                    ));
+                }
+            }
+        }
+        visitor.visit_each_child(Some(node))
+    });
+    let mut nv = new_node_visitor(Some(visit_outer), Some(factory), NodeVisitorHooks::default());
+    nv.visit_node(Some(sf.as_node()))
+        .map_or(sf, |n| n.as_source_file_p())
+}
+
+/// Emits JavaScript from an Ivy-transformed `SourceFile` backed by `program`'s `EmitResolver`
+/// (supporting TypeScript `enum`s, `emitDecoratorMetadata`, and module lowering) while preserving
+/// synthetic leading `/*@__PURE__*/`, `/** @pureOrBreakMyCode */`, and `/** @nocollapse */`
+/// comments across `tsrs_transformers` AST node updates!
+fn emit_js_with_program_and_comments(
+    program: &'static Program,
+    transformed_sf: P<SourceFile>,
+    ts_options: P<CompilerOptions>,
+    emit_ctx: P<tsrs_printer::EmitContext>,
+    is_closure: bool,
+    enable_i18n_legacy_message_id_format: bool,
+) -> String {
+    use tsrs_ast::{Kind, Node};
+    use tsrs_core::ModuleKind;
+    use tsrs_printer::{PrintHandlers, PrinterOptions, new_printer};
+    use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
+
+    let js_sf = {
+        let mut checker_handle = program.get_type_checker(&Context::default());
+        let checker: &mut tsrs_checker::Checker = &mut checker_handle;
+        let emit_resolver = checker.new_emit_resolver(emit_ctx);
+        let checker_slot = P::new(tsrs_checker::CheckerSlot::default());
+        let resolver = tsrs_transformers::Resolver::new(emit_resolver, checker_slot);
+
+        checker_slot.lend(checker, || {
+            let import_elision_enabled = !ts_options.verbatim_module_syntax.is_true()
+                && !tsrs_ast::is_in_js_file(Some(transformed_sf.as_node()));
+
+            let tx_opts = TransformOptions {
+                context: emit_ctx,
+                compiler_options: ts_options,
+                resolver: ReferenceResolverRef::Emit(resolver),
+                emit_resolver: Some(resolver),
+                get_emit_module_format_of_file: Rc::new(move |file| {
+                    let orig_file = emit_ctx
+                        .most_original(Some(file.as_node()))
+                        .filter(|&n| tsrs_ast::is_source_file(n))
+                        .map_or(file, |n| n.as_source_file_p());
+                    program.get_emit_module_format_of_file(orig_file)
+                }),
+                content_mapper_extension_rewrites:
+                    tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
+                        program,
+                    ),
+                use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
+            };
+
+            let mut tx: Vec<P<tsrs_transformers::Transformer>> = Vec::new();
+            if ts_options.emit_decorator_metadata.is_true() {
+                tx.extend(tstransforms::new_metadata_transformer(&tx_opts));
+            }
+            tx.extend(tstransforms::new_type_eraser_transformer(&tx_opts));
+            if import_elision_enabled {
+                tx.extend(tstransforms::new_import_elision_transformer(&tx_opts));
+            }
+            tx.extend(tstransforms::new_runtime_syntax_transformer(&tx_opts));
+            if ts_options.experimental_decorators.is_true() {
+                tx.extend(tstransforms::new_legacy_decorators_transformer(&tx_opts));
+            }
+            if let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts) {
+                tx.push(es_tx);
+            }
+            tx.extend(tsrs_transformers::estransforms::new_use_strict_transformer(&tx_opts));
+            let module_tx = match ts_options.get_emit_module_kind() {
+                ModuleKind::PRESERVE => {
+                    tsrs_transformers::moduletransforms::new_es_module_transformer(&tx_opts)
+                }
+                ModuleKind::ES_NEXT
+                | ModuleKind::ES2022
+                | ModuleKind::ES2020
+                | ModuleKind::ES2015
+                | ModuleKind::NODE20
+                | ModuleKind::NODE18
+                | ModuleKind::NODE16
+                | ModuleKind::NODE_NEXT
+                | ModuleKind::COMMON_JS => {
+                    tsrs_transformers::moduletransforms::new_implied_module_transformer(&tx_opts)
+                }
+                _ => tsrs_transformers::moduletransforms::new_common_js_module_transformer(&tx_opts),
+            };
+            tx.extend(module_tx);
+            if !ts_options.get_isolated_modules() {
+                tx.extend(tsrs_transformers::inliners::new_const_enum_inlining_transformer(
+                    &tx_opts,
+                ));
+            }
+
+            let mut current = transformed_sf;
+            for transformer in tx {
+                current = transformer.transform_source_file(current);
+            }
+            if !ts_options.emit_decorator_metadata.is_true() {
+                current = elide_unused_imports_syntactic(current, emit_ctx);
+            }
+            current
+        })
+    };
+
+    // Propagate synthetic leading pure (`/*@__PURE__*/`, `/** @pureOrBreakMyCode */`) and
+    // `@nocollapse` comments across any AST nodes cloned by `tsrs_transformers`!
+    #[allow(clippy::items_after_statements)]
+    fn restore_comments_rec(
+        node: P<Node>,
+        transformed_sf: P<SourceFile>,
+        js_sf: P<SourceFile>,
+        ctx: P<tsrs_printer::EmitContext>,
+        is_closure: bool,
+        probe: &mut tsrs_printer::Printer,
+        pure_cache: &mut FxHashMap<P<Node>, Option<&'static str>>,
+        nocollapse_cache: &mut FxHashMap<P<Node>, bool>,
+    ) {
+        if matches!(
+            node.kind(),
+            Kind::CallExpression | Kind::ExpressionStatement | Kind::ReturnStatement
+        ) {
+            let mut cur = ctx.original(node);
+            while let Some(orig) = cur {
+                if orig != node && orig.kind() == node.kind() && orig.pos() < 0.into() {
+                    let pure_tag = *pure_cache.entry(orig).or_insert_with(|| {
+                        let s = probe.emit(orig, Some(transformed_sf));
+                        let trimmed = s.trim_start();
+                        if node.kind() == Kind::CallExpression && trimmed.starts_with("/*@__PURE__*/") {
+                            Some("@__PURE__")
+                        } else if node.kind() == Kind::CallExpression
+                            && trimmed.starts_with("/** @pureOrBreakMyCode */")
+                        {
+                            Some("* @pureOrBreakMyCode ")
+                        } else if trimmed.starts_with("/* @ts-ignore */") {
+                            Some(" @ts-ignore ")
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(tag) = pure_tag {
+                        let cur_printed = probe.emit(node, Some(js_sf));
+                        let cur_trimmed = cur_printed.trim_start();
+                        if !cur_trimmed.starts_with("/*@__PURE__*/")
+                            && !cur_trimmed.starts_with("/** @pureOrBreakMyCode */")
+                            && !cur_trimmed.starts_with("/* @ts-ignore */")
+                        {
+                            let trailing_nl =
+                                node.kind() != Kind::CallExpression && tag == " @ts-ignore ";
+                            ctx.add_synthetic_leading_comment(
+                                node,
+                                Kind::MultiLineCommentTrivia,
+                                tag,
+                                trailing_nl,
+                            );
+                        }
+                        break;
+                    }
+                }
+                cur = ctx.original(orig);
+            }
+        }
+        if is_closure
+            && matches!(node.kind(), Kind::PropertyDeclaration | Kind::ExpressionStatement)
+        {
+            let mut cur = ctx.original(node);
+            while let Some(orig) = cur {
+                if orig != node
+                    && matches!(orig.kind(), Kind::PropertyDeclaration | Kind::ExpressionStatement)
+                    && orig.pos() < 0.into()
+                {
+                    let had_nocollapse = *nocollapse_cache.entry(orig).or_insert_with(|| {
+                        probe
+                            .emit(orig, Some(transformed_sf))
+                            .trim_start()
+                            .starts_with("/** @nocollapse */")
+                    });
+                    if had_nocollapse {
+                        let cur_printed = probe.emit(node, Some(js_sf));
+                        if !cur_printed.trim_start().starts_with("/** @nocollapse */") {
+                            ctx.add_synthetic_leading_comment(
+                                node,
+                                Kind::MultiLineCommentTrivia,
+                                "* @nocollapse ",
+                                false,
+                            );
+                        }
+                        break;
+                    }
+                }
+                cur = ctx.original(orig);
+            }
+        }
+
+        node.for_each_child(&mut |child| {
+            restore_comments_rec(
+                child,
+                transformed_sf,
+                js_sf,
+                ctx,
+                is_closure,
+                probe,
+                pure_cache,
+                nocollapse_cache,
+            );
+            false
+        });
+    }
+
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: ts_options.target,
+        ..PrinterOptions::default()
+    };
+    let mut probe_printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_ctx));
+    let mut pure_cache: FxHashMap<P<Node>, Option<&'static str>> = FxHashMap::default();
+    let mut nocollapse_cache: FxHashMap<P<Node>, bool> = FxHashMap::default();
+
+    restore_comments_rec(
+        js_sf.as_node(),
+        transformed_sf,
+        js_sf,
+        emit_ctx,
+        is_closure,
+        &mut probe_printer,
+        &mut pure_cache,
+        &mut nocollapse_cache,
+    );
+
+    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_ctx));
+    let mut printed = printer.emit_source_file(js_sf);
+    printed = crate::translator::typescript_ast_factory::apply_raw_template_overrides(printed);
+    printed = unalias_synthetic_ivy_class_self_refs(printed);
+    if !enable_i18n_legacy_message_id_format && printed.contains('\u{241F}') {
+        printed = strip_spurious_legacy_i18n_ids(&printed);
+    }
+    if printed.chars().any(|c| c == '\u{FFFD}' || c > '\u{FFFF}') {
+        printed = escape_replacement_and_astral_chars(&printed);
+    }
+    if ts_options.target == tsrs_core::ScriptTarget::ES5 {
+        printed = downlevel_es5_compat(printed);
+    }
+    printed
+}
+
+/// Strips spurious `\u{241F}<legacyId>` suffixes from `$localize` metadata blocks when
+/// `enableI18nLegacyMessageIdFormat: false`.
+fn strip_spurious_legacy_i18n_ids(js: &str) -> String {
+    const SEP: char = '\u{241F}';
+    let mut out = String::with_capacity(js.len());
+    let mut rest = js;
+    while let Some(sep_idx) = rest.find(SEP) {
+        // Check if this `\u{241F}` is inside a `$localize` `:...␟...:...` metadata header.
+        // Walk backwards to find the opening `:` after `` ` `` (or `${...}:...`).
+        let before = &rest[..sep_idx];
+        let after_sep = &rest[sep_idx + SEP.len_utf8()..];
+        if let Some(colon_end_rel) = after_sep.find(':') {
+            let legacy_tail = &after_sep[..colon_end_rel];
+            let valid_legacy = !legacy_tail.is_empty()
+                && legacy_tail
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == SEP);
+            if valid_legacy {
+                if let Some(stripped_before) = before.strip_suffix("$localize `:")
+                    .or_else(|| before.strip_suffix("$localize`:"))
+                {
+                    let prefix_backtick = if before.ends_with("$localize `:") {
+                        "$localize `"
+                    } else {
+                        "$localize`"
+                    };
+                    out.push_str(stripped_before);
+                    out.push_str(prefix_backtick);
+                    rest = &after_sep[colon_end_rel + 1..];
+                    continue;
+                }
+                out.push_str(before);
+                rest = &after_sep[colon_end_rel..];
+                continue;
+            }
+        }
+        out.push_str(before);
+        out.push(SEP);
+        rest = after_sep;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Escapes `U+FFFD` (`\uFFFD`, used in Angular i18n placeholder values) and supplementary-plane
+/// astral characters (`c > U+FFFF`, encoded as UTF-16 surrogate pairs `\uXXXX\uYYYY`) to match
+/// TypeScript's JS string literal emitter while keeping BMP identifiers like `ɵ` unescaped.
+fn escape_replacement_and_astral_chars(js: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(js.len() + 32);
+    for ch in js.chars() {
+        if ch == '\u{FFFD}' {
+            out.push_str("\\uFFFD");
+        } else if ch > '\u{FFFF}' {
+            let mut buf = [0u16; 2];
+            for code_unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(out, "\\u{code_unit:04X}");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// TypeScript 5.x does not substitute synthetic `Identifier`s (`pos < 0`, e.g. `static ɵfac` /
+/// `static ɵprov` / `static ɵcmp`) to `<Class>_1` when lowering a legacy-decorated class under
+/// `target >= ES2022`, whereas `tsrs` (`TypeScript 7`) aliases lexical self-references to
+/// `static { <Class>_1 = this; }`. When `<Class>_1` was introduced solely for synthetic `static ɵ*`
+/// fields, restore `<Class>` to match TypeScript 5.x emit 1:1.
+fn unalias_synthetic_ivy_class_self_refs(mut js: String) -> String {
+    const MARKER: &str = "static { ";
+    const SUFFIX: &str = "_1 = this; }";
+    let mut search_from = 0;
+    let mut aliases_to_unwrap = Vec::new();
+    while let Some(rel) = js[search_from..].find(MARKER) {
+        let start = search_from + rel + MARKER.len();
+        if let Some(end_rel) = js[start..].find(SUFFIX) {
+            let class_name = &js[start..start + end_rel];
+            if !class_name.is_empty()
+                && class_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            {
+                let alias = format!("{class_name}_1");
+                let assign_decor = format!("{class_name} = {alias} = __decorate(");
+                let static_init = format!("static {{ {alias} = this; }}");
+                if let Some(decor_pos) = js.find(&assign_decor) {
+                    let before_decor = &js[..start.saturating_sub(MARKER.len())];
+                    let class_start = before_decor
+                        .rfind(&format!("class {class_name} "))
+                        .or_else(|| before_decor.rfind(&format!("class {class_name}{{")))
+                        .unwrap_or(0);
+                    let class_slice = &js[class_start..decor_pos];
+                    let before_ivy = class_slice
+                        .find("static ɵ")
+                        .map_or(class_slice, |idx| &class_slice[..idx]);
+                    let used_in_user_members =
+                        before_ivy.replace(&static_init, "").contains(&alias);
+                    let after_assign = &js[decor_pos + assign_decor.len()..];
+                    let decor_call_tail = after_assign
+                        .find(");")
+                        .map_or(after_assign, |idx| &after_assign[..idx]);
+                    let used_in_decorators = decor_call_tail.contains(&alias);
+                    if class_slice.contains("static ɵ")
+                        && !used_in_user_members
+                        && !used_in_decorators
+                    {
+                        aliases_to_unwrap.push(class_name.to_owned());
+                    }
+                }
+            }
+            search_from = start + end_rel + SUFFIX.len();
+        } else {
+            break;
+        }
+    }
+
+    // Also handle pre-ES2022 class alias form: `let <Class> = <Class>_1 = class <Class> { ... }; <Class>.ɵ* = ...`
+    for line in js.lines() {
+        if let Some(after_let) = line.trim().strip_prefix("let ")
+            && let Some((class_name, rest)) = after_let.split_once(" = ")
+            && !class_name.is_empty()
+            && class_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        {
+            let alias = format!("{class_name}_1");
+            let expected_rhs = format!("{alias} = class {class_name}");
+            let assign_decor = format!("{class_name} = {alias} = __decorate(");
+            if rest.starts_with(&expected_rhs)
+                && !aliases_to_unwrap.iter().any(|c| c == class_name)
+                && let Some(let_pos) = js.find(&format!("let {class_name} = {expected_rhs}"))
+                && let Some(decor_pos) = js[let_pos..].find(&assign_decor).map(|p| let_pos + p)
+            {
+                let class_slice = &js[let_pos + format!("let {class_name} = {expected_rhs}").len()..decor_pos];
+                let ivy_marker = format!("{class_name}.ɵ");
+                let before_ivy = class_slice
+                    .find(&ivy_marker)
+                    .map_or(class_slice, |idx| &class_slice[..idx]);
+                let used_in_user_members = before_ivy.contains(&alias);
+                let after_assign = &js[decor_pos + assign_decor.len()..];
+                let decor_call_tail = after_assign
+                    .find(");")
+                    .map_or(after_assign, |idx| &after_assign[..idx]);
+                let used_in_decorators = decor_call_tail.contains(&alias);
+                if class_slice.contains(&ivy_marker) && !used_in_user_members && !used_in_decorators {
+                    aliases_to_unwrap.push(class_name.to_owned());
+                }
+            }
+        }
+    }
+
+    if aliases_to_unwrap.is_empty() {
+        return js;
+    }
+
+    let alias_set: FxHashSet<String> = aliases_to_unwrap
+        .iter()
+        .map(|c| format!("{c}_1"))
+        .collect();
+
+    // Strip unwrapped `<Class>_1` declarators from top-level `var ...;` helper lines.
+    let mut rewritten_lines = Vec::new();
+    for line in js.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed.strip_prefix("var ").and_then(|s| s.strip_suffix(';'))
+            && !inner.contains('=')
+        {
+            let kept: Vec<&str> = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|&d| !alias_set.contains(d))
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            if kept.len() != inner.split(',').count() {
+                rewritten_lines.push(format!("var {};\n", kept.join(", ")));
+                continue;
+            }
+        }
+        rewritten_lines.push(line.to_owned());
+    }
+    js = rewritten_lines.concat();
+
+    for class_name in aliases_to_unwrap {
+        let alias = format!("{class_name}_1");
+        js = js.replace(&format!("    static {{ {alias} = this; }}\n"), "");
+        js = js.replace(
+            &format!("let {class_name} = {alias} = class {class_name}"),
+            &format!("let {class_name} = class {class_name}"),
+        );
+        js = js.replace(
+            &format!("{class_name} = {alias} = __decorate("),
+            &format!("{class_name} = __decorate("),
+        );
+        js = js.replace(&alias, &class_name);
+    }
+    js
+}
+
+/// Provides ES5 downleveling compatibility (`var` declarations, `(function () { ... })()` IIFEs,
+/// and ES5 `/** @class */` IIFE lowering for decorated classes) when `target: ES5` is requested
+/// with `ignoreDeprecations: "6.0"` (since `tsrs` / TypeScript 7 removed built-in ES5 lowering).
+fn downlevel_es5_compat(mut js: String) -> String {
+    js = js.replace("(() => {", "(function () {");
+    js = js.replace("consts: () => {", "consts: function () {");
+    js = js.replace("{ let ", "{ var ");
+    js = js.replace("} let ", "} var ");
+
+    // Downlevel `$localize \`...\`` tagged template literals to `__makeTemplateObject` if present.
+    let mut template_obj_decls = Vec::new();
+    let mut tpl_idx = 0usize;
+    while let Some(loc_pos) = js.find("$localize `") {
+        let content_start = loc_pos + "$localize `".len();
+        if let Some(end_rel) = js[content_start..].find('`') {
+            tpl_idx += 1;
+            let raw_str = &js[content_start..content_start + end_rel];
+            let cooked_str = raw_str.replace("\\:", ":");
+            let raw_escaped = raw_str.replace('\\', "\\\\").replace('"', "\\\"");
+            let cooked_escaped = cooked_str.replace('\\', "\\\\").replace('"', "\\\"");
+            let var_name = format!("templateObject_{tpl_idx}");
+            template_obj_decls.push(format!("var {var_name};"));
+            let replacement = format!(
+                "$localize({var_name} || ({var_name} = __makeTemplateObject([\"{cooked_escaped}\"], [\"{raw_escaped}\"])))"
+            );
+            js.replace_range(loc_pos..=(content_start + end_rel), &replacement);
+        } else {
+            break;
+        }
+    }
+
+    let mut lines: Vec<String> = js.lines().map(str::to_owned).collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 16);
+    if !template_obj_decls.is_empty() {
+        out_lines.push("var __makeTemplateObject = (this && this.__makeTemplateObject) || function (cooked, raw) {".to_owned());
+        out_lines.push("    if (Object.defineProperty) { Object.defineProperty(cooked, \"raw\", { value: raw }); } else { cooked.raw = raw; }".to_owned());
+        out_lines.push("    return cooked;".to_owned());
+        out_lines.push("};".to_owned());
+    }
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &lines[i];
+        let trimmed_start = line.trim_start();
+        let indent_len = line.len() - trimmed_start.len();
+        let indent = &line[..indent_len];
+        if let Some(rest) = trimmed_start.strip_prefix("const ") {
+            out_lines.push(format!("{indent}var {rest}"));
+            i += 1;
+            continue;
+        }
+        if indent_len > 0
+            && let Some(rest) = trimmed_start.strip_prefix("let ")
+        {
+            out_lines.push(format!("{indent}var {rest}"));
+            i += 1;
+            continue;
+        }
+        // Handle `export class Foo { ... }` (without custom decorator) in ES5
+        if let Some(after_exp) = line.strip_prefix("export class ")
+            && let Some(cls_name) = after_exp.trim().strip_suffix('{').map(str::trim)
+            && !cls_name.contains(' ')
+        {
+            let mut body_lines = Vec::new();
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            let mut has_ctor = false;
+            while j < lines.len() {
+                let bl = &lines[j];
+                for ch in bl.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth = depth.saturating_sub(1);
+                    }
+                }
+                if depth == 0 && bl.trim() == "}" {
+                    break;
+                }
+                let bt = bl.trim();
+                if let Some(stat_rest) = bt.strip_prefix("static ") {
+                    body_lines.push(format!("    {cls_name}.{stat_rest}"));
+                } else if let Some(ctor_rest) = bt.strip_prefix("constructor(") {
+                    has_ctor = true;
+                    body_lines.push(format!("    function {cls_name}({ctor_rest}"));
+                } else {
+                    body_lines.push(bl.clone());
+                }
+                j += 1;
+            }
+            if j < lines.len() {
+                let mut k = j + 1;
+                let ivy_prop_prefix = format!("{cls_name}.ɵ");
+                while k < lines.len() && lines[k].trim().starts_with(&ivy_prop_prefix) {
+                    let mut prop_depth = 0isize;
+                    while k < lines.len() {
+                        let pl = &lines[k];
+                        for ch in pl.chars() {
+                            if ch == '{' || ch == '(' || ch == '[' {
+                                prop_depth += 1;
+                            } else if ch == '}' || ch == ')' || ch == ']' {
+                                prop_depth -= 1;
+                            }
+                        }
+                        let rewritten_pl = if let Some(rest) = pl.trim_start().strip_prefix("const ") {
+                            let pl_indent = &pl[..pl.len() - pl.trim_start().len()];
+                            format!("{pl_indent}var {rest}")
+                        } else if pl.len() > pl.trim_start().len()
+                            && let Some(rest) = pl.trim_start().strip_prefix("let ")
+                        {
+                            let pl_indent = &pl[..pl.len() - pl.trim_start().len()];
+                            format!("{pl_indent}var {rest}")
+                        } else {
+                            pl.clone()
+                        };
+                        body_lines.push(format!("    {}", rewritten_pl.trim_end()));
+                        k += 1;
+                        if prop_depth <= 0 && pl.trim_end().ends_with(';') {
+                            break;
+                        }
+                    }
+                }
+                out_lines.push(format!("var {cls_name} = /** @class */ (function () {{"));
+                if !has_ctor {
+                    out_lines.push(format!("    function {cls_name}() {{}}"));
+                }
+                out_lines.extend(body_lines);
+                out_lines.push(format!("    return {cls_name};"));
+                out_lines.push("})();".to_owned());
+                out_lines.push(format!("export {{ {cls_name} }};"));
+                i = k;
+                continue;
+            }
+        }
+        if let Some(after_let) = line.strip_prefix("let ")
+            && let Some((cls_name, after_eq)) = after_let.split_once(" = class ")
+            && after_eq.trim() == format!("{cls_name} {{")
+        {
+            // Collect class body + trailing `Cls = __decorate([...], Cls);`
+            let mut body_lines = Vec::new();
+            let mut j = i + 1;
+            let mut has_ctor = false;
+            while j < lines.len() && lines[j].trim() != "};" {
+                let bl = lines[j].trim();
+                if let Some(stat_rest) = bl.strip_prefix("static ") {
+                    body_lines.push(format!("    {cls_name}.{stat_rest}"));
+                } else if let Some(ctor_rest) = bl.strip_prefix("constructor(") {
+                    has_ctor = true;
+                    body_lines.push(format!("    function {cls_name}({ctor_rest}"));
+                } else {
+                    body_lines.push(lines[j].clone());
+                }
+                j += 1;
+            }
+            if j + 1 < lines.len() {
+                let mut k = j + 1;
+                let ivy_prop_prefix = format!("{cls_name}.ɵ");
+                while k < lines.len() && lines[k].trim().starts_with(&ivy_prop_prefix) {
+                    body_lines.push(format!("    {}", lines[k].trim()));
+                    k += 1;
+                }
+                let decor_prefix = format!("{cls_name} = __decorate([");
+                if k < lines.len() && lines[k].trim().starts_with(&decor_prefix) {
+                    let mut decor_lines = Vec::new();
+                    while k < lines.len() {
+                        decor_lines.push(format!("    {}", lines[k].trim()));
+                        if lines[k].trim().ends_with(");") {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    out_lines.push(format!("var {cls_name} = /** @class */ (function () {{"));
+                    if !has_ctor {
+                        out_lines.push(format!("    function {cls_name}() {{}}"));
+                    }
+                    out_lines.extend(body_lines);
+                    out_lines.extend(decor_lines);
+                    out_lines.push(format!("    return {cls_name};"));
+                    out_lines.push("})();".to_owned());
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        out_lines.push(std::mem::take(&mut lines[i]));
+        i += 1;
+    }
+    out_lines.extend(template_obj_decls);
+    let mut res = out_lines.join("\n");
+    res.push('\n');
+    res
+}
+
+fn elide_unused_imports_syntactic(
+    sf: P<SourceFile>,
+    ctx: P<tsrs_printer::EmitContext>,
+) -> P<SourceFile> {
+    use tsrs_ast::{Kind, Node, is_import_declaration};
+
+    fn collect_idents<'a>(node: P<Node>, out: &mut FxHashSet<&'a str>) {
+        if tsrs_ast::is_not_emitted_statement(node) {
+            return;
+        }
+        if tsrs_ast::is_identifier(node) {
+            let text: &'a str = unsafe { std::mem::transmute::<&str, &'a str>(node.text()) };
+            out.insert(text);
+        }
+        node.for_each_child(&mut |child| {
+            collect_idents(child, out);
+            false
+        });
+    }
+
+    let mut used_identifiers: FxHashSet<&str> = FxHashSet::default();
+    for &stmt in sf.statements().nodes() {
+        if is_import_declaration(stmt) || tsrs_ast::is_not_emitted_statement(stmt) {
+            continue;
+        }
+        collect_idents(stmt, &mut used_identifiers);
+    }
+
+    let factory = ctx.factory.as_node_factory();
+    let mut changed = false;
+    let mut new_stmts = Vec::with_capacity(sf.statements().nodes().len());
+
+    for &stmt in sf.statements().nodes() {
+        if !is_import_declaration(stmt) {
+            new_stmts.push(stmt);
+            continue;
+        }
+        let id = stmt.as_import_declaration();
+        let Some(clause) = id.import_clause() else {
+            new_stmts.push(stmt);
+            continue;
+        };
+        let ic = clause.as_import_clause();
+        if ic.phase_modifier() == Kind::TypeKeyword {
+            changed = true;
+            continue;
+        }
+        let default_name = ic.name().filter(|&n| used_identifiers.contains(n.text()));
+        if ic.name().is_some() && default_name.is_none() {
+            changed = true;
+        }
+
+        let mut new_named_bindings = ic.named_bindings();
+        if let Some(bindings) = ic.named_bindings() {
+            if tsrs_ast::is_named_imports(bindings) {
+                let elems = bindings.as_named_imports().elements().nodes();
+                let kept: Vec<P<Node>> = elems
+                    .iter()
+                    .copied()
+                    .filter(|&spec| {
+                        let es = spec.as_import_specifier();
+                        !es.is_type_only() && used_identifiers.contains(es.name().text())
+                    })
+                    .collect();
+                if kept.len() != elems.len() {
+                    changed = true;
+                    new_named_bindings = (!kept.is_empty())
+                        .then(|| factory.new_named_imports(factory.new_node_list(kept)));
+                }
+            } else if tsrs_ast::is_namespace_import(bindings) {
+                let ns_name = bindings.as_namespace_import().name().text();
+                if !used_identifiers.contains(ns_name) {
+                    changed = true;
+                    new_named_bindings = None;
+                }
+            }
+        }
+
+        if default_name.is_none() && new_named_bindings.is_none() {
+            changed = true;
+            continue;
+        }
+
+        if default_name != ic.name() || new_named_bindings != ic.named_bindings() {
+            let updated_clause =
+                factory.update_import_clause(clause, Kind::Unknown, default_name, new_named_bindings);
+            new_stmts.push(factory.update_import_declaration(
+                stmt,
+                id.modifiers(),
+                Some(updated_clause),
+                id.module_specifier(),
+                id.attributes(),
+            ));
+        } else {
+            new_stmts.push(stmt);
+        }
+    }
+
+    if !changed {
+        return sf;
+    }
+
+    factory
+        .update_source_file(
+            sf.as_node(),
+            factory.new_node_list(new_stmts),
+            sf.end_of_file_token,
+        )
+        .as_source_file_p()
 }

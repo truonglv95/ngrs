@@ -61,7 +61,7 @@ pub use context::{
 pub use diagnostics::{
     convert_diagnostic, get_template_diagnostics, make_template_diagnostic,
     reset_parse_template_as_source_file_for_test, set_parse_template_as_source_file_for_test,
-    should_report_diagnostic, translate_diagnostic,
+    should_report_diagnostic, translate_diagnostic, verify_compatible_type_check_options_json,
 };
 pub use dom::{DomSchemaCheckerImpl, REGISTRY as DOM_SCHEMA_REGISTRY, RegistryDomSchemaChecker};
 pub use environment::Environment;

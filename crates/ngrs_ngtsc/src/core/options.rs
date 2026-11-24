@@ -12,7 +12,8 @@ use tsrs_core::{
 
 use crate::cycles::CycleHandlingStrategy;
 use crate::diagnostics::{
-    ExtendedTemplateDiagnosticName, NgDiagnostic, NgDiagnosticCategory,
+    ErrorCode, ExtendedTemplateDiagnosticName, NgDiagnostic, NgDiagnosticCategory,
+    NgDiagnosticMessageText, ng_error_code,
 };
 use crate::transform::CompilationMode;
 
@@ -204,6 +205,8 @@ pub struct NgCompilerOptions {
     pub annotate_for_closure_compiler: bool,
     pub flat_module_out_file: Option<String>,
     pub flat_module_id: Option<String>,
+    pub flat_module_private_symbol_prefix: Option<String>,
+    pub generate_deep_reexports: bool,
     pub generate_extra_imports_in_local_mode: bool,
     pub only_publish_public_typings_for_ng_modules: bool,
     pub support_test_bed: bool,
@@ -211,9 +214,12 @@ pub struct NgCompilerOptions {
     pub enable_hmr: bool,
     pub compile_non_exported_classes: bool,
     pub cycle_handling_strategy: Option<CycleHandlingStrategy>,
+    pub use_host_for_import_generation: bool,
+    pub use_host_for_import_and_alias_generation: bool,
 
     // ---- Strictness & Template / TypeChecking Options ----
     pub strict_templates: bool,
+    pub strict_templates_explicit: Option<bool>,
     pub full_template_type_check: bool,
     pub strict_injection_parameters: bool,
     pub strict_standalone: bool,
@@ -237,6 +243,7 @@ pub struct NgCompilerOptions {
     pub legacy_optional_chaining: bool,
     pub enable_template_source_locations: bool,
     pub enable_template_type_checker: bool,
+    pub experimental_allow_emit_declaration_only: bool,
 
     // ---- i18n Options ----
     pub enable_i18n_legacy_message_id_format: bool,
@@ -255,6 +262,10 @@ pub struct NgCompilerOptions {
     pub extended_diagnostics: Option<ExtendedDiagnosticsConfig>,
     pub disable_type_script_version_check: bool,
     pub trace_performance: Option<String>,
+    pub angular_core_version: Option<String>,
+    pub debug: Option<bool>,
+    pub skip_metadata_emit: bool,
+    pub skip_template_codegen: bool,
     /// Internal override when compiling `@angular/core` itself.
     pub is_core: Option<bool>,
     /// Internal testing flag allowing poisoned metadata to be used during resolution.
@@ -286,6 +297,8 @@ impl NgCompilerOptions {
             annotate_for_closure_compiler: false,
             flat_module_out_file: None,
             flat_module_id: None,
+            flat_module_private_symbol_prefix: None,
+            generate_deep_reexports: false,
             generate_extra_imports_in_local_mode: false,
             only_publish_public_typings_for_ng_modules: false,
             support_test_bed: true,
@@ -293,7 +306,10 @@ impl NgCompilerOptions {
             enable_hmr: false,
             compile_non_exported_classes: true,
             cycle_handling_strategy: None,
+            use_host_for_import_generation: false,
+            use_host_for_import_and_alias_generation: false,
             strict_templates: false,
+            strict_templates_explicit: None,
             full_template_type_check: false,
             strict_injection_parameters: false,
             strict_standalone: false,
@@ -317,6 +333,7 @@ impl NgCompilerOptions {
             legacy_optional_chaining: false,
             enable_template_source_locations: false,
             enable_template_type_checker: false,
+            experimental_allow_emit_declaration_only: false,
             enable_i18n_legacy_message_id_format: true,
             i18n_use_external_ids: true,
             i18n_in_locale: None,
@@ -331,6 +348,10 @@ impl NgCompilerOptions {
             extended_diagnostics: None,
             disable_type_script_version_check: false,
             trace_performance: None,
+            angular_core_version: None,
+            debug: None,
+            skip_metadata_emit: false,
+            skip_template_codegen: false,
             is_core: None,
             use_poisoned_data: false,
         }
@@ -415,8 +436,46 @@ impl NgCompilerOptions {
         }
     }
 
-    /// Validates option combinations and returns any configuration [`NgDiagnostic`]s.
+    /// Validates option combinations and returns any configuration [`NgDiagnostic`]s, matching
+    /// `verifyCompatibleTypeCheckOptions` and `verifyEmitDeclarationOnly` in `compiler.ts`.
     pub fn validate_options(&self) -> Vec<NgDiagnostic> {
-        Vec::new()
+        let mut out = Vec::new();
+        if self.extended_diagnostics.is_some() && self.strict_templates_explicit == Some(false) {
+            out.push(NgDiagnostic {
+                category: NgDiagnosticCategory::Error,
+                code: ng_error_code(ErrorCode::ConfigExtendedDiagnosticsImpliesStrictTemplates),
+                file: None,
+                file_name: None,
+                start: None,
+                length: None,
+                message_text: NgDiagnosticMessageText::Flat(
+                    "Angular compiler option \"extendedDiagnostics\" is configured, however \"strictTemplates\" is disabled.\n\nUsing \"extendedDiagnostics\" requires that \"strictTemplates\" is also enabled.\n\nOne of the following actions is required:\n1. Remove \"strictTemplates: false\" to enable it.\n2. Remove \"extendedDiagnostics\" configuration to disable them.".to_owned(),
+                ),
+                related_information: Vec::new(),
+                source: "angular",
+                reports_unnecessary: false,
+                reports_deprecated: false,
+            });
+        }
+        if self.ts_options.emit_declaration_only.is_true()
+            && !self.experimental_allow_emit_declaration_only
+        {
+            out.push(NgDiagnostic {
+                category: NgDiagnosticCategory::Error,
+                code: ng_error_code(ErrorCode::ConfigEmitDeclarationOnlyUnsupported),
+                file: None,
+                file_name: None,
+                start: None,
+                length: None,
+                message_text: NgDiagnosticMessageText::Flat(
+                    "TS compiler option \"emitDeclarationOnly\" is not supported.".to_owned(),
+                ),
+                related_information: Vec::new(),
+                source: "angular",
+                reports_unnecessary: false,
+                reports_deprecated: false,
+            });
+        }
+        out
     }
 }

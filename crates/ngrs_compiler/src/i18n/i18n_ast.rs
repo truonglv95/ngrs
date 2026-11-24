@@ -136,6 +136,8 @@ pub struct Icu {
     pub cases: IndexMap<String, Node>,
     pub source_span: ParseSourceSpan,
     pub expression_placeholder: Option<String>,
+    /// Placeholder name assigned when this ICU is extracted as a sub-message (e.g. `"ICU"` or `"ICU_1"`).
+    pub name: String,
 }
 
 impl Icu {
@@ -152,6 +154,7 @@ impl Icu {
             cases,
             source_span,
             expression_placeholder,
+            name: String::new(),
         }
     }
 }
@@ -386,13 +389,15 @@ impl<C: Copy> Visitor<C> for CloneVisitor {
         for (key, case_node) in &icu.cases {
             cases.insert(key.clone(), case_node.visit(self, context));
         }
-        Node::Icu(Icu::new(
+        let mut cloned = Icu::new(
             icu.expression.clone(),
             icu.r#type.clone(),
             cases,
             icu.source_span.clone(),
             icu.expression_placeholder.clone(),
-        ))
+        );
+        cloned.name.clone_from(&icu.name);
+        Node::Icu(cloned)
     }
 
     fn visit_tag_placeholder(&mut self, ph: &TagPlaceholder, context: C) -> Node {

@@ -329,8 +329,8 @@ impl I18nMetaVisitor {
                 MetaInput::AstMeta(meta_ref),
                 None,
             );
-            if let Some(icu) = icu_from_i18n_message_mut(&mut msg) {
-                icu.name.clone_from(&name);
+            if let Some(icu_name) = icu_from_i18n_message_mut(&mut msg) {
+                icu_name.clone_from(&name);
             }
             if let Some(parent_msg) = current_message {
                 parent_msg.placeholder_to_message.insert(name, msg.clone());

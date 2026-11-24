@@ -1373,8 +1373,7 @@ fn ingest_icu(job: &mut ComponentCompilationJob<'_>, view_xref: ir::XrefId, icu:
     };
 
     let xref = job.allocate_xref_id();
-    let ph_name = icu_from_i18n_message(&msg)
-        .map_or_default(|ph| ph.name.clone());
+    let ph_name = icu_from_i18n_message(&msg).unwrap_or_default().to_owned();
     job.view_mut(view_xref)
         .expect("view must exist")
         .create
@@ -1903,15 +1902,6 @@ enum IngestedBinding {
     Extracted(ir::ExtractedAttributeOp),
 }
 
-impl IngestedBinding {
-    fn has_i18n_message(&self) -> bool {
-        match self {
-            Self::Binding(b) => b.i18n_message.is_some(),
-            Self::Extracted(e) => e.i18n_message.is_some(),
-        }
-    }
-}
-
 fn ingest_element_bindings(
     job: &mut ComponentCompilationJob<'_>,
     view_xref: ir::XrefId,
@@ -1982,7 +1972,6 @@ fn ingest_element_bindings(
         )));
     }
 
-    let has_i18n_attr_message = bindings.iter().any(IngestedBinding::has_i18n_message);
     {
         let view = job.view_mut(view_xref).expect("view must exist");
         for b in bindings {
@@ -2056,17 +2045,18 @@ fn ingest_element_bindings(
             .push(listener_create_op);
     }
 
-    if has_i18n_attr_message {
-        let i18n_attrs_xref = job.allocate_xref_id();
-        job.view_mut(view_xref)
-            .expect("view must exist")
-            .create
-            .push(ir::create_i18n_attributes_op(
-                i18n_attrs_xref,
-                ir::SlotHandle::new(),
-                op_xref,
-            ));
-    }
+    // Mirrors Angular's `if (bindings.some((b) => b?.i18nMessage) !== null)` in `ingest.ts:1679`,
+    // which unconditionally allocates an `I18nAttributesOp` XrefId (later pruned if unused by
+    // `remove_unused_i18n_attributes_ops`), keeping downstream XrefIds 1:1 with Angular.
+    let i18n_attrs_xref = job.allocate_xref_id();
+    job.view_mut(view_xref)
+        .expect("view must exist")
+        .create
+        .push(ir::create_i18n_attributes_op(
+            i18n_attrs_xref,
+            ir::SlotHandle::new(),
+            op_xref,
+        ));
 }
 
 fn ingest_template_bindings(
@@ -2159,7 +2149,6 @@ fn ingest_template_bindings(
         }
     }
 
-    let has_i18n_attr_message = bindings.iter().any(IngestedBinding::has_i18n_message);
     {
         let view = job.view_mut(view_xref).expect("view must exist");
         for b in bindings {
@@ -2231,17 +2220,16 @@ fn ingest_template_bindings(
         }
     }
 
-    if has_i18n_attr_message {
-        let i18n_attrs_xref = job.allocate_xref_id();
-        job.view_mut(view_xref)
-            .expect("view must exist")
-            .create
-            .push(ir::create_i18n_attributes_op(
-                i18n_attrs_xref,
-                ir::SlotHandle::new(),
-                op_xref,
-            ));
-    }
+    // Mirrors Angular's `if (bindings.some((b) => b?.i18nMessage) !== null)` in `ingest.ts:1833`.
+    let i18n_attrs_xref = job.allocate_xref_id();
+    job.view_mut(view_xref)
+        .expect("view must exist")
+        .create
+        .push(ir::create_i18n_attributes_op(
+            i18n_attrs_xref,
+            ir::SlotHandle::new(),
+            op_xref,
+        ));
 }
 
 #[allow(clippy::too_many_arguments)]

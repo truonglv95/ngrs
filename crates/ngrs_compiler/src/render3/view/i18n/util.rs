@@ -26,18 +26,21 @@ pub fn has_i18n_attrs(node: &html::Element) -> bool {
     node.attrs.iter().any(|attr| is_i18n_attribute(&attr.name))
 }
 
-/// Extracts the leading [`i18n::IcuPlaceholder`] from `message` if present.
-pub fn icu_from_i18n_message(message: &i18n::Message) -> Option<&i18n::IcuPlaceholder> {
+/// Extracts the ICU placeholder name from the leading [`i18n::Icu`] or [`i18n::IcuPlaceholder`]
+/// node in `message`, if present.
+pub fn icu_from_i18n_message(message: &i18n::Message) -> Option<&str> {
     match message.nodes.first() {
-        Some(i18n::Node::IcuPlaceholder(ph)) => Some(ph),
+        Some(i18n::Node::Icu(icu)) if !icu.name.is_empty() => Some(icu.name.as_str()),
+        Some(i18n::Node::IcuPlaceholder(ph)) => Some(ph.name.as_str()),
         _ => None,
     }
 }
 
-/// Mutable variant of [`icu_from_i18n_message`].
-pub fn icu_from_i18n_message_mut(message: &mut i18n::Message) -> Option<&mut i18n::IcuPlaceholder> {
+/// Mutable variant of [`icu_from_i18n_message`] returning a mutable reference to the ICU's `.name`.
+pub fn icu_from_i18n_message_mut(message: &mut i18n::Message) -> Option<&mut String> {
     match message.nodes.first_mut() {
-        Some(i18n::Node::IcuPlaceholder(ph)) => Some(ph),
+        Some(i18n::Node::Icu(icu)) => Some(&mut icu.name),
+        Some(i18n::Node::IcuPlaceholder(ph)) => Some(&mut ph.name),
         _ => None,
     }
 }

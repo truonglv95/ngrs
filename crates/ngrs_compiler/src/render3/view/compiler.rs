@@ -350,7 +350,7 @@ pub fn compile_component_from_metadata<D: R3TemplateDependency>(
         let mut style_nodes: Vec<o::Expression> = Vec::new();
         for style in style_values {
             if !style.trim().is_empty() {
-                style_nodes.push(constant_pool.get_const_literal(o::literal(style), true));
+                style_nodes.push(constant_pool.get_const_literal(o::literal(style), false));
             }
         }
 

@@ -29,6 +29,25 @@ use crate::reflection::ClassDeclaration;
 
 thread_local! {
     static DEFAULT_EMIT_CONTEXT: RefCell<Option<P<EmitContext>>> = const { RefCell::new(None) };
+    static RAW_TEMPLATE_OVERRIDES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Applies any pending raw template-literal text overrides (for `NoSubstitutionTemplateLiteral`
+/// nodes whose `raw` text differs from `tsrs_printer`'s default backtick escaping of `cooked`,
+/// such as `$localize` metadata `:` -> `\:` and `${` -> `$\{`).
+pub(crate) fn apply_raw_template_overrides(mut js: String) -> String {
+    RAW_TEMPLATE_OVERRIDES.with(|slot| {
+        let mut overrides = slot.borrow_mut();
+        if overrides.is_empty() {
+            return;
+        }
+        for (printed_cooked, expected_raw) in overrides.drain(..) {
+            if printed_cooked != expected_raw && js.contains(&printed_cooked) {
+                js = js.replace(&printed_cooked, &expected_raw);
+            }
+        }
+    });
+    js
 }
 
 /// Returns the thread-local default [`EmitContext`] used by standalone translator calls when an
@@ -922,6 +941,24 @@ impl AstFactory for TypeScriptAstFactory {
             );
             self.emit_context
                 .add_emit_flags(node, EmitFlags::NoAsciiEscaping);
+            if head_elem.raw != head_elem.cooked {
+                let mut probe = tsrs_printer::new_printer(
+                    tsrs_printer::PrinterOptions {
+                        never_ascii_escape: true,
+                        terminate_unterminated_literals: true,
+                        ..tsrs_printer::PrinterOptions::default()
+                    },
+                    tsrs_printer::PrintHandlers::default(),
+                    Some(self.emit_context),
+                );
+                let printed = probe.emit(node, None);
+                let expected = format!("`{}`", head_elem.raw);
+                if printed != expected {
+                    RAW_TEMPLATE_OVERRIDES.with(|slot| {
+                        slot.borrow_mut().push((printed, expected));
+                    });
+                }
+            }
             node
         } else {
             let mut spans = Vec::with_capacity(length - 1);

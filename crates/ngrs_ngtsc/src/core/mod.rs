@@ -8,15 +8,17 @@ pub mod compiler;
 pub mod feature_detection;
 pub mod host;
 pub mod options;
+pub mod typescript_support;
+pub mod version_helpers;
 
 pub use adapter::{
-    NgCompilerAdapter, NgtscCompilerAdapter, NgtscResourceHostAdapter, ResourceTransformFn,
-    SourceFileTypeIdentifier,
+    FileNameToModuleNameFn, NgCompilerAdapter, NgtscCompilerAdapter, NgtscResourceHostAdapter,
+    ResourceTransformFn, SourceFileTypeIdentifier, WriteFileCallbackFn,
 };
 pub use compiler::{
-    CompilationTicket, CompiledClassMetadata, DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgEmitResult,
-    NgIncrementalState, fresh_compilation_ticket, incremental_from_compiler_ticket,
-    incremental_from_state_ticket, resource_change_ticket,
+    CompilationTicket, CompiledClassMetadata, CustomTsTransformer, DEFAULT_ANGULAR_CORE_DTS,
+    NgCompiler, NgCustomTransformers, NgEmitResult, NgIncrementalState, fresh_compilation_ticket,
+    incremental_from_compiler_ticket, incremental_from_state_ticket, resource_change_ticket,
 };
 pub use feature_detection::{PLACEHOLDER_CORE_VERSION, core_version_supports_feature};
 pub use host::NgCompilerHost;
@@ -24,6 +26,12 @@ pub use options::{
     DiagnosticCategoryLabel, ExtendedDiagnosticsChecks, ExtendedDiagnosticsConfig,
     I18nTranslationAction, NgCompilerOptions,
 };
+pub use typescript_support::{
+    DEFAULT_TS_VERSION, MAX_TS_VERSION, MIN_TS_VERSION, check_version,
+    current_type_script_version, restore_type_script_version_for_testing,
+    set_type_script_version_for_testing, verify_supported_type_script_version,
+};
+pub use version_helpers::{compare_numbers, compare_versions, is_version_between, to_numbers};
 
 #[cfg(test)]
 mod tests {

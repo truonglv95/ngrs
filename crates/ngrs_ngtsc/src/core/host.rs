@@ -5,18 +5,28 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/core/src/host.ts`.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use rustc_hash::FxHashSet;
-use tsrs_ast::SourceFile;
-use tsrs_compiler::{Program, ProgramOptions};
-use tsrs_core::{CompilerOptions, P, Tristate, tspath::ComparePathsOptions};
+use indexmap::IndexMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_ast::{SourceFile, SourceFileParseOptions};
+use tsrs_compiler::{CompilerHost, Program, ProgramOptions};
+use tsrs_core::{
+    CompilerOptions, P, ScriptKind, Tristate,
+    tspath::{self, ComparePathsOptions, Path},
+};
+use tsrs_parser::parse_source_file;
 use tsrs_tsoptions::new_parsed_command_line;
+use tsrs_vfs::{Entries, FS, FileInfo, FileMode};
 
 use crate::diagnostics::NgDiagnostic;
 use crate::entry_point::{FlatIndexGenerator, resolve_flat_module_entry_point};
 use crate::file_system::{AbsoluteFsPath, FileSystem, NgtscCompilerHost};
+use crate::shims::{NgExtensionData, NgFileShimData, set_sf_extension_data};
 
-use super::adapter::{NgtscCompilerAdapter, ResourceTransformFn};
+use super::adapter::{
+    FileNameToModuleNameFn, NgtscCompilerAdapter, ResourceTransformFn, WriteFileCallbackFn,
+};
 use super::options::NgCompilerOptions;
 
 /// Angular compiler host preparing root files, `flatModuleOutFile` shims, `rootDirs`,
@@ -25,6 +35,9 @@ use super::options::NgCompilerOptions;
 /// Mirrors `NgCompilerHost` in `@angular/compiler-cli/src/ngtsc/core/src/host.ts`.
 pub struct NgCompilerHost {
     delegate: Arc<NgtscCompilerHost>,
+    custom_tsrs_host: Option<Arc<dyn CompilerHost>>,
+    file_name_to_module_name_fn: Option<Arc<FileNameToModuleNameFn>>,
+    write_file_observer: Option<Arc<WriteFileCallbackFn>>,
     input_files: Vec<String>,
     root_dirs: Vec<AbsoluteFsPath>,
     entry_point: Option<AbsoluteFsPath>,
@@ -33,6 +46,7 @@ pub struct NgCompilerHost {
     non_emitted_shim_paths: FxHashSet<String>,
     modified_resource_files: Option<FxHashSet<String>>,
     transform_resource: Option<Arc<ResourceTransformFn>>,
+    prior_shim_texts: IndexMap<AbsoluteFsPath, String>,
 }
 
 impl NgCompilerHost {
@@ -115,6 +129,9 @@ impl NgCompilerHost {
 
         Self {
             delegate,
+            custom_tsrs_host: None,
+            file_name_to_module_name_fn: None,
+            write_file_observer: None,
             input_files: root_files,
             root_dirs,
             entry_point,
@@ -123,7 +140,54 @@ impl NgCompilerHost {
             non_emitted_shim_paths,
             modified_resource_files,
             transform_resource,
+            prior_shim_texts: IndexMap::new(),
         }
+    }
+
+    /// Seeds persisted `.ngtypecheck.ts` shim texts from a previous incremental build so unchanged
+    /// TCB shims remain available in-memory when creating the next `Program`.
+    pub fn set_prior_shim_texts(&mut self, shims: IndexMap<AbsoluteFsPath, String>) {
+        self.prior_shim_texts = shims;
+    }
+
+    /// Builder variant of [`Self::set_prior_shim_texts`].
+    #[must_use]
+    pub fn with_prior_shim_texts(mut self, shims: IndexMap<AbsoluteFsPath, String>) -> Self {
+        self.prior_shim_texts = shims;
+        self
+    }
+
+    /// Overrides the `tsrs_compiler::CompilerHost` used to load/cache `SourceFile`s when creating
+    /// `Program`s (e.g. `MultiCompileHostExt` or incremental `SourceFile` reuse).
+    #[must_use]
+    pub fn with_custom_tsrs_host(mut self, host: Arc<dyn CompilerHost>) -> Self {
+        self.custom_tsrs_host = Some(host);
+        self
+    }
+
+    /// Returns the active `tsrs_compiler::CompilerHost` (`custom_tsrs_host` if set, otherwise
+    /// `delegate.tsrs_host()`).
+    pub fn effective_tsrs_host(&self) -> Arc<dyn CompilerHost> {
+        self.custom_tsrs_host
+            .clone()
+            .unwrap_or_else(|| self.delegate.tsrs_host())
+    }
+
+    /// Configures a custom `fileNameToModuleName` callback (`UnifiedModulesHost`).
+    #[must_use]
+    pub fn with_file_name_to_module_name(
+        mut self,
+        f: Option<Arc<FileNameToModuleNameFn>>,
+    ) -> Self {
+        self.file_name_to_module_name_fn = f;
+        self
+    }
+
+    /// Configures an observer callback invoked whenever an output file is written via the adapter.
+    #[must_use]
+    pub fn with_write_file_observer(mut self, f: Option<Arc<WriteFileCallbackFn>>) -> Self {
+        self.write_file_observer = f;
+        self
     }
 
     /// Explicitly overrides the library entry-point path (used for `NG3001` private-export checks
@@ -176,19 +240,72 @@ impl NgCompilerHost {
         &self.construction_diagnostics
     }
 
+    fn prepare_program_inputs_and_host(&self) -> (Vec<String>, Arc<dyn CompilerHost>) {
+        let base_host = self.effective_tsrs_host();
+        if self.prior_shim_texts.is_empty() {
+            return (self.input_files.clone(), base_host);
+        }
+
+        let mut files = self.input_files.clone();
+        let cwd = self.delegate.get_current_directory();
+        let cs = self.delegate.use_case_sensitive_file_names();
+        let mut active_shims: FxHashMap<Path, (String, String, AbsoluteFsPath)> =
+            FxHashMap::default();
+
+        for (shim_abs, text) in &self.prior_shim_texts {
+            let Some(stem) = shim_abs.as_str().strip_suffix(".ngtypecheck.ts") else {
+                continue;
+            };
+            let ts_cand = self.fs().resolve(&[&format!("{stem}.ts")]);
+            let tsx_cand = self.fs().resolve(&[&format!("{stem}.tsx")]);
+            let orig_abs = if self.fs().exists(&ts_cand) {
+                ts_cand
+            } else if self.fs().exists(&tsx_cand) {
+                tsx_cand
+            } else {
+                continue;
+            };
+
+            let shim_str = shim_abs.as_str().to_owned();
+            if !files.contains(&shim_str) {
+                files.push(shim_str.clone());
+            }
+            let path_key = tspath::to_path(&shim_str, &cwd, cs);
+            active_shims.insert(path_key, (shim_str, text.clone(), orig_abs));
+        }
+
+        if active_shims.is_empty() {
+            return (files, base_host);
+        }
+
+        let overlay_fs: Arc<dyn FS> = Arc::new(PriorShimOverlayVfs::new(
+            base_host,
+            cwd.clone(),
+            cs,
+            active_shims.clone(),
+        ));
+        let wrapped_host: Arc<dyn CompilerHost> = Arc::new(PriorShimOverlayHost {
+            inner: self.effective_tsrs_host(),
+            overlay_fs,
+            shims: active_shims,
+        });
+        (files, wrapped_host)
+    }
+
     /// Creates a `tsrs_compiler::Program` for `self.input_files` with `ts_options` (disabling
     /// `canonical_diagnostics` so per-file semantic diagnostics remain queryable).
     pub fn create_program(&self, ts_options: P<CompilerOptions>) -> &'static Program {
+        let (program_files, host) = self.prepare_program_inputs_and_host();
         let cmd = P::new(new_parsed_command_line(
             ts_options,
-            self.input_files.clone(),
+            program_files,
             Vec::new(),
             ComparePathsOptions {
                 use_case_sensitive_file_names: self.delegate.use_case_sensitive_file_names(),
                 current_directory: self.delegate.get_current_directory(),
             },
         ));
-        let mut prog_opts = ProgramOptions::new(cmd, self.delegate.tsrs_host());
+        let mut prog_opts = ProgramOptions::new(cmd, host);
         prog_opts.single_threaded = ts_options.single_threaded;
         prog_opts.canonical_diagnostics = false;
         tsrs_compiler::new_program(prog_opts)
@@ -203,16 +320,17 @@ impl NgCompilerHost {
         let mut cloned_opts = (*ts_options).clone();
         cloned_opts.single_threaded = Tristate::True;
         let opts = P::new(cloned_opts);
+        let (program_files, host) = self.prepare_program_inputs_and_host();
         let cmd = P::new(new_parsed_command_line(
             opts,
-            self.input_files.clone(),
+            program_files,
             Vec::new(),
             ComparePathsOptions {
                 use_case_sensitive_file_names: self.delegate.use_case_sensitive_file_names(),
                 current_directory: self.delegate.get_current_directory(),
             },
         ));
-        let mut prog_opts = ProgramOptions::new(cmd, self.delegate.tsrs_host());
+        let mut prog_opts = ProgramOptions::new(cmd, host);
         prog_opts.single_threaded = Tristate::True;
         prog_opts.canonical_diagnostics = false;
         tsrs_compiler::new_program(prog_opts)
@@ -251,6 +369,8 @@ impl NgCompilerHost {
         .with_ignore_for_emit(ignore_for_emit)
         .with_shim_paths(self.non_emitted_shim_paths.clone())
         .with_unified_module_id(options.flat_module_id.clone())
+        .with_file_name_to_module_name(self.file_name_to_module_name_fn.clone())
+        .with_write_file_observer(self.write_file_observer.clone())
     }
 }
 
@@ -270,4 +390,197 @@ fn compute_root_dirs(fs: &dyn FileSystem, ts_options: &CompilerOptions) -> Vec<A
         dirs.push(fs.pwd());
     }
     dirs
+}
+
+struct PriorShimOverlayVfs {
+    base_host: Arc<dyn CompilerHost>,
+    cwd: String,
+    case_sensitive: bool,
+    shims: FxHashMap<Path, (String, String, AbsoluteFsPath)>,
+    shim_dirs: FxHashSet<Path>,
+}
+
+impl PriorShimOverlayVfs {
+    fn new(
+        base_host: Arc<dyn CompilerHost>,
+        cwd: String,
+        case_sensitive: bool,
+        shims: FxHashMap<Path, (String, String, AbsoluteFsPath)>,
+    ) -> Self {
+        let mut shim_dirs = FxHashSet::default();
+        for (file_name, _, _) in shims.values() {
+            let mut dir = tspath::get_directory_path(file_name);
+            while !dir.is_empty() {
+                let key = tspath::to_path(&dir, &cwd, case_sensitive);
+                if !shim_dirs.insert(key) {
+                    break;
+                }
+                let parent = tspath::get_directory_path(&dir);
+                if parent == dir {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+        Self {
+            base_host,
+            cwd,
+            case_sensitive,
+            shims,
+            shim_dirs,
+        }
+    }
+
+    #[inline]
+    fn to_path(&self, path: &str) -> Path {
+        tspath::to_path(path, &self.cwd, self.case_sensitive)
+    }
+}
+
+impl FS for PriorShimOverlayVfs {
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.case_sensitive
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        if !path.starts_with("bundled:///") && self.shims.contains_key(&self.to_path(path)) {
+            return true;
+        }
+        self.base_host.fs().file_exists(path)
+    }
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        if !path.starts_with("bundled:///")
+            && let Some((_, text, _)) = self.shims.get(&self.to_path(path))
+        {
+            return Some(text.clone());
+        }
+        self.base_host.fs().read_file(path)
+    }
+
+    fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.base_host.fs().write_file(path, data)
+    }
+
+    fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.base_host.fs().append_file(path, data)
+    }
+
+    fn remove(&self, path: &str) -> Result<(), String> {
+        self.base_host.fs().remove(path)
+    }
+
+    fn chtimes(&self, path: &str, a_time: SystemTime, m_time: SystemTime) -> Result<(), String> {
+        self.base_host.fs().chtimes(path, a_time, m_time)
+    }
+
+    fn directory_exists(&self, path: &str) -> bool {
+        if !path.starts_with("bundled:///") && self.shim_dirs.contains(&self.to_path(path)) {
+            return true;
+        }
+        self.base_host.fs().directory_exists(path)
+    }
+
+    fn get_accessible_entries(&self, path: &str) -> Entries {
+        let mut entries = self.base_host.fs().get_accessible_entries(path);
+        if path.starts_with("bundled:///") {
+            return entries;
+        }
+        let target_key = self.to_path(path);
+        for (file_name, _, _) in self.shims.values() {
+            let parent = tspath::get_directory_path(file_name);
+            if self.to_path(&parent) == target_key {
+                let base_name = tspath::get_base_file_name(file_name);
+                if !base_name.is_empty() && !entries.files.contains(&base_name) {
+                    entries.files.push(base_name);
+                }
+            }
+        }
+        entries
+    }
+
+    fn stat(&self, path: &str) -> Option<FileInfo> {
+        if !path.starts_with("bundled:///")
+            && let Some((file_name, text, _)) = self.shims.get(&self.to_path(path))
+        {
+            return Some(FileInfo {
+                name: tspath::get_base_file_name(file_name),
+                size: text.len() as i64,
+                mode: FileMode::None,
+                mod_time: None,
+            });
+        }
+        self.base_host.fs().stat(path)
+    }
+
+    fn realpath(&self, path: &str) -> String {
+        if !path.starts_with("bundled:///")
+            && let Some((file_name, _, _)) = self.shims.get(&self.to_path(path))
+        {
+            return file_name.clone();
+        }
+        self.base_host.fs().realpath(path)
+    }
+}
+
+struct PriorShimOverlayHost {
+    inner: Arc<dyn CompilerHost>,
+    overlay_fs: Arc<dyn FS>,
+    shims: FxHashMap<Path, (String, String, AbsoluteFsPath)>,
+}
+
+impl CompilerHost for PriorShimOverlayHost {
+    fn fs(&self) -> &dyn FS {
+        &*self.overlay_fs
+    }
+
+    fn default_library_path(&self) -> &str {
+        self.inner.default_library_path()
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.inner.get_current_directory()
+    }
+
+    fn trace(&self, msg: &'static tsrs_diagnostics::Message, args: &[&dyn std::fmt::Display]) {
+        self.inner.trace(msg, args);
+    }
+
+    fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
+        if let Some((_, text, orig_abs)) = self.shims.get(&opts.path) {
+            let sf = parse_source_file(opts, text, ScriptKind::TS);
+            set_sf_extension_data(
+                sf,
+                NgExtensionData {
+                    file_shim: Some(NgFileShimData::new(orig_abs.clone(), "ngtypecheck")),
+                    is_top_level_shim: false,
+                    original_referenced_files: None,
+                    tagged_reference_files: None,
+                },
+            );
+            return Some(sf);
+        }
+        self.inner.get_source_file(opts)
+    }
+
+    fn get_content_mapped_source_files(
+        &self,
+        parse_options: SourceFileParseOptions,
+        mapper: &tsrs_contentmapper::Mapper,
+    ) -> Result<tsrs_contentmapper::SourceFiles, tsrs_contentmapper::Error> {
+        self.inner
+            .get_content_mapped_source_files(parse_options, mapper)
+    }
+
+    fn content_mapper_project(&self) -> Option<Arc<dyn tsrs_contentmapper::Project>> {
+        self.inner.content_mapper_project()
+    }
+
+    fn get_resolved_project_reference(
+        &self,
+        file_name: &str,
+        path: Path,
+    ) -> Option<P<tsrs_tsoptions::ParsedCommandLine>> {
+        self.inner.get_resolved_project_reference(file_name, path)
+    }
 }

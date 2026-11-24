@@ -994,9 +994,17 @@ pub fn extract_directive_metadata<H: ReflectionHost + ?Sized>(
     )?;
 
     // 6. Providers, lifecycle (`ngOnChanges`), `ɵngControlCreate`, `exportAs`
-    let providers = directive_map
-        .get("providers")
-        .map(|&expr| Expression::WrappedNode(WrappedNodeExpr::new(expr)));
+    let providers = directive_map.get("providers").map(|&expr| {
+        let wrapped = if config.annotate_for_closure_compiler {
+            crate::annotations::common::util::wrap_function_expressions_in_parens(
+                expr,
+                &NodeFactory::default(),
+            )
+        } else {
+            expr
+        };
+        Expression::WrappedNode(WrappedNodeExpr::new(wrapped))
+    });
 
     let uses_on_changes = members
         .iter()
@@ -1082,6 +1090,7 @@ pub fn extract_directive_metadata<H: ReflectionHost + ?Sized>(
         Some(raw_hd) => Some(extract_host_directives(
             raw_hd,
             evaluator,
+            reflector,
             config.compilation_mode,
             &create_forward_ref_resolver(config.is_core),
             config.emit_declaration_only,
@@ -2970,6 +2979,7 @@ fn extract_control_directive_definition(
 fn extract_host_directives<H: ReflectionHost + ?Sized>(
     raw_host_directives: P<Node>,
     evaluator: &PartialEvaluator<'_, H>,
+    reflector: &dyn ReflectionHost,
     compilation_mode: CompilationMode,
     forward_ref_resolver: &dyn ForeignFunctionResolver,
     emit_declaration_only: bool,
@@ -3023,13 +3033,60 @@ fn extract_host_directives<H: ReflectionHost + ?Sized>(
                         ),
                     ));
                 }
-                (
-                    HostDirectiveTarget::Expression(Expression::WrappedNode(WrappedNodeExpr::new(
-                        dyn_val.node,
-                    ))),
-                    false,
-                    None,
-                )
+                if emit_declaration_only && is_property_access_expression(dyn_val.node) {
+                    let pa = dyn_val.node.as_property_access_expression();
+                    let ns_from = if is_identifier(pa.expression()) && is_identifier(pa.name()) {
+                        let ns_ident = pa.expression().text();
+                        get_source_file(pa.expression()).and_then(|sf| {
+                            sf.statements().nodes().iter().find_map(|&stmt| {
+                                if !tsrs_ast::is_import_declaration(stmt) {
+                                    return None;
+                                }
+                                let imp_decl = stmt.as_import_declaration();
+                                let clause = imp_decl.import_clause()?;
+                                let bindings = clause.as_import_clause().named_bindings()?;
+                                if tsrs_ast::is_namespace_import(bindings)
+                                    && bindings.as_namespace_import().name().text() == ns_ident
+                                {
+                                    let spec = imp_decl.module_specifier();
+                                    if tsrs_ast::is_string_literal(spec) {
+                                        return Some(spec.text().to_owned());
+                                    }
+                                }
+                                None
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(from) = ns_from {
+                        (
+                            HostDirectiveTarget::ExternalReference(ExternalReference::new(
+                                Some(from),
+                                Some(pa.name().text().to_owned()),
+                            )),
+                            false,
+                            None,
+                        )
+                    } else {
+                        let _ = reflector;
+                        (
+                            HostDirectiveTarget::Expression(Expression::WrappedNode(
+                                WrappedNodeExpr::new(dyn_val.node),
+                            )),
+                            false,
+                            None,
+                        )
+                    }
+                } else {
+                    (
+                        HostDirectiveTarget::Expression(Expression::WrappedNode(
+                            WrappedNodeExpr::new(dyn_val.node),
+                        )),
+                        false,
+                        None,
+                    )
+                }
             }
             ResolvedValue::Reference(r) => {
                 let Some(cls) = ClassDeclaration::try_from_node(r.node) else {

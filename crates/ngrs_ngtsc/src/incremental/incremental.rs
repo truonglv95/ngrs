@@ -132,6 +132,9 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
                 .get_source_files()
                 .iter()
                 .map(|&sf| to_original_source_file(sf))
+                .filter(|&sf| {
+                    !sf.file_name().ends_with(".ngtypecheck.ts") && !crate::shims::is_shim(sf)
+                })
                 .collect();
             let old_files_set: FxHashSet<P<SourceFile>> = old_files_vec.iter().copied().collect();
             let mut deleted_ts_files: IndexSet<AbsoluteFsPath> = old_files_vec
@@ -141,6 +144,9 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
 
             for &possibly_redirected_new_file in program.get_source_files() {
                 let sf = to_original_source_file(possibly_redirected_new_file);
+                if sf.file_name().ends_with(".ngtypecheck.ts") || crate::shims::is_shim(sf) {
+                    continue;
+                }
                 let sf_path = source_file_to_abs_path(&sf);
 
                 deleted_ts_files.shift_remove(&sf_path);
@@ -315,6 +321,11 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
         };
         let _ = &mut emitted;
 
+        let prior_shims = self
+            .step
+            .as_ref()
+            .map_or_else(IndexMap::new, |s| s.prior_state.type_check_shim_texts.clone());
+
         let analyzed_state = Arc::new(AnalyzedIncrementalState {
             dep_graph: self.dep_graph.clone(),
             semantic_dep_graph: result.new_graph,
@@ -322,6 +333,7 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
             type_check_results: None,
             emitted,
             versions: self.versions.clone(),
+            type_check_shim_texts: prior_shims,
         });
 
         guard.state = IncrementalState::Analyzed(analyzed_state);
@@ -329,6 +341,17 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
             needs_emit: result.needs_emit,
             needs_type_check_emit: result.needs_type_check_emit,
         };
+    }
+
+    /// Records the latest rendered `.ngtypecheck.ts` shim contents on the analyzed state.
+    pub fn record_type_check_shim_texts(&self, shims: IndexMap<AbsoluteFsPath, String>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let IncrementalState::Analyzed(ref mut arc_state) = guard.state {
+            Arc::make_mut(arc_state).type_check_shim_texts = shims;
+        }
     }
 
     /// Marks `sf` as having been emitted in this compilation.

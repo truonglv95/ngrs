@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::expression_parser::lexer::Lexer;
 use crate::expression_parser::parser::Parser;
 use crate::ml_parser::html_parser::HtmlParser;
-use crate::ml_parser::html_whitespaces::remove_whitespace_nodes;
+use crate::ml_parser::html_whitespaces::remove_whitespace_nodes_without_root_context;
 use crate::ml_parser::lexer::{LexerRange, TokenizeOptions};
 use crate::render3::r3_ast as t;
 use crate::render3::r3_template_transform::{Render3ParseOptions, html_ast_to_render3_ast};
@@ -152,11 +152,11 @@ pub fn parse_template(
     root_nodes = i18n_meta_result.root_nodes;
 
     if !keep_whitespaces {
-        root_nodes = remove_whitespace_nodes(&root_nodes, true);
+        root_nodes = remove_whitespace_nodes_without_root_context(&root_nodes, true);
 
         if i18n_meta_visitor.has_i18n_meta {
             let mut second_i18n_visitor =
-                I18nMetaVisitor::new(false, true, true, Some(retain_empty_tokens));
+                I18nMetaVisitor::new(false, false, true, Some(retain_empty_tokens));
             root_nodes = second_i18n_visitor
                 .visit_all_with_errors(&root_nodes)
                 .root_nodes;

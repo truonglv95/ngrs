@@ -157,15 +157,60 @@ fn recursively_process_view(
         .prepend(update_vars.into_iter().map(ir::UpdateOp::Variable));
 
     let functions_len = job.views[&view_xref].functions.len();
+    let mut inline_fn_var_sets: Vec<Vec<ir::VariableOp>> = Vec::with_capacity(functions_len);
     for fn_idx in 0..functions_len {
         let fn_scope = get_scope_for_view(job, view_xref, parent_scope);
         let fn_vars = generate_variables_in_scope_for_view(job, view_xref, &fn_scope, true);
+        inline_fn_var_sets.push(fn_vars.clone());
         job.views
             .get_mut(&view_xref)
             .expect("view must exist")
             .functions[fn_idx]
             .ops
             .prepend(fn_vars.into_iter().map(ir::UpdateOp::Variable));
+    }
+
+    // Keep value-cloned `IrExpression::ArrowFunction` nodes inside `create` / `update` in sync
+    // with `view.functions` (matching JS shared object identity).
+    if !inline_fn_var_sets.is_empty() {
+        let view = job.views.get_mut(&view_xref).expect("view must exist");
+        let mut arrow_idx = 0usize;
+        let mut sync_arrow = |expr: o::Expression, _flags: ir::VisitorContextFlag| {
+            if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression(&expr) {
+                let cur_idx = arrow_idx;
+                arrow_idx += 1;
+                if let Some(vars) = inline_fn_var_sets.get(cur_idx) {
+                    let mut updated = arrow.clone();
+                    updated
+                        .ops
+                        .prepend(vars.iter().cloned().map(ir::UpdateOp::Variable));
+                    return updated.into_expr();
+                }
+            }
+            expr
+        };
+        view.create.for_each_mut(|op| {
+            if !matches!(
+                op,
+                ir::CreateOp::Animation(_)
+                    | ir::CreateOp::AnimationListener(_)
+                    | ir::CreateOp::Listener(_)
+                    | ir::CreateOp::TwoWayListener(_)
+            ) {
+                ir::transform_expressions_in_create_op(
+                    op,
+                    &mut sync_arrow,
+                    ir::VisitorContextFlag::None,
+                );
+            }
+        });
+        view.update.for_each_mut(|op| {
+            ir::transform_expressions_in_update_op(
+                op,
+                &mut sync_arrow,
+                ir::VisitorContextFlag::None,
+            );
+        });
     }
 }
 

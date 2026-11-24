@@ -3,13 +3,15 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/docs/src/properties_extractor.ts`.
 
+use indexmap::IndexMap;
+use rustc_hash::FxHashSet;
 use tsrs_ast::{
-    INTERNAL_SYMBOL_NAME_CONSTRUCTOR, Kind, ModifierFlags, Node, SymbolTable,
-    has_syntactic_modifier, is_call_signature_declaration, is_computed_property_name,
+    INTERNAL_SYMBOL_NAME_CONSTRUCTOR, Kind, ModifierFlags, Node, NodeId, Symbol, SymbolTable,
+    get_node_id, has_syntactic_modifier, is_call_signature_declaration, is_computed_property_name,
     is_construct_signature_declaration, is_constructor_declaration, is_function_declaration,
     is_method_declaration, is_parameter_property_declaration, is_property_declaration,
 };
-use tsrs_checker::{Checker, SignatureKind};
+use tsrs_checker::{Checker, SignatureKind, Type};
 use tsrs_core::P;
 
 use super::entities::{GenericEntry, MemberEntry, MemberTags, MethodEntry, PropertyEntry};
@@ -203,7 +205,9 @@ impl<'a> PropertiesExtractor<'a> {
 
     fn get_member_declarations(&mut self) -> Vec<P<Node>> {
         let ty = self.checker.get_type_at_location(self.declaration);
-        let instance_members = self.checker.get_properties_of_type_exported(ty).to_vec();
+        let instance_raw = self.checker.get_properties_of_type_exported(ty).to_vec();
+        let instance_members =
+            order_properties_by_inheritance(ty, instance_raw, false, self.checker);
         let constructor_sym = ty
             .symbol()
             .and_then(|s| s.members())
@@ -211,7 +215,8 @@ impl<'a> PropertiesExtractor<'a> {
 
         let static_members = if let Some(sym) = ty.symbol() {
             let ctor_ty = self.checker.get_type_of_symbol_exported(sym);
-            self.checker.get_properties_of_type_exported(ctor_ty).to_vec()
+            let static_raw = self.checker.get_properties_of_type_exported(ctor_ty).to_vec();
+            order_properties_by_inheritance(ty, static_raw, true, self.checker)
         } else {
             Vec::new()
         };
@@ -350,4 +355,112 @@ fn has_private_computed_property(property: P<Node>) -> bool {
         && name_node
             .expression()
             .is_some_and(|expr| node_text(expr).starts_with('ɵ'))
+}
+
+/// Orders resolved `Symbol`s from `checker.get_properties_of_type_exported` to match TypeScript
+/// 5.x's `resolveObjectTypeMembers` insertion order: own members of the derived class/interface
+/// first (in source declaration order), followed recursively by each direct `extends` base type
+/// before its ancestors (`Child` -> `Parent` -> `Ancestor`).
+fn order_properties_by_inheritance(
+    ty: P<Type>,
+    props: Vec<P<Symbol>>,
+    is_static: bool,
+    checker: &mut Checker,
+) -> Vec<P<Symbol>> {
+    if props.len() <= 1 {
+        return props;
+    }
+
+    let mut prop_map: IndexMap<String, P<Symbol>> = IndexMap::with_capacity(props.len());
+    for sym in props {
+        prop_map.insert(sym.name().to_owned(), sym);
+    }
+
+    let mut visited: FxHashSet<NodeId> = FxHashSet::default();
+    let mut seen_names: FxHashSet<String> = FxHashSet::default();
+    let mut ordered_names: Vec<String> = Vec::with_capacity(prop_map.len());
+    collect_ordered_member_names(
+        ty,
+        is_static,
+        checker,
+        &mut visited,
+        &mut seen_names,
+        &mut ordered_names,
+    );
+
+    let mut ordered: Vec<P<Symbol>> = Vec::with_capacity(prop_map.len());
+    for name in ordered_names {
+        if let Some(sym) = prop_map.shift_remove(&name) {
+            ordered.push(sym);
+        }
+    }
+    ordered.extend(prop_map.into_values());
+    ordered
+}
+
+fn collect_ordered_member_names(
+    ty: P<Type>,
+    is_static: bool,
+    checker: &mut Checker,
+    visited: &mut FxHashSet<NodeId>,
+    seen_names: &mut FxHashSet<String>,
+    ordered_names: &mut Vec<String>,
+) {
+    let target = ty.target().unwrap_or(ty);
+    let Some(sym) = target.symbol() else {
+        return;
+    };
+    let Some(&first_decl) = sym.declarations().first() else {
+        return;
+    };
+    if !visited.insert(get_node_id(first_decl)) {
+        return;
+    }
+
+    for &decl in sym.declarations() {
+        let is_class_like = matches!(decl.kind(), Kind::ClassDeclaration | Kind::ClassExpression);
+        for &member in decl.members() {
+            if !is_static && is_constructor_declaration(member) {
+                for &param in member.parameters() {
+                    if is_parameter_property_declaration(param, member)
+                        && let Some(name) = member_symbol_name(param)
+                        && seen_names.insert(name.clone())
+                    {
+                        ordered_names.push(name);
+                    }
+                }
+            } else if is_class_like {
+                if has_syntactic_modifier(member, ModifierFlags::Static) == is_static
+                    && let Some(name) = member_symbol_name(member)
+                    && seen_names.insert(name.clone())
+                {
+                    ordered_names.push(name);
+                }
+            } else if !is_static
+                && let Some(name) = member_symbol_name(member)
+                && seen_names.insert(name.clone())
+            {
+                ordered_names.push(name);
+            }
+        }
+    }
+
+    let base_types = checker.get_base_types_exported(target).to_vec();
+    for base_ty in base_types {
+        collect_ordered_member_names(
+            base_ty,
+            is_static,
+            checker,
+            visited,
+            seen_names,
+            ordered_names,
+        );
+    }
+}
+
+fn member_symbol_name(member: P<Node>) -> Option<String> {
+    member
+        .symbol()
+        .map(|s| s.name().to_owned())
+        .or_else(|| declaration_name_text(member))
 }

@@ -134,6 +134,9 @@ fn insert_debug_name_into_call_expression(
     let call = call_node.as_call_expression();
     let callee = call.expression();
     let args = call.arguments().nodes();
+    if args.last().is_some_and(|&a| tsrs_ast::is_spread_element(a)) {
+        return call_node;
+    }
     let is_required_input = is_required_input_function(callee);
     let has_no_args = args.is_empty();
     let config_position = usize::from(
@@ -151,10 +154,20 @@ fn insert_debug_name_into_call_expression(
             .nodes()
             .iter()
             .any(|&prop| {
-                is_property_assignment(prop)
+                (is_property_assignment(prop)
                     && prop
                         .name()
-                        .is_some_and(|n| is_identifier(n) && n.text() == "debugName")
+                        .is_some_and(|n| is_identifier(n) && n.text() == "debugName"))
+                    || (tsrs_ast::is_spread_assignment(prop)
+                        && tsrs_ast::is_parenthesized_expression(
+                            prop.as_spread_assignment().expression(),
+                        )
+                        && tsrs_ast::is_conditional_expression(
+                            prop.as_spread_assignment()
+                                .expression()
+                                .as_parenthesized_expression()
+                                .expression(),
+                        ))
             });
         if already_has_debug_name {
             return call_node;

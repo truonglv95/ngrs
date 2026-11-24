@@ -55,10 +55,6 @@ pub fn type_to_value(
         return early;
     }
 
-    if checker.is_unknown_symbol(decl) && !is_local_compilation {
-        return unknown_reference(type_node);
-    }
-
     // Whether we reached value emission in local compilation mode without confirming runtime value existence.
     let mut value_unverified = false;
 
@@ -286,33 +282,31 @@ fn resolve_type_symbols(type_ref: P<Node>, checker: &mut Checker) -> Option<Reso
             .filter(|&s| !checker.is_unknown_symbol(s))
     };
 
-    // If `type_name` is `ns.Missing` where `ns` is a valid namespace import from an unresolved module,
-    // `type_ref_symbol` can be `None` while `local_opt` is `Some(ns)`.
     let (local, type_ref_sym) = match (local_opt, type_ref_symbol) {
         (Some(l), Some(t)) => (l, t),
-        (Some(l), None) if left_most != type_name => (l, checker.get_unknown_symbol()),
         (None, Some(t)) => (t, t),
         (Some(_) | None, None) => {
+            if left_most != type_name {
+                return None;
+            }
             // In tsrs_checker, `param: ns` where `import * as ns from '...'` (or `import type { Missing }`)
             // resolves to `unknown_symbol` in type position when the symbol has no type-space meaning.
             // Check the binder's file-level `locals()` table for an import binding symbol.
+            let sf = tsrs_ast::get_source_file_of_node(type_name)?;
+            if sf.as_node().locals().is_none() {
+                tsrs_binder::bind_source_file(sf);
+            }
+            if let Some(locals) = sf.as_node().locals()
+                && let Some(bound_sym) = locals.lookup(left_most.text())
+                && bound_sym.declarations().first().is_some_and(|&d| {
+                    tsrs_ast::is_namespace_import(d)
+                        || tsrs_ast::is_import_specifier(d)
+                        || tsrs_ast::is_import_clause(d)
+                })
             {
-                let sf = tsrs_ast::get_source_file_of_node(type_name)?;
-                if sf.as_node().locals().is_none() {
-                    tsrs_binder::bind_source_file(sf);
-                }
-                if let Some(locals) = sf.as_node().locals()
-                    && let Some(bound_sym) = locals.lookup(left_most.text())
-                    && bound_sym.declarations().first().is_some_and(|&d| {
-                        tsrs_ast::is_namespace_import(d)
-                            || tsrs_ast::is_import_specifier(d)
-                            || tsrs_ast::is_import_clause(d)
-                    })
-                {
-                    (bound_sym, checker.get_unknown_symbol())
-                } else {
-                    return None;
-                }
+                (bound_sym, checker.get_unknown_symbol())
+            } else {
+                return None;
             }
         }
     };

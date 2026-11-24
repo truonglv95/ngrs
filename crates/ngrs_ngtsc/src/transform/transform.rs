@@ -410,7 +410,11 @@ fn transform_ivy_source_file_inner(
     }
 
     if class_compilation_map.is_empty() && deferrable_imports.is_empty() {
-        return file;
+        return super::implicit_signal_debug_name_transform::signal_metadata_transform(
+            file,
+            reflector,
+            Some(ctx),
+        );
     }
 
     let used_default_imports: RefCell<Vec<P<Node>>> = RefCell::new(Vec::new());
@@ -517,7 +521,7 @@ fn transform_ivy_source_file_inner(
             .as_source_file_p();
     }
 
-    sf
+    super::implicit_signal_debug_name_transform::signal_metadata_transform(sf, reflector, Some(ctx))
 }
 
 /// Erases TypeScript type annotations and lowers TypeScript runtime syntax (parameter properties,
@@ -562,6 +566,12 @@ pub fn emit_ivy_js(
     if let Some(runtime_syntax) = tstransforms::new_runtime_syntax_transformer(&tx_opts) {
         js_sf = runtime_syntax.transform_source_file(js_sf);
     }
+    if opts.target != ScriptTarget::default()
+        && opts.target < ScriptTarget::ES2022
+        && let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts)
+    {
+        js_sf = es_tx.transform_source_file(js_sf);
+    }
 
     js_sf = elide_unused_named_imports(js_sf, ctx);
 
@@ -575,7 +585,7 @@ pub fn emit_ivy_js(
     let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(ctx));
     let printed = printer.emit_source_file(js_sf);
     clear_tracked_synthetic_comments();
-    printed
+    crate::translator::typescript_ast_factory::apply_raw_template_overrides(printed)
 }
 
 type SyntheticCommentRecord = (Kind, String, bool);
@@ -752,7 +762,7 @@ pub fn emit_transformed_js_with_program(
     let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
     let printed = printer.emit_source_file(js_sf);
     clear_tracked_synthetic_comments();
-    printed
+    crate::translator::typescript_ast_factory::apply_raw_template_overrides(printed)
 }
 
 /// Transforms a `.d.ts` `SourceFile` with [`DtsTransformRegistry`] (`IvyDeclarationDtsTransform`)

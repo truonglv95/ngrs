@@ -53,14 +53,17 @@ pub fn parse(value: &str) -> Vec<String> {
                 }
             }
             CHAR_COLON => {
-                if current_prop.is_none() && paren_depth == 0 && quote == CHAR_QUOTE_NONE {
+                if current_prop.as_deref().is_none_or(str::is_empty)
+                    && paren_depth == 0
+                    && quote == CHAR_QUOTE_NONE
+                {
                     let raw = String::from_utf16_lossy(&utf16[prop_start..i - 1]);
                     current_prop = Some(hyphenate(raw.trim()));
                     value_start = i;
                 }
             }
             CHAR_SEMICOLON => {
-                if let Some(prop) = current_prop.as_ref()
+                if let Some(prop) = current_prop.as_deref().filter(|p| !p.is_empty())
                     && value_start > 0
                     && paren_depth == 0
                     && quote == CHAR_QUOTE_NONE
@@ -68,7 +71,7 @@ pub fn parse(value: &str) -> Vec<String> {
                     let style_val = String::from_utf16_lossy(&utf16[value_start..i - 1])
                         .trim()
                         .to_string();
-                    styles.push(prop.clone());
+                    styles.push(prop.to_string());
                     styles.push(style_val);
                     prop_start = i;
                     value_start = 0;
@@ -79,7 +82,7 @@ pub fn parse(value: &str) -> Vec<String> {
         }
     }
 
-    if let Some(prop) = current_prop
+    if let Some(prop) = current_prop.filter(|p| !p.is_empty())
         && value_start > 0
     {
         let style_val = String::from_utf16_lossy(&utf16[value_start..])

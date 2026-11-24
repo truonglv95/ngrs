@@ -262,11 +262,14 @@ where
         type_check_scope_registry: &'a TypeCheckScopeRegistry<S, M, H>,
         perf: &'a dyn PerfRecorder,
     ) -> Self {
+        let mut resolved_config: TypeCheckingConfig = config.into();
+        apply_tsconfig_type_checking_overrides(original_program, &mut resolved_config);
+
         Self {
             original_program,
             program_driver,
             type_check_adapter,
-            config: config.into(),
+            config: resolved_config,
             ref_emitter,
             reflector,
             use_case_sensitive_file_names,
@@ -1939,4 +1942,145 @@ fn build_missing_nolib_ambient_dts(program: &Program) -> Option<String> {
     }
 
     (!dts.is_empty()).then_some(dts)
+}
+
+fn apply_tsconfig_type_checking_overrides(program: &Program, config: &mut TypeCheckingConfig) {
+    let config_path = &program.options().config_file_path;
+    if config_path.is_empty() || !crate::file_system::is_file_system_configured() {
+        return;
+    }
+
+    let fs = crate::file_system::get_file_system();
+    let abs_config = fs.resolve(&[config_path.as_str()]);
+    let mut visited = rustc_hash::FxHashSet::default();
+    let Some(ng_opts) = read_merged_ng_options_from_tsconfig(&abs_config, &*fs, &mut visited)
+    else {
+        return;
+    };
+
+    let strict_templates = ng_opts
+        .get("strictTemplates")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(config.check_template_bodies);
+
+    // Mirror `NgCompiler.getTypeCheckingConfig()` in `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`:
+    // 1. `allowDomEventAssertion` is `true` for modern `@angular/core` (`>= 20.2.0` or unversioned).
+    let allow_dom_event_assertion = ng_opts
+        .get("_angularCoreVersion")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|v| core_version_at_least(v, (20, 2, 0)));
+    config.allow_dom_event_assertion = allow_dom_event_assertion;
+
+    // 2. `checkUnknownElements` and `checkTypeOfNgTemplateBindings` default to `false` in 3p Angular
+    //    unless explicitly overridden via `strictUnknownElements` / `strictNgTemplateTypes`.
+    config.check_unknown_elements = ng_opts
+        .get("strictUnknownElements")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    config.check_type_of_ng_template_bindings = ng_opts
+        .get("strictNgTemplateTypes")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    config.check_unclaimed_event_names = ng_opts
+        .get("strictUnclaimedEventNames")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    // 3. `strictTemplates: false` disables `checkTemplateBodies`, `checkControlFlowBodies`,
+    //    `checkTypeOfNonDomReferences`, and `checkTypeOfPipes` regardless of legacy `fullTemplateTypeCheck`.
+    config.check_template_bodies = strict_templates;
+    config.check_control_flow_bodies = strict_templates;
+    config.always_check_schema_in_template_bodies = strict_templates
+        || ng_opts
+            .get("annotateForClosureCompiler")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    config.check_type_of_non_dom_references = strict_templates;
+    config.check_type_of_pipes = strict_templates;
+
+    // 4. `strictInputTypes` controls both `checkTypeOfInputBindings` and `applyTemplateContextGuards`.
+    if let Some(strict_inputs) = ng_opts
+        .get("strictInputTypes")
+        .and_then(serde_json::Value::as_bool)
+    {
+        config.check_type_of_input_bindings = strict_inputs;
+        config.apply_template_context_guards = strict_inputs;
+    } else {
+        config.apply_template_context_guards = strict_templates;
+    }
+
+    // 5. `strictNullInputTypes` overrides `strictNullInputBindings` directly (`strictTemplates` default).
+    config.strict_null_input_bindings = ng_opts
+        .get("strictNullInputTypes")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(strict_templates);
+
+    // 6. `_enableTemplateTypeChecker` forces non-skipping of optional TCB ops (e.g. directive type ops).
+    if let Some(enable_ttc) = ng_opts
+        .get("_enableTemplateTypeChecker")
+        .and_then(serde_json::Value::as_bool)
+    {
+        config.enable_template_type_checker = enable_ttc;
+    }
+}
+
+fn read_merged_ng_options_from_tsconfig(
+    config_file: &AbsoluteFsPath,
+    fs: &dyn crate::file_system::FileSystem,
+    visited: &mut rustc_hash::FxHashSet<AbsoluteFsPath>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !visited.insert(config_file.clone()) {
+        return None;
+    }
+    let raw_text = fs.read_file(config_file).ok()?;
+    let json_val = crate::perform_compile::parse_jsonc(&raw_text).ok()?;
+
+    let mut merged = serde_json::Map::new();
+    let config_dir = fs.dirname_str(config_file.as_str());
+    let extends_list: Vec<&str> = match json_val.get("extends") {
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().filter_map(serde_json::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    };
+
+    for ext in extends_list {
+        for cand in [ext.to_owned(), format!("{ext}.json")] {
+            let resolved = fs.resolve(&[&config_dir, &cand]);
+            if fs.exists(&resolved)
+                && let Some(inherited) =
+                    read_merged_ng_options_from_tsconfig(&resolved, fs, visited)
+            {
+                for (k, v) in inherited {
+                    merged.insert(k, v);
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(own) = json_val
+        .get("angularCompilerOptions")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (k, v) in own {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    visited.remove(config_file);
+    Some(merged)
+}
+
+fn core_version_at_least(version: &str, min: (u32, u32, u32)) -> bool {
+    if version.starts_with("0.0.0") {
+        return true;
+    }
+    let core = version.split('-').next().unwrap_or(version);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch) >= min
 }

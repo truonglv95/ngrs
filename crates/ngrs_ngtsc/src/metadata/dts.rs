@@ -9,27 +9,22 @@
 use indexmap::IndexMap;
 use ngrs_compiler::property_mapping::ClassPropertyMapping;
 use ngrs_compiler::render3::view::t2_api::MatchSource;
-use rustc_hash::FxHashSet;
 use tsrs_ast::{
-    Kind, Node, NodeId, get_node_id, is_function_declaration, is_identifier, is_literal_type_node,
-    is_method_declaration, is_qualified_name, is_string_literal, is_tuple_type_node,
-    is_type_alias_declaration, is_type_literal_node, is_type_query_node, is_type_reference_node,
-    is_variable_declaration,
+    Kind, Node, is_identifier, is_literal_type_node, is_qualified_name, is_string_literal,
+    is_tuple_type_node, is_type_literal_node, is_type_query_node, is_type_reference_node,
 };
 use tsrs_core::P;
 
 use crate::imports::{OwningModule, Reference};
 use crate::reflection::{ClassDeclaration, ReflectionHost, TypeValueReference};
-use crate::util::typescript::get_source_file;
 
 use super::api::{
     DirectiveMeta, HostDirectiveMeta, HostDirectiveTarget, InputMapping, MetaKind, MetadataReader,
     NgModuleMeta, PipeMeta,
 };
 use super::util::{
-    ExtractedReferences, build_dts_class_reference, entity_name_identifier,
-    extra_reference_from_type_query, extract_directive_type_check_meta, read_base_class,
-    read_boolean_type, read_map_type, read_string_array_type, read_string_type,
+    ExtractedReferences, extra_reference_from_type_query, extract_directive_type_check_meta,
+    read_base_class, read_boolean_type, read_map_type, read_string_array_type, read_string_type,
     unwrap_type_element,
 };
 
@@ -251,198 +246,136 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
     }
 }
 
-fn evaluate_ng_module_type_arg(
+fn evaluate_ng_module_type_arg<H: ReflectionHost + ?Sized>(
     metadata_node: P<Node>,
-    reflector: &dyn ReflectionHost,
+    reflector: &H,
     best_guess_owning_module: Option<&OwningModule>,
 ) -> ExtractedReferences {
-    let mut visited = FxHashSet::default();
-    evaluate_type_for_references(
-        metadata_node,
-        reflector,
-        best_guess_owning_module,
-        &mut visited,
-    )
-}
-
-fn evaluate_type_for_references(
-    raw_node: P<Node>,
-    reflector: &dyn ReflectionHost,
-    best_guess_owning_module: Option<&OwningModule>,
-    visited: &mut FxHashSet<NodeId>,
-) -> ExtractedReferences {
-    let type_node = unwrap_type_element(raw_node);
-
-    if type_node.kind() == Kind::NeverKeyword {
+    let unwrapped = unwrap_type_element(metadata_node);
+    if unwrapped.kind() == Kind::NeverKeyword {
         return ExtractedReferences {
             result: Vec::new(),
             is_incomplete: false,
         };
     }
 
-    if is_tuple_type_node(type_node) {
-        let mut result = Vec::new();
-        let mut is_incomplete = false;
-        for &elem in type_node.as_tuple_type_node().elements().nodes() {
-            let sub =
-                evaluate_type_for_references(elem, reflector, best_guess_owning_module, visited);
-            result.extend(sub.result);
-            is_incomplete |= sub.is_incomplete;
-        }
-        return ExtractedReferences {
-            result,
-            is_incomplete,
-        };
-    }
-
-    if is_type_query_node(type_node) {
-        let expr_name = type_node.as_type_query_node().expr_name();
-        let Some(target_id) = entity_name_identifier(expr_name) else {
-            return ExtractedReferences {
-                result: Vec::new(),
-                is_incomplete: true,
-            };
-        };
-        let Some(decl) = reflector.get_declaration_of_identifier(target_id) else {
-            return ExtractedReferences {
-                result: Vec::new(),
-                is_incomplete: true,
-            };
-        };
-        let imp = reflector.get_import_of_identifier(target_id);
-        let next_owning = compute_next_owning(
-            &decl,
-            imp.as_ref().map(|i| i.from.as_str()),
-            type_node,
-            best_guess_owning_module,
-        );
-
-        if let Some(cls) = reflector.as_class_declaration(decl.node) {
-            let ref_ = build_dts_class_reference(
-                cls,
-                &decl,
-                imp.as_ref().map(|i| i.from.as_str()),
-                type_node,
-                best_guess_owning_module,
-            );
-            return ExtractedReferences {
-                result: vec![ref_],
-                is_incomplete: false,
-            };
-        }
-
-        let decl_id = get_node_id(decl.node);
-        if visited.insert(decl_id) {
-            if (is_function_declaration(decl.node)
-                || is_method_declaration(decl.node)
-                || decl.node.kind() == Kind::MethodSignature)
-                && let Some(ret_type) = decl.node.type_node()
-            {
-                return evaluate_type_for_references(
-                    ret_type,
-                    reflector,
-                    next_owning.as_ref(),
-                    visited,
-                );
-            }
-            if is_variable_declaration(decl.node)
-                && let Some(var_type) = decl.node.type_node()
-            {
-                return evaluate_type_for_references(
-                    var_type,
-                    reflector,
-                    next_owning.as_ref(),
-                    visited,
-                );
-            }
-        }
-
-        return ExtractedReferences {
-            result: Vec::new(),
-            is_incomplete: true,
-        };
-    }
-
-    if is_type_reference_node(type_node) {
-        if let Some(mwp_arg) = module_with_providers_type_argument(Some(type_node), reflector) {
-            return evaluate_type_for_references(
-                mwp_arg,
-                reflector,
-                best_guess_owning_module,
-                visited,
-            );
-        }
-
-        let type_name = type_node.as_type_reference_node().type_name();
-        let Some(target_id) = entity_name_identifier(type_name) else {
-            return ExtractedReferences {
-                result: Vec::new(),
-                is_incomplete: true,
-            };
-        };
-        let Some(decl) = reflector.get_declaration_of_identifier(target_id) else {
-            return ExtractedReferences {
-                result: Vec::new(),
-                is_incomplete: true,
-            };
-        };
-        let imp = reflector.get_import_of_identifier(target_id);
-        let next_owning = compute_next_owning(
-            &decl,
-            imp.as_ref().map(|i| i.from.as_str()),
-            type_node,
-            best_guess_owning_module,
-        );
-
-        if let Some(cls) = reflector.as_class_declaration(decl.node) {
-            let ref_ = build_dts_class_reference(
-                cls,
-                &decl,
-                imp.as_ref().map(|i| i.from.as_str()),
-                type_node,
-                best_guess_owning_module,
-            );
-            return ExtractedReferences {
-                result: vec![ref_],
-                is_incomplete: false,
-            };
-        }
-
-        let decl_id = get_node_id(decl.node);
-        if is_type_alias_declaration(decl.node)
-            && visited.insert(decl_id)
-            && let Some(aliased) = decl.node.as_type_alias_declaration().type_()
-        {
-            return evaluate_type_for_references(
-                aliased,
-                reflector,
-                next_owning.as_ref(),
-                visited,
-            );
-        }
-    }
-
-    ExtractedReferences {
-        result: Vec::new(),
-        is_incomplete: true,
-    }
+    let evaluator = crate::partial_evaluator::PartialEvaluator::new(reflector, None);
+    let ftr = |t: P<Node>| module_with_providers_type_argument(Some(t), reflector);
+    let value = evaluator.evaluate_type(unwrapped, best_guess_owning_module, None, Some(&ftr));
+    extract_references_from_resolved_value(
+        &value,
+        reflector,
+        &evaluator,
+        best_guess_owning_module,
+        &ftr,
+    )
 }
 
-fn compute_next_owning(
-    decl: &crate::reflection::Declaration,
-    import_from: Option<&str>,
-    origin: P<Node>,
+fn extract_references_from_resolved_value<H: ReflectionHost + ?Sized>(
+    value: &crate::partial_evaluator::ResolvedValue,
+    reflector: &H,
+    evaluator: &crate::partial_evaluator::PartialEvaluator<'_, H>,
     best_guess_owning_module: Option<&OwningModule>,
-) -> Option<OwningModule> {
-    let abs_from = decl
-        .via_module_name()
-        .or_else(|| import_from.filter(|spec| !spec.is_empty() && !spec.starts_with('.')));
-    if let Some(specifier) = abs_from {
-        let resolution_context = get_source_file(origin)
-            .map_or_else(String::new, |sf| sf.file_name().to_owned());
-        Some(OwningModule::new(specifier, resolution_context))
-    } else {
-        best_guess_owning_module.cloned()
+    ftr: &dyn crate::partial_evaluator::ForeignTypeResolver,
+) -> ExtractedReferences {
+    use crate::partial_evaluator::ResolvedValue;
+
+    let promote = |raw_ref: &Reference<P<Node>>| -> Option<Reference<ClassDeclaration>> {
+        let cls = reflector.as_class_declaration(raw_ref.node)?;
+        let mut out = if raw_ref.is_ambient {
+            Reference::ambient(cls)
+        } else {
+            Reference::with_owning_module(cls, raw_ref.best_guess_owning_module.clone())
+        };
+        out.synthetic = raw_ref.synthetic;
+        out.alias.clone_from(&raw_ref.alias);
+        for &id in raw_ref.identifiers() {
+            if !out.identifiers().contains(&id) {
+                out.add_identifier(id);
+            }
+        }
+        Some(out)
+    };
+
+    match value {
+        ResolvedValue::Array(items) => {
+            let mut result = Vec::new();
+            let mut is_incomplete = false;
+            for element in items {
+                match element {
+                    ResolvedValue::Reference(r) => {
+                        if let Some(cls_ref) = promote(r) {
+                            result.push(cls_ref);
+                        } else {
+                            is_incomplete = true;
+                        }
+                    }
+                    ResolvedValue::Dynamic(dyn_val) => {
+                        if let Some(mwp_inner) = ftr.resolve_type(dyn_val.node) {
+                            let sub_val = evaluator.evaluate_type(
+                                mwp_inner,
+                                best_guess_owning_module,
+                                None,
+                                Some(ftr),
+                            );
+                            let sub = extract_references_from_resolved_value(
+                                &sub_val,
+                                reflector,
+                                evaluator,
+                                best_guess_owning_module,
+                                ftr,
+                            );
+                            result.extend(sub.result);
+                            is_incomplete |= sub.is_incomplete;
+                        } else {
+                            is_incomplete = true;
+                        }
+                    }
+                    _ => {
+                        is_incomplete = true;
+                    }
+                }
+            }
+            ExtractedReferences {
+                result,
+                is_incomplete,
+            }
+        }
+        ResolvedValue::Reference(r) => {
+            if let Some(cls_ref) = promote(r) {
+                ExtractedReferences {
+                    result: vec![cls_ref],
+                    is_incomplete: false,
+                }
+            } else {
+                ExtractedReferences {
+                    result: Vec::new(),
+                    is_incomplete: true,
+                }
+            }
+        }
+        ResolvedValue::Dynamic(dyn_val) => {
+            if let Some(mwp_inner) = ftr.resolve_type(dyn_val.node) {
+                let sub_val =
+                    evaluator.evaluate_type(mwp_inner, best_guess_owning_module, None, Some(ftr));
+                extract_references_from_resolved_value(
+                    &sub_val,
+                    reflector,
+                    evaluator,
+                    best_guess_owning_module,
+                    ftr,
+                )
+            } else {
+                ExtractedReferences {
+                    result: Vec::new(),
+                    is_incomplete: true,
+                }
+            }
+        }
+        _ => ExtractedReferences {
+            result: Vec::new(),
+            is_incomplete: true,
+        },
     }
 }
 
@@ -589,9 +522,9 @@ fn read_host_directives_type(
 /// returns `Some(T)`.
 ///
 /// Mirrors `moduleWithProvidersTypeArgument` in `dts.ts`.
-pub fn module_with_providers_type_argument(
+pub fn module_with_providers_type_argument<H: ReflectionHost + ?Sized>(
     type_node: Option<P<Node>>,
-    host: &dyn ReflectionHost,
+    host: &H,
 ) -> Option<P<Node>> {
     let type_node = type_node?;
     if !is_type_reference_node(type_node) {

@@ -558,6 +558,29 @@ pub fn remove_whitespace_nodes(
     visit_all_with_siblings(&mut visitor, nodes)
 }
 
+/// Removes whitespace from `nodes` without top-level sibling context (`html.visitAll(new WhitespaceVisitor(preserve, undefined, false), nodes)`
+/// in Angular's `parseTemplate`), while still visiting element/block/expansion children with sibling context.
+pub fn remove_whitespace_nodes_without_root_context(
+    nodes: &[ast::Node],
+    preserve_significant_whitespace: bool,
+) -> Vec<ast::Node> {
+    let mut visitor = WhitespaceVisitor {
+        preserve_significant_whitespace,
+        original_node_map: None,
+        require_context: false,
+        icu_expansion_depth: 0,
+        node_id_counter: 0,
+    };
+    let mut empty_ctx = SiblingVisitorContext {
+        prev: None,
+        next: None,
+    };
+    nodes
+        .iter()
+        .filter_map(|node| node.visit(&mut visitor, &mut empty_ctx))
+        .collect()
+}
+
 /// Removes whitespace from a parsed HTML AST.
 pub fn remove_whitespaces(
     html_ast_with_errors: ParseTreeResult,

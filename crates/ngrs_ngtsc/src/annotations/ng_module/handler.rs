@@ -1260,8 +1260,9 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
                 }
                 ResolvedValue::Reference(raw_ref) => {
                     let Some(cls) = self.reflector.as_class_declaration(raw_ref.node) else {
+                        let err_node = raw_ref.get_origin_for_diagnostics(expr, None);
                         return Err(create_value_has_wrong_type_error(
-                            raw_ref.node,
+                            err_node,
                             entry,
                             format!(
                                 "Value at position {absolute_index} in the NgModule.{array_name} of {class_name} is not a class"

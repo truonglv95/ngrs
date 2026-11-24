@@ -377,9 +377,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
 
             if let Some(directive) = self.full_reader.get_directive_metadata(decl) {
                 if directive.is_standalone {
-                    let mut d = directive;
-                    d.r#ref = decl.clone();
-                    compilation_directives.insert(decl.node.clone(), d);
+                    compilation_directives.insert(decl.node.clone(), directive);
                 } else {
                     let kind = if directive.is_component {
                         NotStandaloneKind::Component
@@ -399,9 +397,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
 
             if let Some(pipe) = self.full_reader.get_pipe_metadata(decl) {
                 if pipe.is_standalone {
-                    let mut p = pipe;
-                    p.r#ref = decl.clone();
-                    compilation_pipes.insert(decl.node.clone(), p);
+                    compilation_pipes.insert(decl.node.clone(), pipe);
                 } else {
                     diagnostics.push(make_not_standalone_diagnostic(
                         self,
@@ -564,7 +560,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
             .collect();
         exported_deps.extend(export_pipes.into_values().map(ScopeDependency::Pipe));
 
-        let exported = ScopeData {
+        let mut exported = ScopeData {
             dependencies: exported_deps,
             is_poisoned,
         };
@@ -576,6 +572,11 @@ impl<'a> LocalModuleScopeRegistry<'a> {
             &exported.dependencies,
             &mut diagnostics,
         );
+
+        if !diagnostics.is_empty() {
+            is_poisoned = true;
+            exported.is_poisoned = true;
+        }
 
         let mut compilation_deps: Vec<ScopeDependency> = compilation_directives
             .into_values()

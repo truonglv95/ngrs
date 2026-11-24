@@ -5,7 +5,10 @@
 use indexmap::{IndexMap, IndexSet};
 use ngrs_compiler::output::output_ast::Expression;
 
-use super::api::{SemanticReference, SemanticSymbol, SemanticSymbolRef, SemanticSymbolSet};
+use super::api::{
+    SemanticReference, SemanticSymbol, SemanticSymbolRef, SemanticSymbolSet,
+    get_symbol_identifier, get_symbol_path,
+};
 use super::symbols::OpaqueSymbol;
 use crate::file_system::AbsoluteFsPath;
 use crate::reflection::ClassDeclaration;
@@ -129,6 +132,12 @@ impl SemanticDepGraphUpdater {
     pub fn get_symbol(&mut self, decl: ClassDeclaration) -> SemanticSymbolRef {
         if let Some(sym) = self.new_graph.get_symbol_by_decl(&decl) {
             return sym;
+        }
+        if let Some(id) = get_symbol_identifier(&decl) {
+            let path = get_symbol_path(&decl);
+            if let Some(sym) = self.new_graph.get_symbol_by_name(&path, &id) {
+                return sym;
+            }
         }
         if let Some(opaque) = self.opaque_symbols.get(&decl) {
             return opaque.clone();

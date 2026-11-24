@@ -22,6 +22,14 @@ pub type ResourceTransformFn = dyn Fn(&str, &ResourceHostContext) -> Result<Opti
     + Send
     + Sync;
 
+/// Custom `fileNameToModuleName(importedFilePath, containingFilePath)` callback mirroring
+/// `UnifiedModulesHost.fileNameToModuleName`.
+pub type FileNameToModuleNameFn = dyn Fn(&str, &str) -> String + Send + Sync;
+
+/// Optional write-file observer invoked whenever [`NgtscCompilerAdapter::write_file`] writes an
+/// output file (`(file_name, data)`).
+pub type WriteFileCallbackFn = dyn Fn(&str, &str) + Send + Sync;
+
 /// Host/environment adapter consumed by [`NgCompiler`](super::NgCompiler) for file I/O,
 /// entry-point metadata, shim detection, unified module naming, and component resource loading.
 ///
@@ -41,6 +49,16 @@ pub trait NgCompilerAdapter: SourceFileTypeIdentifier {
     /// applicable.
     fn unified_module_name(&self, _file_name: &str) -> Option<String> {
         None
+    }
+
+    /// Maps `(imported_file_path, containing_file_path)` to a module specifier when the host
+    /// implements `UnifiedModulesHost` (`fileNameToModuleName`).
+    fn file_name_to_module_name(
+        &self,
+        imported_file_path: &str,
+        _containing_file_path: &str,
+    ) -> Option<String> {
+        self.unified_module_name(imported_file_path)
     }
 
     /// Configured `rootDirs` (or `[rootDir]`) resolved as [`AbsoluteFsPath`]s.
@@ -159,6 +177,8 @@ pub struct NgtscCompilerAdapter {
     resource_paths: FxHashSet<String>,
     root_dirs: Vec<AbsoluteFsPath>,
     unified_module_id: Option<String>,
+    file_name_to_module_name_fn: Option<Arc<FileNameToModuleNameFn>>,
+    write_file_observer: Option<Arc<WriteFileCallbackFn>>,
     modified_resource_files: Option<FxHashSet<String>>,
 }
 
@@ -190,6 +210,8 @@ impl NgtscCompilerAdapter {
             resource_paths: FxHashSet::default(),
             root_dirs,
             unified_module_id: None,
+            file_name_to_module_name_fn: None,
+            write_file_observer: None,
             modified_resource_files,
         }
     }
@@ -213,6 +235,23 @@ impl NgtscCompilerAdapter {
     #[must_use]
     pub fn with_unified_module_id(mut self, unified_module_id: Option<String>) -> Self {
         self.unified_module_id = unified_module_id;
+        self
+    }
+
+    /// Sets a custom `fileNameToModuleName` callback (`UnifiedModulesHost`).
+    #[must_use]
+    pub fn with_file_name_to_module_name(
+        mut self,
+        f: Option<Arc<FileNameToModuleNameFn>>,
+    ) -> Self {
+        self.file_name_to_module_name_fn = f;
+        self
+    }
+
+    /// Sets an observer callback invoked on every `write_file` call.
+    #[must_use]
+    pub fn with_write_file_observer(mut self, f: Option<Arc<WriteFileCallbackFn>>) -> Self {
+        self.write_file_observer = f;
         self
     }
 
@@ -261,6 +300,17 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
         self.unified_module_id.clone()
     }
 
+    fn file_name_to_module_name(
+        &self,
+        imported_file_path: &str,
+        containing_file_path: &str,
+    ) -> Option<String> {
+        if let Some(f) = &self.file_name_to_module_name_fn {
+            return Some(f(imported_file_path, containing_file_path));
+        }
+        self.unified_module_id.clone()
+    }
+
     fn root_dirs(&self) -> &[AbsoluteFsPath] {
         &self.root_dirs
     }
@@ -274,7 +324,13 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
     }
 
     fn write_file(&self, file_name: &str, data: &str) -> Result<(), String> {
-        self.host.write_file(file_name, data).map_err(|e| e.to_string())
+        let res = self.host.write_file(file_name, data).map_err(|e| e.to_string());
+        if res.is_ok()
+            && let Some(obs) = &self.write_file_observer
+        {
+            obs(file_name, data);
+        }
+        res
     }
 
     fn get_current_directory(&self) -> String {

@@ -144,9 +144,6 @@ impl<'a, H: ReflectionHost + ?Sized> StaticInterpreter<'a, H> {
             Kind::TypeAssertionExpression => {
                 self.visit_expression(node.as_type_assertion().expression(), context)
             }
-            Kind::ArrowFunction | Kind::FunctionExpression => {
-                ResolvedValue::Reference(self.get_reference(node, context))
-            }
             _ if self.host.is_class(node) => self.visit_declaration(node, context),
             _ => return ResolvedValue::Dynamic(Box::new(DynamicValue::from_unsupported_syntax(node))),
         };

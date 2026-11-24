@@ -40,7 +40,7 @@ pub struct ExtractedReferences {
     pub is_incomplete: bool,
 }
 
-/// Unwraps tuple member wrappers (`NamedTupleMember`, `OptionalType`, `RestType`, `ParenthesizedType`).
+/// Unwraps tuple member wrappers (`NamedTupleMember`, `OptionalType`, `RestType`, `ParenthesizedType`, `TypeOperator`).
 pub(crate) fn unwrap_type_element(mut node: P<Node>) -> P<Node> {
     loop {
         if is_named_tuple_member(node) {
@@ -51,6 +51,8 @@ pub(crate) fn unwrap_type_element(mut node: P<Node>) -> P<Node> {
             node = node.as_rest_type_node().type_();
         } else if is_parenthesized_type_node(node) {
             node = node.as_parenthesized_type_node().type_();
+        } else if node.kind() == Kind::TypeOperator {
+            node = node.as_type_operator_node().type_();
         } else {
             return node;
         }

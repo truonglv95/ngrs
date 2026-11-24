@@ -20,7 +20,20 @@ pub fn core_version_supports_feature(core_version: &str, min_supported_version: 
     let Some(core_parsed) = SemverTuple::parse(trimmed) else {
         return false;
     };
-    let Some(min_parsed) = SemverTuple::parse(min_supported_version.trim()) else {
+    let min_trimmed = min_supported_version.trim();
+    if let Some(after_ge) = min_trimmed.strip_prefix(">=") {
+        let Some(min_parsed) = SemverTuple::parse(after_ge.trim()) else {
+            return false;
+        };
+        return core_parsed >= min_parsed;
+    }
+    if let Some(after_gt) = min_trimmed.strip_prefix('>') {
+        let Some(min_parsed) = SemverTuple::parse(after_gt.trim()) else {
+            return false;
+        };
+        return core_parsed > min_parsed;
+    }
+    let Some(min_parsed) = SemverTuple::parse(min_trimmed) else {
         return false;
     };
 
