@@ -3,6 +3,8 @@
 //! Reference: `_submodules/angular/packages/compiler/src/i18n/serializers/serializer.ts`
 
 use std::collections::HashMap;
+use std::ops::Index;
+use std::sync::{Arc, OnceLock};
 
 use indexmap::IndexMap;
 
@@ -11,11 +13,131 @@ use crate::i18n::i18n_ast::{
     Text, Visitor,
 };
 
+type LazyNodeLoader = Arc<dyn Fn() -> Result<Vec<Node>, String> + Send + Sync>;
+
+#[derive(Clone)]
+enum I18nNodesEntry {
+    Eager(Vec<Node>),
+    Lazy {
+        loader: LazyNodeLoader,
+        cached: OnceLock<Result<Vec<Node>, String>>,
+    },
+}
+
+impl std::fmt::Debug for I18nNodesEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Eager(nodes) => f.debug_tuple("Eager").field(nodes).finish(),
+            Self::Lazy { cached, .. } => f.debug_struct("Lazy").field("cached", cached).finish(),
+        }
+    }
+}
+
+impl I18nNodesEntry {
+    fn resolve(&self) -> Result<&[Node], &str> {
+        match self {
+            Self::Eager(nodes) => Ok(nodes.as_slice()),
+            Self::Lazy { loader, cached } => cached
+                .get_or_init(|| (loader)())
+                .as_deref()
+                .map_err(String::as_str),
+        }
+    }
+}
+
+/// Map of message IDs to translated i18n AST nodes, supporting both eager (XLIFF/XLIFF2) and
+/// on-demand lazy evaluation (XTB `createLazyProperty`).
+#[derive(Debug, Clone, Default)]
+pub struct I18nNodesMap {
+    entries: IndexMap<String, I18nNodesEntry>,
+}
+
+impl I18nNodesMap {
+    /// Creates an empty [`I18nNodesMap`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an [`I18nNodesMap`] from eagerly parsed node vectors.
+    pub fn from_eager(map: IndexMap<String, Vec<Node>>) -> Self {
+        let entries = map
+            .into_iter()
+            .map(|(k, v)| (k, I18nNodesEntry::Eager(v)))
+            .collect();
+        Self { entries }
+    }
+
+    /// Inserts an eagerly evaluated message entry.
+    pub fn insert_eager(&mut self, id: String, nodes: Vec<Node>) {
+        self.entries.insert(id, I18nNodesEntry::Eager(nodes));
+    }
+
+    /// Inserts a lazily evaluated message entry (mirrors Angular's `createLazyProperty` in `xtb.ts`).
+    pub fn insert_lazy(
+        &mut self,
+        id: String,
+        loader: impl Fn() -> Result<Vec<Node>, String> + Send + Sync + 'static,
+    ) {
+        self.entries.insert(
+            id,
+            I18nNodesEntry::Lazy {
+                loader: Arc::new(loader),
+                cached: OnceLock::new(),
+            },
+        );
+    }
+
+    /// Number of message entries in the map.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if there are no message entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` if `id` is present in the map (without forcing lazy evaluation).
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// Iterates over message IDs in insertion order (without forcing lazy evaluation).
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
+    /// Resolves and returns the nodes for `id`, or `Some(Err(...))` if lazy parsing fails.
+    pub fn try_get(&self, id: &str) -> Option<Result<&[Node], &str>> {
+        self.entries.get(id).map(I18nNodesEntry::resolve)
+    }
+
+    /// Resolves and returns the nodes for `id`, panicking if lazy parsing fails.
+    pub fn get(&self, id: &str) -> Option<&[Node]> {
+        self.try_get(id)
+            .map(|res| res.unwrap_or_else(|err| panic!("{err}")))
+    }
+}
+
+impl From<IndexMap<String, Vec<Node>>> for I18nNodesMap {
+    fn from(map: IndexMap<String, Vec<Node>>) -> Self {
+        Self::from_eager(map)
+    }
+}
+
+impl Index<&str> for I18nNodesMap {
+    type Output = [Node];
+
+    fn index(&self, index: &str) -> &Self::Output {
+        self.get(index).expect("no entry found for key")
+    }
+}
+
 /// Output returned by [`Serializer::load`].
 #[derive(Debug, Clone)]
 pub struct SerializerLoadResult {
     pub locale: Option<String>,
-    pub i18n_nodes_by_msg_id: IndexMap<String, Vec<Node>>,
+    pub i18n_nodes_by_msg_id: I18nNodesMap,
 }
 
 /// Base trait for i18n translation file serializers (XLIFF 1.2, XLIFF 2.0, XMB, XTB).

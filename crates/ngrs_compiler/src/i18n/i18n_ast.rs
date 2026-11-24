@@ -449,6 +449,50 @@ impl RecurseVisitor {
     pub fn new() -> Self {
         Self
     }
+
+    /// Recursively visits all children of `container` using `visitor`.
+    pub fn visit_container_with<C: Copy, V: Visitor<C, Result = ()> + ?Sized>(
+        visitor: &mut V,
+        container: &Container,
+        context: C,
+    ) {
+        for child in &container.children {
+            child.visit(visitor, context);
+        }
+    }
+
+    /// Recursively visits all cases of `icu` using `visitor`.
+    pub fn visit_icu_with<C: Copy, V: Visitor<C, Result = ()> + ?Sized>(
+        visitor: &mut V,
+        icu: &Icu,
+        context: C,
+    ) {
+        for case_node in icu.cases.values() {
+            case_node.visit(visitor, context);
+        }
+    }
+
+    /// Recursively visits all children of `ph` using `visitor`.
+    pub fn visit_tag_placeholder_with<C: Copy, V: Visitor<C, Result = ()> + ?Sized>(
+        visitor: &mut V,
+        ph: &TagPlaceholder,
+        context: C,
+    ) {
+        for child in &ph.children {
+            child.visit(visitor, context);
+        }
+    }
+
+    /// Recursively visits all children of `ph` using `visitor`.
+    pub fn visit_block_placeholder_with<C: Copy, V: Visitor<C, Result = ()> + ?Sized>(
+        visitor: &mut V,
+        ph: &BlockPlaceholder,
+        context: C,
+    ) {
+        for child in &ph.children {
+            child.visit(visitor, context);
+        }
+    }
 }
 
 impl Visitor<()> for RecurseVisitor {
@@ -456,32 +500,24 @@ impl Visitor<()> for RecurseVisitor {
 
     fn visit_text(&mut self, _text: &Text, _context: ()) {}
 
-    fn visit_container(&mut self, container: &Container, _context: ()) {
-        for child in &container.children {
-            child.visit(self, ());
-        }
+    fn visit_container(&mut self, container: &Container, context: ()) {
+        Self::visit_container_with(self, container, context);
     }
 
-    fn visit_icu(&mut self, icu: &Icu, _context: ()) {
-        for case_node in icu.cases.values() {
-            case_node.visit(self, ());
-        }
+    fn visit_icu(&mut self, icu: &Icu, context: ()) {
+        Self::visit_icu_with(self, icu, context);
     }
 
-    fn visit_tag_placeholder(&mut self, ph: &TagPlaceholder, _context: ()) {
-        for child in &ph.children {
-            child.visit(self, ());
-        }
+    fn visit_tag_placeholder(&mut self, ph: &TagPlaceholder, context: ()) {
+        Self::visit_tag_placeholder_with(self, ph, context);
     }
 
     fn visit_placeholder(&mut self, _ph: &Placeholder, _context: ()) {}
 
     fn visit_icu_placeholder(&mut self, _ph: &IcuPlaceholder, _context: ()) {}
 
-    fn visit_block_placeholder(&mut self, ph: &BlockPlaceholder, _context: ()) {
-        for child in &ph.children {
-            child.visit(self, ());
-        }
+    fn visit_block_placeholder(&mut self, ph: &BlockPlaceholder, context: ()) {
+        Self::visit_block_placeholder_with(self, ph, context);
     }
 }
 

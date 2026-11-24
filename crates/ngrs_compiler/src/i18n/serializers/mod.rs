@@ -12,7 +12,7 @@ pub mod xtb;
 
 pub use placeholder::PlaceholderRegistry;
 pub use serializer::{
-    PlaceholderMapper, Serializer, SerializerLoadResult, SimplePlaceholderMapper,
+    I18nNodesMap, PlaceholderMapper, Serializer, SerializerLoadResult, SimplePlaceholderMapper,
 };
 pub use xliff::Xliff;
 pub use xliff2::Xliff2;

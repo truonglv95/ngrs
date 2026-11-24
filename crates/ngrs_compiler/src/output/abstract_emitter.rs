@@ -228,12 +228,9 @@ impl EmitterVisitorContext {
     pub fn span_of(&self, line: usize, column: usize) -> Option<&ParseSourceSpan> {
         let emitted_line = self.lines.get(line)?;
         let indent_len = emitted_line.indent * INDENT_WITH.len();
-        if column < indent_len {
-            return None;
-        }
-        let mut columns_left = column - indent_len;
+        let mut columns_left = (column as isize) - (indent_len as isize);
         for (part_index, part) in emitted_line.parts.iter().enumerate() {
-            let part_len = part.encode_utf16().count();
+            let part_len = part.encode_utf16().count() as isize;
             if part_len > columns_left {
                 return emitted_line.src_spans[part_index].as_ref();
             }
@@ -705,7 +702,7 @@ pub trait AbstractEmitter:
         ctx.inc_indent();
         self.visit_all_statements(&ast.statements, ctx);
         ctx.dec_indent();
-        ctx.print(ast.source_span.as_ref(), "}", false);
+        ctx.println(ast.source_span.as_ref(), "}");
     }
 
     fn emit_arrow_function_expr(
@@ -729,7 +726,7 @@ pub trait AbstractEmitter:
                 ctx.inc_indent();
                 self.visit_all_statements(stmts, ctx);
                 ctx.dec_indent();
-                ctx.print(ast.source_span.as_ref(), "}", false);
+                ctx.println(ast.source_span.as_ref(), "}");
             }
             ArrowFunctionBody::Expr(body_expr) => {
                 let should_paren = self.should_parenthesize(body_expr, false, true);
@@ -752,7 +749,7 @@ pub trait AbstractEmitter:
         self.print_leading_comments(&ast.leading_comments, ast.source_span.as_ref(), ctx);
         let op_str = ast.operator.as_str();
         let is_last_if = self.state().last_if_condition == Some(std::ptr::from_ref(ast) as usize);
-        let parens = ast.parens && !is_last_if;
+        let parens = !is_last_if;
         if parens {
             ctx.print(ast.source_span.as_ref(), "(", false);
         }
@@ -846,11 +843,7 @@ pub trait AbstractEmitter:
                     } else if has_leading_comments {
                         ctx.println(ast.source_span.as_ref(), "");
                     }
-                    self.print_leading_comments(
-                        &prop.leading_comments,
-                        ast.source_span.as_ref(),
-                        ctx,
-                    );
+                    self.print_leading_comments(&prop.leading_comments, None, ctx);
                     let escaped_key =
                         self.escape_string_or_identifier(&prop.key, prop.quoted, false);
                     ctx.print(

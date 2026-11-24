@@ -158,7 +158,7 @@ impl Serializer for Xliff2 {
 
         Ok(SerializerLoadResult {
             locale,
-            i18n_nodes_by_msg_id,
+            i18n_nodes_by_msg_id: i18n_nodes_by_msg_id.into(),
         })
     }
 

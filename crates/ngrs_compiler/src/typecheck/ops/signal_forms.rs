@@ -4,7 +4,7 @@
 
 use indexmap::IndexSet;
 
-use crate::expression_parser::ast::{AST, BindingType, Call, PropertyRead, SafeCall};
+use crate::expression_parser::ast::{AST, BindingType};
 use crate::render3::r3_ast::{BoundAttribute, Element};
 use crate::render3::view::t2_api::DirectiveOwner;
 
@@ -12,7 +12,9 @@ use crate::typecheck::api::TcbDirectiveMetadata;
 use crate::typecheck::oob::{ElementOrTemplate, FormFieldUnsupportedNode};
 
 use super::base::TcbOp;
-use super::bindings::{TcbAttrValue, TcbBoundAttribute, TcbBoundAttributeInput};
+use super::bindings::{
+    SyntheticFieldBindingKind, TcbAttrValue, TcbBoundAttribute, TcbBoundAttributeInput,
+};
 use super::codegen::{TcbExpr, declare_variable};
 use super::context::Context;
 use super::expression::tcb_expression;
@@ -321,43 +323,27 @@ fn get_synthetic_field_bound_input(
         return None;
     }
 
-    let span = field_binding.value.ast.span();
-    let source_span = field_binding.value.ast.source_span();
-    let outer_call = AST::Call(Call::new(
-        span,
-        source_span,
-        field_binding.value.ast.clone(),
-        Vec::new(),
-        source_span,
-    ));
-    let read = AST::PropertyRead(PropertyRead::new(
-        span,
-        source_span,
-        source_span,
-        outer_call,
-        field_property_name,
-    ));
+    let source_span = field_binding.value.source_span;
 
     let is_two_way_binding = (custom_field_type == Some(CustomFormControlType::Value)
         && input_name == "value")
         || (custom_field_type == Some(CustomFormControlType::Checkbox) && input_name == "checked");
 
-    let value_ast = if is_two_way_binding {
-        read
+    let kind = if is_two_way_binding {
+        SyntheticFieldBindingKind::Read
     } else if FORM_CONTROL_OPTIONAL_FIELDS.contains(&field_property_name) {
-        AST::SafeCall(SafeCall::new(
-            span,
-            source_span,
-            read,
-            Vec::new(),
-            source_span,
-        ))
+        SyntheticFieldBindingKind::SafeCall
     } else {
-        AST::Call(Call::new(span, source_span, read, Vec::new(), source_span))
+        SyntheticFieldBindingKind::Call
     };
 
     Some(TcbBoundAttribute {
-        value: TcbAttrValue::Ast(value_ast),
+        value: TcbAttrValue::SyntheticField {
+            field_ast: field_binding.value.ast.clone(),
+            source_span,
+            field_property_name: field_property_name.to_string(),
+            kind,
+        },
         source_span: field_binding.source_span.clone(),
         key_span: Some(field_binding.key_span.clone()),
         inputs: inputs

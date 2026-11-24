@@ -316,10 +316,13 @@ impl<'a, S: BuildHasher> ExtractorMergerVisitor<'a, S> {
                     self.close_translatable_section(html_node, &block_children);
                     self.in_i18n_block = false;
                     let message = self.add_message(&block_children, Some(&block_meta));
-                    if let Some(translated) = self.translate_message(html_node, message.as_ref()) {
-                        return self.visit_all(&translated);
+                    if self.mode == VisitorMode::Merge {
+                        let nodes = self
+                            .translate_message(html_node, message.as_ref())
+                            .unwrap_or(block_children);
+                        return self.visit_all(&nodes);
                     }
-                    return self.visit_all(&block_children);
+                    return Vec::new();
                 }
                 self.report_error(
                     html_node,

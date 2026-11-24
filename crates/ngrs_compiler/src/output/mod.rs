@@ -7,6 +7,7 @@ pub mod abstract_js_emitter;
 pub mod js_emitter;
 pub mod map_util;
 pub mod output_ast;
+pub mod output_jit;
 pub mod source_map;
 
 pub use abstract_emitter::{
@@ -16,6 +17,10 @@ pub use abstract_emitter::{
 pub use abstract_js_emitter::{AbstractJsEmitterVisitor, MAKE_TEMPLATE_OBJECT_POLYFILL};
 pub use js_emitter::{JsEmitter, JsEmitterOptions};
 pub use map_util::{MapEntry, MapLiteral, map_entry, map_literal, map_literal_from_entries};
+pub use output_jit::{
+    ExternalReferenceResolver, JitCompiledFunction, JitEmitterVisitor, JitEvalError, JitEvaluator,
+    JitExternalValue, R3JitError, R3JitReflector, identifier_name_for_jit, is_use_strict_statement,
+};
 pub use output_ast::{
     ArrayType, ArrowFunctionBody, ArrowFunctionExpr, AstTransformer, BOOL_TYPE, BinaryOperator,
     BinaryOperatorExpr, BuiltinType, BuiltinTypeName, CommaExpr, ConditionalExpr, CookedRawString,

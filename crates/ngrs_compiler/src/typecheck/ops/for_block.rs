@@ -56,13 +56,15 @@ impl TcbOp for TcbForOfOp {
         let expr =
             tcb_expression(&self.block.expression, tcb, self.scope).wrapped_for_type_checker();
         let expression = TcbExpr::new(format!("{}!", expr.print()))
-            .with_parse_span_info(self.block.expression.ast.source_span());
+            .with_parse_span_info(self.block.expression.source_span);
 
-        let mut statements = loop_scope.render(tcb);
-        if let Some(track_by) = &self.block.track_by {
+        let track_expr = self.block.track_by.as_ref().map(|track_by| {
             let mut track_hooks = ForLoopTrackHooks::new(&self.block);
-            let track_expr = translate_with_hooks(&track_by.ast, tcb, loop_scope, &mut track_hooks);
-            statements.push(track_expr);
+            translate_with_hooks(&track_by.ast, tcb, loop_scope, &mut track_hooks)
+        });
+        let mut statements = loop_scope.render(tcb);
+        if let Some(expr) = track_expr {
+            statements.push(expr);
         }
 
         self.scope.add_statement(

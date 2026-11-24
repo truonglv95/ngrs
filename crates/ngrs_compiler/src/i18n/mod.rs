@@ -28,7 +28,7 @@ pub use i18n_html_parser::{I18NHtmlParser, create_serializer};
 pub use i18n_parser::{I18nMessageFactory, VisitNodeFn, create_i18n_message_factory};
 pub use message_bundle::MessageBundle;
 pub use serializers::{
-    PlaceholderMapper, PlaceholderRegistry, RawXtbBundle, Serializer, SerializerLoadResult,
-    SimplePlaceholderMapper, Xliff, Xliff2, Xmb, Xtb,
+    I18nNodesMap, PlaceholderMapper, PlaceholderRegistry, RawXtbBundle, Serializer,
+    SerializerLoadResult, SimplePlaceholderMapper, Xliff, Xliff2, Xmb, Xtb,
 };
 pub use translation_bundle::{Console, DigestFn, MapperFactoryFn, TranslationBundle};

@@ -190,7 +190,7 @@ impl WrappedNode {
     }
 
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.0.as_any().downcast_ref::<T>()
+        (*self.0).as_any().downcast_ref::<T>()
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -2731,6 +2731,19 @@ impl Expression {
 
     fn bin_op(self, op: BinaryOperator, rhs: Self) -> Self {
         Self::BinaryOperator(BinaryOperatorExpr::new(op, self, rhs, None, None, Vec::new()))
+    }
+
+    #[must_use]
+    pub fn set(self, rhs: Self) -> Self {
+        let span = self.source_span().cloned();
+        Self::BinaryOperator(BinaryOperatorExpr::new(
+            BinaryOperator::Assign,
+            self,
+            rhs,
+            None,
+            span,
+            Vec::new(),
+        ))
     }
 
     #[must_use]

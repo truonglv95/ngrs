@@ -19,6 +19,8 @@ pub enum SourceMapError {
     NoCurrentLine,
     #[error("Unknown source file \"{0}\"")]
     UnknownSourceFile(String),
+    #[error("The column in the generated code must be provided")]
+    MissingColumn,
     #[error("Mapping should be added in output order")]
     MappingOutOfOrder,
     #[error("The source location must be provided when a source url is provided")]
@@ -140,7 +142,7 @@ impl SourceMapGenerator {
     /// Adds a source mapping segment to the current generated line.
     pub fn add_mapping(
         &mut self,
-        col0: usize,
+        col0: impl Into<Option<usize>>,
         source_url: Option<&str>,
         source_line0: Option<usize>,
         source_col0: Option<usize>,
@@ -148,16 +150,22 @@ impl SourceMapGenerator {
         if self.lines.is_empty() {
             return Err(SourceMapError::NoCurrentLine);
         }
-        if let Some(url) = source_url {
-            if !self.sources_content.contains_key(url) {
-                return Err(SourceMapError::UnknownSourceFile(url.to_string()));
-            }
-            if !url.is_empty() && (source_line0.is_none() || source_col0.is_none()) {
-                return Err(SourceMapError::MissingSourceLocation);
-            }
+        if let Some(url) = source_url
+            && !self.sources_content.contains_key(url)
+        {
+            return Err(SourceMapError::UnknownSourceFile(url.to_string()));
         }
+        let Some(col0) = col0.into() else {
+            return Err(SourceMapError::MissingColumn);
+        };
         if col0 < self.last_col0 {
             return Err(SourceMapError::MappingOutOfOrder);
+        }
+        if let Some(url) = source_url
+            && !url.is_empty()
+            && (source_line0.is_none() || source_col0.is_none())
+        {
+            return Err(SourceMapError::MissingSourceLocation);
         }
 
         self.has_mappings = true;

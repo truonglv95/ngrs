@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 
 use crate::i18n::i18n_ast as i18n;
 use crate::i18n::serializers::serializer::{
-    PlaceholderMapper, Serializer, SerializerLoadResult, SimplePlaceholderMapper,
+    I18nNodesMap, PlaceholderMapper, Serializer, SerializerLoadResult, SimplePlaceholderMapper,
 };
 use crate::i18n::serializers::xmb::{digest, to_public_name};
 use crate::ml_parser::ast as ml;
@@ -91,7 +91,7 @@ impl Serializer for Xtb {
 
     fn load(&self, content: &str, url: &str) -> Result<SerializerLoadResult, String> {
         let mut xtb_parser = XtbParser::new();
-        let (locale, msg_id_to_html, mut errors) = xtb_parser.parse(content, url);
+        let (locale, msg_id_to_html, errors) = xtb_parser.parse(content, url);
 
         if !errors.is_empty() {
             let joined = errors
@@ -102,22 +102,25 @@ impl Serializer for Xtb {
             return Err(format!("xtb parse errors:\n{joined}"));
         }
 
-        let mut i18n_nodes_by_msg_id: IndexMap<String, Vec<i18n::Node>> = IndexMap::new();
-        let mut converter = XmlToI18n::new();
-
+        // Delay conversion of XTB inner XML to i18n nodes so non-Angular messages in shared XTB
+        // bundles do not fail `load` unless accessed (mirrors `createLazyProperty` in `xtb.ts`).
+        let mut i18n_nodes_by_msg_id = I18nNodesMap::new();
         for (msg_id, html_str) in msg_id_to_html {
-            let (i18n_nodes, e) = converter.convert(&html_str, url);
-            errors.extend(e);
-            i18n_nodes_by_msg_id.insert(msg_id, i18n_nodes);
-        }
-
-        if !errors.is_empty() {
-            let joined = errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(format!("xtb parse errors:\n{joined}"));
+            let url_owned = url.to_string();
+            i18n_nodes_by_msg_id.insert_lazy(msg_id, move || {
+                let mut converter = XmlToI18n::new();
+                let (i18n_nodes, e) = converter.convert(&html_str, &url_owned);
+                if !e.is_empty() {
+                    let joined = e
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Err(format!("xtb parse errors:\n{joined}"))
+                } else {
+                    Ok(i18n_nodes)
+                }
+            });
         }
 
         Ok(SerializerLoadResult {

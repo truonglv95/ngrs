@@ -16,7 +16,9 @@ use crate::typecheck::api::TcbDirectiveMetadata;
 use crate::typecheck::oob::ElementOrTemplate;
 
 use super::base::TcbOp;
-use super::bindings::{TcbAttrValue, get_bound_attributes, widen_ast_binding, widen_binding};
+use super::bindings::{
+    SyntheticFieldBindingKind, TcbAttrValue, get_bound_attributes, widen_ast_binding, widen_binding,
+};
 use super::codegen::{TcbExpr, declare_variable};
 use super::context::Context;
 use super::expression::{tcb_expression, unwrap_writable_signal};
@@ -32,6 +34,44 @@ pub fn translate_input(value: &TcbAttrValue, tcb: &mut Context<'_>, scope: Scope
     match value {
         TcbAttrValue::Text(s) => TcbExpr::new(TcbExpr::quote_and_escape(s)),
         TcbAttrValue::Ast(ast) => tcb_expression(ast, tcb, scope),
+        TcbAttrValue::SyntheticField {
+            field_ast,
+            source_span,
+            field_property_name,
+            kind,
+        } => {
+            // In Angular (`signal_forms.ts`), `outerCall = new Call(span, sourceSpan, fieldBinding.value, ...)`
+            // passes `fieldBinding.value` (`ASTWithSource`) as the `Call` receiver, so `visitCall`
+            // translates the receiver via `this.translate(ast.receiver)` rather than unparenthesized
+            // `PropertyRead` method-call syntax.
+            let inner_expr = tcb_expression(field_ast, tcb, scope);
+            let wrapped_outer = TcbExpr::new(format!("{}()", inner_expr.print()))
+                .with_parse_span_info(*source_span)
+                .wrapped_for_type_checker();
+            let prop_access =
+                TcbExpr::new(format!("{}.{field_property_name}", wrapped_outer.print()))
+                    .with_parse_span_info(*source_span);
+            match kind {
+                SyntheticFieldBindingKind::Read => prop_access
+                    .wrapped_for_type_checker()
+                    .with_parse_span_info(*source_span),
+                SyntheticFieldBindingKind::Call => TcbExpr::new(format!("{}()", prop_access.print()))
+                    .with_parse_span_info(*source_span),
+                SyntheticFieldBindingKind::SafeCall => {
+                    let read_expr = prop_access
+                        .wrapped_for_type_checker()
+                        .with_parse_span_info(*source_span)
+                        .wrapped_for_type_checker();
+                    if tcb.env.config().strict_safe_navigation_types {
+                        TcbExpr::new(format!("{}?.()", read_expr.print()))
+                            .with_parse_span_info(*source_span)
+                    } else {
+                        TcbExpr::new(format!("({}!() as any)", read_expr.print()))
+                            .with_parse_span_info(*source_span)
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 
 use crate::core::MissingTranslationStrategy;
 use crate::i18n::i18n_ast as i18n;
-use crate::i18n::serializers::serializer::{PlaceholderMapper, Serializer};
+use crate::i18n::serializers::serializer::{I18nNodesMap, PlaceholderMapper, Serializer};
 use crate::i18n::serializers::xml_helper::escape_xml;
 use crate::ml_parser::ast as html;
 use crate::ml_parser::html_parser::HtmlParser;
@@ -29,7 +29,7 @@ pub type MapperFactoryFn =
 
 /// A container for translated messages.
 pub struct TranslationBundle {
-    i18n_nodes_by_msg_id: IndexMap<String, Vec<i18n::Node>>,
+    i18n_nodes_by_msg_id: I18nNodesMap,
     locale: Option<String>,
     digest_fn: DigestFn,
     mapper_factory: Option<MapperFactoryFn>,
@@ -41,6 +41,25 @@ impl TranslationBundle {
     /// Creates a new [`TranslationBundle`].
     pub fn new(
         i18n_nodes_by_msg_id: IndexMap<String, Vec<i18n::Node>>,
+        locale: Option<String>,
+        digest: impl Fn(&i18n::Message) -> String + Send + Sync + 'static,
+        mapper_factory: Option<MapperFactoryFn>,
+        missing_translation_strategy: MissingTranslationStrategy,
+        console: Option<Arc<dyn Console>>,
+    ) -> Self {
+        Self::with_nodes_map(
+            I18nNodesMap::from_eager(i18n_nodes_by_msg_id),
+            locale,
+            digest,
+            mapper_factory,
+            missing_translation_strategy,
+            console,
+        )
+    }
+
+    /// Creates a new [`TranslationBundle`] backed by an [`I18nNodesMap`] (eager or lazy).
+    pub fn with_nodes_map(
+        i18n_nodes_by_msg_id: I18nNodesMap,
         locale: Option<String>,
         digest: impl Fn(&i18n::Message) -> String + Send + Sync + 'static,
         mapper_factory: Option<MapperFactoryFn>,
@@ -68,7 +87,7 @@ impl TranslationBundle {
         let loaded = serializer.load(content, url)?;
         let s_digest = Arc::clone(serializer);
         let s_mapper = Arc::clone(serializer);
-        Ok(Self::new(
+        Ok(Self::with_nodes_map(
             loaded.i18n_nodes_by_msg_id,
             loaded.locale,
             move |m| s_digest.digest(m),
@@ -114,15 +133,13 @@ struct ConversionContext<'a> {
 }
 
 impl ConversionContext<'_> {
-    fn map_name(&self, name: &str) -> String {
+    fn map_name(&self, name: &str) -> Option<String> {
         if self.use_mapper
             && let Some(mapper) = &self.mapper
         {
-            return mapper
-                .to_internal_name(name)
-                .unwrap_or_else(|| name.to_string());
+            return mapper.to_internal_name(name);
         }
-        name.to_string()
+        Some(name.to_string())
     }
 }
 
@@ -177,34 +194,37 @@ impl<'a> I18nToHtmlVisitor<'a> {
             .as_ref()
             .and_then(|factory| factory(src_msg));
 
-        let (nodes, use_mapper) = if let Some(translated_nodes) =
-            self.bundle.i18n_nodes_by_msg_id.get(&id)
-        {
-            (translated_nodes.as_slice(), true)
-        } else {
-            let ctx = self
-                .bundle
-                .locale
-                .as_deref()
-                .map_or_else(String::new, |l| format!(" for locale \"{l}\""));
-            let msg_text = format!("Missing translation for message \"{id}\"{ctx}");
-            match self.bundle.missing_translation_strategy {
-                MissingTranslationStrategy::Error => {
-                    if let Some(first) = src_msg.nodes.first() {
-                        self.errors
-                            .push(ParseError::new(first.source_span().clone(), msg_text));
-                    } else {
-                        self.extra_error_msgs.push(msg_text);
-                    }
-                }
-                MissingTranslationStrategy::Warning => {
-                    if let Some(console) = &self.bundle.console {
-                        console.warn(&msg_text);
-                    }
-                }
-                MissingTranslationStrategy::Ignore => {}
+        let (nodes, use_mapper) = match self.bundle.i18n_nodes_by_msg_id.try_get(&id) {
+            Some(Ok(translated_nodes)) => (translated_nodes, true),
+            Some(Err(lazy_err)) => {
+                self.extra_error_msgs.push(lazy_err.to_string());
+                (&[][..], true)
             }
-            (src_msg.nodes.as_slice(), false)
+            None => {
+                let ctx = self
+                    .bundle
+                    .locale
+                    .as_deref()
+                    .map_or_else(String::new, |l| format!(" for locale \"{l}\""));
+                let msg_text = format!("Missing translation for message \"{id}\"{ctx}");
+                match self.bundle.missing_translation_strategy {
+                    MissingTranslationStrategy::Error => {
+                        if let Some(first) = src_msg.nodes.first() {
+                            self.errors
+                                .push(ParseError::new(first.source_span().clone(), msg_text));
+                        } else {
+                            self.extra_error_msgs.push(msg_text);
+                        }
+                    }
+                    MissingTranslationStrategy::Warning => {
+                        if let Some(console) = &self.bundle.console {
+                            console.warn(&msg_text);
+                        }
+                    }
+                    MissingTranslationStrategy::Ignore => {}
+                }
+                (src_msg.nodes.as_slice(), false)
+            }
         };
 
         self.context_stack.push(ConversionContext {
@@ -252,15 +272,16 @@ impl i18n::Visitor<()> for I18nToHtmlVisitor<'_> {
     }
 
     fn visit_placeholder(&mut self, ph: &i18n::Placeholder, _context: ()) -> String {
-        let ph_name = self.current_ctx().map_name(&ph.name);
-        let src_msg = self.current_ctx().src_msg;
+        if let Some(ph_name) = self.current_ctx().map_name(&ph.name) {
+            let src_msg = self.current_ctx().src_msg;
 
-        if let Some(found) = src_msg.placeholders.get(&ph_name) {
-            return found.text.clone();
-        }
+            if let Some(found) = src_msg.placeholders.get(&ph_name) {
+                return found.text.clone();
+            }
 
-        if let Some(sub_msg) = src_msg.placeholder_to_message.get(&ph_name) {
-            return self.convert_to_text(sub_msg);
+            if let Some(sub_msg) = src_msg.placeholder_to_message.get(&ph_name) {
+                return self.convert_to_text(sub_msg);
+            }
         }
 
         self.errors.push(ParseError::new(

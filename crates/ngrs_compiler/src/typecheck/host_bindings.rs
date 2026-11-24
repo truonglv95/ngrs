@@ -378,8 +378,8 @@ fn create_node_from_listener_decorator(
     };
 
     let (r#type, event_name, target, phase) =
-        if let Some(stripped) = event_name_node.text.strip_prefix('@') {
-            let parsed_name = parser.parse_legacy_animation_event_name(stripped);
+        if event_name_node.text.starts_with('@') {
+            let parsed_name = parser.parse_legacy_animation_event_name(&event_name_node.text);
             (
                 ParsedEventType::LegacyAnimation,
                 parsed_name.event_name,

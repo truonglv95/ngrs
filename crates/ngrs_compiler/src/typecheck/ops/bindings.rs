@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/typecheck/ops/bindings.ts`
 
-use crate::expression_parser::ast::{AST, BindingType};
+use crate::expression_parser::ast::{AST, AbsoluteSourceSpan, BindingType};
 use crate::ml_parser::tags::is_ng_template;
 use crate::property_mapping::ClassPropertyName;
 use crate::render3::r3_ast::{BoundAttribute, BoundEvent, TemplateAttr, TextAttribute};
@@ -15,11 +15,26 @@ use crate::typecheck::oob::{ElementOrTemplate, SplitTwoWayOutputConsumer, TcbDir
 use super::codegen::TcbExpr;
 use super::context::Context;
 
+/// Shape of a synthetic signal-forms `[formField]` property binding (`f().value`, `f().required()`,
+/// or `f().max?.()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticFieldBindingKind {
+    Read,
+    Call,
+    SafeCall,
+}
+
 /// Value of a [`TcbBoundAttribute`] (`AST | string` in TypeScript).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TcbAttrValue {
     Ast(AST),
     Text(String),
+    SyntheticField {
+        field_ast: AST,
+        source_span: AbsoluteSourceSpan,
+        field_property_name: String,
+        kind: SyntheticFieldBindingKind,
+    },
 }
 
 /// Target directive input matched by a [`TcbBoundAttribute`].

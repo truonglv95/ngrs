@@ -95,7 +95,7 @@ impl TcbTemplateBodyOp {
                                 dir_inst_id.print(),
                                 expr.print()
                             ))
-                            .with_parse_span_info(bound_input.value.ast.source_span());
+                            .with_parse_span_info(bound_input.value.source_span);
                             guards.push(guard_invoke);
                         }
                     }

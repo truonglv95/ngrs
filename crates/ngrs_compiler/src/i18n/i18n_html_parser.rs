@@ -35,10 +35,27 @@ impl I18NHtmlParser {
         missing_translation: MissingTranslationStrategy,
         console: Option<Arc<dyn Console>>,
     ) -> Result<Self, String> {
+        let serializer = create_serializer(translations_format);
+        Self::with_serializer(
+            html_parser,
+            translations,
+            &serializer,
+            missing_translation,
+            console,
+        )
+    }
+
+    /// Creates an [`I18NHtmlParser`] using an explicit [`Serializer`] instance.
+    pub fn with_serializer(
+        html_parser: HtmlParser,
+        translations: Option<&str>,
+        serializer: &Arc<dyn Serializer>,
+        missing_translation: MissingTranslationStrategy,
+        console: Option<Arc<dyn Console>>,
+    ) -> Result<Self, String> {
         let translation_bundle = match translations.filter(|s| !s.is_empty()) {
             Some(content) => {
-                let serializer = create_serializer(translations_format);
-                TranslationBundle::load(content, "i18n", &serializer, missing_translation, console)?
+                TranslationBundle::load(content, "i18n", serializer, missing_translation, console)?
             }
             None => TranslationBundle::new(
                 IndexMap::new(),

@@ -62,7 +62,6 @@ impl StatementVisitor for AbstractJsEmitterVisitor {
     type Result = ();
 
     fn visit_declare_var_stmt(&mut self, stmt: &DeclareVarStmt, ctx: &mut EmitterVisitorContext) {
-        self.print_leading_comments(&stmt.leading_comments, stmt.source_span.as_ref(), ctx);
         ctx.print(stmt.source_span.as_ref(), &format!("var {}", stmt.name), false);
         if let Some(val) = &stmt.value {
             ctx.print(stmt.source_span.as_ref(), " = ", false);

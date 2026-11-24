@@ -8,11 +8,11 @@ use crate::output::abstract_emitter::{
 };
 use crate::output::abstract_js_emitter::AbstractJsEmitterVisitor;
 use crate::output::output_ast::{
-    ArrayType, ArrowFunctionExpr, BinaryOperatorExpr, BuiltinType, CommaExpr, ConditionalExpr,
-    DeclareFunctionStmt, DeclareVarStmt, DynamicImportExpr, Expression, ExpressionStmt,
-    ExpressionType, ExpressionVisitor, ExternalExpr, FunctionExpr, IfStmt, InstantiateExpr,
-    InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapExpr, LocalizedString, MapType,
-    NotExpr, ParenthesizedExpr, ReadKeyExpr, ReadPropExpr, ReadVarExpr,
+    ArrayType, ArrowFunctionBody, ArrowFunctionExpr, BinaryOperatorExpr, BuiltinType, CommaExpr,
+    ConditionalExpr, DeclareFunctionStmt, DeclareVarStmt, DynamicImportExpr, Expression,
+    ExpressionStmt, ExpressionType, ExpressionVisitor, ExternalExpr, FunctionExpr, IfStmt,
+    InstantiateExpr, InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapExpr,
+    LocalizedString, MapType, NotExpr, ParenthesizedExpr, ReadKeyExpr, ReadPropExpr, ReadVarExpr,
     RegularExpressionLiteralExpr, ReturnStmt, SpreadElementExpr, Statement, StatementVisitor,
     StmtModifier, TaggedTemplateLiteralExpr, TemplateLiteralElementExpr, TemplateLiteralExpr,
     TransplantedType, TypeVisitor, TypeofExpr, UnaryOperatorExpr, VoidExpr, WrappedNodeExpr,
@@ -348,7 +348,20 @@ impl ExpressionVisitor for ModernJsEmitterVisitor {
     }
 
     fn visit_function_expr(&mut self, ast: &FunctionExpr, ctx: &mut EmitterVisitorContext) {
-        self.emit_function_expr(ast, ctx);
+        self.print_leading_comments(&ast.leading_comments, ast.source_span.as_ref(), ctx);
+        match &ast.name {
+            Some(name) if !name.is_empty() => {
+                ctx.print(ast.source_span.as_ref(), &format!("function {name}("), false);
+            }
+            _ => ctx.print(ast.source_span.as_ref(), "function(", false),
+        }
+        self.visit_params(&ast.params, ctx);
+        ctx.print(ast.source_span.as_ref(), ") {", false);
+        ctx.println(ast.source_span.as_ref(), "");
+        ctx.inc_indent();
+        self.visit_all_statements(&ast.statements, ctx);
+        ctx.dec_indent();
+        ctx.print(ast.source_span.as_ref(), "}", false);
     }
 
     fn visit_unary_operator_expr(
@@ -412,7 +425,32 @@ impl ExpressionVisitor for ModernJsEmitterVisitor {
         ast: &ArrowFunctionExpr,
         ctx: &mut EmitterVisitorContext,
     ) {
-        self.emit_arrow_function_expr(ast, ctx);
+        self.print_leading_comments(&ast.leading_comments, ast.source_span.as_ref(), ctx);
+        ctx.print(ast.source_span.as_ref(), "(", false);
+        self.visit_params(&ast.params, ctx);
+        ctx.print(ast.source_span.as_ref(), ")", false);
+        ctx.print(ast.source_span.as_ref(), " => ", false);
+
+        match &ast.body {
+            ArrowFunctionBody::Statements(stmts) => {
+                ctx.print(ast.source_span.as_ref(), "{", false);
+                ctx.println(ast.source_span.as_ref(), "");
+                ctx.inc_indent();
+                self.visit_all_statements(stmts, ctx);
+                ctx.dec_indent();
+                ctx.print(ast.source_span.as_ref(), "}", false);
+            }
+            ArrowFunctionBody::Expr(body_expr) => {
+                let should_paren = self.should_parenthesize(body_expr, false, true);
+                if should_paren {
+                    ctx.print(ast.source_span.as_ref(), "(", false);
+                }
+                body_expr.visit_expression(self, ctx);
+                if should_paren {
+                    ctx.print(ast.source_span.as_ref(), ")", false);
+                }
+            }
+        }
     }
 
     fn visit_parenthesized_expr(
