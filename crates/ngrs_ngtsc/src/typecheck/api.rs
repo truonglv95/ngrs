@@ -1404,11 +1404,32 @@ pub trait TemplateTypeChecker {
     /// Resolves a [`Symbol`]'s `tsrs_checker` [`TsType`] in the type-checking program.
     fn get_type_of_symbol(&mut self, symbol: &Symbol) -> Option<P<TsType>>;
 
+    /// Resolves a [`BindingSymbol`]'s `tsrs_checker` [`TsType`] in the type-checking program.
+    fn get_type_of_binding(&mut self, binding: &BindingSymbol) -> Option<P<TsType>> {
+        let loc = binding
+            .tcb_type_location
+            .as_ref()
+            .unwrap_or(&binding.tcb_location);
+        self.get_type_at_tcb_location(loc)
+    }
+
+    /// Resolves a [`ClassSymbol`]'s `tsrs_checker` [`TsType`] in the type-checking program.
+    fn get_type_of_class_symbol(&mut self, class_symbol: &ClassSymbol) -> Option<P<TsType>> {
+        self.get_type_at_tcb_location(&class_symbol.tcb_location)
+    }
+
     /// Resolves a [`TcbLocation`]'s `tsrs_checker` [`TsType`] in the type-checking program.
     fn get_type_at_tcb_location(&mut self, location: &TcbLocation) -> Option<P<TsType>>;
 
     /// Resolves a [`Symbol`]'s `tsrs_ast` [`TsSymbol`] in the type-checking program.
     fn get_ts_symbol_of_symbol(&mut self, symbol: &Symbol) -> Option<P<TsSymbol>>;
+
+    /// Resolves a [`BindingSymbol`]'s `tsrs_ast` [`TsSymbol`] in the type-checking program.
+    fn get_ts_symbol_of_binding(&mut self, binding: &BindingSymbol) -> Option<P<TsSymbol>>;
+
+    /// Resolves a [`ClassSymbol`]'s `tsrs_ast` [`TsSymbol`] in the type-checking program.
+    fn get_ts_symbol_of_class_symbol(&mut self, class_symbol: &ClassSymbol)
+        -> Option<P<TsSymbol>>;
 
     /// Computes global completions at `context` (`None` for root template) and optional `node`.
     fn get_global_completions(

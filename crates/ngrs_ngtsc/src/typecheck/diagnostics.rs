@@ -9,12 +9,15 @@ use std::cell::RefCell;
 use ngrs_compiler::util::{ParseError, ParseErrorLevel, ParseSourceSpan};
 use rustc_hash::FxHashMap;
 use tsrs_ast::{Diagnostic, SourceFile, SourceFileParseOptions};
-use tsrs_core::{P, ScriptKind, tspath::Path};
+use tsrs_core::{
+    P, ScriptKind,
+    tspath::{EncodedRootLength, Path, get_encoded_root_length, normalize_path},
+};
 use tsrs_parser::parse_source_file;
 
 use crate::diagnostics::{
     ErrorCode, NgDiagnostic, NgDiagnosticCategory, NgDiagnosticMessageText, NgRelatedInformation,
-    ng_error_code,
+    add_diagnostic_chain, make_diagnostic_chain, ng_error_code,
 };
 use crate::util::{get_source_file, node_start_and_width};
 
@@ -25,21 +28,59 @@ use super::api::{
 use super::source::TypeCheckSourceResolver;
 use super::tcb_util::get_source_mapping;
 
+type ParseTemplateAsSourceFileFn = Box<dyn Fn(&str, &str) -> Result<P<SourceFile>, String>>;
+
 thread_local! {
     static PARSED_TEMPLATE_SF_CACHE: RefCell<FxHashMap<(String, String), P<SourceFile>>> =
         RefCell::new(FxHashMap::default());
+    static PARSE_TEMPLATE_AS_SOURCE_FILE_FOR_TEST: RefCell<Option<ParseTemplateAsSourceFileFn>> =
+        RefCell::new(None);
 }
 
-fn get_or_parse_template_source_file(file_name: &str, template: &str) -> P<SourceFile> {
+/// Overrides template `SourceFile` parsing during tests (`setParseTemplateAsSourceFileForTest`).
+pub fn set_parse_template_as_source_file_for_test(
+    f: impl Fn(&str, &str) -> Result<P<SourceFile>, String> + 'static,
+) {
+    PARSE_TEMPLATE_AS_SOURCE_FILE_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(f));
+    });
+}
+
+/// Resets template `SourceFile` parsing override (`resetParseTemplateAsSourceFileForTest`).
+pub fn reset_parse_template_as_source_file_for_test() {
+    PARSE_TEMPLATE_AS_SOURCE_FILE_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn normalize_template_source_file_name(file_name: &str) -> String {
+    if get_encoded_root_length(file_name) == EncodedRootLength::Relative {
+        normalize_path(&format!("/{file_name}"))
+    } else {
+        normalize_path(file_name)
+    }
+}
+
+fn get_or_parse_template_source_file(
+    file_name: &str,
+    template: &str,
+) -> Result<P<SourceFile>, String> {
+    if let Some(res) = PARSE_TEMPLATE_AS_SOURCE_FILE_FOR_TEST
+        .with(|slot| slot.borrow().as_ref().map(|f| f(file_name, template)))
+    {
+        return res;
+    }
+
     let key = (file_name.to_owned(), template.to_owned());
-    PARSED_TEMPLATE_SF_CACHE.with(|cache| {
+    Ok(PARSED_TEMPLATE_SF_CACHE.with(|cache| {
         if let Some(&cached) = cache.borrow().get(&key) {
             return cached;
         }
+        let sf_file_name = normalize_template_source_file_name(file_name);
         let parsed = parse_source_file(
             SourceFileParseOptions {
-                file_name: file_name.to_owned(),
-                path: Path::new(file_name),
+                file_name: sf_file_name.clone(),
+                path: Path::new(&sf_file_name),
                 ..Default::default()
             },
             template,
@@ -47,7 +88,7 @@ fn get_or_parse_template_source_file(file_name: &str, template: &str) -> P<Sourc
         );
         cache.borrow_mut().insert(key, parsed);
         parsed
-    })
+    }))
 }
 
 /// Constructs a [`TemplateDiagnostic`] for a [`ParseSourceSpan`] within a component template or
@@ -179,18 +220,75 @@ fn build_non_direct_template_diagnostic(
     related_messages: Option<&[TemplateRelatedMessage]>,
     deprecated_info: Option<&DeprecatedDiagnosticInfo>,
 ) -> TemplateDiagnostic {
-    let sf = get_or_parse_template_source_file(file_name, template);
     let reports_deprecated = deprecated_info.is_some_and(|d| d.reports_deprecated);
+    let sf = match get_or_parse_template_source_file(file_name, template) {
+        Ok(sf) => sf,
+        Err(err) => {
+            let mut related_information: Vec<NgRelatedInformation> = Vec::new();
+            if let Some(rms) = related_messages {
+                for rm in rms {
+                    let file = rm.source_file.or(component_sf);
+                    related_information.push(NgRelatedInformation {
+                        category: NgDiagnosticCategory::Message,
+                        code: 0,
+                        file,
+                        file_name: file.map(|f| f.file_name().to_owned()),
+                        start: rm.start,
+                        length: rm.end.saturating_sub(rm.start),
+                        message_text: rm.text.clone(),
+                    });
+                }
+            }
+
+            let failure_chain = make_diagnostic_chain(
+                format!(
+                    "Failed to report an error in '{file_name}' at {}:{}",
+                    span.start.line + 1,
+                    span.start.col + 1
+                ),
+                Some(vec![make_diagnostic_chain(err, None)]),
+            );
+            let (start, length) = node_start_and_width(mapping_node, component_sf)
+                .map_or((None, None), |(s, w)| (Some(s), Some(w)));
+            let diagnostic = NgDiagnostic {
+                category,
+                code,
+                file: component_sf,
+                file_name: component_sf.map(|f| f.file_name().to_owned()),
+                start,
+                length,
+                message_text: NgDiagnosticMessageText::Chain(add_diagnostic_chain(
+                    message_text,
+                    vec![failure_chain],
+                )),
+                related_information,
+                source: "ngtsc",
+                reports_unnecessary: false,
+                reports_deprecated,
+            };
+
+            return TemplateDiagnostic {
+                diagnostic,
+                source_file: component_sf,
+                type_check_id: id,
+                span: None,
+                error_code: crate::diagnostics::error_code_from_diagnostic_code(code),
+            };
+        }
+    };
 
     let mut related_information: Vec<NgRelatedInformation> = Vec::new();
     if let Some(rms) = related_messages {
         for rm in rms {
-            let file = rm.source_file.unwrap_or(sf);
+            let (file, rm_file_name) = match rm.source_file {
+                Some(f) => (f, f.file_name().to_owned()),
+                None => (sf, file_name.to_owned()),
+            };
             related_information.push(NgRelatedInformation {
                 category: NgDiagnosticCategory::Message,
                 code: 0,
                 file: Some(file),
-                file_name: Some(file.file_name().to_owned()),
+                file_name: Some(rm_file_name),
                 start: rm.start,
                 length: rm.end.saturating_sub(rm.start),
                 message_text: rm.text.clone(),

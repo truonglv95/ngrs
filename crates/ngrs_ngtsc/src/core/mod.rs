@@ -16,7 +16,7 @@ pub use adapter::{
 pub use compiler::{
     CompilationTicket, CompiledClassMetadata, DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgEmitResult,
     NgIncrementalState, fresh_compilation_ticket, incremental_from_compiler_ticket,
-    incremental_from_state_ticket,
+    incremental_from_state_ticket, resource_change_ticket,
 };
 pub use feature_detection::{PLACEHOLDER_CORE_VERSION, core_version_supports_feature};
 pub use host::NgCompilerHost;

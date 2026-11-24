@@ -434,6 +434,18 @@ pub trait DecoratorHandler {
     ) {
     }
 
+    /// Variant of [`Self::update_resources`] returning an updated `Self::Analysis` snapshot when
+    /// analysis data is replaced in-place (used by `ComponentDecoratorHandler`).
+    fn update_resources_with_replacement(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+    ) -> Option<Self::Analysis> {
+        self.update_resources(node, analysis, resolution);
+        None
+    }
+
     /// Registers indexing information into an `IndexingContext` (type-erased as `&mut dyn Any`).
     fn index(
         &self,
@@ -555,7 +567,7 @@ pub trait DynDecoratorHandler {
         node: &ClassDeclaration,
         analysis: &TraitData,
         resolution: Option<&TraitData>,
-    );
+    ) -> Option<TraitData>;
     fn index_erased(
         &self,
         context: &mut dyn Any,
@@ -698,12 +710,12 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
         node: &ClassDeclaration,
         analysis: &TraitData,
         resolution: Option<&TraitData>,
-    ) {
+    ) -> Option<TraitData> {
         let a = analysis
             .downcast_ref::<H::Analysis>()
             .expect("TraitData analysis type mismatch in update_resources");
         let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
-        DecoratorHandler::update_resources(self, node, a, r);
+        DecoratorHandler::update_resources_with_replacement(self, node, a, r).map(TraitData::new)
     }
 
     fn index_erased(

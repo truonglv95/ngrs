@@ -21,7 +21,7 @@ pub use raw_source_map::{
 };
 pub use segment_marker::{SegmentMarker, compare_segments, offset_segment};
 pub use source_file::{
-    Mapping, OriginalLocation, SourceFile, compute_start_of_line_positions,
+    Mapping, OriginalLocation, OriginalSegmentsMap, SourceFile, compute_start_of_line_positions,
     ensure_original_segment_links, extract_original_segments, find_last_mapping_index_before,
     merge_mappings, parse_mappings, remove_source_map_comments,
 };

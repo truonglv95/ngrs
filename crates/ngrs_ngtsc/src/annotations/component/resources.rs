@@ -76,6 +76,8 @@ pub trait ComponentResourceLoader {
     }
 
     fn load(&self, resolved_url: &str) -> Result<String, String>;
+
+    fn invalidate(&self) {}
 }
 
 impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for &T {
@@ -100,6 +102,9 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for &T {
     }
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
+    }
+    fn invalidate(&self) {
+        (**self).invalidate();
     }
 }
 
@@ -126,6 +131,9 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Box<T> {
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
     }
+    fn invalidate(&self) {
+        (**self).invalidate();
+    }
 }
 
 impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Rc<T> {
@@ -151,6 +159,9 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Rc<T> {
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
     }
+    fn invalidate(&self) {
+        (**self).invalidate();
+    }
 }
 
 impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Arc<T> {
@@ -175,6 +186,9 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Arc<T> {
     }
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
+    }
+    fn invalidate(&self) {
+        (**self).invalidate();
     }
 }
 
@@ -205,6 +219,10 @@ impl<H: ResourceHost> ComponentResourceLoader for AdapterResourceLoader<H> {
 
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         Self::load(self, resolved_url).map_err(|e| e.to_string())
+    }
+
+    fn invalidate(&self) {
+        Self::invalidate(self);
     }
 }
 
@@ -1495,7 +1513,7 @@ pub fn extract_component_resources<H: ReflectionHost + ?Sized>(
         if let Some(inlines) = &cached_inline
             && !inlines.is_empty()
         {
-            if external_runtime_styles {
+            if external_runtime_styles && resource_loader.can_preprocess() {
                 external_styles.extend(inlines.iter().cloned());
             } else {
                 styles.extend(inlines.iter().cloned());
@@ -1503,23 +1521,16 @@ pub fn extract_component_resources<H: ReflectionHost + ?Sized>(
         }
         cached_inline
     } else {
+        assert!(
+            !resource_loader.can_preprocess(),
+            "Inline resource processing requires asynchronous preanalyze."
+        );
         let mut collected_inline: Option<Vec<String>> = None;
-        if let Some(raw_styles) = parse_directive_styles(component, evaluator, compilation_mode)? {
-            let mut processed = Vec::with_capacity(raw_styles.len());
-            for (idx, raw) in raw_styles.into_iter().enumerate() {
-                let ctx = ResourceLoaderContext::new(
-                    ComponentResourceType::Style,
-                    containing_file,
-                    node.name.clone(),
-                )
-                .with_order(idx);
-                let transformed = resource_loader
-                    .preprocess_inline(&raw, &ctx)
-                    .unwrap_or(raw);
-                processed.push(transformed);
-            }
-            styles.extend(processed.iter().cloned());
-            collected_inline = Some(processed);
+        if component.contains_key("styles")
+            && let Some(lit_styles) = parse_directive_styles(component, evaluator, compilation_mode)?
+        {
+            styles.extend(lit_styles.iter().cloned());
+            collected_inline = Some(lit_styles);
         }
         if !template.parsed.styles.is_empty() {
             styles.extend(template.parsed.styles.iter().cloned());

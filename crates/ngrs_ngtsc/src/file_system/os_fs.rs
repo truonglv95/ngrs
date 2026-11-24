@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::SystemTime;
 
 use tsrs_vfs::{Entries, FS, FileInfo};
@@ -24,8 +24,46 @@ pub struct OsFileSystem {
     style: PathStyle,
 }
 
-/// Alias matching Angular's class name (`NodeJSFileSystem`).
+/// Alias matching Angular's `NodeJSPathManipulation`.
+pub type NodeJSPathManipulation = OsFileSystem;
+
+/// Alias matching Angular's `NodeJSReadonlyFileSystem`.
+pub type NodeJSReadonlyFileSystem = OsFileSystem;
+
+/// Alias matching Angular's `NodeJSFileSystem`.
 pub type NodeJSFileSystem = OsFileSystem;
+
+fn toggle_ascii_case(s: &str) -> String {
+    s.chars()
+        .map(|ch| {
+            if ch.is_ascii_uppercase() {
+                ch.to_ascii_lowercase()
+            } else if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Detects whether the host OS file system is case-sensitive, matching Angular's
+/// `NodeJSReadonlyFileSystem.isCaseSensitive()` (`!fs.existsSync(toggleCase(currentFileName))`).
+pub(crate) fn host_fs_is_case_sensitive() -> bool {
+    static CASE_SENSITIVE: OnceLock<bool> = OnceLock::new();
+    *CASE_SENSITIVE.get_or_init(|| {
+        if let Ok(exe) = std::env::current_exe()
+            && exe.exists()
+        {
+            let raw = normalize_separators(&exe.to_string_lossy());
+            let toggled = toggle_ascii_case(&raw);
+            if toggled != raw {
+                return !Path::new(&toggled).exists();
+            }
+        }
+        tsrs_vfs::osvfs::fs().use_case_sensitive_file_names()
+    })
+}
 
 impl OsFileSystem {
     pub fn new() -> Self {
@@ -120,7 +158,7 @@ impl PathManipulation for OsFileSystem {
 
 impl ReadonlyFileSystem for OsFileSystem {
     fn is_case_sensitive(&self) -> bool {
-        tsrs_vfs::osvfs::fs().use_case_sensitive_file_names()
+        host_fs_is_case_sensitive()
     }
 
     fn exists(&self, path: &AbsoluteFsPath) -> bool {

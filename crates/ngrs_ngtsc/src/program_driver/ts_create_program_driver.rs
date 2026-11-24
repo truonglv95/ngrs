@@ -3,19 +3,28 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/program_driver/src/ts_create_program_driver.ts`.
 
-use std::sync::Arc;
+use std::fmt::Display;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
-use tsrs_ast::SourceFile;
+use tsrs_ast::{SourceFile, SourceFileParseOptions};
 use tsrs_compiler::{CompilerHost, Program, ProgramOptions, new_compiler_host, new_program};
 use tsrs_core::tspath::{self, ComparePathsOptions, Path};
 use tsrs_core::{CompilerOptions, P, Tristate};
-use tsrs_tsoptions::new_parsed_command_line;
+use tsrs_diagnostics::Message;
+use tsrs_tsoptions::{ParsedCommandLine, new_parsed_command_line};
 use tsrs_vfs::{Entries, FS, FileInfo, FileMode};
 
-use crate::file_system::{AbsoluteFsPath, NgtscCompilerHost};
+use crate::file_system::{
+    AbsoluteFsPath, NgtscCompilerHost, absolute_from_source_file, is_file_system_configured,
+    try_absolute_from,
+};
+use crate::shims::{
+    ShimReferenceTagger, copy_file_shim_data, is_extended, is_shim, make_shim_file_name,
+    retag_all_ts_files, sf_extension_data, untag_all_ts_files,
+};
 use crate::util::typescript::is_non_declaration_ts_path;
 
 use super::api::{
@@ -42,6 +51,7 @@ struct OverlayFile {
 /// memory while delegating all untouched files and directories to the underlying `CompilerHost`.
 /// Writing through this VFS is rejected, matching Angular's `UpdatedProgramHost.writeFile()`.
 struct OverlayVfs {
+    original_program: &'static Program,
     base_host: Arc<dyn CompilerHost>,
     current_directory: String,
     use_case_sensitive: bool,
@@ -51,6 +61,7 @@ struct OverlayVfs {
 
 impl OverlayVfs {
     fn new(
+        original_program: &'static Program,
         base_host: Arc<dyn CompilerHost>,
         overlays: FxHashMap<Path, OverlayFile>,
     ) -> Self {
@@ -74,6 +85,7 @@ impl OverlayVfs {
         }
 
         Self {
+            original_program,
             base_host,
             current_directory,
             use_case_sensitive,
@@ -103,7 +115,9 @@ impl FS for OverlayVfs {
             return self.base_fs().file_exists(path);
         }
         let key = self.to_path(path);
-        self.overlays.contains_key(&key) || self.base_fs().file_exists(path)
+        self.overlays.contains_key(&key)
+            || self.original_program.get_source_file_by_path(&key).is_some()
+            || self.base_fs().file_exists(path)
     }
 
     fn read_file(&self, path: &str) -> Option<String> {
@@ -113,6 +127,9 @@ impl FS for OverlayVfs {
         let key = self.to_path(path);
         if let Some(entry) = self.overlays.get(&key) {
             return Some(entry.new_text.clone());
+        }
+        if let Some(sf) = self.original_program.get_source_file_by_path(&key) {
+            return Some(sf.text().to_owned());
         }
         self.base_fs().read_file(path)
     }
@@ -187,6 +204,15 @@ impl FS for OverlayVfs {
                 mod_time: None,
             });
         }
+        if let Some(sf) = self.original_program.get_source_file_by_path(&key) {
+            let name = tspath::get_base_file_name(sf.file_name());
+            return Some(FileInfo {
+                name,
+                size: sf.text().len() as i64,
+                mode: FileMode::None,
+                mod_time: None,
+            });
+        }
         if let Some(info) = self.base_fs().stat(path) {
             return Some(info);
         }
@@ -215,6 +241,132 @@ impl FS for OverlayVfs {
             return entry.file_name.clone();
         }
         self.base_fs().realpath(path)
+    }
+}
+
+/// `CompilerHost` wrapper mirroring Angular's `UpdatedProgramHost` in `ts_create_program_driver.ts`:
+/// copies per-file shim metadata onto re-parsed shim `SourceFile`s and tags user `.ts` files via
+/// [`ShimReferenceTagger`] so `Program::reuse_program` and `new_program` preserve per-file shim
+/// `referencedFiles` links.
+struct UpdatedProgramHost {
+    inner: Arc<dyn CompilerHost>,
+    original_program: &'static Program,
+    shim_suffixes: Vec<String>,
+    shim_tagger: Mutex<ShimReferenceTagger>,
+}
+
+impl UpdatedProgramHost {
+    fn new(
+        inner: Arc<dyn CompilerHost>,
+        original_program: &'static Program,
+        shim_extension_prefixes: &[String],
+        shim_suffixes: Vec<String>,
+    ) -> Self {
+        Self {
+            inner,
+            original_program,
+            shim_suffixes,
+            shim_tagger: Mutex::new(ShimReferenceTagger::new(shim_extension_prefixes)),
+        }
+    }
+
+    fn is_shim_path(&self, file_name: &str) -> bool {
+        self.shim_suffixes.iter().any(|suffix| {
+            file_name.len() >= suffix.len()
+                && file_name[file_name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        })
+    }
+
+    fn should_tag_source_file(&self, sf: P<SourceFile>, delegate_sf: Option<P<SourceFile>>) -> bool {
+        if self.shim_suffixes.is_empty()
+            || sf.is_declaration_file()
+            || is_shim(sf)
+            || self.is_shim_path(sf.file_name())
+            || !is_non_declaration_ts_path(sf.file_name())
+        {
+            return false;
+        }
+
+        if delegate_sf.is_some_and(|orig| {
+            is_extended(orig) && sf_extension_data(orig).tagged_reference_files.is_some()
+        }) {
+            return true;
+        }
+
+        let sf_path = if is_file_system_configured() {
+            absolute_from_source_file(&sf)
+        } else {
+            try_absolute_from(sf.file_name())
+                .unwrap_or_else(|_| AbsoluteFsPath::new_unchecked(sf.file_name()))
+        };
+        self.shim_suffixes.iter().all(|suffix| {
+            let shim_name = make_shim_file_name(&sf_path, suffix);
+            self.inner.fs().file_exists(shim_name.as_str())
+        })
+    }
+
+    fn post_program_creation_cleanup(&self) {
+        self.shim_tagger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finalize();
+    }
+}
+
+impl CompilerHost for UpdatedProgramHost {
+    fn fs(&self) -> &dyn FS {
+        self.inner.fs()
+    }
+
+    fn default_library_path(&self) -> &str {
+        self.inner.default_library_path()
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.inner.get_current_directory()
+    }
+
+    fn trace(&self, msg: &'static Message, args: &[&dyn Display]) {
+        self.inner.trace(msg, args);
+    }
+
+    fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
+        let delegate_sf = self
+            .original_program
+            .get_source_file_by_path(&opts.path)
+            .map(|sf| sf.canonical_source_file().unwrap_or(sf));
+        let sf = self.inner.get_source_file(opts)?;
+        if let Some(orig) = delegate_sf {
+            copy_file_shim_data(orig, sf);
+        }
+        if self.should_tag_source_file(sf, delegate_sf) {
+            self.shim_tagger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tag(sf);
+        }
+        Some(sf)
+    }
+
+    fn get_content_mapped_source_files(
+        &self,
+        parse_options: SourceFileParseOptions,
+        mapper: &tsrs_contentmapper::Mapper,
+    ) -> Result<tsrs_contentmapper::SourceFiles, tsrs_contentmapper::Error> {
+        self.inner
+            .get_content_mapped_source_files(parse_options, mapper)
+    }
+
+    fn content_mapper_project(&self) -> Option<Arc<dyn tsrs_contentmapper::Project>> {
+        self.inner.content_mapper_project()
+    }
+
+    fn get_resolved_project_reference(
+        &self,
+        file_name: &str,
+        path: Path,
+    ) -> Option<P<ParsedCommandLine>> {
+        self.inner.get_resolved_project_reference(file_name, path)
     }
 }
 
@@ -341,24 +493,28 @@ impl TsCreateProgramDriver {
         let mut seen_paths: FxHashSet<Path> =
             root_files.iter().map(|f| self.to_path(f)).collect();
 
-        // Preserve any per-file shims that were already present in `original_program`
-        // (for instance via `referencedFiles` tagging rather than explicit root files).
-        for &sf in self.original_program.get_source_files() {
-            if self.is_shim_path(sf.file_name()) && seen_paths.insert(sf.path().clone()) {
-                root_files.push(sf.file_name().to_owned());
+        // Preserve any per-file shims in `original_program` that are neither root files nor
+        // reachable through a tagged user `SourceFile` in `original_program`.
+        let any_tagged_in_orig = self.original_program.get_source_files().iter().any(|&sf| {
+            is_extended(sf) && sf_extension_data(sf).tagged_reference_files.is_some()
+        });
+        if !any_tagged_in_orig {
+            for &sf in self.original_program.get_source_files() {
+                if self.is_shim_path(sf.file_name()) && seen_paths.insert(sf.path().clone()) {
+                    root_files.push(sf.file_name().to_owned());
+                }
             }
         }
 
-        // Ensure any newly introduced or shim overlay files are part of the root file list
-        // so `tsrs_compiler::new_program` discovers, binds, and type-checks them in-memory.
+        // Ensure any newly introduced overlay files not already present in `original_program`
+        // are included in the root file list so `tsrs_compiler::new_program` discovers, binds,
+        // and type-checks them in-memory.
         for entry in self.overlays.values() {
-            let is_shim_or_new = self.is_shim_path(&entry.file_name)
-                || (entry.original_file.is_none() && entry.original_text.is_none())
-                || self
-                    .original_program
-                    .get_source_file_by_path(&entry.path)
-                    .is_none();
-            if is_shim_or_new
+            let is_new_file = self
+                .original_program
+                .get_source_file_by_path(&entry.path)
+                .is_none();
+            if is_new_file
                 && is_non_declaration_ts_path(&entry.file_name)
                 && seen_paths.insert(entry.path.clone())
             {
@@ -454,9 +610,12 @@ impl ProgramDriver for TsCreateProgramDriver {
             overlay_map.insert(entry.path.clone(), entry.clone());
         }
 
-        let overlay_vfs: Arc<dyn FS> =
-            Arc::new(OverlayVfs::new(Arc::clone(&self.original_host), overlay_map));
-        let updated_host = new_compiler_host(
+        let overlay_vfs: Arc<dyn FS> = Arc::new(OverlayVfs::new(
+            self.original_program,
+            Arc::clone(&self.original_host),
+            overlay_map,
+        ));
+        let base_updated_host = new_compiler_host(
             current_dir,
             overlay_vfs,
             self.original_host.default_library_path(),
@@ -464,6 +623,16 @@ impl ProgramDriver for TsCreateProgramDriver {
             None,
             self.original_host.content_mapper_project(),
         );
+        let tagging_host = Arc::new(UpdatedProgramHost::new(
+            base_updated_host,
+            self.original_program,
+            &self.shim_extension_prefixes,
+            self.shim_suffixes.clone(),
+        ));
+        let updated_host: Arc<dyn CompilerHost> = Arc::clone(&tagging_host) as Arc<dyn CompilerHost>;
+
+        let old_program = self.program;
+        retag_all_ts_files(old_program);
 
         let should_be_single_threaded =
             self.options.single_threaded.is_true() || self.original_program.single_threaded();
@@ -487,6 +656,9 @@ impl ProgramDriver for TsCreateProgramDriver {
                 self.program
                     .reuse_program(changed_path, Arc::clone(&updated_host), None, None);
             if reused && let Some(program) = reused_prog {
+                tagging_host.post_program_creation_cleanup();
+                untag_all_ts_files(old_program);
+                retag_all_ts_files(program);
                 self.attach_original_file_metadata(program);
                 self.program = program;
                 return;
@@ -518,6 +690,9 @@ impl ProgramDriver for TsCreateProgramDriver {
         };
 
         let new_prog = new_program(prog_opts);
+        tagging_host.post_program_creation_cleanup();
+        untag_all_ts_files(old_program);
+        retag_all_ts_files(new_prog);
         self.attach_original_file_metadata(new_prog);
         self.program = new_prog;
     }

@@ -245,7 +245,20 @@ impl LogicalFileSystem {
         file: &AbsoluteFsPath,
         root_dir: &AbsoluteFsPath,
     ) -> LogicalProjectPath {
-        let slice = &file.as_str()[root_dir.as_str().len()..];
+        let prefix_len = root_dir.as_str().len();
+        let slice = if file.as_str().len() >= prefix_len
+            && file.as_str().is_char_boundary(prefix_len)
+        {
+            &file.as_str()[prefix_len..]
+        } else {
+            let root_chars = root_dir.as_str().chars().count();
+            let byte_idx = file
+                .as_str()
+                .char_indices()
+                .nth(root_chars)
+                .map_or(file.as_str().len(), |(idx, _)| idx);
+            &file.as_str()[byte_idx..]
+        };
         let stripped = strip_extension(slice);
         if stripped.starts_with('/') {
             LogicalProjectPath::new_unchecked(stripped)

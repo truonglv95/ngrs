@@ -9,8 +9,12 @@ use tsrs_ast::{
     is_variable_declaration_list,
 };
 use tsrs_core::stringutil::{decode_rune, is_line_break, is_white_space_single_line};
-use tsrs_core::tspath::{get_canonical_file_name, resolve_path};
+use tsrs_core::tspath::resolve_path;
 use tsrs_core::{CompilerOptions, P, position_to_line_and_byte_offset, utf16_len};
+
+use crate::file_system::{
+    AbsoluteFsPath, NgtscCompilerHost, get_file_system, is_file_system_configured,
+};
 
 /// Returns `true` if `symbol` has a value declaration and at least one declaration.
 #[inline]
@@ -143,29 +147,67 @@ pub fn is_assignment(node: P<Node>) -> bool {
     is_binary_expression(node) && node.as_binary_expression().operator_token.kind() == Kind::EqualsToken
 }
 
+/// Minimal host surface consumed by [`get_root_dirs`], mirroring
+/// `Pick<ts.CompilerHost, 'getCurrentDirectory' | 'getCanonicalFileName'>`.
+pub trait RootDirsHost {
+    fn get_current_directory(&self) -> String;
+    fn get_canonical_file_name(&self, file_name: &str) -> String;
+}
+
+impl<H: RootDirsHost + ?Sized> RootDirsHost for &H {
+    fn get_current_directory(&self) -> String {
+        (**self).get_current_directory()
+    }
+
+    fn get_canonical_file_name(&self, file_name: &str) -> String {
+        (**self).get_canonical_file_name(file_name)
+    }
+}
+
+impl RootDirsHost for NgtscCompilerHost {
+    fn get_current_directory(&self) -> String {
+        Self::get_current_directory(self)
+    }
+
+    fn get_canonical_file_name(&self, file_name: &str) -> String {
+        Self::get_canonical_file_name(self, file_name)
+    }
+}
+
 /// Resolves the project root directories from `options` (`rootDirs`, `rootDir`, or `cwd`).
 ///
 /// Mirrors `getRootDirs` in `@angular/compiler-cli/src/ngtsc/util/src/typescript.ts`.
-pub fn get_root_dirs(
-    cwd: &str,
+pub fn get_root_dirs<H: RootDirsHost + ?Sized>(
+    host: &H,
     options: &CompilerOptions,
-    use_case_sensitive_file_names: bool,
-) -> Vec<String> {
+) -> Vec<AbsoluteFsPath> {
+    let cwd = host.get_current_directory();
     let raw_dirs: Vec<&str> = if let Some(root_dirs) = &options.root_dirs {
         root_dirs.iter().map(String::as_str).collect()
     } else if !options.root_dir.is_empty() {
         vec![options.root_dir.as_str()]
     } else {
-        vec![cwd]
+        vec![cwd.as_str()]
     };
 
-    raw_dirs
-        .into_iter()
-        .map(|root_dir| {
-            let canonical = get_canonical_file_name(root_dir, use_case_sensitive_file_names);
-            resolve_path(cwd, &[&canonical])
-        })
-        .collect()
+    if is_file_system_configured() {
+        let fs = get_file_system();
+        raw_dirs
+            .into_iter()
+            .map(|root_dir| {
+                let canonical = host.get_canonical_file_name(root_dir);
+                fs.resolve(&[&cwd, &canonical])
+            })
+            .collect()
+    } else {
+        raw_dirs
+            .into_iter()
+            .map(|root_dir| {
+                let canonical = host.get_canonical_file_name(root_dir);
+                AbsoluteFsPath::new_unchecked(resolve_path(&cwd, &[&canonical]))
+            })
+            .collect()
+    }
 }
 
 /// Finds the deepest AST node in `sf` whose span contains `pos` (0-based byte offset).

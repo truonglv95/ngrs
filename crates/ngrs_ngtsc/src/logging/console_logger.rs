@@ -29,6 +29,22 @@ pub trait ConsoleSink: Send + Sync {
     fn write_info(&self, line: &str);
     fn write_warn(&self, line: &str);
     fn write_error(&self, line: &str);
+
+    fn debug_args(&self, args: &[&str]) {
+        self.write_debug(&args.join(" "));
+    }
+
+    fn info_args(&self, args: &[&str]) {
+        self.write_info(&args.join(" "));
+    }
+
+    fn warn_args(&self, args: &[&str]) {
+        self.write_warn(&args.join(" "));
+    }
+
+    fn error_args(&self, args: &[&str]) {
+        self.write_error(&args.join(" "));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,12 +92,11 @@ impl ConsoleLogger {
     }
 }
 
-fn format_with_prefix(prefix: Option<&str>, args: &[&str]) -> String {
-    match prefix {
-        Some(p) if args.is_empty() => p.to_string(),
-        Some(p) => format!("{p} {}", args.join(" ")),
-        None => args.join(" "),
-    }
+fn prepend_prefix<'a>(prefix: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(1 + args.len());
+    out.push(prefix);
+    out.extend_from_slice(args);
+    out
 }
 
 impl Logger for ConsoleLogger {
@@ -95,25 +110,28 @@ impl Logger for ConsoleLogger {
 
     fn debug(&self, args: &[&str]) {
         if self.level() <= LogLevel::Debug {
-            self.sink.write_debug(&format_with_prefix(Some(DEBUG), args));
+            let full = prepend_prefix(DEBUG, args);
+            self.sink.debug_args(&full);
         }
     }
 
     fn info(&self, args: &[&str]) {
         if self.level() <= LogLevel::Info {
-            self.sink.write_info(&format_with_prefix(None, args));
+            self.sink.info_args(args);
         }
     }
 
     fn warn(&self, args: &[&str]) {
         if self.level() <= LogLevel::Warn {
-            self.sink.write_warn(&format_with_prefix(Some(WARN), args));
+            let full = prepend_prefix(WARN, args);
+            self.sink.warn_args(&full);
         }
     }
 
     fn error(&self, args: &[&str]) {
         if self.level() <= LogLevel::Error {
-            self.sink.write_error(&format_with_prefix(Some(ERROR), args));
+            let full = prepend_prefix(ERROR, args);
+            self.sink.error_args(&full);
         }
     }
 }

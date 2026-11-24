@@ -1170,7 +1170,7 @@ impl MockFileSystemNative {
 
     pub fn with_cwd(cwd: &str) -> Self {
         let style = PathStyle::native();
-        let is_case_sensitive = tsrs_vfs::osvfs::fs().use_case_sensitive_file_names();
+        let is_case_sensitive = super::os_fs::host_fs_is_case_sensitive();
         let normalized = if cfg!(windows) {
             style.normalize(cwd)
         } else {

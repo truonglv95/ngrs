@@ -29,6 +29,7 @@ tsrs_diagnostics = "7.1.0-beta.tsrs4"
 tsrs_vfs = "7.1.0-beta.tsrs4"
 tsrs_module = "7.1.0-beta.tsrs4"
 tsrs_tsoptions = "7.1.0-beta.tsrs4"
+tsrs_contentmapper = "7.1.0-beta.tsrs4"
 tsrs_compiler = "7.1.0-beta.tsrs4"
 tsrs_transformers = "7.1.0-beta.tsrs4"
 tsrs_declarations = "7.1.0-beta.tsrs4"
@@ -73,6 +74,12 @@ assert_is_empty = "allow"
 [workspace.lints.cargo]
 unused_dependencies = "allow"
 unused_workspace_dependencies = "allow"
+
+[profile.dev]
+debug = false
+
+[profile.test]
+debug = false
 
 [profile.release]
 opt-level = 3

@@ -351,6 +351,24 @@ pub enum CompilationTicket {
         adapter: Box<dyn NgCompilerAdapter>,
         modified_resource_files: IndexSet<AbsoluteFsPath>,
     },
+    IncrementalResource {
+        compiler: Box<NgCompiler>,
+        modified_resource_files: IndexSet<AbsoluteFsPath>,
+    },
+}
+
+/// Creates a [`CompilationTicket::IncrementalResource`] ticket that updates `compiler` in-place
+/// for resource-only changes, reusing the existing TypeScript `Program` and Angular analysis state.
+///
+/// Mirrors `resourceChangeTicket` in `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+pub fn resource_change_ticket(
+    compiler: NgCompiler,
+    modified_resource_files: IndexSet<AbsoluteFsPath>,
+) -> CompilationTicket {
+    CompilationTicket::IncrementalResource {
+        compiler: Box::new(compiler),
+        modified_resource_files,
+    }
 }
 
 /// Creates a [`CompilationTicket::Fresh`] ticket.
@@ -1164,6 +1182,13 @@ impl NgCompiler {
                 );
                 (program, adapter, Box::new(inc))
             }
+            CompilationTicket::IncrementalResource {
+                mut compiler,
+                modified_resource_files,
+            } => {
+                compiler.update_with_changed_resources(&modified_resource_files);
+                return *compiler;
+            }
         };
 
         let is_core = options
@@ -1266,6 +1291,48 @@ impl NgCompiler {
     /// Snapshot of the current [`NgIncrementalState`].
     pub fn incremental_state(&self) -> NgIncrementalState {
         self.incremental.state()
+    }
+
+    /// Returns an opaque identity pointer for the lazily initialized internal compilation pipeline
+    /// (`None` before analysis), enabling tests to verify in-place compilation-state reuse across
+    /// [`resource_change_ticket`].
+    pub fn compilation_state_id(&self) -> Option<usize> {
+        self.pipeline.as_ref().map(|p| p.layer4 as usize)
+    }
+
+    /// Updates affected component templates/stylesheets in-place for resource-only file changes,
+    /// invalidating the adapter resource cache and template type-checker state without rebuilding
+    /// the TypeScript program or full Angular compilation state.
+    ///
+    /// Mirrors `NgCompiler.updateWithChangedResources` in
+    /// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+    pub fn update_with_changed_resources(&mut self, changed_resources: &IndexSet<AbsoluteFsPath>) {
+        if self.pipeline.is_none() {
+            return;
+        }
+        self.adapter.resource_loader().invalidate();
+
+        let mut classes_to_update = IndexSet::new();
+        for resource_file in changed_resources {
+            for tpl_cls in self.get_components_with_template_file(resource_file.as_str()) {
+                classes_to_update.insert(tpl_cls);
+            }
+            for style_cls in self.get_components_with_style_file(resource_file.as_str()) {
+                classes_to_update.insert(style_cls);
+            }
+        }
+
+        if let Some(pipeline) = &mut self.pipeline {
+            for clazz in classes_to_update {
+                pipeline.l4_mut().trait_compiler.update_resources(clazz);
+                if let Some(cls_decl) = ClassDeclaration::try_from_node(clazz) {
+                    pipeline
+                        .layer5
+                        .template_type_checker
+                        .invalidate_class(&cls_decl);
+                }
+            }
+        }
     }
 
     fn ensure_pipeline(&mut self) -> &mut CompilationPipeline {
@@ -1480,8 +1547,21 @@ impl NgCompiler {
     }
 
     /// Returns all TypeScript + Angular + template + extended template diagnostics originating in
-    /// `file_name`.
+    /// `file_name` (optimizing template type-checking for a single file).
     pub fn get_diagnostics_for_file(&mut self, file_name: &str) -> Vec<NgDiagnostic> {
+        self.get_diagnostics_for_file_with_mode(file_name, OptimizeFor::SingleFile)
+    }
+
+    /// Returns all TypeScript + Angular + template + extended template diagnostics related to
+    /// `file_name` using `optimize_for` (`OptimizeFor::SingleFile` vs `OptimizeFor::WholeProgram`).
+    ///
+    /// Mirrors `NgCompiler.getDiagnosticsForFile(file, optimizeFor)` in
+    /// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+    pub fn get_diagnostics_for_file_with_mode(
+        &mut self,
+        file_name: &str,
+        optimize_for: OptimizeFor,
+    ) -> Vec<NgDiagnostic> {
         self.ensure_analyzed();
 
         let resolved_sf = self.find_source_file(file_name);
@@ -1521,7 +1601,7 @@ impl NgCompiler {
                 }
 
                 let ttc = &mut *pipeline.layer5.template_type_checker;
-                for tpl_diag in ttc.get_diagnostics_for_file(sf, OptimizeFor::SingleFile) {
+                for tpl_diag in ttc.get_diagnostics_for_file(sf, optimize_for) {
                     let mut diag = tpl_diag.into_ng_diagnostic();
                     enrich_diagnostic_guide(&mut diag);
                     file_diags.push(diag);
@@ -1658,6 +1738,8 @@ impl NgCompiler {
                             Some(emit_ctx),
                         );
                     }
+                    transformed = default_import_tracker
+                        .preserve_used_imports_in_source_file(transformed, emit_ctx);
                 }
 
                 transformed
@@ -1856,12 +1938,17 @@ impl NgCompiler {
         let template = l1.resource_registry.get_template(class_decl);
         let styles = l1.resource_registry.get_styles(class_decl);
         let host_bindings = l1.resource_registry.get_host_bindings(class_decl);
-        if template.is_none() && styles.is_empty() && host_bindings.is_none() {
+        let is_registered_dir = l1
+            .meta_reader
+            .get_directive_metadata(&Reference::new(class_decl.clone()))
+            .is_some();
+        if !is_registered_dir && template.is_none() && styles.is_empty() && host_bindings.is_none()
+        {
             return None;
         }
         Some(DirectiveResources {
             template,
-            styles: (!styles.is_empty()).then_some(styles),
+            styles: Some(styles),
             host_bindings,
         })
     }

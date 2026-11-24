@@ -260,7 +260,8 @@ impl Visitor for IvyTransformationVisitor<'_, '_, '_> {
             );
 
             if self.is_closure_compiler_enabled {
-                self.emit_context.add_synthetic_leading_comment(
+                add_tracked_synthetic_leading_comment(
+                    self.emit_context,
                     property,
                     Kind::MultiLineCommentTrivia,
                     "* @nocollapse ",
@@ -564,6 +565,7 @@ pub fn emit_ivy_js(
 
     js_sf = elide_unused_named_imports(js_sf, ctx);
 
+    propagate_tracked_synthetic_comments(js_sf.as_node(), ctx);
     let printer_opts = PrinterOptions {
         never_ascii_escape: true,
         terminate_unterminated_literals: true,
@@ -571,7 +573,186 @@ pub fn emit_ivy_js(
         ..PrinterOptions::default()
     };
     let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(ctx));
-    printer.emit_source_file(js_sf)
+    let printed = printer.emit_source_file(js_sf);
+    clear_tracked_synthetic_comments();
+    printed
+}
+
+type SyntheticCommentRecord = (Kind, String, bool);
+
+thread_local! {
+    static TRACKED_SYNTHETIC_COMMENTS: RefCell<FxHashMap<P<Node>, Vec<SyntheticCommentRecord>>> =
+        RefCell::new(FxHashMap::default());
+}
+
+/// Attaches a synthetic leading comment to `node` on `ctx` and tracks it so downstream `tsrs`
+/// class-field lowering (`PropertyDeclaration` -> `ExpressionStatement`) preserves `JSDoc` comments
+/// (`tsrs_printer`'s `EmitNode::copy_from` does not copy `leading_comments` across `set_original`).
+pub(crate) fn add_tracked_synthetic_leading_comment(
+    ctx: P<EmitContext>,
+    node: P<Node>,
+    kind: Kind,
+    text: &str,
+    has_trailing_new_line: bool,
+) {
+    ctx.add_synthetic_leading_comment(node, kind, text, has_trailing_new_line);
+    TRACKED_SYNTHETIC_COMMENTS.with(|cell| {
+        cell.borrow_mut()
+            .entry(node)
+            .or_default()
+            .push((kind, text.to_owned(), has_trailing_new_line));
+    });
+}
+
+fn propagate_tracked_synthetic_comments(node: P<Node>, ctx: P<EmitContext>) {
+    let is_empty = TRACKED_SYNTHETIC_COMMENTS.with(|cell| cell.borrow().is_empty());
+    if is_empty {
+        return;
+    }
+    propagate_tracked_synthetic_comments_rec(node, ctx);
+}
+
+fn propagate_tracked_synthetic_comments_rec(node: P<Node>, ctx: P<EmitContext>) {
+    if matches!(node.kind(), Kind::PropertyDeclaration | Kind::ExpressionStatement) {
+        let matched = TRACKED_SYNTHETIC_COMMENTS.with(|cell| {
+            let map = cell.borrow();
+            if map.contains_key(&node) {
+                return None;
+            }
+            let mut cur = ctx.original(node);
+            while let Some(orig) = cur {
+                if let Some(records) = map.get(&orig) {
+                    return Some(records.clone());
+                }
+                cur = ctx.original(orig);
+            }
+            None
+        });
+        if let Some(records) = matched {
+            for (kind, text, has_trailing_new_line) in records {
+                ctx.add_synthetic_leading_comment(node, kind, &text, has_trailing_new_line);
+            }
+        }
+    }
+    node.for_each_child(&mut |child| {
+        propagate_tracked_synthetic_comments_rec(child, ctx);
+        false
+    });
+}
+
+fn clear_tracked_synthetic_comments() {
+    TRACKED_SYNTHETIC_COMMENTS.with(|cell| cell.borrow_mut().clear());
+}
+
+/// Runs the complete TypeScript 7 (`tsrs_transformers`) JS emit pipeline (`metadata` ->
+/// `type_eraser` -> `import_elision` -> `runtime_syntax` -> `legacy_decorators` ->
+/// `estransforms` -> `use_strict` -> `moduletransforms` -> `const_enum_inlining`) against
+/// `transformed_sf` backed by `program`'s `EmitResolver`, returning the printed JavaScript text.
+pub fn emit_transformed_js_with_program(
+    program: &'static tsrs_compiler::Program,
+    transformed_sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+) -> String {
+    let options = program.options();
+    let js_sf = {
+        let mut checker_handle = program.get_type_checker(&tsrs_compiler::Context::default());
+        let checker: &mut tsrs_checker::Checker = &mut checker_handle;
+        let emit_resolver = checker.new_emit_resolver(emit_context);
+        let checker_slot = P::new(tsrs_checker::CheckerSlot::default());
+        let resolver = tsrs_transformers::Resolver::new(emit_resolver, checker_slot);
+
+        checker_slot.lend(checker, || {
+            let import_elision_enabled = !options.verbatim_module_syntax.is_true()
+                && !tsrs_ast::is_in_js_file(Some(transformed_sf.as_node()));
+            let reference_resolver = if import_elision_enabled
+                || !options.get_isolated_modules()
+                || options.emit_decorator_metadata.is_true()
+            {
+                ReferenceResolverRef::Emit(resolver)
+            } else {
+                ReferenceResolverRef::Plain(tsrs_binder::new_reference_resolver(
+                    options,
+                    tsrs_binder::ReferenceResolverHooks::<()>::default(),
+                ))
+            };
+
+            let tx_opts = TransformOptions {
+                context: emit_context,
+                compiler_options: options,
+                resolver: reference_resolver,
+                emit_resolver: Some(resolver),
+                get_emit_module_format_of_file: Rc::new(move |file| {
+                    let orig_file = emit_context
+                        .most_original(Some(file.as_node()))
+                        .map_or(file, |n| n.as_source_file_p());
+                    program.get_emit_module_format_of_file(orig_file)
+                }),
+                content_mapper_extension_rewrites:
+                    tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
+                        program,
+                    ),
+                use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
+            };
+
+            let mut tx: Vec<P<tsrs_transformers::Transformer>> = Vec::new();
+            if options.emit_decorator_metadata.is_true() {
+                tx.extend(tstransforms::new_metadata_transformer(&tx_opts));
+            }
+            tx.extend(tstransforms::new_type_eraser_transformer(&tx_opts));
+            if import_elision_enabled {
+                tx.extend(tstransforms::new_import_elision_transformer(&tx_opts));
+            }
+            tx.extend(tstransforms::new_runtime_syntax_transformer(&tx_opts));
+            if options.experimental_decorators.is_true() {
+                tx.extend(tstransforms::new_legacy_decorators_transformer(&tx_opts));
+            }
+            if let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts) {
+                tx.push(es_tx);
+            }
+            tx.extend(tsrs_transformers::estransforms::new_use_strict_transformer(&tx_opts));
+            let module_tx = match options.get_emit_module_kind() {
+                ModuleKind::PRESERVE => {
+                    tsrs_transformers::moduletransforms::new_es_module_transformer(&tx_opts)
+                }
+                ModuleKind::ES_NEXT
+                | ModuleKind::ES2022
+                | ModuleKind::ES2020
+                | ModuleKind::ES2015
+                | ModuleKind::NODE20
+                | ModuleKind::NODE18
+                | ModuleKind::NODE16
+                | ModuleKind::NODE_NEXT
+                | ModuleKind::COMMON_JS => {
+                    tsrs_transformers::moduletransforms::new_implied_module_transformer(&tx_opts)
+                }
+                _ => tsrs_transformers::moduletransforms::new_common_js_module_transformer(&tx_opts),
+            };
+            tx.extend(module_tx);
+            if !options.get_isolated_modules() {
+                tx.extend(tsrs_transformers::inliners::new_const_enum_inlining_transformer(
+                    &tx_opts,
+                ));
+            }
+
+            let mut current = transformed_sf;
+            for transformer in tx {
+                current = transformer.transform_source_file(current);
+            }
+            current
+        })
+    };
+
+    propagate_tracked_synthetic_comments(js_sf.as_node(), emit_context);
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: options.target,
+        ..PrinterOptions::default()
+    };
+    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
+    let printed = printer.emit_source_file(js_sf);
+    clear_tracked_synthetic_comments();
+    printed
 }
 
 /// Transforms a `.d.ts` `SourceFile` with [`DtsTransformRegistry`] (`IvyDeclarationDtsTransform`)

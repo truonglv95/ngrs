@@ -28,7 +28,7 @@ pub use import_generator::{ImportGenerator, ImportRequest, NoopImportGenerator};
 pub use import_manager::{
     FinalizedImports, ImportManager, ImportManagerConfig, ImportTypeScriptTransform,
     create_ts_transform_for_import_manager, import_typescript_transform,
-    preset_import_manager_force_namespace_imports,
+    preserve_reused_import_declaration, preset_import_manager_force_namespace_imports,
 };
 pub use translator::{
     ExpressionTranslatorVisitor, RecordWrappedNodeFn, TranslatorOptions, is_safe_access,
@@ -36,9 +36,9 @@ pub use translator::{
 pub use type_emitter::{TypeEmitter, TypeReferenceTranslator, can_emit_type};
 pub use type_translator::{translate_type, try_translate_type};
 pub use typescript_ast_factory::{
-    PureAnnotation, TypeScriptAstFactory, attach_comments, create_template_middle,
-    create_template_tail, default_translator_emit_context, ts_int_expression,
-    ts_numeric_expression,
+    AttachedSourceMapRange, ExternalSourceMapSource, PureAnnotation, SourceMapLineAndCharacter,
+    TypeScriptAstFactory, attach_comments, create_template_middle, create_template_tail,
+    default_translator_emit_context, ts_int_expression, ts_numeric_expression,
 };
 pub use typescript_translator::{
     print_node, print_node_with_context, print_source_file, translate_expression,
@@ -387,7 +387,7 @@ mod tests {
             None,
             Some(ec),
         );
-        assert_eq!(arrow_printed, "(rf: number) => ({\n    ok: true\n})");
+        assert_eq!(arrow_printed, "(rf: number) => ({ ok: true })");
 
         // Statements: DeclareVar (`const` / `let` / `var`), DeclareFunction, IfStmt, ReturnStmt,
         // WriteVarExpr in statement vs expression mode, FixupExpr, JSDoc LeadingComment

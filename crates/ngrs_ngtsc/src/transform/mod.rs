@@ -33,10 +33,13 @@ pub use declaration::{
 pub use implicit_signal_debug_name_transform::signal_metadata_transform;
 pub use jit::{
     angular_jit_application_transform, downlevel_decorators_transform,
-    initializer_api_jit_transform,
+    downlevel_decorators_transform_with_program, initializer_api_jit_transform,
 };
 pub use trait_::{TraitRecord, TraitState};
-pub use transform::{IvyTransformOptions, emit_ivy_dts, emit_ivy_js, ivy_source_file_transformer};
+pub use transform::{
+    IvyTransformOptions, emit_ivy_dts, emit_ivy_js, emit_transformed_js_with_program,
+    ivy_source_file_transformer,
+};
 
 #[cfg(test)]
 mod tests {

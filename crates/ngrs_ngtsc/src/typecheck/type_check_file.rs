@@ -19,7 +19,7 @@ use crate::imports::{Reference, ReferenceEmitter, ReferenceNode};
 use crate::incremental::source_file_to_abs_path;
 use crate::reflection::{ClassDeclaration, ReflectionHost};
 use crate::translator::{
-    ImportManager, preset_import_manager_force_namespace_imports, print_node_with_context,
+    ImportManager, ImportManagerConfig, print_node_with_context,
 };
 
 use super::api::TypeCheckBlockMetadata;
@@ -61,7 +61,11 @@ impl<'a> TypeCheckFile<'a> {
             ScriptKind::TS,
         );
         let import_manager = ImportManager::new(
-            preset_import_manager_force_namespace_imports().with_single_quotes(true),
+            ImportManagerConfig {
+                force_generate_namespaces_for_new_imports: true,
+                ..ImportManagerConfig::default()
+            }
+            .with_single_quotes(true),
         );
 
         Self {
@@ -106,6 +110,15 @@ impl<'a> TypeCheckFile<'a> {
     /// Returns `true` if `ref_` can be referenced as a type in this shim file.
     pub fn can_reference_type<T: ReferenceNode>(&self, ref_: &Reference<T>) -> bool {
         self.env.can_reference_type(ref_)
+    }
+
+    /// Returns `true` if `ref_` can be referenced as a type in this shim file with explicit [`crate::imports::ImportFlags`].
+    pub fn can_reference_type_with_flags<T: ReferenceNode>(
+        &self,
+        ref_: &Reference<T>,
+        flags: crate::imports::ImportFlags,
+    ) -> bool {
+        self.env.can_reference_type_with_flags(ref_, flags)
     }
 
     /// Adapts `meta` and appends a `function _tcbN(...) { ... }` block to this shim file.

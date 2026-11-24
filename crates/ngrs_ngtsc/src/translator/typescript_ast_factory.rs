@@ -4,6 +4,7 @@
 //! `ts_util.ts`.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use ngrs_compiler::expression_parser::ast::format_js_number;
 use ngrs_compiler::output::output_ast::{LeadingComment, LiteralValue, WrappedNode};
@@ -12,8 +13,11 @@ use tsrs_ast::{
     Kind, Node, NodeFactory, NodeFlags, TokenFlags, is_block, is_identifier,
     is_property_access_expression, is_qualified_name, is_statement, is_type_node,
 };
-use tsrs_core::{P, TextRange};
+use tsrs_core::{
+    P, TextRange, compute_ecma_line_starts, position_to_line_and_byte_offset,
+};
 use tsrs_printer::{EmitContext, EmitFlags, new_emit_context};
+use tsrs_sourcemap::Source as SourceMapSourceTrait;
 
 use super::ast_factory::{
     ArrowFunctionBodyNode, AstBinaryOperator, AstFactory, AstUnaryOperator, BuiltInType,
@@ -322,6 +326,73 @@ fn get_entity_type_from_expression(factory: &NodeFactory, expression: P<Node>) -
     );
 }
 
+/// External source-map file descriptor cached per URL on [`TypeScriptAstFactory`].
+///
+/// Mirrors `ts.SourceMapSource` created by `ts.createSourceMapSource(url, content, pos => pos)` in
+/// `@angular/compiler-cli/src/ngtsc/translator/src/typescript_ast_factory.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSourceMapSource {
+    file_name: String,
+    text: String,
+    line_map: Vec<u32>,
+}
+
+/// 0-based line and character position returned by
+/// [`ExternalSourceMapSource::get_line_and_character_of_position`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceMapLineAndCharacter {
+    pub line: usize,
+    pub character: usize,
+}
+
+impl ExternalSourceMapSource {
+    /// Creates a new [`ExternalSourceMapSource`] with precomputed ECMA line starts.
+    pub fn new(file_name: impl Into<String>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let line_map = compute_ecma_line_starts(&text);
+        Self {
+            file_name: file_name.into(),
+            text,
+            line_map,
+        }
+    }
+
+    /// Computes 0-based `(line, character)` for `position` within this source's text.
+    ///
+    /// Mirrors `ts.SourceMapSource.getLineAndCharacterOfPosition(pos)`.
+    pub fn get_line_and_character_of_position(&self, position: usize) -> SourceMapLineAndCharacter {
+        let (line, col) = position_to_line_and_byte_offset(position as u32, &self.line_map);
+        SourceMapLineAndCharacter {
+            line,
+            character: col as usize,
+        }
+    }
+}
+
+impl SourceMapSourceTrait for ExternalSourceMapSource {
+    fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn ecma_line_map(&self) -> &[u32] {
+        &self.line_map
+    }
+}
+
+/// Source-map range attached to an AST node by [`TypeScriptAstFactory::set_source_map_range`].
+///
+/// Mirrors `ts.SourceMapRange` returned by `ts.getSourceMapRange(node)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedSourceMapRange {
+    pub pos: usize,
+    pub end: usize,
+    pub source: Option<Arc<ExternalSourceMapSource>>,
+}
+
 /// TypeScript-backed [`AstFactory`] producing `tsrs_ast` [`P<Node>`] expressions, statements, and
 /// type nodes, recording synthetic leading comments and source-map ranges in an [`EmitContext`].
 ///
@@ -331,6 +402,8 @@ pub struct TypeScriptAstFactory {
     annotate_for_closure_compiler: bool,
     emit_context: P<EmitContext>,
     external_source_ranges: FxHashMap<P<Node>, SourceMapRange>,
+    external_source_files: FxHashMap<String, Arc<ExternalSourceMapSource>>,
+    attached_source_map_ranges: FxHashMap<P<Node>, AttachedSourceMapRange>,
 }
 
 impl Default for TypeScriptAstFactory {
@@ -357,6 +430,8 @@ impl TypeScriptAstFactory {
             annotate_for_closure_compiler,
             emit_context,
             external_source_ranges: FxHashMap::default(),
+            external_source_files: FxHashMap::default(),
+            attached_source_map_ranges: FxHashMap::default(),
         }
     }
 
@@ -376,6 +451,13 @@ impl TypeScriptAstFactory {
     #[inline]
     pub fn external_source_ranges(&self) -> &FxHashMap<P<Node>, SourceMapRange> {
         &self.external_source_ranges
+    }
+
+    /// Returns the [`AttachedSourceMapRange`] (`pos`, `end`, and `source`) attached to `node`,
+    /// mirroring `ts.getSourceMapRange(node)`.
+    #[inline]
+    pub fn get_source_map_range(&self, node: P<Node>) -> Option<&AttachedSourceMapRange> {
+        self.attached_source_map_ranges.get(&node)
     }
 
     fn mark_as_pure(&self, node: P<Node>) -> P<Node> {
@@ -406,6 +488,24 @@ impl TypeScriptAstFactory {
         let Some(range) = source_map_range else {
             return node;
         };
+        let source = self
+            .external_source_files
+            .entry(range.url.clone())
+            .or_insert_with(|| {
+                Arc::new(ExternalSourceMapSource::new(
+                    range.url.clone(),
+                    range.content.clone(),
+                ))
+            })
+            .clone();
+        self.attached_source_map_ranges.insert(
+            node,
+            AttachedSourceMapRange {
+                pos: range.start.offset,
+                end: range.end.offset,
+                source: Some(source),
+            },
+        );
         if let (Ok(start), Ok(end)) = (
             u32::try_from(range.start.offset),
             u32::try_from(range.end.offset),
@@ -478,7 +578,7 @@ impl AstFactory for TypeScriptAstFactory {
 
     fn create_block(&mut self, body: Vec<Self::Statement>) -> Self::Statement {
         let f = self.node_factory();
-        f.new_block(f.new_node_list(body), true)
+        f.new_block(f.new_node_list(body), false)
     }
 
     fn create_call_expression(
@@ -756,8 +856,7 @@ impl AstFactory for TypeScriptAstFactory {
             }
         }
         let f = self.node_factory();
-        let multi_line = !prop_nodes.is_empty();
-        f.new_object_literal_expression(f.new_node_list(prop_nodes), multi_line)
+        f.new_object_literal_expression(f.new_node_list(prop_nodes), false)
     }
 
     fn create_parenthesized_expression(

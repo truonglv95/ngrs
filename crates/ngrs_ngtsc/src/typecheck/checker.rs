@@ -729,6 +729,47 @@ where
         checker.get_symbol_at_location_exported(name_node)
     }
 
+    fn resolve_ts_symbol_at_node(
+        program: &Program,
+        node: P<Node>,
+        is_pipe_class_symbol: bool,
+    ) -> Option<P<TsSymbol>> {
+        let ctx = TsCompilerContext::default();
+        let mut checker = program.get_type_checker(&ctx);
+
+        if is_pipe_class_symbol {
+            let t = checker.get_type_at_location(node);
+            if let Some(sym) = t.symbol() {
+                return Some(sym);
+            }
+        }
+
+        let mut ts_symbol = if is_property_access_expression(node) {
+            checker.get_symbol_at_location_exported(node.as_property_access_expression().name())
+        } else if is_call_expression(node) {
+            checker.get_symbol_at_location_exported(node.as_call_expression().expression)
+        } else if is_element_access_expression(node) {
+            let ea = node.as_element_access_expression();
+            if is_string_literal(ea.argument_expression) {
+                let obj_type = checker.get_type_at_location(ea.expression);
+                checker.get_property_of_type_exported(obj_type, ea.argument_expression.text())
+            } else {
+                checker.get_symbol_at_location_exported(node)
+            }
+        } else {
+            checker.get_symbol_at_location_exported(node)
+        };
+
+        if ts_symbol.is_some_and(|s| s.name().starts_with("_t"))
+            || (ts_symbol.is_none() && is_identifier(node) && node.text().starts_with("_t"))
+        {
+            let t = checker.get_type_at_location(node);
+            ts_symbol = t.alias().and_then(|a| a.symbol()).or_else(|| t.symbol());
+        }
+
+        ts_symbol.or_else(|| checker.get_type_at_location(node).symbol())
+    }
+
     fn scope_data_of_directive_meta(&self, dep: &DirectiveMeta) -> Option<PotentialDirective> {
         let selector = dep.selector.as_ref()?;
         let program = self.program_driver.get_program();
@@ -1170,33 +1211,25 @@ where
         }
 
         let program = self.program_driver.get_program();
-        let ctx = TsCompilerContext::default();
-        let mut checker = program.get_type_checker(&ctx);
+        Self::resolve_ts_symbol_at_node(program, node, false)
+    }
 
-        let mut ts_symbol = if is_property_access_expression(node) {
-            checker.get_symbol_at_location_exported(node.as_property_access_expression().name())
-        } else if is_call_expression(node) {
-            checker.get_symbol_at_location_exported(node.as_call_expression().expression)
-        } else if is_element_access_expression(node) {
-            let ea = node.as_element_access_expression();
-            if is_string_literal(ea.argument_expression) {
-                let obj_type = checker.get_type_at_location(ea.expression);
-                checker.get_property_of_type_exported(obj_type, ea.argument_expression.text())
-            } else {
-                checker.get_symbol_at_location_exported(node)
-            }
-        } else {
-            checker.get_symbol_at_location_exported(node)
-        };
+    fn get_ts_symbol_of_binding(
+        &mut self,
+        binding: &super::api::BindingSymbol,
+    ) -> Option<P<TsSymbol>> {
+        let node = self.resolve_node_at_tcb_location(&binding.tcb_location)?;
+        let program = self.program_driver.get_program();
+        Self::resolve_ts_symbol_at_node(program, node, false)
+    }
 
-        if ts_symbol.is_some_and(|s| s.name().starts_with("_t"))
-            || (ts_symbol.is_none() && is_identifier(node) && node.text().starts_with("_t"))
-        {
-            let t = checker.get_type_at_location(node);
-            ts_symbol = t.alias().and_then(|a| a.symbol()).or_else(|| t.symbol());
-        }
-
-        ts_symbol.or_else(|| checker.get_type_at_location(node).symbol())
+    fn get_ts_symbol_of_class_symbol(
+        &mut self,
+        class_symbol: &super::api::ClassSymbol,
+    ) -> Option<P<TsSymbol>> {
+        let node = self.resolve_node_at_tcb_location(&class_symbol.tcb_location)?;
+        let program = self.program_driver.get_program();
+        Self::resolve_ts_symbol_at_node(program, node, class_symbol.is_pipe_class_symbol)
     }
 
     fn get_global_completions(
@@ -1768,12 +1801,12 @@ fn find_class_decl_containing(root: P<Node>, pos: u32) -> Option<P<Node>> {
             return false;
         };
         if c_pos <= pos && pos < c_end {
-            if is_class_declaration(child) {
-                found = Some(child);
-                return true;
-            }
             if let Some(nested) = find_class_decl_containing(child, pos) {
                 found = Some(nested);
+                return true;
+            }
+            if is_class_declaration(child) {
+                found = Some(child);
                 return true;
             }
         }

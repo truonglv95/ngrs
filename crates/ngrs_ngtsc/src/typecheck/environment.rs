@@ -80,6 +80,15 @@ impl<'a> Environment<'a> {
         self.emit_env.can_reference_type(ref_)
     }
 
+    /// Returns `true` if `ref_` can be referenced as a type in `self.context_file` with explicit [`crate::imports::ImportFlags`].
+    pub fn can_reference_type_with_flags<T: ReferenceNode>(
+        &self,
+        ref_: &Reference<T>,
+        flags: crate::imports::ImportFlags,
+    ) -> bool {
+        self.emit_env.can_reference_type_with_flags(ref_, flags)
+    }
+
     /// Returns generated pipe instance declarations (`var _pipe1 = null! as ...`).
     pub fn pipe_inst_statements(&self) -> &[TcbExpr] {
         &self.pipe_inst_statements

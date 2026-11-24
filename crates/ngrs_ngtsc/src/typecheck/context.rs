@@ -34,7 +34,7 @@ use crate::perf::{PerfEvent, PerfRecorder};
 use crate::program_driver::{FileUpdate, InliningMode};
 use crate::reflection::{ClassDeclaration, ReflectionHost};
 use crate::translator::{
-    ImportManager, preset_import_manager_force_namespace_imports, print_node_with_context,
+    ImportManager, ImportManagerConfig, print_node_with_context,
 };
 use crate::util::node_start_and_width;
 
@@ -229,6 +229,16 @@ pub struct TypeCheckContextImpl<'a, 'h> {
     type_ctor_pending: FxHashSet<NodeId>,
 }
 
+fn create_tcb_import_manager() -> ImportManager {
+    ImportManager::new(
+        ImportManagerConfig {
+            force_generate_namespaces_for_new_imports: true,
+            ..ImportManagerConfig::default()
+        }
+        .with_single_quotes(true),
+    )
+}
+
 impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
     /// Creates a new [`TypeCheckContextImpl`].
     #[allow(clippy::too_many_arguments)]
@@ -328,7 +338,8 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
         (sf_path, shim_path)
     }
 
-    fn add_inline_type_ctor(
+    /// Enqueues an inline `static ngTypeCtor(...)` method to be spliced onto `dir_ref`'s class.
+    pub fn add_inline_type_ctor(
         &mut self,
         origin_sf_path: &AbsoluteFsPath,
         dir_sf: P<SourceFile>,
@@ -398,13 +409,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             let text = match op {
                 InlineOp::TypeCtor { ref_, meta, .. } => {
                     let mut emit_env = ReferenceEmitEnvironment::new(
-                        std::mem::replace(
-                            import_manager,
-                            ImportManager::new(
-                                preset_import_manager_force_namespace_imports()
-                                    .with_single_quotes(true),
-                            ),
-                        ),
+                        std::mem::replace(import_manager, create_tcb_import_manager()),
                         ref_emitter,
                         target_sf,
                         None,
@@ -421,13 +426,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                 } => {
                     let copied_origin = (target_sf != ops_source_sf)
                         .then(|| source_file_to_abs_path(&ops_source_sf));
-                    let temp_im = std::mem::replace(
-                        import_manager,
-                        ImportManager::new(
-                            preset_import_manager_force_namespace_imports()
-                                .with_single_quotes(true),
-                        ),
-                    );
+                    let temp_im = std::mem::replace(import_manager, create_tcb_import_manager());
                     let mut env =
                         Environment::new(config.clone(), temp_im, ref_emitter, target_sf, copied_origin)
                             .with_core_supports_signal_brand(core_supports_signal_brand);
@@ -483,12 +482,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
         }
 
         if target_sf != ops_source_sf && core_supports_signal_brand {
-            let temp_im = std::mem::replace(
-                import_manager,
-                ImportManager::new(
-                    preset_import_manager_force_namespace_imports().with_single_quotes(true),
-                ),
-            );
+            let temp_im = std::mem::replace(import_manager, create_tcb_import_manager());
             let mut emit_env = ReferenceEmitEnvironment::new(temp_im, ref_emitter, target_sf, None);
             ensure_type_check_file_preparation_imports(&mut emit_env);
             *import_manager = emit_env.import_manager;
@@ -497,7 +491,11 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
         let finalized = import_manager.finalize();
         if let Some(new_imports) = finalized.new_imports.get(target_sf.file_name()) {
             for (idx, &new_imp) in new_imports.iter().enumerate() {
-                let mut printed = print_node_with_context(new_imp, Some(target_sf), None);
+                let raw_printed = print_node_with_context(new_imp, Some(target_sf), None);
+                let mut printed = raw_printed
+                    .strip_suffix(';')
+                    .unwrap_or(&raw_printed)
+                    .to_owned();
                 printed.push('\n');
                 patches.push(TextPatch {
                     pos: 0,
@@ -542,9 +540,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             let op_sfs: Vec<P<SourceFile>> = self.op_map.keys().copied().collect();
             for original_sf in op_sfs {
                 if let Some(ops) = self.op_map.get(&original_sf) {
-                    let mut import_manager = ImportManager::new(
-                        preset_import_manager_force_namespace_imports().with_single_quotes(true),
-                    );
+                    let mut import_manager = create_tcb_import_manager();
                     let new_text = Self::execute_operations(
                         original_sf,
                         original_sf,
@@ -595,10 +591,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                             .env
                             .emit_env
                             .import_manager,
-                        ImportManager::new(
-                            preset_import_manager_force_namespace_imports()
-                                .with_single_quotes(true),
-                        ),
+                        create_tcb_import_manager(),
                     );
                     let transformed_text = Self::execute_operations(
                         context_file,

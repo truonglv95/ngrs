@@ -9,6 +9,7 @@ use ngrs_compiler::output::output_ast::{WrappedNode, WrappedNodeExpr};
 use rustc_hash::FxHashMap;
 use tsrs_ast::{Node, SourceFile, is_import_declaration};
 use tsrs_core::P;
+use tsrs_printer::EmitContext;
 
 use super::patch_alias_reference_resolution::ReferencedAliasDeclarations;
 use crate::util::typescript::get_source_file;
@@ -105,5 +106,91 @@ impl DefaultImportTracker {
             referenced_aliases.extend(clauses.iter().copied());
         }
         source_file
+    }
+
+    /// Transforms `source_file` so any `ImportClause` previously recorded via
+    /// [`Self::record_used_import`] is preserved during TypeScript import elision and module
+    /// transformation (both ESM and `CommonJS`).
+    ///
+    /// Mirrors `DefaultImportTracker.importPreservingTransformer()` in
+    /// `@angular/compiler-cli/src/ngtsc/imports/src/default.ts`.
+    pub fn preserve_used_imports_in_source_file(
+        &self,
+        source_file: P<SourceFile>,
+        emit_context: P<EmitContext>,
+    ) -> P<SourceFile> {
+        let orig_sf = emit_context
+            .most_original(Some(source_file.as_node()))
+            .and_then(|n| tsrs_ast::is_source_file(n).then(|| n.as_source_file_p()))
+            .unwrap_or(source_file);
+        let clauses_for_file = self
+            .source_file_to_used_imports
+            .get(orig_sf.file_name())
+            .or_else(|| self.source_file_to_used_imports.get(source_file.file_name()));
+        let Some(clauses_for_file) = clauses_for_file.filter(|set| !set.is_empty()) else {
+            return source_file;
+        };
+
+        let factory = &emit_context.factory;
+        let ast_factory = factory.as_node_factory();
+        let mut changed = false;
+        let mut updated_statements = Vec::with_capacity(source_file.statements().nodes().len());
+
+        for &stmt in source_file.statements().nodes() {
+            if is_import_declaration(stmt)
+                && let Some(clause) = stmt.as_import_declaration().import_clause()
+            {
+                let orig_clause = emit_context.most_original(Some(clause)).unwrap_or(clause);
+                if clauses_for_file.contains(&clause) || clauses_for_file.contains(&orig_clause) {
+                    let ic = clause.as_import_clause();
+                    // Synthesize a fresh `ImportClause` without a parse-tree `original` link so
+                    // `ImportElisionTransformer` preserves the default import while keeping the
+                    // `ImportDeclaration`'s `original` link intact for CommonJS module naming.
+                    let preserved_clause = ast_factory.new_import_clause(
+                        ic.phase_modifier(),
+                        ic.name(),
+                        ic.named_bindings(),
+                    );
+                    let id = stmt.as_import_declaration();
+                    let updated_stmt = factory.update_import_declaration(
+                        stmt,
+                        id.modifiers(),
+                        Some(preserved_clause),
+                        id.module_specifier(),
+                        id.attributes(),
+                    );
+                    updated_statements.push(updated_stmt);
+                    changed = true;
+                    continue;
+                }
+            }
+            updated_statements.push(stmt);
+        }
+
+        if !changed {
+            return source_file;
+        }
+
+        factory
+            .update_source_file(
+                source_file.as_node(),
+                ast_factory.new_node_list(updated_statements),
+                source_file.end_of_file_token,
+            )
+            .as_source_file_p()
+    }
+
+    /// Returns a `SourceFile` transformer closure that preserves default imports previously marked
+    /// as used via [`Self::record_used_import`].
+    ///
+    /// Mirrors `DefaultImportTracker.importPreservingTransformer()` in
+    /// `@angular/compiler-cli/src/ngtsc/imports/src/default.ts`.
+    pub fn import_preserving_transformer(
+        &self,
+        emit_context: P<EmitContext>,
+    ) -> impl Fn(P<SourceFile>) -> P<SourceFile> + '_ {
+        move |source_file: P<SourceFile>| {
+            self.preserve_used_imports_in_source_file(source_file, emit_context)
+        }
     }
 }

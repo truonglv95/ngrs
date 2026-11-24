@@ -29,7 +29,11 @@ pub fn remove_source_map_comments(contents: &str) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        if !is_source_map_comment_line(raw_line) {
+        if is_source_map_comment_line(raw_line) {
+            if raw_line.ends_with('\r') {
+                out.push('\r');
+            }
+        } else {
             out.push_str(raw_line);
         }
     }
@@ -430,12 +434,48 @@ pub fn parse_mappings(
     mappings
 }
 
-/// Extracts original [`SegmentMarker`]s grouped by `original_source` pointer identity and sorted
+/// Insertion-ordered map from [`SourceFile`] identity to sorted original [`SegmentMarker`]s,
+/// returned by [`extract_original_segments`].
+///
+/// Mirrors `Map<SourceFile, SegmentMarker[]>` in
+/// `@angular/compiler-cli/src/ngtsc/sourcemaps/src/source_file.ts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginalSegmentsMap {
+    by_source: IndexMap<usize, Vec<SegmentMarker>>,
+}
+
+impl OriginalSegmentsMap {
+    /// Creates an empty [`OriginalSegmentsMap`].
+    pub fn new() -> Self {
+        Self {
+            by_source: IndexMap::new(),
+        }
+    }
+
+    /// Returns `true` if the map contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.by_source.is_empty()
+    }
+
+    /// Returns the number of original source files in the map.
+    pub fn len(&self) -> usize {
+        self.by_source.len()
+    }
+
+    /// Looks up the sorted [`SegmentMarker`] slice for `source` by `Arc<SourceFile>` identity.
+    pub fn get(&self, source: &Arc<SourceFile>) -> Option<&[SegmentMarker]> {
+        self.by_source
+            .get(&(Arc::as_ptr(source) as usize))
+            .map(Vec::as_slice)
+    }
+}
+
+/// Extracts original [`SegmentMarker`]s grouped by `original_source` identity and sorted
 /// in ascending order of `position`.
 ///
 /// Mirrors `extractOriginalSegments` in
 /// `@angular/compiler-cli/src/ngtsc/sourcemaps/src/source_file.ts`.
-pub fn extract_original_segments(mappings: &[Mapping]) -> IndexMap<usize, Vec<SegmentMarker>> {
+pub fn extract_original_segments(mappings: &[Mapping]) -> OriginalSegmentsMap {
     let mut by_source: IndexMap<usize, Vec<SegmentMarker>> = IndexMap::new();
     for mapping in mappings {
         let key = Arc::as_ptr(&mapping.original_source) as usize;
@@ -447,7 +487,7 @@ pub fn extract_original_segments(mappings: &[Mapping]) -> IndexMap<usize, Vec<Se
     for markers in by_source.values_mut() {
         markers.sort_by_key(|a| a.position);
     }
-    by_source
+    OriginalSegmentsMap { by_source }
 }
 
 /// Populates `original_segment.next` on every entry in `mappings` so each segment points to the

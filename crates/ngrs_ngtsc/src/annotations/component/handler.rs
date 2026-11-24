@@ -530,10 +530,13 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 )
                 .with_order(order_offset);
                 order_offset += 1;
-                let out = self
-                    .resource_loader
-                    .preprocess_inline(&style, &ctx)
-                    .unwrap_or(style);
+                let out = if self.resource_loader.can_preprocess() {
+                    self.resource_loader
+                        .preprocess_inline(&style, &ctx)
+                        .expect("Inline resource preprocessing failed")
+                } else {
+                    style
+                };
                 processed.push(out);
             }
             styles = Some(processed);
@@ -550,10 +553,13 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 )
                 .with_order(order_offset);
                 order_offset += 1;
-                let out = self
-                    .resource_loader
-                    .preprocess_inline(&style, &ctx)
-                    .unwrap_or(style);
+                let out = if self.resource_loader.can_preprocess() {
+                    self.resource_loader
+                        .preprocess_inline(&style, &ctx)
+                        .expect("Inline resource preprocessing failed")
+                } else {
+                    style
+                };
                 list.push(out);
             }
         }
@@ -983,7 +989,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             defer: R3ComponentDeferMetadata::PerBlock { blocks: Vec::new() },
             declaration_list_emit_mode: DeclarationListEmitMode::Direct,
             styles,
-            external_styles: (!external_styles.is_empty()).then_some(external_styles),
+            external_styles: Some(external_styles),
             encapsulation,
             animations,
             view_providers: wrapped_view_providers,
@@ -2938,6 +2944,17 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
 
     fn register(&self, node: &ClassDeclaration, analysis: &Self::Analysis) {
         ComponentDecoratorHandler::register(self, node, analysis);
+    }
+
+    fn update_resources_with_replacement(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) -> Option<Self::Analysis> {
+        let mut updated = analysis.clone();
+        let _ = ComponentDecoratorHandler::update_resources(self, node, &mut updated);
+        Some(updated)
     }
 
     fn resolve(

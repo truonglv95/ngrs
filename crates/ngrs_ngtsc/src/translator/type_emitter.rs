@@ -84,8 +84,7 @@ pub(crate) fn detach_entity_name(factory: &NodeFactory, entity_name: P<Node>) ->
 /// never slices literal text out of the wrong `SourceFile`.
 pub(crate) fn clone_synthesized_literal(factory: &NodeFactory, node: P<Node>) -> P<Node> {
     let clone = if is_string_literal(node) {
-        let flags = node.as_string_literal().token_flags();
-        factory.new_string_literal(factory.alloc_text(node.text()), flags)
+        factory.new_string_literal(factory.alloc_text(node.text()), TokenFlags::None)
     } else if is_numeric_literal(node) {
         factory.new_numeric_literal(factory.alloc_text(node.text()), TokenFlags::None)
     } else if is_big_int_literal(node) {

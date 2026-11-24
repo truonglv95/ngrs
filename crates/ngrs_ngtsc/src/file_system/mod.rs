@@ -20,7 +20,9 @@ pub use helpers::{
     try_absolute_from, try_relative_from, with_file_system,
 };
 pub use logical::{CanonicalFileNameProvider, LogicalFileSystem, LogicalProjectPath};
-pub use os_fs::{NodeJSFileSystem, OsFileSystem};
+pub use os_fs::{
+    NodeJSFileSystem, NodeJSPathManipulation, NodeJSReadonlyFileSystem, OsFileSystem,
+};
 pub use types::{
     AbsoluteFsPath, FileStats, FileSystemError, FsResult, PathSegment, PathString, PathStyle,
     RelativePath, is_any_rooted, normalize_separators, posix_basename, posix_dirname,

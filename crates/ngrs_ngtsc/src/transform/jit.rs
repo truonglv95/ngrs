@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 use tsrs_ast::{
-    Kind, Node, NodeFactory, NodeFlags, NodeVisitorHooks, SourceFile, TokenFlags,
+    Kind, Node, NodeFactory, NodeFlags, NodeVisitorHooks, SourceFile, SymbolFlags, TokenFlags,
     is_call_expression, is_class_declaration, is_identifier, is_literal_type_node,
-    is_object_literal_expression, is_property_declaration, is_qualified_name, is_string_literal,
-    new_node_visitor,
+    is_no_substitution_template_literal, is_object_literal_expression, is_property_declaration,
+    is_qualified_name, is_string_literal, new_node_visitor,
 };
-use tsrs_core::P;
+use tsrs_compiler::{Context as CheckerContext, Program};
+use tsrs_core::{P, TextRange};
 use tsrs_printer::EmitContext;
 
 use crate::diagnostics::{NgDiagnostic, NgDiagnosticCategory};
@@ -23,7 +24,8 @@ use crate::imports::{
 };
 use crate::reflection::{Decorator, ReflectionHost, reflect_class_member};
 use crate::translator::{
-    ImportManager, default_translator_emit_context, import_typescript_transform,
+    ImportManager, create_ts_transform_for_import_manager, default_translator_emit_context,
+    preserve_reused_import_declaration,
 };
 use crate::util::typescript::{get_source_file, is_value_declaration, node_start_and_width};
 use crate::validation::rules::initializer_api::{
@@ -107,8 +109,13 @@ fn extract_metadata_from_single_decorator(
             ));
             let args = call.arguments().nodes();
             if !args.is_empty() {
-                let args_arr = factory
-                    .new_array_literal_expression(factory.new_node_list(args.to_vec()), true);
+                let arg_vec = args.to_vec();
+                if let Some(last) = arg_vec.last() {
+                    last.mark_trailing_comma();
+                }
+                let args_list = factory.new_node_list(arg_vec);
+                args_list.loc.set(TextRange::new(0, u32::MAX / 4));
+                let args_arr = factory.new_array_literal_expression(args_list, false);
                 props.push(factory.new_property_assignment(
                     None,
                     factory.new_identifier("args"),
@@ -186,14 +193,84 @@ fn type_reference_to_expression(
 fn entity_name_to_expression(
     factory: &NodeFactory,
     ctx: P<EmitContext>,
+    program: Option<&'static Program>,
     host: &dyn ReflectionHost,
     referenced_aliases: &mut ReferencedAliasDeclarations,
     name: P<Node>,
 ) -> Option<P<Node>> {
+    if let Some(prog) = program {
+        let (is_runtime_val, first_decl) = {
+            let mut ch = prog.get_type_checker(&CheckerContext::default());
+            let sym = ch.get_symbol_at_location_exported(name)?;
+            if ch.is_unknown_symbol(sym) {
+                return None;
+            }
+            let resolved_sym = if sym.flags().intersects(SymbolFlags::Alias) {
+                ch.get_aliased_symbol(sym)
+            } else {
+                sym
+            };
+            let is_val = ch.is_unknown_symbol(resolved_sym)
+                || resolved_sym
+                    .flags()
+                    .intersects(SymbolFlags::Value & SymbolFlags::ConstEnumExcludes);
+            let decl = sym.declarations().first().copied();
+            (is_val, decl)
+        };
+
+        if !is_runtime_val {
+            return None;
+        }
+        let decl = first_decl?;
+
+        if is_qualified_name(name) {
+            let qn = name.as_qualified_name();
+            let container_expr = entity_name_to_expression(
+                factory,
+                ctx,
+                program,
+                host,
+                referenced_aliases,
+                qn.left(),
+            )?;
+            return Some(factory.new_property_access_expression(
+                container_expr,
+                None,
+                qn.right(),
+                NodeFlags::None,
+            ));
+        }
+
+        if is_alias_import_declaration(decl) {
+            referenced_aliases.add(decl);
+            if let Some(decl_name) = decl.name() {
+                let ident = factory.new_identifier(decl_name.text());
+                ctx.set_original_ex(ident, decl_name, true);
+                return Some(ident);
+            }
+        }
+
+        let ident = factory.new_identifier(name.text());
+        ctx.set_original_ex(ident, name, true);
+        return Some(ident);
+    }
+
     if is_qualified_name(name) {
         let qn = name.as_qualified_name();
+        let right_decl = host.get_declaration_of_identifier(qn.right())?;
+        if right_decl.node.kind() == Kind::EnumDeclaration
+            && tsrs_ast::has_syntactic_modifier(right_decl.node, tsrs_ast::ModifierFlags::Const)
+        {
+            return None;
+        }
+        if !is_value_declaration(right_decl.node)
+            && right_decl.node.kind() != Kind::SourceFile
+            && !is_alias_import_declaration(right_decl.node)
+        {
+            return None;
+        }
         let container_expr =
-            entity_name_to_expression(factory, ctx, host, referenced_aliases, qn.left())?;
+            entity_name_to_expression(factory, ctx, None, host, referenced_aliases, qn.left())?;
         return Some(factory.new_property_access_expression(
             container_expr,
             None,
@@ -220,26 +297,31 @@ fn entity_name_to_expression(
         return None;
     }
 
+    let mut alias_name_node: Option<P<Node>> = None;
     if let Some(imp) = host.get_import_of_identifier(name)
         && let Some(clause) = imp.node.as_import_declaration().import_clause()
     {
         if let Some(ns_bindings) = clause.as_import_clause().named_bindings() {
             if tsrs_ast::is_namespace_import(ns_bindings) {
                 referenced_aliases.add(ns_bindings);
+                alias_name_node = ns_bindings.name();
             } else if tsrs_ast::is_named_imports(ns_bindings) {
                 for &spec in ns_bindings.as_named_imports().elements().nodes() {
                     if spec.name().is_some_and(|n| n.text() == name.text()) {
                         referenced_aliases.add(spec);
+                        alias_name_node = spec.name();
                     }
                 }
             }
         } else if clause.name().is_some() {
             referenced_aliases.add(clause);
+            alias_name_node = clause.name();
         }
     }
 
-    let ident = factory.new_identifier(name.text());
-    ctx.set_original_ex(ident, name, true);
+    let orig_target = alias_name_node.unwrap_or(name);
+    let ident = factory.new_identifier(orig_target.text());
+    ctx.set_original_ex(ident, orig_target, true);
     Some(ident)
 }
 
@@ -311,7 +393,13 @@ fn create_ctor_parameters_class_property(
         let jsdoc = format!(
             "*\n * @type {{function(): !Array<(null|{{\n *   type: ?,\n *   decorators: (undefined|{DECORATOR_INVOCATION_JSDOC_TYPE}),\n * }})>}}\n * @nocollapse\n "
         );
-        ctx.add_synthetic_leading_comment(ctor_prop, Kind::MultiLineCommentTrivia, &jsdoc, true);
+        super::transform::add_tracked_synthetic_leading_comment(
+            ctx,
+            ctor_prop,
+            Kind::MultiLineCommentTrivia,
+            &jsdoc,
+            true,
+        );
     }
 
     ctor_prop
@@ -349,7 +437,13 @@ fn create_prop_decorators_class_property(
     );
     if is_closure_compiler_enabled {
         let jsdoc = format!("* @type {{!Object<string, {DECORATOR_INVOCATION_JSDOC_TYPE}>}} ");
-        ctx.add_synthetic_leading_comment(prop, Kind::MultiLineCommentTrivia, &jsdoc, true);
+        super::transform::add_tracked_synthetic_leading_comment(
+            ctx,
+            prop,
+            Kind::MultiLineCommentTrivia,
+            &jsdoc,
+            true,
+        );
     }
     prop
 }
@@ -437,6 +531,34 @@ pub fn downlevel_decorators_transform(
     diagnostics: &mut Vec<NgDiagnostic>,
     is_core: bool,
     is_closure_compiler_enabled: bool,
+    should_transform_class: Option<&mut dyn FnMut(P<Node>) -> bool>,
+    referenced_aliases: Option<&mut ReferencedAliasDeclarations>,
+    emit_context: Option<P<EmitContext>>,
+) -> P<SourceFile> {
+    downlevel_decorators_transform_with_program(
+        sf,
+        None,
+        host,
+        diagnostics,
+        is_core,
+        is_closure_compiler_enabled,
+        should_transform_class,
+        referenced_aliases,
+        emit_context,
+    )
+}
+
+/// Full variant of [`downlevel_decorators_transform`] accepting `program: Option<&'static Program>`
+/// for exact TypeScript `TypeChecker` runtime-value symbol checks (`symbolIsRuntimeValue`) on
+/// qualified names, const enums, interfaces, and unresolved external module imports.
+#[allow(clippy::items_after_statements)]
+pub fn downlevel_decorators_transform_with_program(
+    sf: P<SourceFile>,
+    program: Option<&'static Program>,
+    host: &dyn ReflectionHost,
+    diagnostics: &mut Vec<NgDiagnostic>,
+    is_core: bool,
+    is_closure_compiler_enabled: bool,
     mut should_transform_class: Option<&mut dyn FnMut(P<Node>) -> bool>,
     referenced_aliases: Option<&mut ReferencedAliasDeclarations>,
     emit_context: Option<P<EmitContext>>,
@@ -465,6 +587,7 @@ pub fn downlevel_decorators_transform(
     struct DownlevelState<'a, 'f> {
         factory: NodeFactory,
         ctx: P<EmitContext>,
+        program: Option<&'static Program>,
         host: &'a dyn ReflectionHost,
         diagnostics: &'a mut Vec<NgDiagnostic>,
         is_core: bool,
@@ -564,13 +687,9 @@ pub fn downlevel_decorators_transform(
         fn transform_constructor(
             &mut self,
             visited_ctor: P<Node>,
-            original_ctor: P<Node>,
+            _original_ctor: P<Node>,
         ) -> (P<Node>, Vec<ParameterDecorationInfo>) {
             let visited_params = visited_ctor
-                .as_constructor_declaration()
-                .parameters()
-                .map_or(&[][..], |l| l.nodes());
-            let orig_params = original_ctor
                 .as_constructor_declaration()
                 .parameters()
                 .map_or(&[][..], |l| l.nodes());
@@ -578,20 +697,33 @@ pub fn downlevel_decorators_transform(
             let mut new_params = Vec::with_capacity(visited_params.len());
             let mut params_info = Vec::with_capacity(visited_params.len());
 
-            for (idx, &param) in visited_params.iter().enumerate() {
-                let orig_param = orig_params.get(idx).copied().unwrap_or(param);
+            for &param in visited_params {
+                let orig_param = self.ctx.most_original(Some(param)).unwrap_or(param);
                 let mut decorators_to_keep = Vec::new();
                 let mut lowered_decorators = Vec::new();
-                let decorators = self
+                let orig_decorators = self
                     .host
                     .get_decorators_of_declaration(orig_param)
                     .unwrap_or_default();
 
-                for dec in &decorators {
-                    if !is_angular_decorator(dec, self.is_core) {
-                        decorators_to_keep.push(dec.node);
+                for &mod_node in param.modifier_nodes() {
+                    if !tsrs_ast::is_decorator(mod_node) {
+                        continue;
+                    }
+                    let orig_mod = self.ctx.most_original(Some(mod_node)).unwrap_or(mod_node);
+                    if let Some(reflected) = orig_decorators
+                        .iter()
+                        .find(|d| d.node == mod_node || d.node == orig_mod)
+                    {
+                        if is_angular_decorator(reflected, self.is_core) {
+                            lowered_decorators.push(mod_node);
+                        } else {
+                            decorators_to_keep.push(mod_node);
+                        }
+                    } else if self.is_core || self.is_synthetic_core_decorator(mod_node) {
+                        lowered_decorators.push(mod_node);
                     } else {
-                        lowered_decorators.push(dec.node);
+                        decorators_to_keep.push(mod_node);
                     }
                 }
 
@@ -636,13 +768,12 @@ pub fn downlevel_decorators_transform(
             original_class: P<Node>,
         ) -> P<Node> {
             let visited_members = visited_class.members();
-            let orig_members = original_class.members();
             let mut new_members = Vec::with_capacity(visited_members.len() + 2);
             let mut decorated_properties: IndexMap<String, Vec<P<Node>>> = IndexMap::new();
             let mut class_parameters: Option<Vec<ParameterDecorationInfo>> = None;
 
-            for (idx, &member) in visited_members.iter().enumerate() {
-                let orig_member = orig_members.get(idx).copied().unwrap_or(member);
+            for &member in visited_members {
+                let orig_member = self.ctx.most_original(Some(member)).unwrap_or(member);
                 match member.kind() {
                     Kind::PropertyDeclaration
                     | Kind::GetAccessor
@@ -673,19 +804,37 @@ pub fn downlevel_decorators_transform(
                 .host
                 .get_decorators_of_declaration(original_class)
                 .unwrap_or_default();
-            let has_ng_decorator = possible_ng_decorators
-                .iter()
-                .any(|d| is_angular_decorator(d, self.is_core));
+            let has_ng_decorator = visited_class.modifier_nodes().iter().any(|&mod_node| {
+                if !tsrs_ast::is_decorator(mod_node) {
+                    return false;
+                }
+                let orig_mod = self.ctx.most_original(Some(mod_node)).unwrap_or(mod_node);
+                possible_ng_decorators
+                    .iter()
+                    .find(|d| d.node == mod_node || d.node == orig_mod)
+                    .map_or_else(
+                        || self.is_core || self.is_synthetic_core_decorator(mod_node),
+                        |d| is_angular_decorator(d, self.is_core),
+                    )
+            });
 
             if let Some(params) = &class_parameters
                 && (has_ng_decorator || params.iter().any(|p| !p.decorators.is_empty()))
             {
                 let factory = &self.factory;
                 let ctx = self.ctx;
+                let program = self.program;
                 let host = self.host;
                 let referenced_aliases = &mut *self.referenced_aliases;
                 let mut to_expr = |entity_name: P<Node>| {
-                    entity_name_to_expression(factory, ctx, host, referenced_aliases, entity_name)
+                    entity_name_to_expression(
+                        factory,
+                        ctx,
+                        program,
+                        host,
+                        referenced_aliases,
+                        entity_name,
+                    )
                 };
                 new_members.push(create_ctor_parameters_class_property(
                     factory,
@@ -722,6 +871,7 @@ pub fn downlevel_decorators_transform(
     let state = DownlevelState {
         factory: factory.clone(),
         ctx,
+        program,
         host,
         diagnostics,
         is_core,
@@ -756,12 +906,38 @@ pub fn downlevel_decorators_transform(
     });
 
     let mut node_visitor =
-        new_node_visitor(Some(visit_fn), Some(factory), NodeVisitorHooks::default());
-    let transformed = node_visitor
+        new_node_visitor(Some(visit_fn), Some(factory.clone()), NodeVisitorHooks::default());
+    let mut transformed = node_visitor
         .visit_node(Some(sf.as_node()))
         .map_or(sf, |n| n.as_source_file_p());
     drop(node_visitor);
     drop(state_rc);
+
+    if !aliases_ref.is_empty() {
+        let mut changed = false;
+        let updated_stmts: Vec<P<Node>> = transformed
+            .statements()
+            .nodes()
+            .iter()
+            .map(|&stmt| {
+                let next = preserve_reused_import_declaration(stmt, aliases_ref.as_set(), &factory);
+                if next != stmt {
+                    changed = true;
+                }
+                next
+            })
+            .collect();
+        if changed {
+            transformed = factory
+                .update_source_file(
+                    transformed.as_node(),
+                    factory.new_node_list(updated_stmts),
+                    transformed.end_of_file_token,
+                )
+                .as_source_file_p();
+        }
+    }
+
     transformed
 }
 
@@ -799,7 +975,29 @@ fn extract_alias_option_from_call(call: P<Node>, config_arg_idx: usize) -> Optio
     }
     let props = crate::reflection::reflect_object_literal(config);
     let alias_expr = props.get("alias").copied()?;
-    is_string_literal(alias_expr).then(|| alias_expr.text().to_owned())
+    (is_string_literal(alias_expr) || is_no_substitution_template_literal(alias_expr))
+        .then(|| alias_expr.text().to_owned())
+}
+
+fn parse_initializer_api_with_original(
+    apis: &[crate::validation::rules::initializer_api::InitializerApiFunction],
+    init_expr: P<Node>,
+    ctx: P<EmitContext>,
+    host: &dyn ReflectionHost,
+    tracker: &ImportedSymbolsTracker,
+) -> Option<crate::validation::rules::initializer_api::InitializerFunctionMetadata> {
+    if let Some(meta) = try_parse_initializer_api(apis, init_expr, host, tracker) {
+        return Some(meta);
+    }
+    let orig_init = ctx.most_original(Some(init_expr))?;
+    if orig_init == init_expr {
+        return None;
+    }
+    let mut meta = try_parse_initializer_api(apis, orig_init, host, tracker)?;
+    if is_call_expression(init_expr) {
+        meta.call = init_expr;
+    }
+    Some(meta)
 }
 
 fn prepend_decorators_to_property(
@@ -894,17 +1092,19 @@ pub fn initializer_api_jit_transform(
                         members.push(member_node);
                         continue;
                     };
+                    let orig_member = ctx.most_original(Some(member_node)).unwrap_or(member_node);
                     let existing_decs = host_static
-                        .get_decorators_of_declaration(member_node)
+                        .get_decorators_of_declaration(orig_member)
                         .unwrap_or_default();
 
                     // 1. `input()` / `input.required()`
                     if !existing_decs
                         .iter()
                         .any(|d| is_specific_angular_decorator(d, "Input", is_core))
-                        && let Some(meta) = try_parse_initializer_api(
+                        && let Some(meta) = parse_initializer_api_with_original(
                             &[INPUT_INITIALIZER_FN],
                             init_expr,
+                            ctx,
                             host_static,
                             tracker_static,
                         )
@@ -974,9 +1174,10 @@ pub fn initializer_api_jit_transform(
                     if !existing_decs
                         .iter()
                         .any(|d| is_specific_angular_decorator(d, "Output", is_core))
-                        && let Some(meta) = try_parse_initializer_api(
+                        && let Some(meta) = parse_initializer_api_with_original(
                             OUTPUT_INITIALIZER_FNS,
                             init_expr,
+                            ctx,
                             host_static,
                             tracker_static,
                         )
@@ -1019,9 +1220,10 @@ pub fn initializer_api_jit_transform(
                             .any(|q| is_specific_angular_decorator(d, q, is_core))
                     });
                     if !has_query_dec
-                        && let Some(meta) = try_parse_initializer_api(
+                        && let Some(meta) = parse_initializer_api_with_original(
                             QUERY_INITIALIZER_FNS,
                             init_expr,
+                            ctx,
                             host_static,
                             tracker_static,
                         )
@@ -1084,9 +1286,10 @@ pub fn initializer_api_jit_transform(
                     if !existing_decs.iter().any(|d| {
                         is_specific_angular_decorator(d, "Input", is_core)
                             || is_specific_angular_decorator(d, "Output", is_core)
-                    }) && let Some(meta) = try_parse_initializer_api(
+                    }) && let Some(meta) = parse_initializer_api_with_original(
                         &[MODEL_INITIALIZER_FN],
                         init_expr,
+                        ctx,
                         host_static,
                         tracker_static,
                     ) {
@@ -1201,7 +1404,7 @@ pub fn initializer_api_jit_transform(
     drop(pred_rc);
 
     let im = import_manager.borrow();
-    import_typescript_transform(&im, visited, &[], Some(ctx))
+    create_ts_transform_for_import_manager(&im, None, Some(ctx)).transform_source_file(visited)
 }
 
 /// Combined Angular JIT application transform running [`initializer_api_jit_transform`] followed

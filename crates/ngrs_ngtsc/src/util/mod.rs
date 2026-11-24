@@ -11,8 +11,8 @@ pub use path::{
     to_relative_import,
 };
 pub use typescript::{
-    get_root_dirs, get_source_file, get_token_at_position, has_export_modifier, identifier_of_node,
-    is_assignment, is_declaration, is_dts_path, is_exported, is_from_dts_file,
+    RootDirsHost, get_root_dirs, get_source_file, get_token_at_position, has_export_modifier,
+    identifier_of_node, is_assignment, is_declaration, is_dts_path, is_exported, is_from_dts_file,
     is_named_class_declaration, is_named_declaration, is_non_declaration_ts_path,
     is_symbol_with_value_declaration, is_type_declaration, is_value_declaration,
     line_and_character_of_position, node_debug_info, node_name_for_error, node_start,
@@ -138,14 +138,28 @@ mod tests {
         assert!(is_type_declaration(iface));
         assert!(is_declaration(iface));
 
-        let opts = CompilerOptions {
-            root_dir: "./test-project-root".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            get_root_dirs("/fs-root/projects", &opts, true),
-            vec!["/fs-root/projects/test-project-root".to_owned()]
-        );
+        {
+            struct MockHost;
+            impl RootDirsHost for MockHost {
+                fn get_current_directory(&self) -> String {
+                    "/fs-root/projects".to_owned()
+                }
+                fn get_canonical_file_name(&self, file_name: &str) -> String {
+                    file_name.to_owned()
+                }
+            }
+            let opts = CompilerOptions {
+                root_dir: "./test-project-root".to_owned(),
+                ..Default::default()
+            };
+            crate::file_system::reset_file_system();
+            assert_eq!(
+                get_root_dirs(&MockHost, &opts),
+                vec![crate::file_system::AbsoluteFsPath::new_unchecked(
+                    "/fs-root/projects/test-project-root"
+                )]
+            );
+        }
 
         let tok = get_token_at_position(sf, 14);
         assert!(is_identifier(tok));

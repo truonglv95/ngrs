@@ -507,7 +507,7 @@ impl<'a> TraitCompiler<'a> {
             {
                 let record = self.classes.get_mut(clazz).expect("class record exists");
                 record.traits[trait_idx].to_analyzed(None, Some(vec![err.to_diagnostic()]), None);
-                continue;
+                return;
             }
 
             self.perf.event_count(PerfEvent::TraitAnalyze);
@@ -710,18 +710,18 @@ impl<'a> TraitCompiler<'a> {
     }
 
     /// Updates external resources for `clazz` during incremental rebuilds.
-    pub fn update_resources(&self, clazz: DeclarationNode) {
+    pub fn update_resources(&mut self, clazz: DeclarationNode) {
         if self.compilation_mode == CompilationMode::Local {
             return;
         }
         let Some(cls_decl) = self.reflector.as_class_declaration(clazz) else {
             return;
         };
-        let Some(record) = self.classes.get(&cls_decl) else {
+        let Some(record) = self.classes.get_mut(&cls_decl) else {
             return;
         };
 
-        for tr in &record.traits {
+        for tr in &mut record.traits {
             if tr.state != TraitState::Resolved {
                 continue;
             }
@@ -729,11 +729,13 @@ impl<'a> TraitCompiler<'a> {
                 continue;
             };
             let handler_idx = self.handlers_by_name[&tr.handler_name];
-            self.handlers[handler_idx].update_resources_erased(
+            if let Some(updated_analysis) = self.handlers[handler_idx].update_resources_erased(
                 &cls_decl,
                 analysis,
                 tr.resolution.as_ref(),
-            );
+            ) {
+                tr.analysis = Some(updated_analysis);
+            }
         }
     }
 
