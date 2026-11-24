@@ -52,3 +52,5 @@ pub mod resource;
 pub mod sourcemaps;
 pub mod validation;
 pub mod util;
+pub mod logging;
+pub mod perf;
