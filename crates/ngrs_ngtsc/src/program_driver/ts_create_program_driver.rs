@@ -1,0 +1,524 @@
+//! `TsCreateProgramDriver` — builds updated `tsrs_compiler::Program` instances in-memory
+//! over a `tsrs_vfs::FS` overlay for `.ngtypecheck.ts` shims and inline TCB files.
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/program_driver/src/ts_create_program_driver.ts`.
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use indexmap::IndexMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_ast::SourceFile;
+use tsrs_compiler::{CompilerHost, Program, ProgramOptions, new_compiler_host, new_program};
+use tsrs_core::tspath::{self, ComparePathsOptions, Path};
+use tsrs_core::{CompilerOptions, P, Tristate};
+use tsrs_tsoptions::new_parsed_command_line;
+use tsrs_vfs::{Entries, FS, FileInfo, FileMode};
+
+use crate::file_system::{AbsoluteFsPath, NgtscCompilerHost};
+use crate::util::typescript::is_non_declaration_ts_path;
+
+use super::api::{
+    FileUpdate, InliningMode, ProgramDriver, UpdateMode, set_original_file_metadata,
+};
+
+#[derive(Clone, Debug)]
+struct OverlayFile {
+    /// Normalized absolute file name (e.g. `"/app/cmp.ngtypecheck.ts"`).
+    file_name: String,
+    /// Canonical `tsrs_core::tspath::Path` key.
+    path: Path,
+    /// Updated source text.
+    new_text: String,
+    /// Original source text if updating a user file inline.
+    original_text: Option<String>,
+    /// Original `SourceFile` from the user's input program if updating a user file inline.
+    original_file: Option<P<SourceFile>>,
+}
+
+/// Read-only in-memory `tsrs_vfs::FS` overlay sitting on top of the original `CompilerHost`'s `FS`.
+///
+/// Serves updated `.ngtypecheck.ts` shim files and inline-modified TCB source files directly from
+/// memory while delegating all untouched files and directories to the underlying `CompilerHost`.
+/// Writing through this VFS is rejected, matching Angular's `UpdatedProgramHost.writeFile()`.
+struct OverlayVfs {
+    base_host: Arc<dyn CompilerHost>,
+    current_directory: String,
+    use_case_sensitive: bool,
+    overlays: FxHashMap<Path, OverlayFile>,
+    overlay_dirs: FxHashSet<Path>,
+}
+
+impl OverlayVfs {
+    fn new(
+        base_host: Arc<dyn CompilerHost>,
+        overlays: FxHashMap<Path, OverlayFile>,
+    ) -> Self {
+        let current_directory = base_host.get_current_directory().to_owned();
+        let use_case_sensitive = base_host.fs().use_case_sensitive_file_names();
+        let mut overlay_dirs = FxHashSet::default();
+
+        for entry in overlays.values() {
+            let mut dir = tspath::get_directory_path(&entry.file_name);
+            while !dir.is_empty() {
+                let dir_key = tspath::to_path(&dir, &current_directory, use_case_sensitive);
+                if !overlay_dirs.insert(dir_key) {
+                    break;
+                }
+                let parent = tspath::get_directory_path(&dir);
+                if parent == dir {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+
+        Self {
+            base_host,
+            current_directory,
+            use_case_sensitive,
+            overlays,
+            overlay_dirs,
+        }
+    }
+
+    #[inline]
+    fn base_fs(&self) -> &dyn FS {
+        self.base_host.fs()
+    }
+
+    #[inline]
+    fn to_path(&self, file_name: &str) -> Path {
+        tspath::to_path(file_name, &self.current_directory, self.use_case_sensitive)
+    }
+}
+
+impl FS for OverlayVfs {
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.use_case_sensitive
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        if path.starts_with("bundled:///") {
+            return self.base_fs().file_exists(path);
+        }
+        let key = self.to_path(path);
+        self.overlays.contains_key(&key) || self.base_fs().file_exists(path)
+    }
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        if path.starts_with("bundled:///") {
+            return self.base_fs().read_file(path);
+        }
+        let key = self.to_path(path);
+        if let Some(entry) = self.overlays.get(&key) {
+            return Some(entry.new_text.clone());
+        }
+        self.base_fs().read_file(path)
+    }
+
+    fn write_file(&self, _path: &str, _data: &str) -> Result<(), String> {
+        Err("TypeCheckProgramHost should never write files".to_owned())
+    }
+
+    fn append_file(&self, _path: &str, _data: &str) -> Result<(), String> {
+        Err("TypeCheckProgramHost should never write files".to_owned())
+    }
+
+    fn remove(&self, _path: &str) -> Result<(), String> {
+        Err("TypeCheckProgramHost should never write files".to_owned())
+    }
+
+    fn chtimes(
+        &self,
+        _path: &str,
+        _a_time: SystemTime,
+        _m_time: SystemTime,
+    ) -> Result<(), String> {
+        Err("TypeCheckProgramHost should never write files".to_owned())
+    }
+
+    fn directory_exists(&self, path: &str) -> bool {
+        if path.starts_with("bundled:///") {
+            return self.base_fs().directory_exists(path);
+        }
+        let key = self.to_path(path);
+        self.overlay_dirs.contains(&key) || self.base_fs().directory_exists(path)
+    }
+
+    fn get_accessible_entries(&self, path: &str) -> Entries {
+        let mut entries = self.base_fs().get_accessible_entries(path);
+        if path.starts_with("bundled:///") {
+            return entries;
+        }
+
+        let target_dir_key = self.to_path(path);
+        for entry in self.overlays.values() {
+            let parent_dir = tspath::get_directory_path(&entry.file_name);
+            if self.to_path(&parent_dir) == target_dir_key {
+                let base_name = tspath::get_base_file_name(&entry.file_name);
+                let already_present = entries.files.iter().any(|existing| {
+                    if self.use_case_sensitive {
+                        existing == &base_name
+                    } else {
+                        existing.eq_ignore_ascii_case(&base_name)
+                    }
+                });
+                if !already_present && !base_name.is_empty() {
+                    entries.files.push(base_name);
+                }
+            }
+        }
+
+        entries
+    }
+
+    fn stat(&self, path: &str) -> Option<FileInfo> {
+        if path.starts_with("bundled:///") {
+            return self.base_fs().stat(path);
+        }
+        let key = self.to_path(path);
+        if let Some(entry) = self.overlays.get(&key) {
+            let name = tspath::get_base_file_name(&entry.file_name);
+            return Some(FileInfo {
+                name,
+                size: entry.new_text.len() as i64,
+                mode: FileMode::None,
+                mod_time: None,
+            });
+        }
+        if let Some(info) = self.base_fs().stat(path) {
+            return Some(info);
+        }
+        if self.overlay_dirs.contains(&key) {
+            let norm = tspath::get_normalized_absolute_path(path, &self.current_directory);
+            let name = tspath::get_base_file_name(&norm);
+            return Some(FileInfo {
+                name,
+                size: 0,
+                mode: FileMode::Dir,
+                mod_time: None,
+            });
+        }
+        None
+    }
+
+    fn realpath(&self, path: &str) -> String {
+        if path.starts_with("bundled:///") {
+            return self.base_fs().realpath(path);
+        }
+        let key = self.to_path(path);
+        if let Some(entry) = self.overlays.get(&key) {
+            if self.base_fs().file_exists(path) {
+                return self.base_fs().realpath(path);
+            }
+            return entry.file_name.clone();
+        }
+        self.base_fs().realpath(path)
+    }
+}
+
+/// Updates a `tsrs_compiler::Program` instance with a new in-memory `Program` incorporating
+/// template type-checking shim (`.ngtypecheck.ts`) and inline TCB changes.
+///
+/// Mirrors `TsCreateProgramDriver` in
+/// `@angular/compiler-cli/src/ngtsc/program_driver/src/ts_create_program_driver.ts`.
+pub struct TsCreateProgramDriver {
+    original_program: &'static Program,
+    original_host: Arc<dyn CompilerHost>,
+    options: CompilerOptions,
+    shim_extension_prefixes: Vec<String>,
+    shim_suffixes: Vec<String>,
+    inlining_mode: InliningMode,
+    /// Active overlay files keyed by insertion-ordered `AbsoluteFsPath`.
+    overlays: IndexMap<AbsoluteFsPath, OverlayFile>,
+    /// Latest type-checking `Program` incorporating `overlays`.
+    program: &'static Program,
+}
+
+impl TsCreateProgramDriver {
+    /// Creates a new [`TsCreateProgramDriver`] from an initial `Program`, `CompilerHost`,
+    /// `CompilerOptions`, and per-file shim extension prefixes (e.g. `vec!["ngtypecheck".into()]`).
+    pub fn new(
+        original_program: &'static Program,
+        original_host: Arc<dyn CompilerHost>,
+        options: CompilerOptions,
+        shim_extension_prefixes: Vec<String>,
+    ) -> Self {
+        let shim_suffixes = shim_extension_prefixes
+            .iter()
+            .map(|prefix| format!(".{prefix}.ts"))
+            .collect();
+        Self {
+            original_program,
+            original_host,
+            options,
+            shim_extension_prefixes,
+            shim_suffixes,
+            inlining_mode: InliningMode::InlineOps,
+            overlays: IndexMap::new(),
+            program: original_program,
+        }
+    }
+
+    /// Convenience constructor deriving `original_host` and `options` directly from `original_program`.
+    pub fn from_program(
+        original_program: &'static Program,
+        shim_extension_prefixes: Vec<String>,
+    ) -> Self {
+        let original_host = Arc::clone(original_program.host());
+        let options = (*original_program.options()).clone();
+        Self::new(
+            original_program,
+            original_host,
+            options,
+            shim_extension_prefixes,
+        )
+    }
+
+    /// Convenience constructor accepting an [`NgtscCompilerHost`].
+    pub fn from_ngtsc_host(
+        original_program: &'static Program,
+        host: &NgtscCompilerHost,
+        shim_extension_prefixes: Vec<String>,
+    ) -> Self {
+        Self::new(
+            original_program,
+            host.tsrs_host(),
+            host.options().clone(),
+            shim_extension_prefixes,
+        )
+    }
+
+    /// Configures [`InliningMode`] on this driver (defaults to [`InliningMode::InlineOps`]).
+    #[must_use]
+    pub fn with_inlining_mode(mut self, mode: InliningMode) -> Self {
+        self.inlining_mode = mode;
+        self
+    }
+
+    /// Mutably sets the [`InliningMode`] on this driver.
+    pub fn set_inlining_mode(&mut self, mode: InliningMode) {
+        self.inlining_mode = mode;
+    }
+
+    /// Returns the original user `Program` prior to any type-checking overlays.
+    #[inline]
+    pub fn original_program(&self) -> &'static Program {
+        self.original_program
+    }
+
+    /// Returns the configured per-file shim extension prefixes (e.g. `["ngtypecheck"]`).
+    #[inline]
+    pub fn shim_extension_prefixes(&self) -> &[String] {
+        &self.shim_extension_prefixes
+    }
+
+    /// Returns the number of active overlay files currently tracked by this driver.
+    #[inline]
+    pub fn overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
+    fn to_path(&self, file_name: &str) -> Path {
+        tspath::to_path(
+            file_name,
+            self.original_host.get_current_directory(),
+            self.original_host.fs().use_case_sensitive_file_names(),
+        )
+    }
+
+    fn is_shim_path(&self, file_name: &str) -> bool {
+        self.shim_suffixes.iter().any(|suffix| {
+            file_name.len() >= suffix.len()
+                && file_name[file_name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        })
+    }
+
+    fn build_root_file_names(&self) -> Vec<String> {
+        let orig_cmd = self.original_program.command_line();
+        let mut root_files: Vec<String> = orig_cmd.file_names().to_vec();
+        let mut seen_paths: FxHashSet<Path> =
+            root_files.iter().map(|f| self.to_path(f)).collect();
+
+        // Preserve any per-file shims that were already present in `original_program`
+        // (for instance via `referencedFiles` tagging rather than explicit root files).
+        for &sf in self.original_program.get_source_files() {
+            if self.is_shim_path(sf.file_name()) && seen_paths.insert(sf.path().clone()) {
+                root_files.push(sf.file_name().to_owned());
+            }
+        }
+
+        // Ensure any newly introduced or shim overlay files are part of the root file list
+        // so `tsrs_compiler::new_program` discovers, binds, and type-checks them in-memory.
+        for entry in self.overlays.values() {
+            let is_shim_or_new = self.is_shim_path(&entry.file_name)
+                || (entry.original_file.is_none() && entry.original_text.is_none())
+                || self
+                    .original_program
+                    .get_source_file_by_path(&entry.path)
+                    .is_none();
+            if is_shim_or_new
+                && is_non_declaration_ts_path(&entry.file_name)
+                && seen_paths.insert(entry.path.clone())
+            {
+                root_files.push(entry.file_name.clone());
+            }
+        }
+
+        root_files
+    }
+
+    fn attach_original_file_metadata(&self, program: &'static Program) {
+        for entry in self.overlays.values() {
+            if entry.original_file.is_none() && entry.original_text.is_none() {
+                continue;
+            }
+            if let Some(updated_sf) = program.get_source_file_by_path(&entry.path) {
+                set_original_file_metadata(
+                    updated_sf,
+                    entry.original_file,
+                    entry.original_text.clone(),
+                );
+            }
+        }
+    }
+}
+
+impl ProgramDriver for TsCreateProgramDriver {
+    fn inlining_mode(&self) -> InliningMode {
+        self.inlining_mode
+    }
+
+    fn get_program(&self) -> &'static Program {
+        self.program
+    }
+
+    fn update_files(
+        &mut self,
+        contents: IndexMap<AbsoluteFsPath, FileUpdate>,
+        update_mode: UpdateMode,
+    ) {
+        if contents.is_empty() {
+            // If `UpdateMode::Incremental`, no changes are requested so nothing needs to happen.
+            // If `UpdateMode::Complete`, we can skip rebuilding only when no active overlays exist.
+            if update_mode != UpdateMode::Complete || self.overlays.is_empty() {
+                return;
+            }
+        }
+
+        if update_mode == UpdateMode::Complete {
+            self.overlays.clear();
+            if contents.is_empty() {
+                self.program = self.original_program;
+                return;
+            }
+        }
+
+        let current_dir = self.original_host.get_current_directory();
+        let mut single_changed_path: Option<Path> = None;
+        let is_single_update = contents.len() == 1;
+
+        for (abs_path, update) in contents {
+            let normalized_name =
+                tspath::get_normalized_absolute_path(abs_path.as_str(), current_dir);
+            let path = self.to_path(&normalized_name);
+            if is_single_update {
+                single_changed_path = Some(path.clone());
+            }
+
+            // Resolve `original_file` from `original_program` when `original_text` was supplied
+            // without an explicit `P<SourceFile>` handle.
+            let resolved_original_file = update.original_file.or_else(|| {
+                update
+                    .original_text
+                    .as_ref()
+                    .and_then(|_| self.original_program.get_source_file_by_path(&path))
+            });
+
+            self.overlays.insert(
+                abs_path,
+                OverlayFile {
+                    file_name: normalized_name,
+                    path,
+                    new_text: update.new_text,
+                    original_text: update.original_text,
+                    original_file: resolved_original_file,
+                },
+            );
+        }
+
+        let mut overlay_map =
+            FxHashMap::with_capacity_and_hasher(self.overlays.len(), rustc_hash::FxBuildHasher);
+        for entry in self.overlays.values() {
+            overlay_map.insert(entry.path.clone(), entry.clone());
+        }
+
+        let overlay_vfs: Arc<dyn FS> =
+            Arc::new(OverlayVfs::new(Arc::clone(&self.original_host), overlay_map));
+        let updated_host = new_compiler_host(
+            current_dir,
+            overlay_vfs,
+            self.original_host.default_library_path(),
+            None,
+            None,
+            self.original_host.content_mapper_project(),
+        );
+
+        let should_be_single_threaded =
+            self.options.single_threaded.is_true() || self.original_program.single_threaded();
+
+        let root_files = self.build_root_file_names();
+
+        // Fast path: when updating a single file that already exists in `self.program` and the
+        // root file list has not changed, attempt `Program::reuse_program` first so unchanged
+        // `SourceFile`s and module resolutions are reused in place when structurally compatible.
+        let can_try_single_file_reuse = (update_mode == UpdateMode::Incremental
+            || std::ptr::eq(self.program, self.original_program))
+            && is_single_update
+            && self.program.single_threaded() == should_be_single_threaded
+            && root_files == self.program.command_line().file_names();
+
+        if can_try_single_file_reuse
+            && let Some(ref changed_path) = single_changed_path
+            && self.program.files_by_path().contains_key(changed_path)
+        {
+            let (reused_prog, _, reused) =
+                self.program
+                    .reuse_program(changed_path, Arc::clone(&updated_host), None, None);
+            if reused && let Some(program) = reused_prog {
+                self.attach_original_file_metadata(program);
+                self.program = program;
+                return;
+            }
+        }
+
+        let mut compiler_options = self.options.clone();
+        if should_be_single_threaded {
+            compiler_options.single_threaded = Tristate::True;
+        }
+
+        let orig_cmd = self.original_program.command_line();
+        let compare_paths_options = ComparePathsOptions {
+            use_case_sensitive_file_names: self.original_host.fs().use_case_sensitive_file_names(),
+            current_directory: current_dir.to_owned(),
+        };
+        let cmd = P::new(new_parsed_command_line(
+            P::new(compiler_options),
+            root_files,
+            orig_cmd.project_references().to_vec(),
+            compare_paths_options,
+        ));
+
+        let mut prog_opts = ProgramOptions::new(cmd, updated_host);
+        prog_opts.single_threaded = if should_be_single_threaded {
+            Tristate::True
+        } else {
+            self.options.single_threaded
+        };
+
+        let new_prog = new_program(prog_opts);
+        self.attach_original_file_metadata(new_prog);
+        self.program = new_prog;
+    }
+}

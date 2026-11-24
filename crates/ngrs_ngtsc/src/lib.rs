@@ -54,3 +54,5 @@ pub mod validation;
 pub mod util;
 pub mod logging;
 pub mod perf;
+pub mod program_driver;
+pub mod entry_point;
