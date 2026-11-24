@@ -28,6 +28,89 @@ impl TreeError {
             error: ParseError::new(span, msg),
         }
     }
+
+    /// Reconstructs a [`TreeError`] if `error` originated from the HTML/ML tree builder
+    /// (as opposed to the tokenizer), matching Angular's `e instanceof TreeError`.
+    pub fn from_parse_error(error: &ParseError) -> Option<Self> {
+        let msg = error.msg.as_str();
+        let element_name: Option<&str> = if let Some(name) = msg
+            .strip_prefix("Unclosed block \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            Some(name)
+        } else if msg == "Invalid ICU message. Missing '}'."
+            || msg == "Invalid ICU message. Missing '{'."
+            || msg.starts_with("Unexpected closing block. ")
+        {
+            None
+        } else if let Some(name) = msg
+            .strip_prefix("Only void, custom and foreign elements can be self closed \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            Some(name)
+        } else if let Some(name) = msg
+            .strip_prefix("Opening tag \"")
+            .and_then(|s| s.strip_suffix("\" not terminated."))
+        {
+            Some(name)
+        } else if let Some(name) = msg
+            .strip_prefix("Invalid attribute name '")
+            .and_then(|s| s.strip_suffix("'. Attribute names cannot start with a colon."))
+        {
+            Some(name)
+        } else if let Some(name) = msg
+            .strip_prefix("Incomplete block \"")
+            .and_then(|s| {
+                s.strip_suffix(
+                    "\". If you meant to write the @ character, you should use the \"&#64;\" HTML entity instead.",
+                )
+            })
+        {
+            Some(name)
+        } else if let Some(name) = msg
+            .strip_prefix("Invalid @let declaration \"")
+            .and_then(|s| s.strip_suffix("\". Declaration must have a value."))
+        {
+            Some(name)
+        } else if let Some(name) = msg
+            .strip_prefix("Unterminated @let declaration \"")
+            .and_then(|s| s.strip_suffix("\". Declaration must be terminated with a semicolon."))
+        {
+            Some(name)
+        } else if msg
+            == "Incomplete @let declaration. @let declarations must be written as `@let <name> = <value>;`"
+        {
+            Some("")
+        } else if let Some(name) = msg
+            .strip_prefix("Incomplete @let declaration \"")
+            .and_then(|s| {
+                s.strip_suffix(
+                    "\". @let declarations must be written as `@let <name> = <value>;`",
+                )
+            })
+        {
+            Some(name)
+        } else if let Some(name) = msg
+            .strip_prefix("Void elements do not have end tags \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            Some(name)
+        } else {
+            let name = msg
+                .strip_prefix("Unexpected closing tag \"")
+                .and_then(|s| {
+                    s.strip_suffix(
+                        "\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                    )
+                })?;
+            Some(name)
+        };
+
+        Some(Self {
+            element_name: element_name.map(String::from),
+            error: error.clone(),
+        })
+    }
 }
 
 impl std::fmt::Display for TreeError {
@@ -924,7 +1007,7 @@ impl TreeBuilder {
         }
 
         self.errors.push(TreeError::create(
-            if name.is_empty() { None } else { Some(&name) },
+            token.parts.first().map(String::as_str),
             token.source_span,
             format!(
                 "Incomplete @let declaration{name_string}. \
@@ -1138,27 +1221,32 @@ fn last_on_stack(stack: &[TokenType], element: TokenType) -> bool {
     !stack.is_empty() && stack[stack.len() - 1] == element
 }
 
-/// Decode HTML entities within interpolation expressions.
+/// Decode HTML entities within interpolation expressions (`/&([^;]+);/g`).
 fn decode_entity_in_interpolation(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-    let mut chars = text.char_indices().peekable();
+    let mut i = 0;
+    let bytes = text.as_bytes();
 
-    while let Some((i, ch)) = chars.next() {
-        if ch == '&' {
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
             let start = i + 1;
             let rest = &text[start..];
-            if let Some(semi_pos) = rest.find(';') {
+            if let Some(semi_pos) = rest.find(';')
+                && semi_pos > 0
+            {
                 let entity = &rest[..semi_pos];
                 if let Some(decoded) = resolve_entity(entity) {
                     result.push_str(&decoded);
-                    for _ in 0..=entity.len() {
-                        chars.next();
-                    }
-                    continue;
+                } else {
+                    result.push_str(&text[i..=(start + semi_pos)]);
                 }
+                i = start + semi_pos + 1;
+                continue;
             }
         }
+        let ch = text[i..].chars().next().unwrap();
         result.push(ch);
+        i += ch.len_utf8();
     }
 
     result
@@ -1171,15 +1259,21 @@ fn resolve_entity(entity: &str) -> Option<String> {
     }
 
     if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
-        if let Ok(code) = u32::from_str_radix(hex, 16)
-            && let Some(ch) = char::from_u32(code) {
-                return Some(ch.to_string());
-            }
+        if !hex.is_empty()
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(code) = u32::from_str_radix(hex, 16)
+            && let Some(ch) = char::from_u32(code)
+        {
+            return Some(ch.to_string());
+        }
     } else if let Some(dec) = entity.strip_prefix('#')
+        && !dec.is_empty()
+        && dec.bytes().all(|b| b.is_ascii_digit())
         && let Ok(code) = dec.parse::<u32>()
-            && let Some(ch) = char::from_u32(code) {
-                return Some(ch.to_string());
-            }
+        && let Some(ch) = char::from_u32(code)
+    {
+        return Some(ch.to_string());
+    }
 
     None
 }

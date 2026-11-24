@@ -14,7 +14,7 @@ use crate::expression_parser::ast::{
     PropertyRead, RecursiveAstVisitor, RegularExpressionLiteral, SafeCall, SafeKeyedRead,
     SafePropertyRead, SpreadElement, TaggedTemplateLiteral, TemplateBinding,
     TemplateBindingIdentifier, TemplateLiteral, TemplateLiteralElement, ThisReceiver,
-    TypeofExpression, Unary, VariableBinding, VoidExpression, unwrap_write_target, walk_ast,
+    TypeofExpression, Unary, VariableBinding, VoidExpression, unwrap_write_target,
 };
 use crate::expression_parser::lexer::{EOF, Lexer, StringTokenKind, Token, TokenType};
 use crate::util::{ParseError, ParseSourceSpan};
@@ -1995,7 +1995,7 @@ fn get_parse_error(
     parse_source_span: &ParseSourceSpan,
 ) -> ParseError {
     let loc_part = if location_text.is_empty() {
-        " ".to_string()
+        String::new()
     } else {
         format!(" {location_text} ")
     };
@@ -2010,9 +2010,8 @@ struct SimpleExpressionChecker {
 }
 
 impl RecursiveAstVisitor for SimpleExpressionChecker {
-    fn visit_pipe(&mut self, ast: &BindingPipe) {
+    fn visit_pipe(&mut self, _ast: &BindingPipe) {
         self.errors.push("pipes".to_string());
-        walk_ast(self, &AST::BindingPipe(ast.clone()));
     }
 }
 

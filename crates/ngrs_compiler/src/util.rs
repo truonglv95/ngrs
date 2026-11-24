@@ -470,9 +470,50 @@ pub fn escape_reg_exp(s: &str) -> String {
 /// A single UTF-8 byte.
 pub type Byte = u8;
 
+/// Encodes UTF-16 code units into WTF-8 / UTF-8 bytes, matching Angular's `utf8Encode`
+/// (including unpaired high/low surrogate halves `0xD800..=0xDFFF`).
+pub fn utf8_encode_utf16(units: &[u16]) -> Vec<Byte> {
+    let mut encoded = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let mut code_point = u32::from(units[index]);
+
+        // Decode surrogate pair
+        // see https://mathiasbynens.be/notes/javascript-encoding#surrogate-formulae
+        if (0xD800..=0xDBFF).contains(&code_point) && index + 1 < units.len() {
+            let low = u32::from(units[index + 1]);
+            if (0xDC00..=0xDFFF).contains(&low) {
+                index += 1;
+                code_point = ((code_point - 0xD800) << 10) + low - 0xDC00 + 0x10000;
+            }
+        }
+
+        if code_point <= 0x7F {
+            encoded.push(code_point as Byte);
+        } else if code_point <= 0x7FF {
+            encoded.push((((code_point >> 6) & 0x1F) | 0xC0) as Byte);
+            encoded.push(((code_point & 0x3F) | 0x80) as Byte);
+        } else if code_point <= 0xFFFF {
+            encoded.push(((code_point >> 12) | 0xE0) as Byte);
+            encoded.push((((code_point >> 6) & 0x3F) | 0x80) as Byte);
+            encoded.push(((code_point & 0x3F) | 0x80) as Byte);
+        } else if code_point <= 0x1F_FFFF {
+            encoded.push((((code_point >> 18) & 0x07) | 0xF0) as Byte);
+            encoded.push((((code_point >> 12) & 0x3F) | 0x80) as Byte);
+            encoded.push((((code_point >> 6) & 0x3F) | 0x80) as Byte);
+            encoded.push(((code_point & 0x3F) | 0x80) as Byte);
+        }
+
+        index += 1;
+    }
+
+    encoded
+}
+
 /// Encodes a string as UTF-8 bytes.
 pub fn utf8_encode(s: &str) -> Vec<Byte> {
-    s.as_bytes().to_vec()
+    let units: Vec<u16> = s.encode_utf16().collect();
+    utf8_encode_utf16(&units)
 }
 
 /// Converts a displayable token to a single-line string (truncating at the first newline, if any).

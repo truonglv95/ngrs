@@ -123,7 +123,7 @@ impl ShadowCss {
             css = self.scope_keyframes_related_css(&css, scope_selector);
             css = self.scope_selectors(&css, scope_selector, host_selector, state);
         }
-        css.trim().to_string()
+        js_trim(&css).to_string()
     }
 
     fn scope_keyframes_related_css(&self, css_text: &str, scope_selector: &str) -> String {
@@ -316,7 +316,7 @@ impl ShadowCss {
                         pos = other_end;
                         continue;
                     }
-                    let trimmed = parts[0].trim();
+                    let trimmed = js_trim(parts[0]);
                     if !trimmed.is_empty() {
                         out.push_str(POLYFILL_HOST_NO_COMBINATOR);
                         out.push_str(&replace_first_exact(trimmed, POLYFILL_HOST, ""));
@@ -368,7 +368,7 @@ impl ShadowCss {
                     let mut end_index = 0usize;
                     for sel in split_on_top_level_commas(&after_prefix[1..], true) {
                         end_index += sel.len() + 1;
-                        let trimmed = sel.trim();
+                        let trimmed = js_trim(sel);
                         if !trimmed.is_empty() {
                             new_context_selectors.push(trimmed.to_string());
                         }
@@ -659,7 +659,7 @@ impl ShadowCss {
         host_selector: &str,
         attr_name: &str,
     ) -> String {
-        let trimmed = p.trim();
+        let trimmed = js_trim(p);
         if trimmed.is_empty() || trimmed == "&" || is_only_comment_placeholders(trimmed) {
             return p.to_string();
         }
@@ -688,7 +688,7 @@ impl ShadowCss {
             if starts_with_ascii_ci(&selector[pos..], ":host-context") {
                 let after = &selector[pos + ":host-context".len()..];
                 if let Some(inner) = after.strip_prefix('(') {
-                    let trimmed = inner.trim_start();
+                    let trimmed = js_trim_start(inner);
                     if !trimmed.is_empty() && !trimmed.starts_with(')') {
                         pass1.push_str(POLYFILL_HOST_CONTEXT);
                         pos += ":host-context".len();
@@ -752,14 +752,13 @@ impl SafeSelector {
             pos += ch.len_utf8();
         }
 
-        // 2. Replace escape sequences `(\\.)` (where `.` does not match `\n` or `\r`)
+        // 2. Replace escape sequences `(\\.)` (where `.` does not match JS LineTerminators)
         let mut s2 = String::with_capacity(s1.len());
         let mut pos = 0;
         while pos < s1.len() {
             if s1.as_bytes()[pos] == b'\\'
                 && let Some(next_ch) = s1[pos + 1..].chars().next()
-                && next_ch != '\n'
-                && next_ch != '\r'
+                && !is_js_line_terminator(next_ch)
             {
                 let end = pos + 1 + next_ch.len_utf8();
                 let idx = placeholders.len();
@@ -819,15 +818,7 @@ impl SafeSelector {
     }
 
     fn restore(&self, content: &str) -> String {
-        let mut current = content.to_string();
-        for _ in 0..2 {
-            let next = restore_safe_placeholders_once(&current, &self.placeholders);
-            if next == current {
-                break;
-            }
-            current = next;
-        }
-        current
+        restore_safe_placeholders_once(content, &self.placeholders)
     }
 }
 
@@ -936,7 +927,7 @@ fn match_css_var_name(s: &str) -> Option<usize> {
 fn match_css_variable_at(s: &str, pos: usize) -> Option<(Option<&str>, &str, Option<&str>, usize)> {
     let rest = &s[pos..];
     let (prefix, var_offset) = if let Some(after_var) = rest.strip_prefix("var(") {
-        let ws_len = after_var.len() - after_var.trim_start().len();
+        let ws_len = after_var.len() - js_trim_start(after_var).len();
         let p_len = 4 + ws_len;
         if match_css_var_name(&rest[p_len..]).is_some() {
             (Some(&rest[..p_len]), p_len)
@@ -944,7 +935,7 @@ fn match_css_variable_at(s: &str, pos: usize) -> Option<(Option<&str>, &str, Opt
             return None;
         }
     } else if let Some(after_prop) = rest.strip_prefix("@property") {
-        let ws_len = after_prop.len() - after_prop.trim_start().len();
+        let ws_len = after_prop.len() - js_trim_start(after_prop).len();
         let p_len = 9 + ws_len;
         if ws_len > 0 && match_css_var_name(&rest[p_len..]).is_some() {
             (Some(&rest[..p_len]), p_len)
@@ -960,7 +951,7 @@ fn match_css_variable_at(s: &str, pos: usize) -> Option<(Option<&str>, &str, Opt
     let var_name = &rest[var_offset..var_end];
 
     let after_name = &rest[var_end..];
-    let ws_len = after_name.len() - after_name.trim_start().len();
+    let ws_len = after_name.len() - js_trim_start(after_name).len();
     let (trailing_colon, total_len) = if after_name[ws_len..].starts_with(':') {
         let tc_len = ws_len + 1;
         (Some(&after_name[..tc_len]), var_end + tc_len)
@@ -1025,7 +1016,7 @@ where
                 g4 += 1;
             }
             while let Some(ch) = escaped_string[g4..].chars().next() {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     g4 += ch.len_utf8();
                 } else {
                     break;
@@ -1054,7 +1045,7 @@ where
         // Group 2 `([^;\{\}]+?)` (non-empty, lazy), and Group 3 `(\s*)`.
         let g1_end = match_rule_group1(&escaped_string, pos, run_end);
         let rem = &escaped_string[g1_end..run_end];
-        let trimmed_rem_len = rem.trim_end().len();
+        let trimmed_rem_len = js_trim_end(rem).len();
         let g2_end = if trimmed_rem_len > 0 {
             g1_end + trimmed_rem_len
         } else {
@@ -1093,13 +1084,13 @@ where
 
 fn match_rule_group1(s: &str, pos: usize, run_end: usize) -> usize {
     let run = &s[pos..run_end];
-    let ws0 = run.len() - run.trim_start().len();
+    let ws0 = run.len() - js_trim_start(run).len();
     let mut checkpoints: Vec<(usize, usize)> = Vec::new(); // (before_comment, after_comment_ws)
     let mut cur = pos + ws0;
     while s[cur..run_end].starts_with(COMMENT_PLACEHOLDER) {
         let after_c = cur + COMMENT_PLACEHOLDER.len();
         let r = &s[after_c..run_end];
-        let ws = r.len() - r.trim_start().len();
+        let ws = r.len() - js_trim_start(r).len();
         let next = after_c + ws;
         checkpoints.push((after_c, next));
         cur = next;
@@ -1334,9 +1325,9 @@ fn extract_comments_with_placeholders(css_text: &str, comments: &mut Vec<String>
 fn is_source_url_comment(comment: &str) -> bool {
     let mut pos = 0;
     while let Some(rel) = comment[pos..].find("/*") {
-        let after_open = comment[pos + rel + 2..].trim_start();
+        let after_open = js_trim_start(&comment[pos + rel + 2..]);
         if let Some(after_hash) = after_open.strip_prefix('#') {
-            let after_ws = after_hash.trim_start();
+            let after_ws = js_trim_start(after_hash);
             if after_ws.starts_with("sourceMappingURL=") || after_ws.starts_with("sourceURL=") {
                 return true;
             }
@@ -1572,7 +1563,7 @@ fn match_combinator_sep(selector: &str, pos: usize) -> Option<(char, usize)> {
     }
     let mut end = after_sep;
     while let Some(ch) = selector[end..].chars().next() {
-        if ch.is_whitespace() {
+        if is_js_whitespace(ch) {
             end += ch.len_utf8();
         } else {
             break;
@@ -1625,7 +1616,7 @@ fn find_polyfill_host_no_combinator_part(s: &str) -> Option<(usize, usize, &str)
     let part_start = idx + POLYFILL_HOST_NO_COMBINATOR.len();
     let mut part_end = part_start;
     while let Some(ch) = s[part_end..].chars().next() {
-        if ch.is_whitespace() || ch == ',' {
+        if is_js_whitespace(ch) || ch == ',' {
             break;
         }
         part_end += ch.len_utf8();
@@ -1661,15 +1652,15 @@ fn has_polyfill_host_no_combinator_outside_pseudo_fn(p: &str) -> bool {
 
 fn matches_scope_matcher(selector: &str, scope_selector: &str) -> bool {
     // Matches `new RegExp('^(' + escapedScopeSelector + ')([>\\s~+[.,{:][\\s\\S]*)?$', 'm')`
-    let bytes = selector.as_bytes();
     for (idx, _) in selector.char_indices() {
-        let is_line_start = idx == 0 || matches!(bytes[idx - 1], b'\n' | b'\r');
+        let is_line_start =
+            idx == 0 || selector[..idx].chars().next_back().is_some_and(is_js_line_terminator);
         if is_line_start && let Some(after) = selector[idx..].strip_prefix(scope_selector) {
             if after.is_empty() {
                 return true;
             }
             let next_ch = after.chars().next().unwrap();
-            if next_ch.is_whitespace()
+            if is_js_whitespace(next_ch)
                 || matches!(next_ch, '>' | '~' | '+' | '[' | '.' | ',' | '{' | ':')
             {
                 return true;
@@ -1708,7 +1699,7 @@ fn insert_before_first_colon(s: &str, attr_name: &str) -> String {
 }
 
 fn match_keyframe_selector(sel: &str) -> Option<(&str, &str, &str, &str)> {
-    // Matches `/(^@(?:-webkit-)?keyframes(?:\s+))(['"]?)(.+)\2(\s*)$/` (no `s` flag: `.` != `\r|\n`)
+    // Matches `/(^@(?:-webkit-)?keyframes(?:\s+))(['"]?)(.+)\2(\s*)$/` (no `s` flag: `.` != LineTerminator)
     let kw_len = if sel.starts_with("@keyframes") {
         10
     } else if sel.starts_with("@-webkit-keyframes") {
@@ -1717,7 +1708,7 @@ fn match_keyframe_selector(sel: &str) -> Option<(&str, &str, &str, &str)> {
         return None;
     };
     let after_kw = &sel[kw_len..];
-    let ws_len = after_kw.len() - after_kw.trim_start().len();
+    let ws_len = after_kw.len() - js_trim_start(after_kw).len();
     if ws_len == 0 {
         return None;
     }
@@ -1726,7 +1717,7 @@ fn match_keyframe_selector(sel: &str) -> Option<(&str, &str, &str, &str)> {
     let rest = &sel[start_end..];
 
     // Check quoted first (`['"]?` is greedy)
-    let trimmed_end_len = rest.trim_end().len();
+    let trimmed_end_len = js_trim_end(rest).len();
     let core = &rest[..trimmed_end_len];
     let end_spaces = &rest[trimmed_end_len..];
 
@@ -1734,18 +1725,18 @@ fn match_keyframe_selector(sel: &str) -> Option<(&str, &str, &str, &str)> {
         let first = core.as_bytes()[0];
         if (first == b'\'' || first == b'"') && core.as_bytes()[core.len() - 1] == first {
             let inner = &core[1..core.len() - 1];
-            if !inner.is_empty() && !inner.contains(['\n', '\r']) {
+            if !inner.is_empty() && !inner.chars().any(is_js_line_terminator) {
                 return Some((start, &core[..1], inner, end_spaces));
             }
         }
     }
 
-    // Unquoted: `(.+)` is greedy on non-newline chars, followed by `(\s*)$`
-    let nl_idx = rest.find(['\n', '\r']).unwrap_or(rest.len());
+    // Unquoted: `(.+)` is greedy on non-LineTerminator chars, followed by `(\s*)$`
+    let nl_idx = rest.find(is_js_line_terminator).unwrap_or(rest.len());
     if nl_idx == 0 {
         return None;
     }
-    if !rest[nl_idx..].chars().all(char::is_whitespace) {
+    if !rest[nl_idx..].chars().all(is_js_whitespace) {
         return None;
     }
     Some((start, "", &rest[..nl_idx], &rest[nl_idx..]))
@@ -1753,16 +1744,16 @@ fn match_keyframe_selector(sel: &str) -> Option<(&str, &str, &str, &str)> {
 
 fn match_keyframe_ident(kf: &str) -> Option<(&str, &str, &str, &str)> {
     // Matches `/^(\s*)(['"]?)(.+?)\2(\s*)$/`
-    let ws1_len = kf.len() - kf.trim_start().len();
+    let ws1_len = kf.len() - js_trim_start(kf).len();
     let spaces1 = &kf[..ws1_len];
     let after_ws1 = &kf[ws1_len..];
     if after_ws1.is_empty() {
         return None;
     }
-    let core_len = after_ws1.trim_end().len();
+    let core_len = js_trim_end(after_ws1).len();
     let core = &after_ws1[..core_len];
     let spaces2 = &after_ws1[core_len..];
-    if core.is_empty() || core.contains(['\n', '\r']) {
+    if core.is_empty() || core.chars().any(is_js_line_terminator) {
         return None;
     }
     if core.len() >= 2 {
@@ -1803,12 +1794,12 @@ fn match_animation_prop_at<'a>(
         };
 
         let after_prop = &after_lead[prop_len..];
-        let ws1 = after_prop.len() - after_prop.trim_start().len();
+        let ws1 = after_prop.len() - js_trim_start(after_prop).len();
         if !after_prop[ws1..].starts_with(':') {
             return None;
         }
         let after_colon = &after_prop[ws1 + 1..];
-        let ws2 = after_colon.len() - after_colon.trim_start().len();
+        let ws2 = after_colon.len() - js_trim_start(after_colon).len();
 
         let prefix_end = prop_start_offset + prop_len + ws1 + 1 + ws2;
         let val_rest = &rest[prefix_end..];
@@ -1829,7 +1820,7 @@ fn match_animation_prop_at<'a>(
         return Some(res);
     }
     let ch = rest.chars().next()?;
-    if ch.is_whitespace() || ch == ';' || ch == '{' {
+    if is_js_whitespace(ch) || ch == ';' || ch == '{' {
         return try_prop(ch.len_utf8());
     }
     None
@@ -1858,7 +1849,7 @@ fn match_animation_decl_keyframe_at(
                     idx += 2;
                 } else {
                     let ch = rem.chars().next().unwrap();
-                    if ch == q_char || ch == '\n' || ch == '\r' {
+                    if ch == q_char || is_js_line_terminator(ch) {
                         break;
                     }
                     idx += ch.len_utf8();
@@ -1903,7 +1894,7 @@ fn match_animation_decl_keyframe_at(
     {
         return Some(res);
     }
-    let ws_len = rest.len() - rest.trim_start().len();
+    let ws_len = rest.len() - js_trim_start(rest).len();
     if ws_len > 0 {
         return try_body(ws_len);
     }
@@ -1916,8 +1907,50 @@ fn match_animation_decl_keyframe_at(
 fn check_anim_end_lookahead(after: &str) -> bool {
     match after.chars().next() {
         None => true,
-        Some(ch) => ch == ',' || ch.is_whitespace(),
+        Some(ch) => ch == ',' || is_js_whitespace(ch),
     }
+}
+
+#[inline]
+fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+#[inline]
+fn is_js_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+#[inline]
+fn js_trim_start(s: &str) -> &str {
+    s.trim_start_matches(is_js_whitespace)
+}
+
+#[inline]
+fn js_trim_end(s: &str) -> &str {
+    s.trim_end_matches(is_js_whitespace)
+}
+
+#[inline]
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_whitespace)
 }
 
 fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
@@ -2466,5 +2499,110 @@ mod tests {
             &shim(":has(.one :host, .two) {}", "contenta", "hosta"),
             "[contenta]:has(.one [hosta], .two) {}",
         );
+    }
+
+    #[test]
+    fn placeholder_collision_bom_and_js_line_terminator_parity() {
+        // SafeSelector single-pass restoration: literal `__ph-0__` / `__esc-ph-0__` in attribute
+        // selectors must NOT be re-expanded on a second pass.
+        assert_eq!(
+            shim(r#"div[data-x="__ph-0__"] {}"#, "contenta", "hosta"),
+            r#"div[data-x="__ph-0__"][contenta] {}"#
+        );
+        assert_eq!(
+            shim(r#"div[data-x="__esc-ph-0__"] {}"#, "contenta", "hosta"),
+            r#"div[data-x="__esc-ph-0__"][contenta] {}"#
+        );
+        assert_eq!(
+            shim(":nth-child(3n of [foo]) {}", "contenta", "hosta"),
+            "[contenta]:nth-child(3n of __ph-0__) {}"
+        );
+        assert_eq!(
+            shim(":where(:nth-child(3n of [foo])) {}", "contenta", "hosta"),
+            ":where([contenta]:nth-child(3n of [foo])) {}"
+        );
+
+        // UTF-8 BOM (`\u{FEFF}`) and ECMAScript whitespace parity (`\s` / `String.prototype.trim`)
+        assert_eq!(
+            shim(
+                "\u{FEFF}@media screen { div { color: red; } }",
+                "contenta",
+                "hosta"
+            ),
+            "@media screen { div[contenta] { color: red; } }"
+        );
+        assert_eq!(
+            shim(
+                "\u{FEFF}@keyframes foo {} div { animation: foo 1s; }",
+                "host-a",
+                ""
+            ),
+            "@keyframes host-a_foo {} div[host-a] { animation: host-a_foo 1s; }"
+        );
+        assert_eq!(namespace_css_variables("var(\u{FEFF}--foo)"), "var(\u{FEFF}--%NS%foo)");
+        assert_eq!(
+            namespace_css_variables("@property\u{FEFF}--foo {}"),
+            "@property\u{FEFF}--%NS%foo {}"
+        );
+
+        // ECMAScript LineTerminators (`\u{2028}`, `\u{2029}`) are excluded from `.` in `/(\\.)/g`
+        assert_eq!(
+            shim("div\\\u{2028} a {}", "contenta", "hosta"),
+            "div\\\u{2028}[contenta]   a[contenta] {}"
+        );
+        assert_eq!(
+            shim("div\\\u{2029} a {}", "contenta", "hosta"),
+            "div\\\u{2029}[contenta]   a[contenta] {}"
+        );
+
+        // Additional byte-for-byte parity checks against TypeScript ShadowCss oracle
+        assert_eq!(
+            shim(":HOST-CONTEXT(.bar) {}", "contenta", "hosta"),
+            ".bar[hosta], .bar   [hosta] {}"
+        );
+        assert_eq!(
+            shim(":IS(:host-context(.one)) {}", "contenta", "hosta"),
+            ":IS(.one[hosta]), :IS(.one   [hosta]) {}"
+        );
+        assert_eq!(
+            shim(":host-context( , ) .inner {}", "contenta", "hosta"),
+            "[hosta]   .inner[contenta] {}"
+        );
+        assert_eq!(shim("div {}", "[is=my-btn]", "hosta"), "div[my-btn] {}");
+        assert_eq!(
+            shim("a,\ncontenta div {}", "contenta", "hosta"),
+            "a[contenta], \ncontenta div {}"
+        );
+        assert_eq!(
+            shim(
+                r#"div { animation: 1s "a;b:c{d}e,f"; } @keyframes "a;b:c{d}e,f" {}"#,
+                "host-a",
+                ""
+            ),
+            r#"div[host-a] { animation: 1s "host-a_a;b:c{d}e,f"; } @keyframes "host-a_a;b:c{d}e,f" {}"#
+        );
+        assert_eq!(
+            shim("/* c1 */\r\n/* c2 */ b {}", "contenta", "hosta"),
+            "\r\n b[contenta] {}"
+        );
+        assert_eq!(
+            shim("/* c */{ color: red; }", "contenta", "hosta"),
+            "{ color: red; }"
+        );
+        assert_eq!(
+            shim("/* c1 */ /* c2 */ { color: red; }", "contenta", "hosta"),
+            "    { color: red; }"
+        );
+        assert_eq!(
+            shim("a {}   ; div {}", "contenta", "hosta"),
+            "a[contenta] {}   ; div[contenta] {}"
+        );
+        assert_eq!(
+            shim(":where(.one {}", "contenta", "hosta"),
+            ":where(.on[contenta]) {}"
+        );
+        assert_eq!(shim(":where( {}", "contenta", "hosta"), ":where() {}");
+        assert_eq!(shim(".a\t.b {}", "contenta", "hosta"), ".a\t.b[contenta] {}");
+        assert_eq!(shim(".a\n.b {}", "contenta", "hosta"), ".a\n.b[contenta] {}");
     }
 }

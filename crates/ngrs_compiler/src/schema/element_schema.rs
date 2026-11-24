@@ -69,7 +69,10 @@ impl fmt::Display for AnimationStyleInput<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Str(s) => f.write_str(s),
-            Self::Number(n) => write!(f, "{n}"),
+            Self::Number(n) => {
+                let normalized = if *n == 0.0 { 0.0 } else { *n };
+                write!(f, "{normalized}")
+            }
         }
     }
 }
@@ -372,8 +375,19 @@ const ATTR_TO_PROP_PAIRS: &[(&str, &str)] = &[
 static ATTR_TO_PROP: OnceLock<FxHashMap<&'static str, &'static str>> = OnceLock::new();
 static PROP_TO_ATTR: OnceLock<FxHashMap<&'static str, &'static str>> = OnceLock::new();
 
-fn attr_to_prop_map() -> &'static FxHashMap<&'static str, &'static str> {
+/// Returns the DOM attribute-to-property mapping (`_ATTR_TO_PROP` in Angular TS).
+pub fn attr_to_prop() -> &'static FxHashMap<&'static str, &'static str> {
     ATTR_TO_PROP.get_or_init(|| ATTR_TO_PROP_PAIRS.iter().copied().collect())
+}
+
+/// Alias matching Angular's exported `_ATTR_TO_PROP` map.
+#[allow(non_snake_case)]
+pub fn _ATTR_TO_PROP() -> &'static FxHashMap<&'static str, &'static str> {
+    attr_to_prop()
+}
+
+fn attr_to_prop_map() -> &'static FxHashMap<&'static str, &'static str> {
+    attr_to_prop()
 }
 
 fn prop_to_attr_map() -> &'static FxHashMap<&'static str, &'static str> {

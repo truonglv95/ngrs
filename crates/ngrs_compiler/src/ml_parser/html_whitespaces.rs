@@ -43,24 +43,39 @@ fn process_whitespace(text: &str) -> String {
     collapse_whitespace(&replaced)
 }
 
-/// Collapse 2+ whitespace chars into a single space.
+/// Collapse 2+ whitespace chars into a single space, preserving single whitespace chars
+/// (such as a single `\n` or `\t`) unchanged.
 /// Equivalent to JS `[WS_CHARS]{2,}` regex replacement.
 fn collapse_whitespace(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-    let mut ws_count = 0usize;
+    let mut pending_single_ws: Option<char> = None;
+    let mut in_multi_ws = false;
 
     for ch in text.chars() {
         if is_ws_char(ch) {
-            ws_count += 1;
-            if ws_count == 1 {
-                result.push(' ');
+            if pending_single_ws.is_some() {
+                pending_single_ws = None;
+                in_multi_ws = true;
+            } else if !in_multi_ws {
+                pending_single_ws = Some(ch);
             }
-            // skip additional whitespace chars
         } else {
-            ws_count = 0;
+            if let Some(ws) = pending_single_ws.take() {
+                result.push(ws);
+            } else if in_multi_ws {
+                result.push(' ');
+                in_multi_ws = false;
+            }
             result.push(ch);
         }
     }
+
+    if let Some(ws) = pending_single_ws {
+        result.push(ws);
+    } else if in_multi_ws {
+        result.push(' ');
+    }
+
     result
 }
 

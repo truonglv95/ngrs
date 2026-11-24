@@ -11,8 +11,8 @@ pub use dom_security::{
     element_name, is_trusted_types_sink, security_context, security_schema,
 };
 pub use element_schema::{
-    AnimationStyleInput, AnimationStyleValueResult, CUSTOM_ELEMENTS_SCHEMA,
+    _ATTR_TO_PROP, AnimationStyleInput, AnimationStyleValueResult, CUSTOM_ELEMENTS_SCHEMA,
     DomElementSchemaRegistry, ElementSchemaRegistry, NO_ERRORS_SCHEMA, SCHEMA, SchemaMetadata,
-    ValidationResult,
+    ValidationResult, attr_to_prop,
 };
 pub use security_context::SecurityContext;

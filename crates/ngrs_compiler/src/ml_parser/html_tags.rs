@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::ml_parser::tags::{get_ns_prefix, TagContentType, TagDefinition};
+use crate::schema::{DomElementSchemaRegistry, ElementSchemaRegistry};
 
 /// Content type specification: either a single type for all namespaces
 /// or a default + per-namespace overrides.
@@ -389,25 +390,10 @@ fn build_tag_table() -> TagTable {
         }),
     );
 
-    // Add known HTML elements that can't self-close.
-    // This is a simplified version — in Angular TS, the DomElementSchemaRegistry
-    // provides a full list. We include the most common ones here.
-    let known_html_elements = [
-        "a", "abbr", "acronym", "address", "applet", "article", "aside", "audio", "b", "bdi",
-        "bdo", "big", "blockquote", "body", "button", "canvas", "caption", "center", "cite",
-        "code", "colgroup", "content", "data", "datalist", "del", "details", "dfn", "dialog",
-        "dir", "div", "dl", "em", "fieldset", "figcaption", "figure", "font", "footer", "form",
-        "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup",
-        "html", "i", "iframe", "ins", "kbd", "label", "legend", "main", "map", "mark", "marquee",
-        "menu", "menuitem", "meter", "nav", "nobr", "noframes", "noscript", "object", "ol",
-        "output", "picture", "portal", "progress", "q", "ruby", "s", "samp", "search", "section",
-        "select", "slot", "small", "span", "strike", "strong", "sub", "summary", "sup", "table",
-        "tbody", "template", "tfoot", "thead", "time", "tr", "tt", "u", "ul", "var", "video",
-    ];
-
-    for tag in &known_html_elements {
-        if !defs.contains_key(*tag) && get_ns_prefix(tag).is_none() {
-            defs.insert((*tag).to_string(), HtmlTagDefinition::known_element());
+    // Add all known HTML elements from DomElementSchemaRegistry that cannot self-close.
+    for known_tag_name in DomElementSchemaRegistry::new().all_known_element_names() {
+        if !defs.contains_key(&known_tag_name) && get_ns_prefix(&known_tag_name).is_none() {
+            defs.insert(known_tag_name, HtmlTagDefinition::known_element());
         }
     }
 
