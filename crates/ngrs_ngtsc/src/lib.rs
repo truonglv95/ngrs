@@ -68,3 +68,9 @@ pub mod sourcemaps;
 pub mod transform;
 pub mod translator;
 pub mod typecheck;
+
+// Phase 6: Top-Level Compiler-CLI Orchestration (`perform_compile`, `perform_watch`, `extract_i18n`, `cli`)
+pub mod cli;
+pub mod extract_i18n;
+pub mod perform_compile;
+pub mod perform_watch;

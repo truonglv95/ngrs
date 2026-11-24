@@ -1562,15 +1562,36 @@ impl NgCompiler {
     /// when `declaration: true`, writes all emitted files to the host [`FileSystem`], and returns
     /// an [`NgEmitResult`] containing the emitted file map!
     pub fn emit(&mut self) -> NgEmitResult {
+        let emit_js = !self.options.ts_options.emit_declaration_only.is_true();
+        let emit_dts = self.options.ts_options.get_emit_declarations();
+        self.emit_with_options(false, emit_js, emit_dts)
+    }
+
+    /// Extended variant of [`Self::emit`] allowing explicit control over `force_emit`, JS emission,
+    /// and `.d.ts` declaration emission (used by `perform_compilation` to honor `EmitFlags` and
+    /// `forceEmit`).
+    pub fn emit_with_options(
+        &mut self,
+        force_emit: bool,
+        emit_js: bool,
+        emit_dts: bool,
+    ) -> NgEmitResult {
         self.ensure_analyzed();
+
+        if !emit_js && !emit_dts {
+            return NgEmitResult {
+                emitted_files: IndexMap::new(),
+                diagnostics: Vec::new(),
+                emit_skipped: true,
+            };
+        }
 
         let emittable_files = self.emittable_source_files();
         let mut emitted_files: IndexMap<String, String> = IndexMap::new();
         let mut emit_diagnostics: Vec<NgDiagnostic> = Vec::new();
 
         let ts_options = self.options.ts_options;
-        let emit_dts = ts_options.get_emit_declarations();
-        let emit_declaration_only = ts_options.emit_declaration_only.is_true();
+        let emit_declaration_only = !emit_js || ts_options.emit_declaration_only.is_true();
         let is_core = self.is_core;
         let is_closure = self.options.annotate_for_closure_compiler;
         let support_jit = self.options.support_jit_mode;
@@ -1580,7 +1601,7 @@ impl NgCompiler {
 
         // Step 1: Run `ivy_source_file_transformer` on every emittable project `.ts` file!
         for &sf in &emittable_files {
-            if !emit_dts && self.incremental.safe_to_skip_emit(sf) {
+            if !force_emit && !emit_dts && self.incremental.safe_to_skip_emit(sf) {
                 continue;
             }
 
@@ -1932,6 +1953,17 @@ impl NgCompiler {
             &std::collections::HashSet::new(),
         )
         .map_or_else(|_| Vec::new(), |res| res.entries)
+    }
+
+    /// Extracts translatable i18n messages from all analyzed component templates into `bundle`.
+    ///
+    /// Mirrors `NgCompiler.xi18n(ctx)` in
+    /// `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
+    pub fn xi18n(&mut self, bundle: &mut ngrs_compiler::i18n::MessageBundle) {
+        self.ensure_analyzed();
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.l4().trait_compiler.xi18n(bundle);
+        }
     }
 
     // ========================================================================

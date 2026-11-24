@@ -1,45 +1,18 @@
-use clap::{Parser, Subcommand};
+use std::io::{self, Write};
+use std::sync::Arc;
 
-/// ngrs — Angular Compiler in Rust
-#[derive(Parser)]
-#[command(name = "ngrs", version, about)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Compile an Angular project
-    Compile {
-        /// Path to tsconfig.json or project root
-        #[arg(default_value = ".")]
-        project: String,
-    },
-    /// Watch mode
-    Watch {
-        #[arg(default_value = ".")]
-        project: String,
-    },
-    /// Extract i18n messages
-    #[command(name = "xi18n")]
-    ExtractI18n {
-        #[arg(default_value = ".")]
-        project: String,
-    },
-}
+use ngrs_ngtsc::cli::run_cli;
+use ngrs_ngtsc::file_system::{OsFileSystem, set_global_file_system};
 
 fn main() {
-    let cli = Cli::parse();
-    match cli.command {
-        Commands::Compile { project } => {
-            println!("ngrs: compiling {project}");
-        }
-        Commands::Watch { project } => {
-            println!("ngrs: watching {project}");
-        }
-        Commands::ExtractI18n { project } => {
-            println!("ngrs: extracting i18n from {project}");
-        }
-    }
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+
+    let exit_code = run_cli(&args, &mut stdout, &mut stderr);
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+    std::process::exit(exit_code);
 }

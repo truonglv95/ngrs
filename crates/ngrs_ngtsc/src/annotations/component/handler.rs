@@ -2976,6 +2976,20 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         }
     }
 
+    fn xi18n(
+        &self,
+        bundle: &mut dyn std::any::Any,
+        _node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+    ) {
+        if let Some(msg_bundle) = bundle.downcast_mut::<ngrs_compiler::i18n::MessageBundle>() {
+            let _ = msg_bundle.update_from_template(
+                &analysis.template.content,
+                analysis.template.declaration.resolved_template_url(),
+            );
+        }
+    }
+
     fn type_check(
         &self,
         ctx: &mut dyn std::any::Any,

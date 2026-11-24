@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 ngrs_compiler = { workspace = true }
 ngrs_ngtsc = { workspace = true }
-clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
 
 [lints]
 workspace = true

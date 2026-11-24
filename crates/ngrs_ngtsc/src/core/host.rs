@@ -264,6 +264,8 @@ fn compute_root_dirs(fs: &dyn FileSystem, ts_options: &CompilerOptions) -> Vec<A
         }
     } else if !ts_options.root_dir.is_empty() {
         dirs.push(fs.resolve(&[ts_options.root_dir.as_str()]));
+    } else if !ts_options.config_file_path.is_empty() {
+        dirs.push(fs.resolve(&[&fs.dirname_str(ts_options.config_file_path.as_str())]));
     } else {
         dirs.push(fs.pwd());
     }
