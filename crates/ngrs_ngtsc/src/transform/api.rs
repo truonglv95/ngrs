@@ -1,0 +1,859 @@
+//! Core traits and data structures for Angular Ivy AST transformation and `TraitCompiler`.
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+
+use std::any::Any;
+use std::fmt;
+use std::sync::Arc;
+use std::thread::ThreadId;
+
+use ngrs_compiler::ConstantPool;
+use ngrs_compiler::output::output_ast::{Expression, Statement, Type};
+use rustc_hash::FxHashSet;
+use tsrs_ast::{Node, SourceFile};
+use tsrs_core::P;
+use tsrs_printer::EmitContext;
+
+use crate::diagnostics::{FatalDiagnosticError, NgDiagnostic};
+use crate::imports::{Reexport, ReferenceEmitter};
+use crate::incremental::semantic_graph::SemanticSymbolRef;
+use crate::reflection::{ClassDeclaration, Decorator, ReflectionHost};
+use crate::translator::ImportManager;
+
+/// Specifies the compilation mode used for Angular Ivy compilation.
+///
+/// Mirrors `CompilationMode` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CompilationMode {
+    /// Generates fully AOT compiled code using Ivy instructions (`ɵɵdefine*`).
+    #[default]
+    Full,
+    /// Generates code using a stable intermediate format suitable for NPM (`ɵɵngDeclare*`).
+    Partial,
+    /// Generates code per individual source file without cross-file dependencies (dev workflow).
+    Local,
+}
+
+/// Precedence controlling how a [`DecoratorHandler`] interacts with other handlers matching the
+/// same class.
+///
+/// Mirrors `HandlerPrecedence` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HandlerPrecedence {
+    /// Cannot overlap: at most one `Primary` handler can match a given class. If more than one
+    /// `Primary` handler matches a class, an `ErrorCode::DecoratorCollision` diagnostic is emitted.
+    Primary,
+    /// Can match any class, possibly alongside a single `Primary` handler and any number of other
+    /// `Shared` handlers.
+    Shared,
+    /// Ignored if any `Primary` or `Shared` handler matches the class.
+    Weak,
+}
+
+/// Type-erased, reference-counted payload stored in [`super::trait_::TraitRecord`] so
+/// [`super::compilation::TraitCompiler`] can hold heterogeneous [`DecoratorHandler`]s while
+/// keeping `ClassRecord` `Clone + Debug + Send + Sync` for incremental builds.
+#[derive(Clone)]
+pub struct TraitData {
+    inner: Arc<dyn Any>,
+    type_name: &'static str,
+    origin_thread: ThreadId,
+}
+
+// SAFETY: `downcast_ref` and `Drop` verify `std::thread::current().id() == self.origin_thread`
+// before accessing `self.inner`, preventing cross-thread dereference or drop of non-`Send`/`Sync`
+// values (same soundness invariant as `fragile::Fragile`).
+unsafe impl Send for TraitData {}
+unsafe impl Sync for TraitData {}
+
+impl TraitData {
+    /// Wraps an arbitrary `'static` payload in a [`TraitData`].
+    pub fn new<T: 'static>(value: T) -> Self {
+        Self {
+            inner: Arc::new(value),
+            type_name: std::any::type_name::<T>(),
+            origin_thread: std::thread::current().id(),
+        }
+    }
+
+    /// Downcasts the stored payload back to `&T` on the originating thread.
+    #[inline]
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        assert_eq!(
+            std::thread::current().id(),
+            self.origin_thread,
+            "TraitData<{}> accessed from a thread other than its creator",
+            self.type_name
+        );
+        self.inner.downcast_ref::<T>()
+    }
+
+    /// Returns the Rust type name of the wrapped value for diagnostics and debug formatting.
+    #[inline]
+    pub const fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+}
+
+impl Drop for TraitData {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.inner) == 1 {
+            assert_eq!(
+                std::thread::current().id(),
+                self.origin_thread,
+                "TraitData<{}> dropped on a thread other than its creator",
+                self.type_name
+            );
+        }
+    }
+}
+
+impl fmt::Debug for TraitData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("TraitData").field(&self.type_name).finish()
+    }
+}
+
+/// Output of detecting a trait on a class declaration during the first phase of compilation.
+///
+/// Mirrors `DetectResult<M>` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+#[derive(Debug, Clone)]
+pub struct DetectResult<M = TraitData> {
+    /// AST node that triggered the match (typically a `Kind::Decorator` node), if any.
+    pub trigger: Option<P<Node>>,
+    /// Reflected [`Decorator`] recognized for this detection, if any.
+    pub decorator: Option<Decorator>,
+    /// Handler-specific metadata carried from `detect` into `preanalyze` and `analyze`.
+    pub metadata: M,
+}
+
+impl<M> DetectResult<M> {
+    /// Creates a new [`DetectResult`].
+    pub fn new(trigger: Option<P<Node>>, decorator: Option<Decorator>, metadata: M) -> Self {
+        Self {
+            trigger,
+            decorator,
+            metadata,
+        }
+    }
+
+    /// Transforms the inner `metadata` payload.
+    pub fn map_metadata<N>(self, f: impl FnOnce(M) -> N) -> DetectResult<N> {
+        DetectResult {
+            trigger: self.trigger,
+            decorator: self.decorator,
+            metadata: f(self.metadata),
+        }
+    }
+}
+
+impl<M: 'static> DetectResult<M> {
+    /// Type-erases `metadata` into [`TraitData`].
+    pub fn into_erased(self) -> DetectResult<TraitData> {
+        self.map_metadata(TraitData::new)
+    }
+}
+
+/// Output of analyzing a class/decorator combination (`DecoratorHandler::analyze`).
+///
+/// Mirrors `AnalysisOutput<A>` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+#[derive(Debug, Clone)]
+pub struct AnalysisOutput<A> {
+    /// Produced analysis payload (used as input to `register`, `resolve`, and `compile`), if any.
+    pub analysis: Option<A>,
+    /// Diagnostics uncovered during analysis, if any.
+    pub diagnostics: Option<Vec<NgDiagnostic>>,
+    /// Whether the analyzed declaration is standalone (`analysis.meta.isStandalone` in Angular).
+    /// Standalone declarations are still resolved/compiled even when non-exported and
+    /// `compile_non_exported_classes` is `false`.
+    pub is_standalone: bool,
+}
+
+impl<A> Default for AnalysisOutput<A> {
+    fn default() -> Self {
+        Self {
+            analysis: None,
+            diagnostics: None,
+            is_standalone: false,
+        }
+    }
+}
+
+impl<A> AnalysisOutput<A> {
+    /// Creates an [`AnalysisOutput`] containing `analysis` and no diagnostics.
+    pub fn of(analysis: A) -> Self {
+        Self {
+            analysis: Some(analysis),
+            diagnostics: None,
+            is_standalone: false,
+        }
+    }
+
+    /// Creates an [`AnalysisOutput`] containing both `analysis` and `diagnostics`.
+    pub fn with_diagnostics(analysis: A, diagnostics: Vec<NgDiagnostic>) -> Self {
+        Self {
+            analysis: Some(analysis),
+            diagnostics: (!diagnostics.is_empty()).then_some(diagnostics),
+            is_standalone: false,
+        }
+    }
+
+    /// Creates a failed [`AnalysisOutput`] with `diagnostics` and no analysis payload.
+    pub fn errors(diagnostics: Vec<NgDiagnostic>) -> Self {
+        Self {
+            analysis: None,
+            diagnostics: Some(diagnostics),
+            is_standalone: false,
+        }
+    }
+
+    /// Creates an empty [`AnalysisOutput`] with neither analysis nor diagnostics.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Marks whether the analyzed class is standalone.
+    #[must_use]
+    pub fn with_standalone(mut self, is_standalone: bool) -> Self {
+        self.is_standalone = is_standalone;
+        self
+    }
+}
+
+/// Output of resolving a trait across the whole program (`DecoratorHandler::resolve`).
+///
+/// Mirrors `ResolveResult<R>` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+#[derive(Debug, Clone)]
+pub struct ResolveResult<R = ()> {
+    /// Alias re-exports to append to the class's containing `SourceFile`, if any.
+    pub reexports: Option<Vec<Reexport>>,
+    /// Diagnostics produced during resolution, if any.
+    pub diagnostics: Option<Vec<NgDiagnostic>>,
+    /// Resolution data passed to `type_check` and `compile_*`, if any.
+    pub data: Option<R>,
+}
+
+impl<R> Default for ResolveResult<R> {
+    fn default() -> Self {
+        Self {
+            reexports: None,
+            diagnostics: None,
+            data: None,
+        }
+    }
+}
+
+impl<R> ResolveResult<R> {
+    /// Creates an empty [`ResolveResult`].
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`ResolveResult`] carrying `data`.
+    pub fn from_data(data: R) -> Self {
+        Self {
+            reexports: None,
+            diagnostics: None,
+            data: Some(data),
+        }
+    }
+
+    /// Creates a [`ResolveResult`] carrying `diagnostics`.
+    pub fn from_diagnostics(diagnostics: Vec<NgDiagnostic>) -> Self {
+        Self {
+            reexports: None,
+            diagnostics: (!diagnostics.is_empty()).then_some(diagnostics),
+            data: None,
+        }
+    }
+
+    /// Attaches `diagnostics` to this [`ResolveResult`].
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: Vec<NgDiagnostic>) -> Self {
+        if !diagnostics.is_empty() {
+            self.diagnostics
+                .get_or_insert_with(Vec::new)
+                .extend(diagnostics);
+        }
+        self
+    }
+
+    /// Attaches `reexports` to this [`ResolveResult`].
+    #[must_use]
+    pub fn with_reexports(mut self, reexports: Vec<Reexport>) -> Self {
+        if !reexports.is_empty() {
+            self.reexports = Some(reexports);
+        }
+        self
+    }
+}
+
+/// Description of a static Ivy field (and optional trailing statements) to add to a class,
+/// including its `.d.ts` type annotation.
+///
+/// Mirrors `CompileResult` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+#[derive(Debug, Clone)]
+pub struct CompileResult {
+    /// Name of the static class field (e.g. `"ɵfac"`, `"ɵcmp"`, `"ɵdir"`, `"ɵpipe"`, `"ɵprov"`, `"ɵmod"`).
+    pub name: String,
+    /// Runtime initializer expression (`None` for type-only `.d.ts` fields like `ngAcceptInputType_*`).
+    pub initializer: Option<Expression>,
+    /// Additional statements emitted immediately after the `ClassDeclaration` (e.g. `ɵsetClassMetadata` IIFE).
+    pub statements: Vec<Statement>,
+    /// Output AST type of the static field for `.d.ts` declaration emission.
+    pub type_: Type,
+    /// `ImportDeclaration` AST nodes that can be elided because their symbols are loaded via `@defer` dynamic imports.
+    pub deferrable_imports: Option<FxHashSet<P<Node>>>,
+    /// Any diagnostics emitted during the `compile` phase.
+    pub diagnostics: Vec<NgDiagnostic>,
+}
+
+impl CompileResult {
+    /// Creates a new [`CompileResult`] with no deferrable imports or diagnostics.
+    pub fn new(
+        name: impl Into<String>,
+        initializer: Option<Expression>,
+        statements: Vec<Statement>,
+        type_: Type,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            initializer,
+            statements,
+            type_,
+            deferrable_imports: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// Creates a type-only [`CompileResult`] (`initializer: None`, `statements: vec![]`) emitted
+    /// only in `.d.ts` declarations (e.g. `static ngAcceptInputType_foo: ...;`).
+    pub fn type_only(name: impl Into<String>, type_: Type) -> Self {
+        Self::new(name, None, Vec::new(), type_)
+    }
+
+    /// Attaches `deferrable_imports` to this [`CompileResult`].
+    #[must_use]
+    pub fn with_deferrable_imports(
+        mut self,
+        deferrable_imports: Option<FxHashSet<P<Node>>>,
+    ) -> Self {
+        self.deferrable_imports = deferrable_imports;
+        self
+    }
+
+    /// Attaches `diagnostics` to this [`CompileResult`].
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: Vec<NgDiagnostic>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+}
+
+/// Interface between an Angular decorator compiler (`@Component`, `@Directive`, `@Pipe`,
+/// `@Injectable`, `@NgModule`, etc.) and [`super::compilation::TraitCompiler`].
+///
+/// Strongly-typed handlers implement this trait directly with associated types `Metadata`,
+/// `Analysis`, and `Resolution`; a blanket implementation automatically adapts every
+/// `T: DecoratorHandler` to the object-safe [`DynDecoratorHandler`] trait stored by `TraitCompiler`.
+///
+/// Mirrors `DecoratorHandler<D, A, S, R>` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+pub trait DecoratorHandler {
+    /// Decorator metadata produced by [`Self::detect`].
+    type Metadata: 'static;
+    /// Analysis metadata produced by [`Self::analyze`].
+    type Analysis: 'static;
+    /// Resolution metadata produced by [`Self::resolve`] (`()` when unused).
+    type Resolution: 'static;
+
+    /// Unique name of this handler (e.g. `"ComponentDecoratorHandler"`).
+    fn name(&self) -> &str;
+
+    /// Precedence of this handler when multiple handlers match the same class.
+    fn precedence(&self) -> HandlerPrecedence;
+
+    /// Scans reflected class `decorators` and determines if this handler applies to `node`.
+    fn detect(
+        &self,
+        node: &ClassDeclaration,
+        decorators: Option<&[Decorator]>,
+    ) -> Option<DetectResult<Self::Metadata>>;
+
+    /// Performs optional pre-analysis (e.g. preloading external component resources).
+    fn preanalyze(
+        &self,
+        _node: &ClassDeclaration,
+        _metadata: &Self::Metadata,
+    ) -> Result<(), FatalDiagnosticError> {
+        Ok(())
+    }
+
+    /// Performs pure static analysis on the matched class/decorator combination.
+    fn analyze(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &Self::Metadata,
+    ) -> Result<AnalysisOutput<Self::Analysis>, FatalDiagnosticError>;
+
+    /// Returns whether `analysis` represents a standalone component, directive, or pipe.
+    fn is_standalone(&self, _analysis: &Self::Analysis) -> bool {
+        false
+    }
+
+    /// Produces an optional [`SemanticSymbolRef`] representing `node` in the semantic dependency
+    /// graph (only `HandlerPrecedence::Primary` handlers may return `Some`).
+    fn symbol(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+    ) -> Option<SemanticSymbolRef> {
+        None
+    }
+
+    /// Records analyzed metadata in global compilation registries (`MetadataRegistry`,
+    /// `LocalModuleScopeRegistry`, `InjectableClassRegistry`, etc.). Runs even when analysis is
+    /// reused from a prior incremental build.
+    fn register(&self, _node: &ClassDeclaration, _analysis: &Self::Analysis) {}
+
+    /// Performs whole-program resolution after all files have been analyzed and registered.
+    fn resolve(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _symbol: Option<&SemanticSymbolRef>,
+    ) -> Result<ResolveResult<Self::Resolution>, FatalDiagnosticError> {
+        Ok(ResolveResult::default())
+    }
+
+    /// Reacts to a modified external resource file without re-running TypeScript analysis.
+    fn update_resources(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) {
+    }
+
+    /// Registers indexing information into an `IndexingContext` (type-erased as `&mut dyn Any`).
+    fn index(
+        &self,
+        _context: &mut dyn Any,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) {
+    }
+
+    /// Extracts i18n messages into an `Xi18nContext` (type-erased as `&mut dyn Any`).
+    fn xi18n(&self, _bundle: &mut dyn Any, _node: &ClassDeclaration, _analysis: &Self::Analysis) {}
+
+    /// Generates template type-checking code into a `TypeCheckContext` (type-erased as `&mut dyn Any`).
+    fn type_check(
+        &self,
+        _ctx: &mut dyn Any,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) {
+    }
+
+    /// Runs extended template checks on `component`.
+    fn extended_template_check(
+        &self,
+        _component: &ClassDeclaration,
+        _extended_template_checker: &mut dyn Any,
+    ) -> Vec<NgDiagnostic> {
+        Vec::new()
+    }
+
+    /// Runs template semantics checks on `component`.
+    fn template_semantics_check(
+        &self,
+        _component: &ClassDeclaration,
+        _template_semantics_checker: &mut dyn Any,
+    ) -> Vec<NgDiagnostic> {
+        Vec::new()
+    }
+
+    /// Generates full AOT Ivy definition fields (`ɵfac`, `ɵcmp`, `ɵdir`, `ɵpipe`, `ɵprov`, `ɵmod`, etc.).
+    fn compile_full(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult>;
+
+    /// Generates partial Ivy linker declarations (`ɵɵngDeclare*`), or `None` to fall back to
+    /// [`Self::compile_full`].
+    fn compile_partial(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) -> Option<Vec<CompileResult>> {
+        None
+    }
+
+    /// Generates single-file local compilation output, defaulting to [`Self::compile_full`].
+    fn compile_local(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        self.compile_full(node, analysis, resolution, constant_pool)
+    }
+
+    /// Generates an HMR update `FunctionDeclaration` AST node, if supported.
+    fn compile_hmr_update_declaration(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+    ) -> Option<P<Node>> {
+        None
+    }
+}
+
+/// Object-safe erased [`DecoratorHandler`] trait stored by [`super::compilation::TraitCompiler`].
+///
+/// Automatically implemented for all `H: DecoratorHandler`.
+pub trait DynDecoratorHandler {
+    fn name(&self) -> &str;
+    fn precedence(&self) -> HandlerPrecedence;
+    fn detect_erased(
+        &self,
+        node: &ClassDeclaration,
+        decorators: Option<&[Decorator]>,
+    ) -> Option<DetectResult<TraitData>>;
+    fn preanalyze_erased(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &TraitData,
+    ) -> Result<(), FatalDiagnosticError>;
+    fn analyze_erased(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &TraitData,
+    ) -> Result<AnalysisOutput<TraitData>, FatalDiagnosticError>;
+    fn symbol_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+    ) -> Option<SemanticSymbolRef>;
+    fn register_erased(&self, node: &ClassDeclaration, analysis: &TraitData);
+    fn resolve_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        symbol: Option<&SemanticSymbolRef>,
+    ) -> Result<ResolveResult<TraitData>, FatalDiagnosticError>;
+    fn update_resources_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    );
+    fn index_erased(
+        &self,
+        context: &mut dyn Any,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    );
+    fn xi18n_erased(&self, bundle: &mut dyn Any, node: &ClassDeclaration, analysis: &TraitData);
+    fn type_check_erased(
+        &self,
+        ctx: &mut dyn Any,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    );
+    fn extended_template_check_erased(
+        &self,
+        component: &ClassDeclaration,
+        checker: &mut dyn Any,
+    ) -> Vec<NgDiagnostic>;
+    fn template_semantics_check_erased(
+        &self,
+        component: &ClassDeclaration,
+        checker: &mut dyn Any,
+    ) -> Vec<NgDiagnostic>;
+    fn compile_full_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult>;
+    fn compile_partial_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) -> Option<Vec<CompileResult>>;
+    fn compile_local_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult>;
+    fn compile_hmr_update_declaration_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) -> Option<P<Node>>;
+}
+
+impl<H: DecoratorHandler> DynDecoratorHandler for H {
+    fn name(&self) -> &str {
+        DecoratorHandler::name(self)
+    }
+
+    fn precedence(&self) -> HandlerPrecedence {
+        DecoratorHandler::precedence(self)
+    }
+
+    fn detect_erased(
+        &self,
+        node: &ClassDeclaration,
+        decorators: Option<&[Decorator]>,
+    ) -> Option<DetectResult<TraitData>> {
+        DecoratorHandler::detect(self, node, decorators).map(DetectResult::into_erased)
+    }
+
+    fn preanalyze_erased(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &TraitData,
+    ) -> Result<(), FatalDiagnosticError> {
+        let meta = metadata
+            .downcast_ref::<H::Metadata>()
+            .expect("TraitData metadata type mismatch in preanalyze");
+        DecoratorHandler::preanalyze(self, node, meta)
+    }
+
+    fn analyze_erased(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &TraitData,
+    ) -> Result<AnalysisOutput<TraitData>, FatalDiagnosticError> {
+        let meta = metadata
+            .downcast_ref::<H::Metadata>()
+            .expect("TraitData metadata type mismatch in analyze");
+        let output = DecoratorHandler::analyze(self, node, meta)?;
+        let standalone = output.is_standalone
+            || output
+                .analysis
+                .as_ref()
+                .is_some_and(|a| DecoratorHandler::is_standalone(self, a));
+        Ok(AnalysisOutput {
+            analysis: output.analysis.map(TraitData::new),
+            diagnostics: output.diagnostics,
+            is_standalone: standalone,
+        })
+    }
+
+    fn symbol_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+    ) -> Option<SemanticSymbolRef> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in symbol");
+        DecoratorHandler::symbol(self, node, a)
+    }
+
+    fn register_erased(&self, node: &ClassDeclaration, analysis: &TraitData) {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in register");
+        DecoratorHandler::register(self, node, a);
+    }
+
+    fn resolve_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        symbol: Option<&SemanticSymbolRef>,
+    ) -> Result<ResolveResult<TraitData>, FatalDiagnosticError> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in resolve");
+        let res = DecoratorHandler::resolve(self, node, a, symbol)?;
+        Ok(ResolveResult {
+            reexports: res.reexports,
+            diagnostics: res.diagnostics,
+            data: res.data.map(TraitData::new),
+        })
+    }
+
+    fn update_resources_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in update_resources");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::update_resources(self, node, a, r);
+    }
+
+    fn index_erased(
+        &self,
+        context: &mut dyn Any,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in index");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::index(self, context, node, a, r);
+    }
+
+    fn xi18n_erased(&self, bundle: &mut dyn Any, node: &ClassDeclaration, analysis: &TraitData) {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in xi18n");
+        DecoratorHandler::xi18n(self, bundle, node, a);
+    }
+
+    fn type_check_erased(
+        &self,
+        ctx: &mut dyn Any,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in type_check");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::type_check(self, ctx, node, a, r);
+    }
+
+    fn extended_template_check_erased(
+        &self,
+        component: &ClassDeclaration,
+        checker: &mut dyn Any,
+    ) -> Vec<NgDiagnostic> {
+        DecoratorHandler::extended_template_check(self, component, checker)
+    }
+
+    fn template_semantics_check_erased(
+        &self,
+        component: &ClassDeclaration,
+        checker: &mut dyn Any,
+    ) -> Vec<NgDiagnostic> {
+        DecoratorHandler::template_semantics_check(self, component, checker)
+    }
+
+    fn compile_full_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in compile_full");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::compile_full(self, node, a, r, constant_pool)
+    }
+
+    fn compile_partial_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) -> Option<Vec<CompileResult>> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in compile_partial");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::compile_partial(self, node, a, r)
+    }
+
+    fn compile_local_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in compile_local");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::compile_local(self, node, a, r, constant_pool)
+    }
+
+    fn compile_hmr_update_declaration_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+    ) -> Option<P<Node>> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in compile_hmr_update_declaration");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::compile_hmr_update_declaration(self, node, a, r)
+    }
+}
+
+/// Identifies shim (`ngtypecheck`, `ngfactory`, etc.) and resource `SourceFile`s that
+/// [`super::compilation::TraitCompiler`] should skip during analysis.
+///
+/// Mirrors `SourceFileTypeIdentifier` in `@angular/compiler-cli/src/ngtsc/core/api`.
+pub trait SourceFileTypeIdentifier {
+    /// Returns `true` if `sf` is a compiler-generated shim file.
+    fn is_shim(&self, sf: P<SourceFile>) -> bool;
+
+    /// Returns `true` if `sf` represents an external component resource file.
+    fn is_resource(&self, sf: P<SourceFile>) -> bool;
+}
+
+/// Default [`SourceFileTypeIdentifier`] treating all non-`.d.ts` files as ordinary source files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoopSourceFileTypeIdentifier;
+
+impl SourceFileTypeIdentifier for NoopSourceFileTypeIdentifier {
+    fn is_shim(&self, _sf: P<SourceFile>) -> bool {
+        false
+    }
+
+    fn is_resource(&self, _sf: P<SourceFile>) -> bool {
+        false
+    }
+}
+
+/// Transformer interface applied to `ClassDeclaration`s in `.d.ts` declaration files.
+///
+/// Mirrors `DtsTransform` in `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
+pub trait DtsTransform {
+    fn transform_class(
+        &self,
+        clazz: P<Node>,
+        elements: &[P<Node>],
+        reflector: &dyn ReflectionHost,
+        ref_emitter: &ReferenceEmitter<'_>,
+        imports: &mut ImportManager,
+        emit_context: Option<P<EmitContext>>,
+    ) -> P<Node> {
+        let _ = (elements, reflector, ref_emitter, imports, emit_context);
+        clazz
+    }
+}
+
+pub use super::declaration::DtsTransformRegistry;

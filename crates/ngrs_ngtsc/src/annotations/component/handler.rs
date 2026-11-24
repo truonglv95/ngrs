@@ -1,0 +1,2979 @@
+//! `@Component` decorator handler (`ComponentDecoratorHandler`).
+//!
+//! Orchestrates `@Component` detection, resource preanalysis, directive + template/style analysis,
+//! metadata/resource/injectable registration, standalone & `NgModule` compilation scope resolution,
+//! `R3TargetBinder` template binding, `@defer` block dependency tracking, `CycleAnalyzer` import
+//! cycle handling (with remote scoping fallback), full/partial/local Ivy compilation (`ɵcmp`,
+//! `ɵfac`, `ɵsetClassMetadata`, `ɵsetClassDebugInfo`), and HMR update declaration emission.
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/annotations/component/src/handler.ts`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use indexmap::{IndexMap, IndexSet};
+use ngrs_compiler::constant_pool::ConstantPool;
+use ngrs_compiler::core::{SchemaMetadata, ViewEncapsulation};
+use ngrs_compiler::directive_matching::{CssSelector, SelectorMatcher};
+use ngrs_compiler::output::output_ast::{
+    self as o, Expression, ExternalExpr, ExternalReference, WrappedNodeExpr,
+};
+use ngrs_compiler::render3::partial::{
+    DeclareComponentTemplateInfo, compile_component_declare_class_metadata,
+    compile_declare_component_from_metadata,
+};
+use ngrs_compiler::render3::r3_ast::DeferredBlock;
+use ngrs_compiler::render3::r3_class_debug_info_compiler::compile_class_debug_info;
+use ngrs_compiler::render3::r3_class_metadata_compiler::compile_component_class_metadata;
+use ngrs_compiler::render3::r3_factory::FactoryTarget;
+use ngrs_compiler::render3::r3_hmr_compiler::{R3HmrDefinition, compile_hmr_initializer};
+use ngrs_compiler::render3::r3_hmr_dependencies::HmrFactoryOutput;
+use ngrs_compiler::render3::view::api::{
+    DeclarationListEmitMode, DeferBlockDepsEmitMode, R3ChangeDetectionMetadata,
+    R3ComponentDeferMetadata, R3ComponentMetadata, R3DeferPerBlockDependency,
+    R3DeferPerComponentDependency, R3DeferResolverFunctionMetadata, R3DirectiveDependencyMetadata,
+    R3ForeignComponentMetadata, R3NgModuleDependencyMetadata, R3PipeDependencyMetadata,
+    R3TemplateDependencyKind, R3TemplateDependencyMetadata,
+};
+use ngrs_compiler::render3::view::compiler::{
+    compile_component_from_metadata, compile_defer_resolver_function,
+};
+use ngrs_compiler::render3::view::t2_api::{
+    BoundTarget, MatchSource, Target, TargetBinder,
+};
+use ngrs_compiler::render3::view::t2_binder::{R3BoundTarget, R3TargetBinder};
+use ngrs_compiler::render3::view::template::make_binding_parser;
+use ngrs_compiler::schema::{DomElementSchemaRegistry, ElementSchemaRegistry};
+use tsrs_ast::{
+    Node, SourceFile, is_array_literal_expression, is_identifier, is_object_literal_expression,
+    is_property_assignment, is_string_literal,
+};
+use tsrs_core::P;
+use tsrs_core::tspath::get_canonical_file_name;
+
+use super::super::ng_module::handler::{
+    AnalysisOutput, AsReflectionHost, CompilationMode, CompileResult, DecoratorHandler,
+    DetectResult, HandlerPrecedence, InjectableClassRegistry, InjectableMeta,
+    JitDeclarationRegistry, ReferencesRegistry, ResolveResult, compile_declare_factory,
+    compile_ng_factory_def_field, compile_results, extract_class_metadata, extract_schemas,
+    find_angular_decorator, get_provider_diagnostics, is_expression_forward_reference,
+    remove_identifier_references, resolve_providers_requiring_factory,
+    wrap_function_expressions_in_parens,
+};
+use super::super::ng_module::module_with_providers::create_module_with_providers_resolver;
+use super::animations::analyze_template_for_animations;
+use super::diagnostics::{check_custom_element_selector_for_errors, make_cyclic_import_info};
+use super::foreign_component::analyze_foreign_component_features;
+use super::metadata::{
+    ComponentAnalysisData, ComponentResolutionData, DeferredComponentDependency,
+};
+use super::resources::{
+    ComponentResourceLoader, ExtractTemplateOptions, ParsedTemplateWithSource, SourceMapping,
+    extract_component_resources, extract_component_style_urls, extract_template,
+    parse_directive_styles, preload_and_parse_template, safe_abs_path,
+    transform_decorator_resources,
+};
+use super::symbol::{
+    ComponentSymbol, SemanticReference, extract_semantic_type_parameters,
+};
+use super::util::{
+    ExtractedDirectiveOutcome, collect_legacy_animation_names, compile_input_transform_fields,
+    extract_class_debug_info, extract_component_directive_metadata, extract_foreign_imports_from_ast,
+    extract_host_binding_resources, get_directive_diagnostics, legacy_animation_trigger_resolver,
+    num_to_change_detection_strategy, num_to_view_encapsulation,
+    resolve_encapsulation_enum_value_locally, resolve_enum_value, resolve_imported_file,
+    to_factory_metadata, validate_and_flatten_component_imports, validate_host_directives,
+};
+use crate::cycles::{Cycle, CycleAnalyzer, CycleHandlingStrategy};
+use crate::diagnostics::{
+    ErrorCode, FatalDiagnosticError, NgDiagnostic, make_diagnostic, make_related_information,
+};
+use crate::file_system::{is_file_system_configured, posix_relative, relative};
+use crate::hmr::{
+    HmrUpdateDeclaration, extract_dependencies::unwrap_ts_node_from_wrapped, extract_hmr_metadata,
+    get_hmr_update_declaration,
+};
+use crate::imports::{
+    DeferredSymbolTracker, ImportFlags, ImportedFile, ImportedSymbolsTracker,
+    LocalCompilationExtraImportsTracker, ModuleResolver, Reference, ReferenceEmitter,
+    assert_successful_reference_emit,
+};
+use crate::incremental::semantic_graph::{SemanticDepGraphUpdater, SemanticSymbolRef};
+use crate::incremental::semantic_graph::symbols::NgModuleSymbol;
+use crate::metadata::{
+    BaseClass, DirectiveMeta, MetaKind, MetadataReader, MetadataRegistry, NgModuleMeta, PipeMeta,
+    ResourceRegistry, create_foreign_component_matcher, create_t2_foreign_component_matcher,
+    extract_directive_type_check_meta, read_base_class,
+};
+use crate::partial_evaluator::{
+    DependencyTracker, PartialEvaluator, combine_resolvers, create_forward_ref_resolver,
+    try_unwrap_forward_ref, unwrap_expression,
+};
+use crate::perf::{NOOP_PERF_RECORDER, PerfEvent, PerfRecorder};
+use crate::reflection::{
+    ClassDeclaration, DeclarationNode, Decorator, ReflectionHost, reflect_object_literal,
+};
+use crate::resource::{ComponentResourceType, ResourceLoaderContext};
+use crate::scope::{
+    ComponentScope, ComponentScopeReader, LocalModuleScopeRegistry,
+    NotStandaloneKind, StandaloneScopeDependency, get_diagnostic_node,
+    make_not_standalone_diagnostic, make_unknown_component_deferred_import_diagnostic,
+    make_unknown_component_import_diagnostic,
+};
+use crate::util::path::get_project_relative_path;
+use crate::util::typescript::get_source_file;
+
+/// Configuration options for [`ComponentDecoratorHandler`].
+#[derive(Debug, Clone)]
+pub struct ComponentHandlerOptions {
+    pub is_core: bool,
+    pub strict_ctor_deps: bool,
+    pub root_dirs: Vec<String>,
+    pub use_case_sensitive_file_names: bool,
+    pub default_preserve_whitespaces: bool,
+    pub i18n_use_external_ids: bool,
+    pub enable_i18n_legacy_message_id_format: bool,
+    pub use_poisoned_data: bool,
+    pub i18n_normalize_line_endings_in_icus: bool,
+    pub cycle_handling_strategy: CycleHandlingStrategy,
+    pub annotate_for_closure_compiler: bool,
+    pub include_class_metadata: bool,
+    pub compilation_mode: CompilationMode,
+    pub forbid_orphan_rendering: bool,
+    pub enable_block_syntax: bool,
+    pub enable_let_syntax: bool,
+    pub external_runtime_styles: bool,
+    pub i18n_preserve_significant_whitespace: bool,
+    pub strict_standalone: bool,
+    pub enable_hmr: bool,
+    pub implicit_standalone_value: bool,
+    pub type_check_host_bindings: bool,
+    pub emit_declaration_only: bool,
+    pub legacy_optional_chaining: bool,
+    pub enable_template_source_locations: bool,
+}
+
+impl Default for ComponentHandlerOptions {
+    fn default() -> Self {
+        Self {
+            is_core: false,
+            strict_ctor_deps: false,
+            root_dirs: vec!["/".to_owned()],
+            use_case_sensitive_file_names: true,
+            default_preserve_whitespaces: false,
+            i18n_use_external_ids: true,
+            enable_i18n_legacy_message_id_format: true,
+            use_poisoned_data: false,
+            i18n_normalize_line_endings_in_icus: false,
+            cycle_handling_strategy: CycleHandlingStrategy::UseRemoteScoping,
+            annotate_for_closure_compiler: false,
+            include_class_metadata: true,
+            compilation_mode: CompilationMode::Full,
+            forbid_orphan_rendering: false,
+            enable_block_syntax: true,
+            enable_let_syntax: true,
+            external_runtime_styles: false,
+            i18n_preserve_significant_whitespace: true,
+            strict_standalone: false,
+            enable_hmr: false,
+            implicit_standalone_value: true,
+            type_check_host_bindings: true,
+            emit_declaration_only: false,
+            legacy_optional_chaining: false,
+            enable_template_source_locations: false,
+        }
+    }
+}
+
+impl ComponentHandlerOptions {
+    fn extract_template_options(&self) -> ExtractTemplateOptions {
+        ExtractTemplateOptions {
+            use_poisoned_data: self.use_poisoned_data,
+            enable_i18n_legacy_message_id_format: self.enable_i18n_legacy_message_id_format,
+            i18n_normalize_line_endings_in_icus: self.i18n_normalize_line_endings_in_icus,
+            enable_block_syntax: self.enable_block_syntax,
+            enable_let_syntax: self.enable_let_syntax,
+            preserve_significant_whitespace: Some(self.i18n_preserve_significant_whitespace),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AnyScopeDep {
+    Directive(Box<DirectiveMeta>),
+    Pipe(PipeMeta),
+    NgModule(NgModuleMeta),
+}
+
+impl AnyScopeDep {
+    fn kind(&self) -> MetaKind {
+        match self {
+            Self::Directive(_) => MetaKind::Directive,
+            Self::Pipe(_) => MetaKind::Pipe,
+            Self::NgModule(_) => MetaKind::NgModule,
+        }
+    }
+
+    fn ref_(&self) -> &Reference<ClassDeclaration> {
+        match self {
+            Self::Directive(d) => &d.r#ref,
+            Self::Pipe(p) => &p.r#ref,
+            Self::NgModule(m) => &m.r#ref,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UsedDirective {
+    meta: R3DirectiveDependencyMetadata,
+    r#ref: Reference<ClassDeclaration>,
+    imported_file: ImportedFile,
+}
+
+#[derive(Debug, Clone)]
+struct UsedPipe {
+    meta: R3PipeDependencyMetadata,
+    r#ref: Reference<ClassDeclaration>,
+    imported_file: ImportedFile,
+}
+
+#[derive(Debug, Clone)]
+struct UsedNgModule {
+    meta: R3NgModuleDependencyMetadata,
+    imported_file: ImportedFile,
+}
+
+#[derive(Debug, Clone)]
+enum AnyUsedType {
+    Directive(UsedDirective),
+    Pipe(UsedPipe),
+    NgModule(UsedNgModule),
+}
+
+impl AnyUsedType {
+    fn kind(&self) -> R3TemplateDependencyKind {
+        match self {
+            Self::Directive(_) => R3TemplateDependencyKind::Directive,
+            Self::Pipe(_) => R3TemplateDependencyKind::Pipe,
+            Self::NgModule(_) => R3TemplateDependencyKind::NgModule,
+        }
+    }
+
+    fn type_expr(&self) -> &Expression {
+        match self {
+            Self::Directive(d) => &d.meta.r#type,
+            Self::Pipe(p) => &p.meta.r#type,
+            Self::NgModule(m) => &m.meta.r#type,
+        }
+    }
+
+    fn imported_file(&self) -> ImportedFile {
+        match self {
+            Self::Directive(d) => d.imported_file,
+            Self::Pipe(p) => p.imported_file,
+            Self::NgModule(m) => m.imported_file,
+        }
+    }
+
+    fn class_ref(&self) -> Option<&Reference<ClassDeclaration>> {
+        match self {
+            Self::Directive(d) => Some(&d.r#ref),
+            Self::Pipe(p) => Some(&p.r#ref),
+            Self::NgModule(_) => None,
+        }
+    }
+
+    fn into_r3_dependency(self) -> R3TemplateDependencyMetadata {
+        match self {
+            Self::Directive(d) => R3TemplateDependencyMetadata::Directive(d.meta),
+            Self::Pipe(p) => R3TemplateDependencyMetadata::Pipe(p.meta),
+            Self::NgModule(m) => R3TemplateDependencyMetadata::NgModule(m.meta),
+        }
+    }
+}
+
+type ComponentDeclarations = IndexMap<ClassDeclaration, AnyUsedType>;
+
+/// Decorator handler compiling Angular `@Component` classes into `ɵcmp` and `ɵfac` Ivy definitions.
+///
+/// Mirrors `ComponentDecoratorHandler` in
+/// `@angular/compiler-cli/src/ngtsc/annotations/component/src/handler.ts`.
+pub struct ComponentDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn ReflectionHost> {
+    reflector: &'a H,
+    evaluator: &'a PartialEvaluator<'a, H>,
+    meta_registry: &'a dyn MetadataRegistry,
+    meta_reader: &'a dyn MetadataReader,
+    scope_reader: &'a dyn ComponentScopeReader,
+    scope_registry: &'a LocalModuleScopeRegistry<'a>,
+    resource_registry: &'a ResourceRegistry,
+    resource_loader: &'a dyn ComponentResourceLoader,
+    module_resolver: &'a ModuleResolver,
+    cycle_analyzer: &'a CycleAnalyzer<'a>,
+    ref_emitter: &'a ReferenceEmitter<'a>,
+    references_registry: &'a dyn ReferencesRegistry,
+    dep_tracker: Option<&'a dyn DependencyTracker>,
+    injectable_registry: &'a InjectableClassRegistry<'a, H>,
+    semantic_dep_graph_updater: Option<&'a RefCell<SemanticDepGraphUpdater>>,
+    perf: &'a dyn PerfRecorder,
+    import_tracker: &'a ImportedSymbolsTracker,
+    deferred_symbol_tracker: Option<&'a RefCell<DeferredSymbolTracker<'a>>>,
+    local_compilation_extra_imports_tracker:
+        Option<&'a RefCell<LocalCompilationExtraImportsTracker<'a>>>,
+    jit_declaration_registry: &'a JitDeclarationRegistry,
+    options: ComponentHandlerOptions,
+    element_schema_registry: DomElementSchemaRegistry,
+    preanalyze_template_cache: RefCell<HashMap<DeclarationNode, ParsedTemplateWithSource>>,
+    preanalyze_styles_cache: RefCell<HashMap<DeclarationNode, Option<Vec<String>>>>,
+}
+
+impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
+    pub const NAME: &'static str = "ComponentDecoratorHandler";
+    pub const PRECEDENCE: HandlerPrecedence = HandlerPrecedence::Primary;
+
+    /// Creates a new [`ComponentDecoratorHandler`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        reflector: &'a H,
+        evaluator: &'a PartialEvaluator<'a, H>,
+        meta_registry: &'a dyn MetadataRegistry,
+        meta_reader: &'a dyn MetadataReader,
+        scope_reader: &'a dyn ComponentScopeReader,
+        scope_registry: &'a LocalModuleScopeRegistry<'a>,
+        resource_registry: &'a ResourceRegistry,
+        resource_loader: &'a dyn ComponentResourceLoader,
+        module_resolver: &'a ModuleResolver,
+        cycle_analyzer: &'a CycleAnalyzer<'a>,
+        ref_emitter: &'a ReferenceEmitter<'a>,
+        references_registry: &'a dyn ReferencesRegistry,
+        dep_tracker: Option<&'a dyn DependencyTracker>,
+        injectable_registry: &'a InjectableClassRegistry<'a, H>,
+        semantic_dep_graph_updater: Option<&'a RefCell<SemanticDepGraphUpdater>>,
+        perf: Option<&'a dyn PerfRecorder>,
+        import_tracker: &'a ImportedSymbolsTracker,
+        deferred_symbol_tracker: Option<&'a RefCell<DeferredSymbolTracker<'a>>>,
+        local_compilation_extra_imports_tracker: Option<
+            &'a RefCell<LocalCompilationExtraImportsTracker<'a>>,
+        >,
+        jit_declaration_registry: &'a JitDeclarationRegistry,
+        options: ComponentHandlerOptions,
+    ) -> Self {
+        Self {
+            reflector,
+            evaluator,
+            meta_registry,
+            meta_reader,
+            scope_reader,
+            scope_registry,
+            resource_registry,
+            resource_loader,
+            module_resolver,
+            cycle_analyzer,
+            ref_emitter,
+            references_registry,
+            dep_tracker,
+            injectable_registry,
+            semantic_dep_graph_updater,
+            perf: perf.unwrap_or(&NOOP_PERF_RECORDER),
+            import_tracker,
+            deferred_symbol_tracker,
+            local_compilation_extra_imports_tracker,
+            jit_declaration_registry,
+            options,
+            element_schema_registry: DomElementSchemaRegistry::new(),
+            preanalyze_template_cache: RefCell::new(HashMap::new()),
+            preanalyze_styles_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    pub const fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    #[inline]
+    pub const fn precedence(&self) -> HandlerPrecedence {
+        Self::PRECEDENCE
+    }
+
+    #[inline]
+    fn can_defer_deps(&self) -> bool {
+        !self.options.enable_hmr
+    }
+
+    fn canonical_file_name(&self, file_name: &str) -> String {
+        get_canonical_file_name(file_name, self.options.use_case_sensitive_file_names)
+    }
+
+    /// Detects an `@Component` decorator from `@angular/core`.
+    pub fn detect(
+        &self,
+        _node: &ClassDeclaration,
+        decorators: Option<&[Decorator]>,
+    ) -> Option<DetectResult<Decorator>> {
+        let decorators = decorators?;
+        let decorator = find_angular_decorator(decorators, "Component", self.options.is_core)?;
+        Some(DetectResult {
+            trigger: Some(decorator.node),
+            decorator: Some(decorator.clone()),
+            metadata: decorator.clone(),
+        })
+    }
+
+    /// Preloads external template and stylesheet resources and preprocesses inline stylesheets,
+    /// caching results for [`Self::analyze`].
+    pub fn preanalyze(
+        &self,
+        node: &ClassDeclaration,
+        decorator: &Decorator,
+    ) -> Result<bool, FatalDiagnosticError> {
+        if !self.resource_loader.can_preload() {
+            return Ok(false);
+        }
+
+        let Some(args) = decorator.args.as_deref().filter(|a| a.len() == 1) else {
+            return Err(FatalDiagnosticError::new(
+                ErrorCode::DecoratorArityWrong,
+                decorator.node,
+                format!("Incorrect number of arguments to @{} decorator", decorator.name),
+            ));
+        };
+        let meta = unwrap_expression(args[0]);
+        if !is_object_literal_expression(meta) {
+            return Err(FatalDiagnosticError::new(
+                ErrorCode::DecoratorArgNotLiteral,
+                meta,
+                "Decorator argument must be literal.",
+            ));
+        }
+
+        let component = reflect_object_literal(meta);
+        let containing_file = get_source_file(node.node)
+            .map_or_else(|| node.source_file_path.clone(), |sf| sf.file_name().to_owned());
+
+        let preloaded_tpl = preload_and_parse_template(
+            self.evaluator,
+            self.resource_loader,
+            self.dep_tracker,
+            &mut self.preanalyze_template_cache.borrow_mut(),
+            node,
+            decorator,
+            &component,
+            &containing_file,
+            self.options.default_preserve_whitespaces,
+            self.options.extract_template_options(),
+            self.options.compilation_mode,
+        )?;
+
+        let (tpl_url, tpl_styles, tpl_style_urls) = match &preloaded_tpl {
+            Some(tpl) => {
+                let ext_url = match &tpl.source_mapping {
+                    SourceMapping::External { template_url, .. } => Some(template_url.clone()),
+                    _ => None,
+                };
+                (ext_url, tpl.parsed.styles.clone(), tpl.parsed.style_urls.clone())
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
+
+        let component_style_urls = extract_component_style_urls(self.evaluator, &component)?;
+
+        let mut styles: Option<Vec<String>> = None;
+        let mut order_offset = 0usize;
+        if let Some(raw_styles) =
+            parse_directive_styles(&component, self.evaluator, self.options.compilation_mode)?
+            && !raw_styles.is_empty()
+        {
+            let mut processed = Vec::with_capacity(raw_styles.len());
+            for style in raw_styles {
+                let ctx = ResourceLoaderContext::new(
+                    ComponentResourceType::Style,
+                    &containing_file,
+                    node.name.clone(),
+                )
+                .with_order(order_offset);
+                order_offset += 1;
+                let out = self
+                    .resource_loader
+                    .preprocess_inline(&style, &ctx)
+                    .unwrap_or(style);
+                processed.push(out);
+            }
+            styles = Some(processed);
+        }
+
+        if !tpl_styles.is_empty() {
+            let list = styles.get_or_insert_with(Vec::new);
+            let tpl_containing = tpl_url.as_deref().unwrap_or(&containing_file);
+            for style in tpl_styles {
+                let ctx = ResourceLoaderContext::new(
+                    ComponentResourceType::Style,
+                    tpl_containing,
+                    node.name.clone(),
+                )
+                .with_order(order_offset);
+                order_offset += 1;
+                let out = self
+                    .resource_loader
+                    .preprocess_inline(&style, &ctx)
+                    .unwrap_or(style);
+                list.push(out);
+            }
+        }
+
+        self.preanalyze_styles_cache
+            .borrow_mut()
+            .insert(node.node, styles);
+
+        if !self.options.external_runtime_styles {
+            let style_ctx = ResourceLoaderContext::new(
+                ComponentResourceType::Style,
+                &containing_file,
+                node.name.clone(),
+            );
+            for s_url in component_style_urls
+                .iter()
+                .map(|s| s.url.as_str())
+                .chain(tpl_style_urls.iter().map(String::as_str))
+            {
+                if let Ok(resolved) = self.resource_loader.resolve(s_url, &containing_file) {
+                    let _ = self.resource_loader.preload(&resolved, &style_ctx);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Analyzes `@Component` metadata, template, styles, imports, schemas, and DI providers.
+    pub fn analyze(
+        &self,
+        node: &ClassDeclaration,
+        decorator: &Decorator,
+    ) -> Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError> {
+        self.perf.event_count(PerfEvent::AnalyzeComponent);
+
+        let containing_file = get_source_file(node.node)
+            .map_or_else(|| node.source_file_path.clone(), |sf| sf.file_name().to_owned());
+
+        let default_selector = self
+            .element_schema_registry
+            .get_default_component_element_name();
+        let directive_outcome = extract_component_directive_metadata(
+            node,
+            decorator,
+            self.reflector,
+            self.import_tracker,
+            self.evaluator,
+            self.ref_emitter,
+            self.references_registry,
+            self.options.is_core,
+            self.options.annotate_for_closure_compiler,
+            self.options.compilation_mode,
+            Some(default_selector),
+            self.options.strict_standalone,
+            self.options.implicit_standalone_value,
+            self.options.emit_declaration_only,
+            self.options.legacy_optional_chaining,
+        )?;
+
+        let dir_data = match directive_outcome {
+            ExtractedDirectiveOutcome::JitForced => {
+                self.jit_declaration_registry.add(node.clone());
+                return Ok(AnalysisOutput::default());
+            }
+            ExtractedDirectiveOutcome::Analyzed(data) => *data,
+        };
+
+        let mut diagnostics: Vec<NgDiagnostic> = dir_data.diagnostics.unwrap_or_default();
+        let mut is_poisoned = false;
+        let component = dir_data.decorator_fields;
+        let directive_meta = dir_data.metadata;
+
+        // 1. Encapsulation & ChangeDetection
+        let encapsulation = if self.options.compilation_mode != CompilationMode::Local {
+            resolve_enum_value(
+                self.evaluator,
+                &component,
+                "encapsulation",
+                "ViewEncapsulation",
+                self.options.is_core,
+            )?
+            .map_or(ViewEncapsulation::Emulated, num_to_view_encapsulation)
+        } else {
+            resolve_encapsulation_enum_value_locally(component.get("encapsulation").copied())
+                .unwrap_or(ViewEncapsulation::Emulated)
+        };
+
+        let change_detection = if self.options.compilation_mode != CompilationMode::Local {
+            resolve_enum_value(
+                self.evaluator,
+                &component,
+                "changeDetection",
+                "ChangeDetectionStrategy",
+                self.options.is_core,
+            )?
+            .map(|n| R3ChangeDetectionMetadata::Strategy(num_to_change_detection_strategy(n)))
+        } else {
+            component
+                .get("changeDetection")
+                .map(|&e| R3ChangeDetectionMetadata::Expression(Expression::WrappedNode(WrappedNodeExpr::new(e))))
+        };
+
+        // 2. Legacy `animations`
+        let mut animations: Option<Expression> = None;
+        let mut legacy_animation_trigger_names = None;
+        if let Some(&anim_expr) = component.get("animations") {
+            animations = Some(Expression::WrappedNode(WrappedNodeExpr::new(anim_expr)));
+            let anim_resolver = legacy_animation_trigger_resolver();
+            let anim_val = self
+                .evaluator
+                .evaluate_with_resolver(anim_expr, Some(&anim_resolver));
+            let mut names = ngrs_compiler::render3::view::t2_api::LegacyAnimationTriggerNames {
+                includes_dynamic_animations: false,
+                static_trigger_names: Vec::new(),
+            };
+            collect_legacy_animation_names(&anim_val, &mut names);
+            legacy_animation_trigger_names = Some(names);
+        }
+
+        // 3. Relative context file path
+        let containing_abs = safe_abs_path(&containing_file);
+        let relative_context_file_path = self
+            .options
+            .root_dirs
+            .iter()
+            .fold(None::<String>, |prev, root_dir| {
+                let candidate = if is_file_system_configured() {
+                    relative(&safe_abs_path(root_dir), &containing_abs).into_string()
+                } else {
+                    posix_relative(root_dir, containing_abs.as_str()).into_string()
+                };
+                match prev {
+                    None => Some(candidate),
+                    Some(p) if candidate.len() < p.len() => Some(candidate),
+                    Some(p) => Some(p),
+                }
+            })
+            .unwrap_or_else(|| containing_file.clone());
+
+        // 4. `providers` & `viewProviders`
+        let mut view_providers_requiring_factory = None;
+        let mut wrapped_view_providers = None;
+        if let Some(&vp_expr) = component.get("viewProviders") {
+            view_providers_requiring_factory = Some(resolve_providers_requiring_factory(
+                vp_expr,
+                self.reflector,
+                self.evaluator,
+            ));
+            let wrapped = if self.options.annotate_for_closure_compiler {
+                wrap_function_expressions_in_parens(vp_expr, &tsrs_ast::NodeFactory::default())
+            } else {
+                vp_expr
+            };
+            wrapped_view_providers = Some(Expression::WrappedNode(WrappedNodeExpr::new(wrapped)));
+        }
+
+        let providers_requiring_factory = component.get("providers").map(|&p_expr| {
+            resolve_providers_requiring_factory(p_expr, self.reflector, self.evaluator)
+        });
+
+        // 5. `imports`, `deferredImports`, `foreignImports`
+        let mut resolved_imports = None;
+        let mut foreign_imports = None;
+        let mut resolved_deferred_imports = None;
+        let mut resolved_deferred_imports_by_block = None;
+
+        let raw_imports = component.get("imports").copied();
+        let raw_deferred_imports = component.get("deferredImports").copied();
+        let raw_foreign_imports = component.get("foreignImports").copied();
+
+        if (raw_imports.is_some()
+            || raw_deferred_imports.is_some()
+            || raw_foreign_imports.is_some())
+            && !directive_meta.is_standalone
+        {
+            let (field_name, field_expr) = if let Some(e) = raw_imports {
+                ("imports", e)
+            } else if let Some(e) = raw_deferred_imports {
+                ("deferredImports", e)
+            } else {
+                ("foreignImports", raw_foreign_imports.unwrap())
+            };
+            diagnostics.push(make_diagnostic(
+                ErrorCode::ComponentNotStandalone,
+                field_expr,
+                format!("'{field_name}' is only valid on a component that is standalone."),
+                Some(vec![make_related_information(
+                    node.name_node,
+                    "Did you forget to add 'standalone: true' to this @Component?",
+                )]),
+            ));
+            is_poisoned = true;
+        } else if raw_imports.is_some()
+            || raw_deferred_imports.is_some()
+            || raw_foreign_imports.is_some()
+        {
+            let mut import_diags: Vec<NgDiagnostic> = Vec::new();
+
+            if let Some(raw_foreign) = raw_foreign_imports
+                && !self.options.emit_declaration_only
+            {
+                let extracted = extract_foreign_imports_from_ast(raw_foreign);
+                import_diags.extend(extracted.diagnostics);
+                foreign_imports = Some(extracted.foreign_imports);
+            }
+
+            if self.options.compilation_mode != CompilationMode::Local
+                && (raw_imports.is_some() || raw_deferred_imports.is_some())
+            {
+                let mwp_resolver =
+                    create_module_with_providers_resolver(self.reflector, self.options.is_core);
+                let ffr = create_forward_ref_resolver(self.options.is_core);
+                let import_resolvers = combine_resolvers(vec![&mwp_resolver, &ffr]);
+
+                if let Some(expr) = raw_imports {
+                    let imported = self
+                        .evaluator
+                        .evaluate_with_resolver(expr, Some(&import_resolvers));
+                    if let Some(fatal) = mwp_resolver.take_fatal_error() {
+                        return Err(fatal);
+                    }
+                    let flat = validate_and_flatten_component_imports(&imported, expr, false);
+                    import_diags.extend(flat.diagnostics);
+                    resolved_imports = Some(flat.imports);
+                }
+
+                if let Some(expr) = raw_deferred_imports {
+                    let imported = self
+                        .evaluator
+                        .evaluate_with_resolver(expr, Some(&import_resolvers));
+                    if let Some(fatal) = mwp_resolver.take_fatal_error() {
+                        return Err(fatal);
+                    }
+                    let flat = validate_and_flatten_component_imports(&imported, expr, true);
+                    import_diags.extend(flat.diagnostics);
+                    resolved_deferred_imports = Some(flat.imports);
+                    resolved_deferred_imports_by_block = flat.imports_by_block;
+                }
+            }
+
+            if !import_diags.is_empty() {
+                is_poisoned = true;
+                diagnostics.extend(import_diags);
+            }
+        }
+
+        // 6. `schemas`
+        let schemas: Option<Vec<SchemaMetadata>> =
+            if let Some(&schemas_expr) = component.get("schemas") {
+                if !directive_meta.is_standalone {
+                    diagnostics.push(make_diagnostic(
+                        ErrorCode::ComponentNotStandalone,
+                        schemas_expr,
+                        "'schemas' is only valid on a component that is standalone.",
+                        None,
+                    ));
+                    None
+                } else if self.options.compilation_mode != CompilationMode::Local {
+                    Some(extract_schemas(schemas_expr, self.evaluator, "Component")?)
+                } else {
+                    Some(Vec::new())
+                }
+            } else if directive_meta.is_standalone {
+                Some(Vec::new())
+            } else {
+                None
+            };
+
+        // 7. Extract template & stylesheets
+        let preanalyzed_tpl = self
+            .preanalyze_template_cache
+            .borrow_mut()
+            .remove(&node.node);
+        let preanalyzed_styles = self
+            .preanalyze_styles_cache
+            .borrow_mut()
+            .remove(&node.node);
+        let host_binding_resources = extract_host_binding_resources(&dir_data.host_binding_nodes);
+
+        let extracted_res = extract_component_resources(
+            node,
+            decorator,
+            &component,
+            &containing_file,
+            self.evaluator,
+            self.dep_tracker,
+            self.resource_loader,
+            None, // Registration happens in `register()`!
+            Some(host_binding_resources),
+            self.options.default_preserve_whitespaces,
+            self.options.extract_template_options(),
+            self.options.compilation_mode,
+            self.options.external_runtime_styles,
+            preanalyzed_tpl,
+            preanalyzed_styles,
+        )?;
+
+        diagnostics.extend(extracted_res.diagnostics);
+        is_poisoned |= extracted_res.is_poisoned;
+
+        let template = extracted_res.template;
+        let styles = extracted_res.styles;
+        let external_styles = extracted_res.external_styles;
+
+        // 8. Check legacy `animations` vs `animate.enter` / `animate.leave` conflict
+        if let Some(&anim_expr) = component.get("animations") {
+            let anim_analysis = analyze_template_for_animations(template.nodes());
+            if anim_analysis.has_animations {
+                diagnostics.push(make_diagnostic(
+                    ErrorCode::ComponentAnimationsConflict,
+                    anim_expr,
+                    "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template.",
+                    None,
+                ));
+                is_poisoned = true;
+            }
+        }
+
+        // 9. Foreign component feature validation
+        let foreign_matcher = create_foreign_component_matcher(foreign_imports.as_deref());
+        let foreign_diags =
+            analyze_foreign_component_features(&template, foreign_matcher.as_ref());
+        if !foreign_diags.is_empty() {
+            is_poisoned = true;
+            diagnostics.extend(foreign_diags);
+        }
+
+        // 10. ShadowDom custom element selector validation
+        if (encapsulation == ViewEncapsulation::ShadowDom
+            || encapsulation == ViewEncapsulation::ExperimentalIsolatedShadowDom)
+            && let Some(sel) = directive_meta.selector.as_deref()
+            && let Some(sel_error) = check_custom_element_selector_for_errors(sel)
+        {
+            diagnostics.push(make_diagnostic(
+                ErrorCode::ComponentInvalidShadowDomSelector,
+                component.get("selector").copied().unwrap_or(decorator.node),
+                sel_error,
+                None,
+            ));
+        }
+
+        // 11. Relative template path
+        let tpl_path_for_rel = extracted_res
+            .resources
+            .template
+            .as_ref()
+            .and_then(|r| r.path.as_ref().map(|p| p.as_str().to_owned()))
+            .unwrap_or_else(|| containing_file.clone());
+        let relative_template_path = get_project_relative_path(
+            &tpl_path_for_rel,
+            &self.options.root_dirs,
+            |p| self.canonical_file_name(p),
+        );
+
+        // 12. Collect explicitly deferred symbols from `deferredImports`
+        let mut explicitly_deferred_types: Option<Vec<R3DeferPerComponentDependency>> = None;
+        let mut explicitly_deferred_types_by_block: Option<
+            IndexMap<String, Vec<R3DeferPerComponentDependency>>,
+        > = None;
+        if directive_meta.is_standalone
+            && let Some(raw_def_imps) = raw_deferred_imports
+            && is_object_literal_expression(raw_def_imps)
+        {
+            let mut by_block = IndexMap::new();
+            for &prop in raw_def_imps
+                .as_object_literal_expression()
+                .properties()
+                .nodes()
+            {
+                if !is_property_assignment(prop) {
+                    continue;
+                }
+                let pa = prop.as_property_assignment();
+                let name_node = pa.name();
+                if !is_identifier(name_node) && !is_string_literal(name_node) {
+                    continue;
+                }
+                let block_name = name_node.text().to_owned();
+                let init = pa.initializer();
+                if is_array_literal_expression(init) {
+                    let block_deps = self.collect_explicitly_deferred_symbols(node, init);
+                    let flat_list = explicitly_deferred_types.get_or_insert_with(Vec::new);
+                    for dep in &block_deps {
+                        if !flat_list
+                            .iter()
+                            .any(|existing| existing.symbol_name == dep.symbol_name)
+                        {
+                            flat_list.push(dep.clone());
+                        }
+                    }
+                    by_block.insert(block_name, block_deps);
+                }
+            }
+            explicitly_deferred_types_by_block = Some(by_block);
+        }
+
+        // 13. Class metadata & debug info
+        let class_metadata = if self.options.include_class_metadata {
+            extract_class_metadata(
+                node,
+                self.reflector,
+                self.options.is_core,
+                self.options.annotate_for_closure_compiler,
+                |dec| transform_decorator_resources(dec, &component, &styles, &template),
+                |_| None,
+            )?
+        } else {
+            None
+        };
+
+        let class_debug_info = extract_class_debug_info(
+            node,
+            &self.options.root_dirs,
+            |p| self.canonical_file_name(p),
+            self.options.forbid_orphan_rendering,
+        );
+
+        let type_check_meta =
+            extract_directive_type_check_meta(node, &dir_data.inputs, self.reflector.as_reflection_host());
+        let base_class = read_base_class(node, self.reflector.as_reflection_host());
+
+        let meta = R3ComponentMetadata {
+            directive: directive_meta,
+            template: template.to_r3_template_metadata(),
+            declarations: Vec::new(),
+            defer: R3ComponentDeferMetadata::PerBlock { blocks: Vec::new() },
+            declaration_list_emit_mode: DeclarationListEmitMode::Direct,
+            styles,
+            external_styles: (!external_styles.is_empty()).then_some(external_styles),
+            encapsulation,
+            animations,
+            view_providers: wrapped_view_providers,
+            relative_context_file_path,
+            i18n_use_external_ids: self.options.i18n_use_external_ids,
+            change_detection,
+            relative_template_path,
+            has_directive_dependencies: true,
+            raw_imports: raw_imports.map(|e| Expression::WrappedNode(WrappedNodeExpr::new(e))),
+            foreign_imports: None,
+            enable_template_source_locations: Some(self.options.enable_template_source_locations),
+        };
+
+        let is_standalone = meta.directive.is_standalone;
+
+        Ok(AnalysisOutput {
+            analysis: Some(ComponentAnalysisData {
+                meta,
+                base_class,
+                type_check_meta,
+                template,
+                class_metadata,
+                class_debug_info,
+                inputs: dir_data.inputs,
+                input_field_names_from_metadata_array:
+                    dir_data.input_field_names_from_metadata_array,
+                outputs: dir_data.outputs,
+                providers_requiring_factory,
+                view_providers_requiring_factory,
+                resources: extracted_res.resources,
+                style_urls: Some(extracted_res.style_urls),
+                inline_styles: extracted_res.inline_styles,
+                is_poisoned,
+                legacy_animation_trigger_names,
+                raw_imports,
+                resolved_imports,
+                foreign_imports,
+                raw_deferred_imports,
+                resolved_deferred_imports,
+                resolved_deferred_imports_by_block,
+                explicitly_deferred_types,
+                explicitly_deferred_types_by_block,
+                schemas,
+                decorator: Some(decorator.node),
+                host_directives: dir_data.host_directives,
+                raw_host_directives: dir_data.raw_host_directives,
+                host_binding_nodes: dir_data.host_binding_nodes,
+            }),
+            diagnostics: (!diagnostics.is_empty()).then_some(diagnostics),
+            is_standalone,
+        })
+    }
+
+    /// Creates the [`ComponentSymbol`] for incremental semantic dependency tracking.
+    pub fn symbol(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+    ) -> ComponentSymbol {
+        let type_params = extract_semantic_type_parameters(node.node);
+        ComponentSymbol::new(
+            node.clone(),
+            analysis.meta.directive.selector.clone(),
+            analysis.inputs.clone(),
+            analysis.outputs.clone(),
+            analysis.meta.directive.export_as.clone(),
+            analysis.type_check_meta.clone(),
+            type_params,
+        )
+    }
+
+    /// Registers component [`DirectiveMeta`] in [`MetadataRegistry`], [`DirectiveResources`] in
+    /// [`ResourceRegistry`], and constructor dependencies in [`InjectableClassRegistry`].
+    pub fn register(&self, node: &ClassDeclaration, analysis: &ComponentAnalysisData) {
+        let ref_ = Reference::new(node.clone());
+        let mut dir_meta =
+            DirectiveMeta::new(ref_).with_type_check_meta(analysis.type_check_meta.clone());
+        dir_meta.match_source = MatchSource::Selector;
+        dir_meta.name.clone_from(&node.name);
+        dir_meta.selector.clone_from(&analysis.meta.directive.selector);
+        dir_meta.export_as.clone_from(&analysis.meta.directive.export_as);
+        dir_meta.inputs = analysis.inputs.clone();
+        dir_meta.input_field_names_from_metadata_array =
+            Some(analysis.input_field_names_from_metadata_array.clone());
+        dir_meta.outputs = analysis.outputs.clone();
+        dir_meta.queries = analysis
+            .meta
+            .directive
+            .queries
+            .iter()
+            .map(|q| q.property_name.clone())
+            .collect();
+        dir_meta.is_component = true;
+        dir_meta.base_class.clone_from(&analysis.base_class);
+        dir_meta.host_directives.clone_from(&analysis.host_directives);
+        dir_meta.is_poisoned = analysis.is_poisoned;
+        dir_meta.is_structural = false;
+        dir_meta.is_standalone = analysis.meta.directive.is_standalone;
+        dir_meta.imports.clone_from(&analysis.resolved_imports);
+        dir_meta.foreign_imports.clone_from(&analysis.foreign_imports);
+        dir_meta.raw_imports = analysis.raw_imports;
+        dir_meta
+            .deferred_imports
+            .clone_from(&analysis.resolved_deferred_imports);
+        dir_meta
+            .deferred_imports_by_block
+            .clone_from(&analysis.resolved_deferred_imports_by_block);
+        dir_meta
+            .animation_trigger_names
+            .clone_from(&analysis.legacy_animation_trigger_names);
+        dir_meta.schemas.clone_from(&analysis.schemas);
+        dir_meta.decorator = analysis.decorator;
+        dir_meta.assumed_to_export_providers = false;
+        dir_meta.ng_content_selectors =
+            Some(analysis.template.ng_content_selectors().to_vec());
+        dir_meta.preserve_whitespaces = analysis.template.preserve_whitespaces().unwrap_or(false);
+        dir_meta.is_explicitly_deferred = false;
+        dir_meta.deferred_blocks = None;
+
+        self.meta_registry.register_directive_metadata(dir_meta);
+        self.resource_registry
+            .register_resources(analysis.resources.clone(), node.clone());
+        self.injectable_registry.register_injectable(
+            node.clone(),
+            InjectableMeta::from_directive_deps(&analysis.meta.directive.deps),
+        );
+    }
+
+    /// Resolves compilation scope (`StandaloneComponentScopeReader` & `LocalModuleScopeRegistry`),
+    /// binds template via [`R3TargetBinder`], resolves `@defer` dependencies, checks import cycles
+    /// via [`CycleAnalyzer`] (falling back to remote scoping when configured), and validates
+    /// standalone imports, providers, and host directives.
+    pub fn resolve(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+        symbol: &ComponentSymbol,
+    ) -> Result<ResolveResult<ComponentResolutionData>, FatalDiagnosticError> {
+        let mut diagnostics: Vec<NgDiagnostic> = Vec::new();
+        let context = get_source_file(node.node)
+            .expect("ClassDeclaration must belong to a SourceFile");
+
+        // 1. Check non-removable deferred imports
+        if let Some(tracker) = self.deferred_symbol_tracker {
+            let non_removable = tracker
+                .borrow()
+                .get_non_removable_deferred_imports(context, node);
+            if !non_removable.is_empty() {
+                for import_decl in non_removable {
+                    diagnostics.push(make_diagnostic(
+                        ErrorCode::DeferredDependencyImportedEagerly,
+                        import_decl,
+                        "This import contains symbols that are used both inside and outside of the \
+                         `@Component.deferredImports` fields in the file. This renders all these \
+                         defer imports useless as this import remains and its module is eagerly loaded. \
+                         To fix this, make sure that all symbols from the import are *only* used within \
+                         `@Component.deferredImports` arrays and there are no other references to those \
+                         symbols present in this file.",
+                        None,
+                    ));
+                }
+                return Ok(ResolveResult {
+                    reexports: None,
+                    diagnostics: Some(diagnostics),
+                    data: None,
+                });
+            }
+        }
+
+        // 2. Initialize resolution data (Local vs Global mode)
+        let mut data: ComponentResolutionData;
+        if self.options.compilation_mode == CompilationMode::Local {
+            let mut defer_per_block_dependencies = Vec::new();
+            let mut defer_block_deps_emit_mode = DeferBlockDepsEmitMode::PerComponent;
+            let defer_blocks = Self::locate_defer_blocks_without_scope(&analysis.meta.template.nodes);
+
+            if let Some(by_block) = &analysis.explicitly_deferred_types_by_block {
+                defer_block_deps_emit_mode = DeferBlockDepsEmitMode::PerBlock;
+                let diag_target = analysis.raw_deferred_imports.unwrap_or(node.node);
+                for (block, _) in defer_blocks {
+                    let Some(block_name) = block.defined_name.as_deref() else {
+                        diagnostics.push(make_diagnostic(
+                            ErrorCode::DeferBlockMissingNameParameter,
+                            diag_target,
+                            "@defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') when 'deferredImports' is defined.",
+                            None,
+                        ));
+                        continue;
+                    };
+
+                    let Some(deps_for_block) = by_block.get(block_name) else {
+                        diagnostics.push(make_diagnostic(
+                            ErrorCode::DeferBlockUnknownNameParameter,
+                            diag_target,
+                            format!(
+                                "The 'name' parameter references block '{block_name}' which is missing from '@Component.deferredImports'."
+                            ),
+                            None,
+                        ));
+                        continue;
+                    };
+
+                    let mapped_deps: Vec<DeferredComponentDependency> = deps_for_block
+                        .iter()
+                        .map(|dep| DeferredComponentDependency {
+                            dep: R3DeferPerBlockDependency {
+                                type_reference: o::import_expr(ExternalReference::new(
+                                    Some(dep.import_path.clone()),
+                                    Some(dep.symbol_name.clone()),
+                                )),
+                                symbol_name: dep.symbol_name.clone(),
+                                is_deferrable: true,
+                                import_path: Some(dep.import_path.clone()),
+                                is_default_import: dep.is_default_import,
+                            },
+                            declaration: None,
+                        })
+                        .collect();
+                    defer_per_block_dependencies.push((block, mapped_deps));
+                }
+            } else {
+                let diag_target = analysis.raw_deferred_imports.unwrap_or(node.node);
+                for (block, _) in &defer_blocks {
+                    if block.defined_name.is_some() {
+                        diagnostics.push(make_diagnostic(
+                            ErrorCode::DeferBlockInvalidNameParameter,
+                            diag_target,
+                            "The 'name' parameter can only be used when '@Component.deferredImports' is defined.",
+                            None,
+                        ));
+                    }
+                }
+                defer_per_block_dependencies = defer_blocks;
+            }
+
+            if !diagnostics.is_empty() {
+                return Ok(ResolveResult {
+                    reexports: None,
+                    diagnostics: Some(diagnostics),
+                    data: None,
+                });
+            }
+
+            let emit_mode =
+                if !analysis.meta.directive.is_standalone || analysis.raw_imports.is_some() {
+                    DeclarationListEmitMode::RuntimeResolved
+                } else {
+                    DeclarationListEmitMode::Direct
+                };
+
+            data = ComponentResolutionData {
+                declarations: Vec::new(),
+                declaration_list_emit_mode: emit_mode,
+                defer_per_block_dependencies,
+                defer_block_deps_emit_mode,
+                deferrable_decl_to_import_decl: IndexMap::new(),
+                defer_per_component_dependencies: analysis
+                    .explicitly_deferred_types
+                    .clone()
+                    .unwrap_or_default(),
+                has_directive_dependencies: true,
+            };
+
+            if self.local_compilation_extra_imports_tracker.is_none() {
+                return Ok(ResolveResult {
+                    reexports: None,
+                    diagnostics: None,
+                    data: Some(data),
+                });
+            }
+        } else {
+            data = ComponentResolutionData::default();
+        }
+
+        if let (Some(updater), Some(BaseClass::Reference(base_ref))) =
+            (self.semantic_dep_graph_updater, &analysis.base_class)
+        {
+            let base_sym = updater.borrow_mut().get_symbol(base_ref.node.clone());
+            symbol.set_base_class(Some(base_sym));
+        }
+
+        if analysis.is_poisoned && !self.options.use_poisoned_data {
+            return Ok(ResolveResult::default());
+        }
+
+        // 3. Resolve compilation scope & bind template
+        let scope = self.scope_reader.get_scope_for_component(node);
+        if let Some(scope_val) = scope {
+            let resolved_deps = self.resolve_component_dependencies(
+                node,
+                context,
+                analysis,
+                &scope_val,
+                &mut diagnostics,
+            );
+
+            let declarations = self.component_dependencies_to_declarations(
+                node,
+                context,
+                &resolved_deps.all_dependencies,
+                &resolved_deps.whole_template_used,
+                &resolved_deps.pipes,
+            )?;
+
+            if let Some(updater) = self.semantic_dep_graph_updater {
+                let mut updater_mut = updater.borrow_mut();
+                let mut used_dirs: Vec<SemanticReference> = Vec::new();
+                let mut used_pipes: Vec<SemanticReference> = Vec::new();
+                for decl in declarations.values() {
+                    match decl {
+                        AnyUsedType::Directive(d) => {
+                            used_dirs.push(
+                                updater_mut
+                                    .get_semantic_reference(d.r#ref.node.clone(), &d.meta.r#type),
+                            );
+                        }
+                        AnyUsedType::Pipe(p) => {
+                            used_pipes.push(
+                                updater_mut
+                                    .get_semantic_reference(p.r#ref.node.clone(), &p.meta.r#type),
+                            );
+                        }
+                        AnyUsedType::NgModule(_) => {}
+                    }
+                }
+                symbol.set_used_directives(used_dirs);
+                symbol.set_used_pipes(used_pipes);
+            }
+
+            let mut eagerly_used = resolved_deps.eagerly_used;
+
+            if self.options.compilation_mode != CompilationMode::Local {
+                self.resolve_defer_blocks(
+                    node,
+                    &resolved_deps.defer_blocks,
+                    &declarations,
+                    &mut data,
+                    analysis,
+                    &mut eagerly_used,
+                    &mut diagnostics,
+                );
+                data.has_directive_dependencies = !analysis.meta.directive.is_standalone
+                    || resolved_deps.all_dependencies.iter().any(|dep| {
+                        matches!(dep.kind(), MetaKind::Directive | MetaKind::NgModule)
+                            && resolved_deps.whole_template_used.contains(&dep.ref_().node)
+                    });
+            } else {
+                data.has_directive_dependencies = true;
+            }
+
+            self.handle_dependency_cycles(
+                node,
+                context,
+                &scope_val,
+                &mut data,
+                analysis,
+                &declarations,
+                &eagerly_used,
+                symbol,
+            )?;
+        } else {
+            data.defer_per_block_dependencies =
+                Self::locate_defer_blocks_without_scope(&analysis.meta.template.nodes);
+        }
+
+        // 4. Non-local diagnostics
+        if self.options.compilation_mode != CompilationMode::Local
+            && let Some(non_local) = self.get_non_local_diagnostics(node, analysis)
+        {
+            diagnostics.extend(non_local);
+        }
+
+        if !diagnostics.is_empty() {
+            return Ok(ResolveResult {
+                reexports: None,
+                diagnostics: Some(diagnostics),
+                data: None,
+            });
+        }
+
+        Ok(ResolveResult {
+            reexports: None,
+            diagnostics: None,
+            data: Some(data),
+        })
+    }
+
+    /// Re-extracts external template and stylesheet resources during incremental resource-only
+    /// rebuilds.
+    pub fn update_resources(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &mut ComponentAnalysisData,
+    ) -> Result<(), FatalDiagnosticError> {
+        let containing_file = get_source_file(node.node)
+            .map_or_else(|| node.source_file_path.clone(), |sf| sf.file_name().to_owned());
+
+        if !analysis.template.declaration.is_inline() {
+            let decl = analysis.template.declaration.clone();
+            analysis.template = extract_template(
+                node,
+                decl,
+                self.evaluator,
+                self.dep_tracker,
+                self.resource_loader,
+                self.options.extract_template_options(),
+                self.options.compilation_mode,
+            )?;
+            analysis.meta.template = analysis.template.to_r3_template_metadata();
+        }
+
+        let mut styles: Vec<String> = Vec::new();
+        if let Some(style_urls) = &analysis.style_urls {
+            for s_url in style_urls {
+                if let Ok(resolved) = self.resource_loader.resolve(&s_url.url, &containing_file)
+                    && let Ok(style_text) = self.resource_loader.load(&resolved)
+                {
+                    styles.push(style_text);
+                }
+            }
+        }
+        if let Some(inline_styles) = &analysis.inline_styles {
+            styles.extend(inline_styles.iter().cloned());
+        }
+        styles.extend(analysis.template.styles().iter().cloned());
+        analysis.meta.styles = styles.into_iter().filter(|s| !s.trim().is_empty()).collect();
+
+        Ok(())
+    }
+
+    /// Compiles full Ivy definitions (`ɵfac`, `ɵcmp`, `ɵsetClassMetadata`, `ɵsetClassDebugInfo`,
+    /// `ngAcceptInputType_*`, and optional HMR initializer).
+    pub fn compile_full(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+        resolution: &ComponentResolutionData,
+        pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        if analysis.template.errors().is_some_and(|e| !e.is_empty()) {
+            return Vec::new();
+        }
+
+        let mut resolution_mut = resolution.clone();
+        let per_component_deferred_deps = self
+            .can_defer_deps()
+            .then(|| self.resolve_all_deferred_dependencies(&mut resolution_mut));
+
+        let defer = Self::compile_defer_blocks(&resolution_mut);
+        let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+        let mut meta = analysis.meta.clone();
+        meta.declarations.clone_from(&resolution_mut.declarations);
+        meta.declaration_list_emit_mode = resolution_mut.declaration_list_emit_mode;
+        meta.has_directive_dependencies = resolution_mut.has_directive_dependencies;
+        meta.defer = defer.clone();
+        meta.foreign_imports = foreign_imports;
+
+        let fac = compile_ng_factory_def_field(&to_factory_metadata(
+            &meta.directive,
+            FactoryTarget::Component,
+        ));
+
+        let mut class_meta_data = analysis.class_metadata.clone();
+        if let (Some(cm), Some(def_deps)) = (&mut class_meta_data, &per_component_deferred_deps) {
+            remove_deferrable_types_from_class_metadata(cm, def_deps);
+        }
+
+        let mut binding_parser = make_binding_parser();
+        let def = compile_component_from_metadata(&meta, pool, &mut binding_parser);
+        let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
+
+        let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
+            compile_component_class_metadata(cm, per_component_deferred_deps.as_deref()).to_stmt()
+        });
+        let debug_info_stmt = analysis
+            .class_debug_info
+            .as_ref()
+            .map(|di| compile_class_debug_info(di).to_stmt());
+
+        let hmr_initializer = if self.options.enable_hmr {
+            let hmr_fac = HmrFactoryOutput {
+                initializer: fac.initializer.clone(),
+                statements: fac.statements.clone(),
+            };
+            extract_hmr_metadata(
+                node.node,
+                self.reflector,
+                self.evaluator,
+                |p| self.canonical_file_name(p),
+                &self.options.root_dirs,
+                &def,
+                &hmr_fac,
+                &defer,
+                class_metadata_stmt.as_ref(),
+                debug_info_stmt.as_ref(),
+                self.options.compilation_mode == CompilationMode::Local,
+            )
+            .map(|hmr_meta| compile_hmr_initializer(&hmr_meta).to_stmt())
+        } else {
+            None
+        };
+
+        let deferrable_imports = if self.can_defer_deps() {
+            self.deferred_symbol_tracker
+                .map(|t| t.borrow().get_deferrable_import_decls())
+        } else {
+            None
+        };
+
+        compile_results(
+            fac,
+            def,
+            class_metadata_stmt,
+            "ɵcmp",
+            Some(input_transform_fields),
+            deferrable_imports,
+            debug_info_stmt,
+            hmr_initializer,
+        )
+    }
+
+    /// Compiles partial linker declarations (`ɵɵngDeclareFactory`, `ɵɵngDeclareComponent`,
+    /// `ɵɵngDeclareClassMetadata` / `ɵɵngDeclareClassMetadataAsync`, and `ngAcceptInputType_*`).
+    pub fn compile_partial(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+        resolution: &ComponentResolutionData,
+    ) -> Vec<CompileResult> {
+        if analysis.template.errors().is_some_and(|e| !e.is_empty()) {
+            return Vec::new();
+        }
+
+        let inline_literal_expr = match &analysis.template.source_mapping {
+            SourceMapping::Direct { node: lit_node } => {
+                Some(Expression::WrappedNode(WrappedNodeExpr::new(*lit_node)))
+            }
+            _ => None,
+        };
+
+        let template_info = DeclareComponentTemplateInfo {
+            content: analysis.template.content.clone(),
+            source_url: analysis.template.declaration.resolved_template_url().to_owned(),
+            is_inline: analysis.template.declaration.is_inline(),
+            inline_template_literal_expression: inline_literal_expr,
+        };
+
+        let mut resolution_mut = resolution.clone();
+        let per_component_deferred_deps = self
+            .can_defer_deps()
+            .then(|| self.resolve_all_deferred_dependencies(&mut resolution_mut));
+
+        let defer = Self::compile_defer_blocks(&resolution_mut);
+        let mut meta = analysis.meta.clone();
+        meta.declarations.clone_from(&resolution_mut.declarations);
+        meta.declaration_list_emit_mode = resolution_mut.declaration_list_emit_mode;
+        meta.has_directive_dependencies = resolution_mut.has_directive_dependencies;
+        meta.defer = defer.clone();
+
+        let fac = compile_declare_factory(&to_factory_metadata(
+            &meta.directive,
+            FactoryTarget::Component,
+        ));
+        let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
+        let def = compile_declare_component_from_metadata(
+            &meta,
+            &analysis.template.parsed,
+            &template_info,
+        );
+
+        let class_metadata_stmt = analysis.class_metadata.as_ref().map(|cm| {
+            compile_component_declare_class_metadata(cm, per_component_deferred_deps.as_deref())
+                .to_stmt()
+        });
+
+        let hmr_initializer = if self.options.enable_hmr {
+            let hmr_fac = HmrFactoryOutput {
+                initializer: fac.initializer.clone(),
+                statements: fac.statements.clone(),
+            };
+            extract_hmr_metadata(
+                node.node,
+                self.reflector,
+                self.evaluator,
+                |p| self.canonical_file_name(p),
+                &self.options.root_dirs,
+                &def,
+                &hmr_fac,
+                &defer,
+                class_metadata_stmt.as_ref(),
+                None,
+                false,
+            )
+            .map(|hmr_meta| compile_hmr_initializer(&hmr_meta).to_stmt())
+        } else {
+            None
+        };
+
+        let deferrable_imports = if self.can_defer_deps() {
+            self.deferred_symbol_tracker
+                .map(|t| t.borrow().get_deferrable_import_decls())
+        } else {
+            None
+        };
+
+        compile_results(
+            fac,
+            def,
+            class_metadata_stmt,
+            "ɵcmp",
+            Some(input_transform_fields),
+            deferrable_imports,
+            None,
+            hmr_initializer,
+        )
+    }
+
+    /// Compiles local-mode Ivy definitions (`ɵfac`, `ɵcmp` with `ɵɵgetComponentDepsFactory`,
+    /// `ɵsetClassMetadata`, and `ɵsetClassDebugInfo`).
+    pub fn compile_local(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+        resolution: &ComponentResolutionData,
+        pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        let deferrable_types = if self.can_defer_deps() {
+            analysis.explicitly_deferred_types.clone()
+        } else {
+            None
+        };
+
+        let defer = Self::compile_defer_blocks(resolution);
+        let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+        let mut meta = analysis.meta.clone();
+        meta.declarations.clone_from(&resolution.declarations);
+        meta.declaration_list_emit_mode = resolution.declaration_list_emit_mode;
+        meta.has_directive_dependencies = resolution.has_directive_dependencies;
+        meta.defer = defer.clone();
+        meta.foreign_imports = foreign_imports;
+
+        let mut class_meta_data = analysis.class_metadata.clone();
+        if let (Some(cm), Some(def_types)) = (&mut class_meta_data, &deferrable_types) {
+            remove_deferrable_types_from_class_metadata(cm, def_types);
+        }
+
+        let fac = compile_ng_factory_def_field(&to_factory_metadata(
+            &meta.directive,
+            FactoryTarget::Component,
+        ));
+        let mut binding_parser = make_binding_parser();
+        let def = compile_component_from_metadata(&meta, pool, &mut binding_parser);
+        let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
+
+        let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
+            compile_component_class_metadata(cm, deferrable_types.as_deref()).to_stmt()
+        });
+        let debug_info_stmt = analysis
+            .class_debug_info
+            .as_ref()
+            .map(|di| compile_class_debug_info(di).to_stmt());
+
+        let hmr_initializer = if self.options.enable_hmr {
+            let hmr_fac = HmrFactoryOutput {
+                initializer: fac.initializer.clone(),
+                statements: fac.statements.clone(),
+            };
+            extract_hmr_metadata(
+                node.node,
+                self.reflector,
+                self.evaluator,
+                |p| self.canonical_file_name(p),
+                &self.options.root_dirs,
+                &def,
+                &hmr_fac,
+                &defer,
+                class_metadata_stmt.as_ref(),
+                debug_info_stmt.as_ref(),
+                true,
+            )
+            .map(|hmr_meta| compile_hmr_initializer(&hmr_meta).to_stmt())
+        } else {
+            None
+        };
+
+        let deferrable_imports = if self.can_defer_deps() {
+            self.deferred_symbol_tracker
+                .map(|t| t.borrow().get_deferrable_import_decls())
+        } else {
+            None
+        };
+
+        compile_results(
+            fac,
+            def,
+            class_metadata_stmt,
+            "ɵcmp",
+            Some(input_transform_fields),
+            deferrable_imports,
+            debug_info_stmt,
+            hmr_initializer,
+        )
+    }
+
+    /// Generates `export default function <Cmp>_UpdateMetadata(...)` for HMR updates.
+    pub fn compile_hmr_update_declaration(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+        resolution: &ComponentResolutionData,
+    ) -> Option<HmrUpdateDeclaration> {
+        if analysis.template.errors().is_some_and(|e| !e.is_empty()) {
+            return None;
+        }
+
+        let mut pool = ConstantPool::default();
+        let defer = Self::compile_defer_blocks(resolution);
+        let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+        let mut meta = analysis.meta.clone();
+        meta.declarations.clone_from(&resolution.declarations);
+        meta.declaration_list_emit_mode = resolution.declaration_list_emit_mode;
+        meta.has_directive_dependencies = resolution.has_directive_dependencies;
+        meta.defer = defer.clone();
+        meta.foreign_imports = foreign_imports;
+
+        let fac = compile_ng_factory_def_field(&to_factory_metadata(
+            &meta.directive,
+            FactoryTarget::Component,
+        ));
+        let mut binding_parser = make_binding_parser();
+        let def = compile_component_from_metadata(&meta, &mut pool, &mut binding_parser);
+        let class_metadata_stmt = analysis
+            .class_metadata
+            .as_ref()
+            .map(|cm| compile_component_class_metadata(cm, None).to_stmt());
+        let debug_info_stmt = analysis
+            .class_debug_info
+            .as_ref()
+            .map(|di| compile_class_debug_info(di).to_stmt());
+
+        let hmr_meta = if self.options.enable_hmr {
+            let hmr_fac = HmrFactoryOutput {
+                initializer: fac.initializer.clone(),
+                statements: fac.statements.clone(),
+            };
+            extract_hmr_metadata(
+                node.node,
+                self.reflector,
+                self.evaluator,
+                |p| self.canonical_file_name(p),
+                &self.options.root_dirs,
+                &def,
+                &hmr_fac,
+                &defer,
+                class_metadata_stmt.as_ref(),
+                debug_info_stmt.as_ref(),
+                self.options.compilation_mode == CompilationMode::Local,
+            )
+        } else {
+            None
+        }?;
+
+        let compiled = compile_results(
+            fac,
+            def,
+            class_metadata_stmt,
+            "ɵcmp",
+            None,
+            None,
+            debug_info_stmt,
+            None,
+        );
+        if compiled.is_empty() {
+            return None;
+        }
+
+        let hmr_defs: Vec<R3HmrDefinition> = compiled
+            .into_iter()
+            .map(|c| R3HmrDefinition {
+                name: c.name,
+                initializer: c.initializer,
+                statements: c.statements,
+            })
+            .collect();
+
+        Some(get_hmr_update_declaration(
+            &hmr_defs,
+            &pool.statements,
+            &hmr_meta,
+            node,
+        ))
+    }
+
+    // ========================================================================
+    // Internal scope, binder, defer, cycle, and validation helpers
+    // ========================================================================
+
+    fn resolve_component_dependencies(
+        &self,
+        node: &ClassDeclaration,
+        context: P<SourceFile>,
+        analysis: &ComponentAnalysisData,
+        scope: &ComponentScope,
+        diagnostics: &mut Vec<NgDiagnostic>,
+    ) -> ResolvedComponentDeps {
+        let mut pipes: IndexMap<String, PipeMeta> = IndexMap::new();
+        let mut dependencies: Vec<AnyScopeDep> = Vec::new();
+        let mut explicitly_deferred: Vec<AnyScopeDep> = Vec::new();
+
+        match scope {
+            ComponentScope::NgModule(mod_scope) => {
+                for dep in &mod_scope.compilation.dependencies {
+                    match dep {
+                        crate::scope::ScopeDependency::Directive(d) => {
+                            dependencies.push(AnyScopeDep::Directive(Box::new(d.clone())));
+                        }
+                        crate::scope::ScopeDependency::Pipe(p) => {
+                            if let Some(name) = &p.name {
+                                pipes.insert(name.clone(), p.clone());
+                            }
+                            dependencies.push(AnyScopeDep::Pipe(p.clone()));
+                        }
+                    }
+                }
+                if let Some(mod_sf) = get_source_file(mod_scope.ng_module.node)
+                    && context.file_name() != mod_sf.file_name()
+                    && let Some(tracker) = self.local_compilation_extra_imports_tracker
+                {
+                    tracker
+                        .borrow_mut()
+                        .mark_file_for_extra_import_generation(context);
+                }
+            }
+            ComponentScope::Standalone(st_scope) => {
+                for dep in &st_scope.dependencies {
+                    match dep {
+                        StandaloneScopeDependency::Directive(d) => {
+                            dependencies.push(AnyScopeDep::Directive(Box::new(d.clone())));
+                        }
+                        StandaloneScopeDependency::Pipe(p) => {
+                            if let Some(name) = &p.name {
+                                pipes.insert(name.clone(), p.clone());
+                            }
+                            dependencies.push(AnyScopeDep::Pipe(p.clone()));
+                        }
+                        StandaloneScopeDependency::NgModule(m) => {
+                            dependencies.push(AnyScopeDep::NgModule(m.clone()));
+                        }
+                    }
+                }
+                for dep in &st_scope.deferred_dependencies {
+                    match dep {
+                        crate::scope::ScopeDependency::Directive(d) => {
+                            explicitly_deferred.push(AnyScopeDep::Directive(Box::new(d.clone())));
+                        }
+                        crate::scope::ScopeDependency::Pipe(p) => {
+                            explicitly_deferred.push(AnyScopeDep::Pipe(p.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Validate no overlap between `imports` and `deferredImports`
+        if analysis.meta.directive.is_standalone
+            && let Some(raw_def_imps) = analysis.raw_deferred_imports
+            && !explicitly_deferred.is_empty()
+            && let Some(overlap_diag) =
+                validate_no_import_overlap(&dependencies, &explicitly_deferred, raw_def_imps)
+        {
+            diagnostics.push(overlap_diag);
+        }
+
+        let scope_matcher = create_matcher_from_scope(scope);
+        let t2_foreign_matcher =
+            create_t2_foreign_component_matcher(analysis.foreign_imports.as_deref());
+        let binder = R3TargetBinder::new(Some(&scope_matcher), t2_foreign_matcher.as_ref());
+
+        let mut all_dependencies = dependencies.clone();
+        let mut defer_matcher_opt: Option<SelectorMatcher<Vec<DirectiveMeta>>> = None;
+
+        if !explicitly_deferred.is_empty() {
+            let mut combined = explicitly_deferred;
+            combined.extend(dependencies.clone());
+            all_dependencies = combined;
+
+            let mut defer_matcher: SelectorMatcher<Vec<DirectiveMeta>> = SelectorMatcher::new();
+            for dep in &all_dependencies {
+                match dep {
+                    AnyScopeDep::Pipe(p) => {
+                        if let Some(name) = &p.name {
+                            pipes.insert(name.clone(), p.clone());
+                        }
+                    }
+                    AnyScopeDep::Directive(d) => {
+                        if let Some(sel) = &d.selector
+                            && let Ok(parsed) = CssSelector::parse(sel)
+                        {
+                            defer_matcher.add_selectables(&parsed, vec![(**d).clone()]);
+                        }
+                    }
+                    AnyScopeDep::NgModule(_) => {}
+                }
+            }
+            defer_matcher_opt = Some(defer_matcher);
+        }
+
+        let bound = binder.bind(Target::from_template(analysis.meta.template.nodes.clone()));
+
+        let defer_block_binder = match &defer_matcher_opt {
+            Some(dm) => R3TargetBinder::new(Some(dm), None),
+            None => R3TargetBinder::new(Some(&scope_matcher), t2_foreign_matcher.as_ref()),
+        };
+
+        let mut defer_blocks: Vec<(DeferredBlock, R3BoundTarget<DirectiveMeta>)> = Vec::new();
+        for defer_block in bound.get_defer_blocks() {
+            let block_bound =
+                defer_block_binder.bind(Target::from_template(defer_block.children.clone()));
+            defer_blocks.push((defer_block.clone(), block_bound));
+        }
+
+        let mut eagerly_used: IndexSet<ClassDeclaration> = IndexSet::new();
+        if self.options.enable_hmr {
+            for dep in &dependencies {
+                if dep.ref_().node != *node {
+                    eagerly_used.insert(dep.ref_().node.clone());
+                } else if bound
+                    .get_eagerly_used_directives()
+                    .iter()
+                    .any(|curr| curr.r#ref.node == *node)
+                {
+                    eagerly_used.insert(node.clone());
+                }
+            }
+        } else {
+            for dir in bound.get_eagerly_used_directives() {
+                eagerly_used.insert(dir.r#ref.node.clone());
+            }
+            for pipe_name in bound.get_eagerly_used_pipes() {
+                if let Some(pipe_meta) = pipes.get(&pipe_name) {
+                    eagerly_used.insert(pipe_meta.r#ref.node.clone());
+                }
+            }
+        }
+
+        let mut whole_template_used = eagerly_used.clone();
+        for (_, block_bound) in &defer_blocks {
+            for dir in block_bound.get_used_directives() {
+                whole_template_used.insert(dir.r#ref.node.clone());
+            }
+            for pipe_name in block_bound.get_used_pipes() {
+                if let Some(pipe_meta) = pipes.get(&pipe_name) {
+                    whole_template_used.insert(pipe_meta.r#ref.node.clone());
+                }
+            }
+        }
+
+        ResolvedComponentDeps {
+            all_dependencies,
+            eagerly_used,
+            whole_template_used,
+            defer_blocks,
+            pipes,
+        }
+    }
+
+    fn component_dependencies_to_declarations(
+        &self,
+        node: &ClassDeclaration,
+        context: P<SourceFile>,
+        all_dependencies: &[AnyScopeDep],
+        whole_template_used: &IndexSet<ClassDeclaration>,
+        pipes: &IndexMap<String, PipeMeta>,
+    ) -> Result<ComponentDeclarations, FatalDiagnosticError> {
+        let mut declarations: ComponentDeclarations = IndexMap::new();
+
+        for dep in all_dependencies {
+            if declarations.contains_key(&dep.ref_().node) {
+                continue;
+            }
+            match dep {
+                AnyScopeDep::Directive(d) => {
+                    if !whole_template_used.contains(&d.r#ref.node)
+                        || d.match_source != MatchSource::Selector
+                    {
+                        continue;
+                    }
+                    let Some(selector) = d.selector.clone() else {
+                        continue;
+                    };
+                    let emitted =
+                        self.ref_emitter
+                            .emit(&d.r#ref.to_erased(), context, ImportFlags::None);
+                    let emitted = assert_successful_reference_emit(
+                        emitted,
+                        node.name_node,
+                        if d.is_component {
+                            "component"
+                        } else {
+                            "directive"
+                        },
+                    )?;
+                    declarations.insert(
+                        d.r#ref.node.clone(),
+                        AnyUsedType::Directive(UsedDirective {
+                            meta: R3DirectiveDependencyMetadata {
+                                r#type: emitted.expression,
+                                selector,
+                                inputs: d.inputs.property_names(),
+                                outputs: d.outputs.property_names(),
+                                export_as: d.export_as.clone(),
+                                is_component: d.is_component,
+                            },
+                            r#ref: d.r#ref.clone(),
+                            imported_file: emitted.imported_file,
+                        }),
+                    );
+                }
+                AnyScopeDep::NgModule(m) => {
+                    let emitted =
+                        self.ref_emitter
+                            .emit(&m.r#ref.to_erased(), context, ImportFlags::None);
+                    let emitted =
+                        assert_successful_reference_emit(emitted, node.name_node, "NgModule")?;
+                    declarations.insert(
+                        m.r#ref.node.clone(),
+                        AnyUsedType::NgModule(UsedNgModule {
+                            meta: R3NgModuleDependencyMetadata {
+                                r#type: emitted.expression,
+                            },
+                            imported_file: emitted.imported_file,
+                        }),
+                    );
+                }
+                AnyScopeDep::Pipe(_) => {}
+            }
+        }
+
+        for (local_name, pipe_meta) in pipes {
+            if !whole_template_used.contains(&pipe_meta.r#ref.node)
+                || declarations.contains_key(&pipe_meta.r#ref.node)
+            {
+                continue;
+            }
+            let emitted = self.ref_emitter.emit(
+                &pipe_meta.r#ref.to_erased(),
+                context,
+                ImportFlags::None,
+            );
+            let emitted = assert_successful_reference_emit(emitted, node.name_node, "pipe")?;
+            declarations.insert(
+                pipe_meta.r#ref.node.clone(),
+                AnyUsedType::Pipe(UsedPipe {
+                    meta: R3PipeDependencyMetadata {
+                        r#type: emitted.expression,
+                        name: local_name.clone(),
+                    },
+                    r#ref: pipe_meta.r#ref.clone(),
+                    imported_file: emitted.imported_file,
+                }),
+            );
+        }
+
+        Ok(declarations)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_dependency_cycles(
+        &self,
+        node: &ClassDeclaration,
+        context: P<SourceFile>,
+        scope: &ComponentScope,
+        data: &mut ComponentResolutionData,
+        analysis: &ComponentAnalysisData,
+        declarations: &ComponentDeclarations,
+        eagerly_used: &IndexSet<ClassDeclaration>,
+        symbol: &ComponentSymbol,
+    ) -> Result<(), FatalDiagnosticError> {
+        let eager_declarations: Vec<AnyUsedType> = declarations
+            .values()
+            .filter(|decl| {
+                decl.kind() == R3TemplateDependencyKind::NgModule
+                    || decl
+                        .class_ref()
+                        .is_some_and(|r| eagerly_used.contains(&r.node))
+            })
+            .cloned()
+            .collect();
+
+        let mut cycles_from_directives: Vec<(UsedDirective, Cycle<'_>)> = Vec::new();
+        let mut cycles_from_pipes: Vec<(UsedPipe, Cycle<'_>)> = Vec::new();
+
+        if !analysis.meta.directive.is_standalone {
+            for used_dep in &eager_declarations {
+                if let Some(cycle) = self.check_for_cyclic_import(
+                    used_dep.imported_file(),
+                    used_dep.type_expr(),
+                    context,
+                ) {
+                    match used_dep {
+                        AnyUsedType::Directive(d) => {
+                            cycles_from_directives.push((d.clone(), cycle));
+                        }
+                        AnyUsedType::Pipe(p) => {
+                            cycles_from_pipes.push((p.clone(), cycle));
+                        }
+                        AnyUsedType::NgModule(_) => {}
+                    }
+                }
+            }
+        }
+
+        let standalone_import_may_be_forward_declared = analysis
+            .resolved_imports
+            .as_ref()
+            .is_some_and(|imps| imps.iter().any(|r| r.synthetic));
+
+        let cycle_detected =
+            !cycles_from_directives.is_empty() || !cycles_from_pipes.is_empty();
+
+        if !cycle_detected {
+            for decl in &eager_declarations {
+                self.maybe_record_synthetic_import(
+                    decl.imported_file(),
+                    decl.type_expr(),
+                    context,
+                );
+            }
+
+            let declaration_is_forward_declared = eager_declarations
+                .iter()
+                .any(|decl| is_expression_forward_reference(decl.type_expr(), node.name_node, context));
+
+            if self.options.compilation_mode != CompilationMode::Local
+                && (declaration_is_forward_declared || standalone_import_may_be_forward_declared)
+            {
+                data.declaration_list_emit_mode = DeclarationListEmitMode::Closure;
+            }
+
+            if self.options.compilation_mode == CompilationMode::Local
+                && let Some(tracker) = self.local_compilation_extra_imports_tracker
+            {
+                let mut tracker_mut = tracker.borrow_mut();
+                for decl in &eager_declarations {
+                    if let Expression::External(ExternalExpr { value, .. }) = decl.type_expr()
+                        && let Some(mod_name) = &value.module_name
+                    {
+                        tracker_mut.add_import_for_file(context, mod_name.clone());
+                    }
+                }
+            }
+
+            data.declarations = eager_declarations
+                .into_iter()
+                .map(AnyUsedType::into_r3_dependency)
+                .collect();
+        } else if self.options.cycle_handling_strategy == CycleHandlingStrategy::UseRemoteScoping {
+            let remote_dirs: Vec<Reference> = eager_declarations
+                .iter()
+                .filter_map(|d| match d {
+                    AnyUsedType::Directive(dir) => Some(dir.r#ref.to_erased()),
+                    _ => None,
+                })
+                .collect();
+            let remote_pipes: Vec<Reference> = eager_declarations
+                .iter()
+                .filter_map(|d| match d {
+                    AnyUsedType::Pipe(p) => Some(p.r#ref.to_erased()),
+                    _ => None,
+                })
+                .collect();
+
+            self.scope_registry.set_component_remote_scope(
+                node.clone(),
+                remote_dirs,
+                remote_pipes,
+            );
+            symbol.set_remotely_scoped(true);
+
+            if let (Some(updater), ComponentScope::NgModule(mod_scope)) =
+                (self.semantic_dep_graph_updater, scope)
+            {
+                let mut updater_mut = updater.borrow_mut();
+                let mod_sym = updater_mut.get_symbol(mod_scope.ng_module.clone());
+                let cmp_sym = updater_mut.get_symbol(node.clone());
+                if let Some(ng_mod_sym) = mod_sym.downcast_ref::<NgModuleSymbol>() {
+                    ng_mod_sym.add_remotely_scoped_component(
+                        cmp_sym,
+                        symbol.used_directives(),
+                        symbol.used_pipes(),
+                    );
+                }
+            }
+        } else {
+            let mut related = Vec::new();
+            for (dir, cycle) in &cycles_from_directives {
+                related.push(make_cyclic_import_info(
+                    &dir.r#ref,
+                    if dir.meta.is_component {
+                        "component"
+                    } else {
+                        "directive"
+                    },
+                    cycle,
+                ));
+            }
+            for (pipe, cycle) in &cycles_from_pipes {
+                related.push(make_cyclic_import_info(&pipe.r#ref, "pipe", cycle));
+            }
+            return Err(FatalDiagnosticError::with_related_information(
+                ErrorCode::ImportCycleDetected,
+                node.node,
+                "One or more import cycles would need to be created to compile this component, \
+                 which is not supported by the current compiler configuration.",
+                related,
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_defer_blocks(
+        &self,
+        component_class_decl: &ClassDeclaration,
+        defer_blocks: &[(DeferredBlock, R3BoundTarget<DirectiveMeta>)],
+        deferrable_decls: &ComponentDeclarations,
+        resolution_data: &mut ComponentResolutionData,
+        analysis_data: &ComponentAnalysisData,
+        eagerly_used_decls: &mut IndexSet<ClassDeclaration>,
+        diagnostics: &mut Vec<NgDiagnostic>,
+    ) {
+        let mut all_deferred_decls: IndexSet<ClassDeclaration> = IndexSet::new();
+        let has_block_specific = analysis_data.resolved_deferred_imports_by_block.is_some();
+
+        for (defer_block, bound) in defer_blocks {
+            let used_directives: IndexSet<ClassDeclaration> = bound
+                .get_eagerly_used_directives()
+                .into_iter()
+                .map(|d| d.r#ref.node)
+                .collect();
+            let used_pipes: IndexSet<String> = bound.get_eagerly_used_pipes().into_iter().collect();
+
+            let mut deps: Vec<DeferredComponentDependency> = Vec::new();
+            let block_name = defer_block.defined_name.as_deref();
+
+            if has_block_specific {
+                let diag_node = analysis_data
+                    .raw_deferred_imports
+                    .unwrap_or(component_class_decl.node);
+                let Some(b_name) = block_name else {
+                    diagnostics.push(make_diagnostic(
+                        ErrorCode::DeferBlockMissingNameParameter,
+                        diag_node,
+                        "@defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') when 'deferredImports' is defined.",
+                        None,
+                    ));
+                    resolution_data
+                        .defer_per_block_dependencies
+                        .push((defer_block.clone(), deps));
+                    continue;
+                };
+
+                let Some(block_imports) = analysis_data
+                    .resolved_deferred_imports_by_block
+                    .as_ref()
+                    .and_then(|m| m.get(b_name))
+                else {
+                    diagnostics.push(make_diagnostic(
+                        ErrorCode::DeferBlockUnknownNameParameter,
+                        diag_node,
+                        format!(
+                            "The 'name' parameter references block '{b_name}' which is missing from '@Component.deferredImports'."
+                        ),
+                        None,
+                    ));
+                    resolution_data
+                        .defer_per_block_dependencies
+                        .push((defer_block.clone(), deps));
+                    continue;
+                };
+
+                let block_imports_set: IndexSet<ClassDeclaration> =
+                    block_imports.iter().map(|r| r.node.clone()).collect();
+
+                for decl in deferrable_decls.values() {
+                    match decl {
+                        AnyUsedType::NgModule(_) => {}
+                        AnyUsedType::Directive(d) => {
+                            if !block_imports_set.contains(&d.r#ref.node)
+                                || !used_directives.contains(&d.r#ref.node)
+                            {
+                                continue;
+                            }
+                            deps.push(DeferredComponentDependency {
+                                dep: R3DeferPerBlockDependency {
+                                    type_reference: d.meta.r#type.clone(),
+                                    symbol_name: d.r#ref.node.name.clone(),
+                                    is_deferrable: false,
+                                    import_path: None,
+                                    is_default_import: false,
+                                },
+                                declaration: Some(d.r#ref.clone()),
+                            });
+                            all_deferred_decls.insert(d.r#ref.node.clone());
+                        }
+                        AnyUsedType::Pipe(p) => {
+                            if !block_imports_set.contains(&p.r#ref.node)
+                                || !used_pipes.contains(&p.meta.name)
+                            {
+                                continue;
+                            }
+                            deps.push(DeferredComponentDependency {
+                                dep: R3DeferPerBlockDependency {
+                                    type_reference: p.meta.r#type.clone(),
+                                    symbol_name: p.r#ref.node.name.clone(),
+                                    is_deferrable: false,
+                                    import_path: None,
+                                    is_default_import: false,
+                                },
+                                declaration: Some(p.r#ref.clone()),
+                            });
+                            all_deferred_decls.insert(p.r#ref.node.clone());
+                        }
+                    }
+                }
+            } else {
+                if block_name.is_some() {
+                    diagnostics.push(make_diagnostic(
+                        ErrorCode::DeferBlockInvalidNameParameter,
+                        analysis_data
+                            .raw_deferred_imports
+                            .unwrap_or(component_class_decl.node),
+                        "The 'name' parameter can only be used when '@Component.deferredImports' is defined.",
+                        None,
+                    ));
+                    resolution_data
+                        .defer_per_block_dependencies
+                        .push((defer_block.clone(), deps));
+                    continue;
+                }
+
+                for decl in deferrable_decls.values() {
+                    match decl {
+                        AnyUsedType::NgModule(_) => {}
+                        AnyUsedType::Directive(d) => {
+                            if !used_directives.contains(&d.r#ref.node) {
+                                continue;
+                            }
+                            deps.push(DeferredComponentDependency {
+                                dep: R3DeferPerBlockDependency {
+                                    type_reference: d.meta.r#type.clone(),
+                                    symbol_name: d.r#ref.node.name.clone(),
+                                    is_deferrable: false,
+                                    import_path: None,
+                                    is_default_import: false,
+                                },
+                                declaration: Some(d.r#ref.clone()),
+                            });
+                            all_deferred_decls.insert(d.r#ref.node.clone());
+                        }
+                        AnyUsedType::Pipe(p) => {
+                            if !used_pipes.contains(&p.meta.name) {
+                                continue;
+                            }
+                            deps.push(DeferredComponentDependency {
+                                dep: R3DeferPerBlockDependency {
+                                    type_reference: p.meta.r#type.clone(),
+                                    symbol_name: p.r#ref.node.name.clone(),
+                                    is_deferrable: false,
+                                    import_path: None,
+                                    is_default_import: false,
+                                },
+                                declaration: Some(p.r#ref.clone()),
+                            });
+                            all_deferred_decls.insert(p.r#ref.node.clone());
+                        }
+                    }
+                }
+            }
+
+            resolution_data
+                .defer_per_block_dependencies
+                .push((defer_block.clone(), deps));
+        }
+
+        if analysis_data.meta.directive.is_standalone {
+            if let Some(raw_imps) = analysis_data.raw_imports
+                && is_array_literal_expression(raw_imps)
+            {
+                for &elem in raw_imps.as_array_literal_expression().elements().nodes() {
+                    self.register_deferrable_candidate(
+                        component_class_decl,
+                        elem,
+                        false,
+                        &all_deferred_decls,
+                        eagerly_used_decls,
+                        resolution_data,
+                    );
+                }
+            }
+            if let Some(raw_def_imps) = analysis_data.raw_deferred_imports {
+                if is_array_literal_expression(raw_def_imps) {
+                    for &elem in raw_def_imps
+                        .as_array_literal_expression()
+                        .elements()
+                        .nodes()
+                    {
+                        self.register_deferrable_candidate(
+                            component_class_decl,
+                            elem,
+                            false,
+                            &all_deferred_decls,
+                            eagerly_used_decls,
+                            resolution_data,
+                        );
+                    }
+                } else if is_object_literal_expression(raw_def_imps) {
+                    for &prop in raw_def_imps
+                        .as_object_literal_expression()
+                        .properties()
+                        .nodes()
+                    {
+                        if is_property_assignment(prop) {
+                            let init = prop.as_property_assignment().initializer();
+                            if is_array_literal_expression(init) {
+                                for &elem in init.as_array_literal_expression().elements().nodes() {
+                                    self.register_deferrable_candidate(
+                                        component_class_decl,
+                                        elem,
+                                        false,
+                                        &all_deferred_decls,
+                                        eagerly_used_decls,
+                                        resolution_data,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for decl in deferrable_decls.values() {
+            if let Some(cls_ref) = decl.class_ref()
+                && !all_deferred_decls.contains(&cls_ref.node)
+            {
+                eagerly_used_decls.insert(cls_ref.node.clone());
+            }
+        }
+    }
+
+    fn register_deferrable_candidate(
+        &self,
+        component_class_decl: &ClassDeclaration,
+        element: P<Node>,
+        is_deferred_import: bool,
+        all_deferred_decls: &IndexSet<ClassDeclaration>,
+        eagerly_used_decls: &IndexSet<ClassDeclaration>,
+        resolution_data: &mut ComponentResolutionData,
+    ) {
+        let ident = try_unwrap_forward_ref(element, self.reflector.as_reflection_host())
+            .unwrap_or(element);
+        if !is_identifier(ident) {
+            return;
+        }
+        let Some(imp) = self.reflector.get_import_of_identifier(ident) else {
+            return;
+        };
+        let Some(decl) = self.reflector.get_declaration_of_identifier(ident) else {
+            return;
+        };
+        let Some(cls) = ClassDeclaration::try_from_node(decl.node) else {
+            return;
+        };
+
+        if !all_deferred_decls.contains(&cls) || eagerly_used_decls.contains(&cls) {
+            return;
+        }
+
+        let ref_ = Reference::new(cls.clone());
+        let dir_meta = self.meta_reader.get_directive_metadata(&ref_);
+        if let Some(dm) = &dir_meta
+            && !dm.is_standalone
+        {
+            return;
+        }
+        let pipe_meta = self.meta_reader.get_pipe_metadata(&ref_);
+        if let Some(pm) = &pipe_meta
+            && !pm.is_standalone
+        {
+            return;
+        }
+        if dir_meta.is_none() && pipe_meta.is_none() {
+            return;
+        }
+
+        resolution_data
+            .deferrable_decl_to_import_decl
+            .insert(cls, imp.clone());
+
+        if let Some(tracker) = self.deferred_symbol_tracker {
+            tracker.borrow_mut().mark_as_deferrable_candidate(
+                ident,
+                imp.node,
+                component_class_decl,
+                is_deferred_import,
+            );
+        }
+    }
+
+    fn resolve_all_deferred_dependencies(
+        &self,
+        resolution: &mut ComponentResolutionData,
+    ) -> Vec<R3DeferPerComponentDependency> {
+        let mut seen_deps: IndexSet<ClassDeclaration> = IndexSet::new();
+        let mut deferrable_types: Vec<R3DeferPerComponentDependency> = Vec::new();
+
+        for (_, deps) in &mut resolution.defer_per_block_dependencies {
+            for defer_block_dep in deps {
+                let Some(decl_ref) = &defer_block_dep.declaration else {
+                    continue;
+                };
+                let cls_node = &decl_ref.node;
+                let Some(import_info) = resolution.deferrable_decl_to_import_decl.get(cls_node)
+                else {
+                    continue;
+                };
+                let can_defer = self
+                    .deferred_symbol_tracker
+                    .is_some_and(|t| t.borrow().can_defer(import_info.node));
+                if can_defer {
+                    defer_block_dep.dep.is_deferrable = true;
+                    defer_block_dep.dep.symbol_name = import_info.name.clone();
+                    defer_block_dep.dep.import_path = Some(import_info.from.clone());
+                    defer_block_dep.dep.is_default_import = is_default_import(import_info.node);
+
+                    if seen_deps.insert(cls_node.clone()) {
+                        deferrable_types.push(R3DeferPerComponentDependency {
+                            symbol_name: import_info.name.clone(),
+                            import_path: import_info.from.clone(),
+                            is_default_import: defer_block_dep.dep.is_default_import,
+                        });
+                    }
+                }
+            }
+        }
+
+        deferrable_types
+    }
+
+    fn collect_explicitly_deferred_symbols(
+        &self,
+        decl: &ClassDeclaration,
+        raw_deferred_imports: P<Node>,
+    ) -> Vec<R3DeferPerComponentDependency> {
+        let mut out = Vec::new();
+        for &element in raw_deferred_imports
+            .as_array_literal_expression()
+            .elements()
+            .nodes()
+        {
+            let ident = try_unwrap_forward_ref(element, self.reflector.as_reflection_host())
+                .unwrap_or(element);
+            if !is_identifier(ident) {
+                continue;
+            }
+            let Some(imp) = self.reflector.get_import_of_identifier(ident) else {
+                continue;
+            };
+            out.push(R3DeferPerComponentDependency {
+                symbol_name: imp.name,
+                import_path: imp.from,
+                is_default_import: is_default_import(imp.node),
+            });
+            if let Some(tracker) = self.deferred_symbol_tracker {
+                tracker
+                    .borrow_mut()
+                    .mark_as_deferrable_candidate(ident, imp.node, decl, true);
+            }
+        }
+        out
+    }
+
+    fn get_non_local_diagnostics(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &ComponentAnalysisData,
+    ) -> Option<Vec<NgDiagnostic>> {
+        let mut diagnostics: Vec<NgDiagnostic> = Vec::new();
+
+        if let (Some(resolved_imps), Some(raw_imps)) =
+            (&analysis.resolved_imports, analysis.raw_imports)
+        {
+            diagnostics.extend(validate_standalone_imports(
+                resolved_imps,
+                Some(raw_imps),
+                self.meta_reader,
+                self.scope_reader,
+                false,
+            ));
+        }
+
+        if let (Some(resolved_def_imps), Some(raw_def_imps)) = (
+            &analysis.resolved_deferred_imports,
+            analysis.raw_deferred_imports,
+        ) {
+            diagnostics.extend(validate_standalone_imports(
+                resolved_def_imps,
+                Some(raw_def_imps),
+                self.meta_reader,
+                self.scope_reader,
+                true,
+            ));
+        }
+
+        if let (Some(prov_req), Some(Expression::WrappedNode(wrapped))) = (
+            &analysis.providers_requiring_factory,
+            &analysis.meta.directive.providers,
+        ) && let Some(ts_node) = unwrap_ts_node_from_wrapped(&wrapped.node)
+        {
+            diagnostics.extend(get_provider_diagnostics(
+                prov_req,
+                ts_node,
+                self.injectable_registry,
+            ));
+        }
+
+        if let (Some(vp_req), Some(Expression::WrappedNode(wrapped))) = (
+            &analysis.view_providers_requiring_factory,
+            &analysis.meta.view_providers,
+        ) && let Some(ts_node) = unwrap_ts_node_from_wrapped(&wrapped.node)
+        {
+            diagnostics.extend(get_provider_diagnostics(
+                vp_req,
+                ts_node,
+                self.injectable_registry,
+            ));
+        }
+
+        if let Some(dir_diags) = get_directive_diagnostics(
+            node,
+            self.injectable_registry,
+            self.evaluator,
+            self.reflector,
+            self.scope_registry,
+            self.options.strict_ctor_deps,
+            "Component",
+        ) {
+            diagnostics.extend(dir_diags);
+        }
+
+        if let (Some(hd), Some(raw_hd)) = (&analysis.host_directives, analysis.raw_host_directives)
+        {
+            diagnostics.extend(validate_host_directives(raw_hd, hd, self.meta_reader));
+        }
+
+        (!diagnostics.is_empty()).then_some(diagnostics)
+    }
+
+    fn locate_defer_blocks_without_scope(
+        nodes: &[ngrs_compiler::render3::r3_ast::Node],
+    ) -> Vec<(DeferredBlock, Vec<DeferredComponentDependency>)> {
+        let binder = R3TargetBinder::<DirectiveMeta>::new(None, None);
+        let bound = binder.bind(Target::from_template(nodes.to_vec()));
+        bound
+            .get_defer_blocks()
+            .iter()
+            .map(|b| (b.clone(), Vec::new()))
+            .collect()
+    }
+
+    fn check_for_cyclic_import(
+        &self,
+        imported_file: ImportedFile,
+        expr: &Expression,
+        origin: P<SourceFile>,
+    ) -> Option<Cycle<'a>> {
+        let imported = resolve_imported_file(self.module_resolver, imported_file, expr, origin)?;
+        self.cycle_analyzer.would_create_cycle(origin, imported)
+    }
+
+    fn maybe_record_synthetic_import(
+        &self,
+        imported_file: ImportedFile,
+        expr: &Expression,
+        origin: P<SourceFile>,
+    ) {
+        if let Some(imported) =
+            resolve_imported_file(self.module_resolver, imported_file, expr, origin)
+        {
+            self.cycle_analyzer.record_synthetic_import(origin, imported);
+        }
+    }
+
+    fn resolve_foreign_component_imports(
+        analysis: &ComponentAnalysisData,
+    ) -> Option<Vec<R3ForeignComponentMetadata>> {
+        let foreign_imports = analysis
+            .foreign_imports
+            .as_deref()
+            .filter(|f| !f.is_empty())?;
+        Some(
+            foreign_imports
+                .iter()
+                .map(|fm| R3ForeignComponentMetadata {
+                    name: fm.name.clone(),
+                    component: Expression::WrappedNode(WrappedNodeExpr::new(fm.raw_expression)),
+                })
+                .collect(),
+        )
+    }
+
+    fn compile_defer_blocks(resolution: &ComponentResolutionData) -> R3ComponentDeferMetadata {
+        match resolution.defer_block_deps_emit_mode {
+            DeferBlockDepsEmitMode::PerBlock => {
+                let blocks = resolution
+                    .defer_per_block_dependencies
+                    .iter()
+                    .map(|(block, deps)| {
+                        let fn_expr = if deps.is_empty() {
+                            None
+                        } else {
+                            let r3_deps: Vec<R3DeferPerBlockDependency> =
+                                deps.iter().map(|d| d.dep.clone()).collect();
+                            Some(Expression::ArrowFunction(compile_defer_resolver_function(
+                                &R3DeferResolverFunctionMetadata::PerBlock {
+                                    dependencies: r3_deps,
+                                },
+                            )))
+                        };
+                        (block.clone(), fn_expr)
+                    })
+                    .collect();
+                R3ComponentDeferMetadata::PerBlock { blocks }
+            }
+            DeferBlockDepsEmitMode::PerComponent => {
+                let dependencies_fn = if resolution.defer_per_component_dependencies.is_empty() {
+                    None
+                } else {
+                    Some(Expression::ArrowFunction(compile_defer_resolver_function(
+                        &R3DeferResolverFunctionMetadata::PerComponent {
+                            dependencies: resolution.defer_per_component_dependencies.clone(),
+                        },
+                    )))
+                };
+                R3ComponentDeferMetadata::PerComponent { dependencies_fn }
+            }
+        }
+    }
+}
+
+struct ResolvedComponentDeps {
+    all_dependencies: Vec<AnyScopeDep>,
+    eagerly_used: IndexSet<ClassDeclaration>,
+    whole_template_used: IndexSet<ClassDeclaration>,
+    defer_blocks: Vec<(DeferredBlock, R3BoundTarget<DirectiveMeta>)>,
+    pipes: IndexMap<String, PipeMeta>,
+}
+
+fn create_matcher_from_scope(scope: &ComponentScope) -> SelectorMatcher<Vec<DirectiveMeta>> {
+    let mut matcher = SelectorMatcher::new();
+    match scope {
+        ComponentScope::NgModule(mod_scope) => {
+            for dep in &mod_scope.compilation.dependencies {
+                if let crate::scope::ScopeDependency::Directive(d) = dep
+                    && let Some(sel) = &d.selector
+                    && let Ok(parsed) = CssSelector::parse(sel)
+                {
+                    matcher.add_selectables(&parsed, vec![d.clone()]);
+                }
+            }
+        }
+        ComponentScope::Standalone(st_scope) => {
+            for dep in &st_scope.dependencies {
+                if let StandaloneScopeDependency::Directive(d) = dep
+                    && let Some(sel) = &d.selector
+                    && let Ok(parsed) = CssSelector::parse(sel)
+                {
+                    matcher.add_selectables(&parsed, vec![d.clone()]);
+                }
+            }
+        }
+    }
+    matcher
+}
+
+fn remove_deferrable_types_from_class_metadata(
+    class_metadata: &mut ngrs_compiler::render3::r3_class_metadata_compiler::R3ClassMetadata,
+    deferrable_types: &[R3DeferPerComponentDependency],
+) {
+    if deferrable_types.is_empty() {
+        return;
+    }
+    if let Expression::WrappedNode(wrapped) = &class_metadata.decorators
+        && let Some(ts_node) = unwrap_ts_node_from_wrapped(&wrapped.node)
+    {
+        let deferrable_symbols: IndexSet<String> = deferrable_types
+            .iter()
+            .map(|t| t.symbol_name.clone())
+            .collect();
+        let rewritten = remove_identifier_references(ts_node, &deferrable_symbols);
+        class_metadata.decorators = Expression::WrappedNode(WrappedNodeExpr::new(rewritten));
+    }
+}
+
+fn validate_no_import_overlap(
+    eager_deps: &[AnyScopeDep],
+    deferred_deps: &[AnyScopeDep],
+    raw_deferred_imports: P<Node>,
+) -> Option<NgDiagnostic> {
+    let eager_set: IndexSet<ClassDeclaration> =
+        eager_deps.iter().map(|d| d.ref_().node.clone()).collect();
+    for deferred_dep in deferred_deps {
+        let def_ref = deferred_dep.ref_();
+        if eager_set.contains(&def_ref.node) {
+            let class_info = match def_ref.debug_name() {
+                Some(name) => format!("The `{name}`"),
+                None => "One of the dependencies".to_owned(),
+            };
+            return Some(make_diagnostic(
+                ErrorCode::DeferredDependencyImportedEagerly,
+                get_diagnostic_node(def_ref, Some(raw_deferred_imports)),
+                format!(
+                    "`{class_info}` is imported via both `@Component.imports` and \
+                     `@Component.deferredImports`. To fix this, make sure that \
+                     dependencies are imported only once."
+                ),
+                None,
+            ));
+        }
+    }
+    None
+}
+
+fn validate_standalone_imports(
+    import_refs: &[Reference<ClassDeclaration>],
+    import_expr: Option<P<Node>>,
+    meta_reader: &dyn MetadataReader,
+    scope_reader: &dyn ComponentScopeReader,
+    is_deferred_import: bool,
+) -> Vec<NgDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for ref_ in import_refs {
+        if let Some(dir_meta) = meta_reader.get_directive_metadata(ref_) {
+            if !dir_meta.is_standalone {
+                let kind = if dir_meta.is_component {
+                    NotStandaloneKind::Component
+                } else {
+                    NotStandaloneKind::Directive
+                };
+                diagnostics.push(make_not_standalone_diagnostic(
+                    scope_reader,
+                    ref_,
+                    import_expr,
+                    kind,
+                ));
+            }
+            continue;
+        }
+
+        if let Some(pipe_meta) = meta_reader.get_pipe_metadata(ref_) {
+            if !pipe_meta.is_standalone {
+                diagnostics.push(make_not_standalone_diagnostic(
+                    scope_reader,
+                    ref_,
+                    import_expr,
+                    NotStandaloneKind::Pipe,
+                ));
+            }
+            continue;
+        }
+
+        if !is_deferred_import && meta_reader.get_ng_module_metadata(ref_).is_some() {
+            continue;
+        }
+
+        let err = if is_deferred_import {
+            make_unknown_component_deferred_import_diagnostic(ref_, import_expr)
+        } else {
+            make_unknown_component_import_diagnostic(ref_, import_expr)
+        };
+        diagnostics.push(err);
+    }
+    diagnostics
+}
+
+fn is_default_import(import_decl: P<Node>) -> bool {
+    if !tsrs_ast::is_import_declaration(import_decl) {
+        return false;
+    }
+    import_decl
+        .as_import_declaration()
+        .import_clause()
+        .is_some_and(|ic| ic.as_import_clause().named_bindings().is_none())
+}
+
+impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<'_, H> {
+    type Metadata = Decorator;
+    type Analysis = ComponentAnalysisData;
+    type Resolution = ComponentResolutionData;
+
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn precedence(&self) -> HandlerPrecedence {
+        Self::PRECEDENCE
+    }
+
+    fn detect(
+        &self,
+        node: &ClassDeclaration,
+        decorators: Option<&[Decorator]>,
+    ) -> Option<DetectResult<Self::Metadata>> {
+        ComponentDecoratorHandler::detect(self, node, decorators)
+    }
+
+    fn preanalyze(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &Self::Metadata,
+    ) -> Result<(), FatalDiagnosticError> {
+        let _ = ComponentDecoratorHandler::preanalyze(self, node, metadata)?;
+        Ok(())
+    }
+
+    fn analyze(
+        &self,
+        node: &ClassDeclaration,
+        metadata: &Self::Metadata,
+    ) -> Result<AnalysisOutput<Self::Analysis>, FatalDiagnosticError> {
+        ComponentDecoratorHandler::analyze(self, node, metadata)
+    }
+
+    fn is_standalone(&self, analysis: &Self::Analysis) -> bool {
+        analysis.meta.directive.is_standalone
+    }
+
+    fn symbol(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+    ) -> Option<SemanticSymbolRef> {
+        Some(SemanticSymbolRef::new(ComponentDecoratorHandler::symbol(
+            self, node, analysis,
+        )))
+    }
+
+    fn register(&self, node: &ClassDeclaration, analysis: &Self::Analysis) {
+        ComponentDecoratorHandler::register(self, node, analysis);
+    }
+
+    fn resolve(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        symbol: Option<&SemanticSymbolRef>,
+    ) -> Result<ResolveResult<Self::Resolution>, FatalDiagnosticError> {
+        if let Some(sym_ref) = symbol
+            && let Some(cmp_sym) = sym_ref.downcast_ref::<ComponentSymbol>()
+        {
+            return ComponentDecoratorHandler::resolve(self, node, analysis, cmp_sym);
+        }
+        let fallback_sym = ComponentDecoratorHandler::symbol(self, node, analysis);
+        ComponentDecoratorHandler::resolve(self, node, analysis, &fallback_sym)
+    }
+
+    fn compile_full(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        let default_res = ComponentResolutionData::default();
+        ComponentDecoratorHandler::compile_full(
+            self,
+            node,
+            analysis,
+            resolution.unwrap_or(&default_res),
+            constant_pool,
+        )
+    }
+
+    fn compile_partial(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+    ) -> Option<Vec<CompileResult>> {
+        let default_res = ComponentResolutionData::default();
+        Some(ComponentDecoratorHandler::compile_partial(
+            self,
+            node,
+            analysis,
+            resolution.unwrap_or(&default_res),
+        ))
+    }
+
+    fn compile_local(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+        constant_pool: &mut ConstantPool,
+    ) -> Vec<CompileResult> {
+        let default_res = ComponentResolutionData::default();
+        ComponentDecoratorHandler::compile_local(
+            self,
+            node,
+            analysis,
+            resolution.unwrap_or(&default_res),
+            constant_pool,
+        )
+    }
+
+    fn compile_hmr_update_declaration(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+    ) -> Option<P<Node>> {
+        let res = resolution?;
+        ComponentDecoratorHandler::compile_hmr_update_declaration(self, node, analysis, res)
+            .map(|decl| decl.ts_node)
+    }
+}

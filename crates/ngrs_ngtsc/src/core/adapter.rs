@@ -1,0 +1,302 @@
+//! `NgCompilerAdapter` trait and default [`NgtscCompilerAdapter`] implementation backed by
+//! [`NgtscCompilerHost`] and [`AdapterResourceLoader`].
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/core/api/src/adapter.ts`.
+
+use std::sync::Arc;
+
+use rustc_hash::FxHashSet;
+use tsrs_ast::SourceFile;
+use tsrs_core::{CompilerOptions, P};
+
+use crate::annotations::component::ComponentResourceLoader;
+use crate::diagnostics::NgDiagnostic;
+use crate::file_system::{AbsoluteFsPath, NgtscCompilerHost};
+use crate::resource::{
+    AdapterResourceLoader, ResourceHost, ResourceHostContext, TransformResourceResult,
+};
+pub use crate::transform::SourceFileTypeIdentifier;
+
+/// Custom resource transformation callback signature (`(data, context) -> Result<Option<TransformResourceResult>, String>`).
+pub type ResourceTransformFn = dyn Fn(&str, &ResourceHostContext) -> Result<Option<TransformResourceResult>, String>
+    + Send
+    + Sync;
+
+/// Host/environment adapter consumed by [`NgCompiler`](super::NgCompiler) for file I/O,
+/// entry-point metadata, shim detection, unified module naming, and component resource loading.
+///
+/// Mirrors `NgCompilerAdapter` in
+/// `@angular/compiler-cli/src/ngtsc/core/api/src/adapter.ts`.
+pub trait NgCompilerAdapter: SourceFileTypeIdentifier {
+    /// Entry-point file for library builds (`flatModuleOutFile` or single package entry), if any.
+    fn entry_point(&self) -> Option<&AbsoluteFsPath>;
+
+    /// Diagnostics produced while constructing the host/adapter (e.g., `NG4001` missing flat index).
+    fn construction_diagnostics(&self) -> &[NgDiagnostic];
+
+    /// Set of [`SourceFile`]s that must not be emitted by [`NgCompiler::emit`](super::NgCompiler::emit).
+    fn ignore_for_emit(&self) -> &FxHashSet<P<SourceFile>>;
+
+    /// Maps a file path to a unified module name (e.g. Bazel `moduleName` or `flatModuleId`) when
+    /// applicable.
+    fn unified_module_name(&self, _file_name: &str) -> Option<String> {
+        None
+    }
+
+    /// Configured `rootDirs` (or `[rootDir]`) resolved as [`AbsoluteFsPath`]s.
+    fn root_dirs(&self) -> &[AbsoluteFsPath];
+
+    /// Checks whether `file_name` exists as a file.
+    fn file_exists(&self, file_name: &str) -> bool;
+
+    /// Reads the UTF-8 contents of `file_name`.
+    fn read_file(&self, file_name: &str) -> Option<String>;
+
+    /// Writes `data` to `file_name` in the underlying [`FileSystem`](crate::file_system::FileSystem).
+    fn write_file(&self, file_name: &str, data: &str) -> Result<(), String>;
+
+    /// Returns the current working directory.
+    fn get_current_directory(&self) -> String;
+
+    /// Canonicalizes `file_name` according to filesystem case sensitivity.
+    fn get_canonical_file_name(&self, file_name: &str) -> String;
+
+    /// Returns `true` if the host filesystem uses case-sensitive file names.
+    fn use_case_sensitive_file_names(&self) -> bool;
+
+    /// Resolves symlinks for `path`.
+    fn realpath(&self, path: &str) -> String;
+
+    /// Component template and stylesheet loader (`AdapterResourceLoader`).
+    fn resource_loader(&self) -> &dyn ComponentResourceLoader;
+
+    /// Optional set of modified resource file paths during an incremental rebuild.
+    fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
+        None
+    }
+}
+
+/// [`ResourceHost`] adapter bridging [`NgtscCompilerHost`] to [`AdapterResourceLoader`].
+pub struct NgtscResourceHostAdapter {
+    host: Arc<NgtscCompilerHost>,
+    root_dir_strings: Vec<String>,
+    modified_resource_files: Option<FxHashSet<String>>,
+    transform_fn: Option<Arc<ResourceTransformFn>>,
+    allow_preload: bool,
+}
+
+impl NgtscResourceHostAdapter {
+    /// Creates a new [`NgtscResourceHostAdapter`] backed by `host`.
+    pub fn new(
+        host: Arc<NgtscCompilerHost>,
+        root_dirs: &[AbsoluteFsPath],
+        modified_resource_files: Option<FxHashSet<String>>,
+        transform_fn: Option<Arc<ResourceTransformFn>>,
+    ) -> Self {
+        let allow_preload = transform_fn.is_some();
+        Self {
+            host,
+            root_dir_strings: root_dirs.iter().map(|p| p.as_str().to_owned()).collect(),
+            modified_resource_files,
+            transform_fn,
+            allow_preload,
+        }
+    }
+}
+
+impl ResourceHost for NgtscResourceHostAdapter {
+    fn read_resource(&self, file_name: &str) -> Result<String, String> {
+        self.host
+            .read_file(file_name)
+            .ok_or_else(|| format!("Resource file not found: {file_name}"))
+    }
+
+    fn transform_resource(
+        &self,
+        data: &str,
+        context: &ResourceHostContext,
+    ) -> Result<Option<TransformResourceResult>, String> {
+        match &self.transform_fn {
+            Some(f) => f(data, context),
+            None => Ok(None),
+        }
+    }
+
+    fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
+        self.modified_resource_files.clone()
+    }
+
+    fn can_preload(&self) -> bool {
+        self.allow_preload
+    }
+
+    fn can_transform_resource(&self) -> bool {
+        self.transform_fn.is_some()
+    }
+
+    fn file_exists(&self, file_name: &str) -> bool {
+        self.host.file_exists(file_name)
+    }
+
+    fn root_dirs(&self) -> &[String] {
+        &self.root_dir_strings
+    }
+
+    fn get_current_directory(&self) -> String {
+        self.host.get_current_directory()
+    }
+}
+
+/// Default [`NgCompilerAdapter`] implementation backed by [`NgtscCompilerHost`] and
+/// [`AdapterResourceLoader`].
+pub struct NgtscCompilerAdapter {
+    host: Arc<NgtscCompilerHost>,
+    resource_loader: AdapterResourceLoader<NgtscResourceHostAdapter>,
+    entry_point: Option<AbsoluteFsPath>,
+    construction_diagnostics: Vec<NgDiagnostic>,
+    ignore_for_emit: FxHashSet<P<SourceFile>>,
+    shim_paths: FxHashSet<String>,
+    resource_paths: FxHashSet<String>,
+    root_dirs: Vec<AbsoluteFsPath>,
+    unified_module_id: Option<String>,
+    modified_resource_files: Option<FxHashSet<String>>,
+}
+
+impl NgtscCompilerAdapter {
+    /// Creates a new [`NgtscCompilerAdapter`] wrapping `host` and `compiler_options`.
+    pub fn new(
+        host: Arc<NgtscCompilerHost>,
+        compiler_options: CompilerOptions,
+        root_dirs: Vec<AbsoluteFsPath>,
+        entry_point: Option<AbsoluteFsPath>,
+        construction_diagnostics: Vec<NgDiagnostic>,
+        modified_resource_files: Option<FxHashSet<String>>,
+        transform_resource: Option<Arc<ResourceTransformFn>>,
+    ) -> Self {
+        let resource_host = NgtscResourceHostAdapter::new(
+            Arc::clone(&host),
+            &root_dirs,
+            modified_resource_files.clone(),
+            transform_resource,
+        );
+        let resource_loader = AdapterResourceLoader::new(resource_host, compiler_options);
+        Self {
+            host,
+            resource_loader,
+            entry_point,
+            construction_diagnostics,
+            ignore_for_emit: FxHashSet::default(),
+            shim_paths: FxHashSet::default(),
+            resource_paths: FxHashSet::default(),
+            root_dirs,
+            unified_module_id: None,
+            modified_resource_files,
+        }
+    }
+
+    /// Sets the `SourceFile`s to exclude from JS/`.d.ts` emission.
+    #[must_use]
+    pub fn with_ignore_for_emit(mut self, ignore_for_emit: FxHashSet<P<SourceFile>>) -> Self {
+        self.ignore_for_emit = ignore_for_emit;
+        self
+    }
+
+    /// Registers explicit shim file paths (e.g., generated flat-module index `.ts` when hidden, or
+    /// summary/ngtypecheck shims).
+    #[must_use]
+    pub fn with_shim_paths(mut self, shim_paths: FxHashSet<String>) -> Self {
+        self.shim_paths = shim_paths;
+        self
+    }
+
+    /// Sets an optional unified module identifier.
+    #[must_use]
+    pub fn with_unified_module_id(mut self, unified_module_id: Option<String>) -> Self {
+        self.unified_module_id = unified_module_id;
+        self
+    }
+
+    /// Returns a reference to the underlying [`NgtscCompilerHost`].
+    #[inline]
+    pub fn host(&self) -> &Arc<NgtscCompilerHost> {
+        &self.host
+    }
+
+    /// Returns a reference to the [`AdapterResourceLoader`].
+    #[inline]
+    pub fn adapter_resource_loader(&self) -> &AdapterResourceLoader<NgtscResourceHostAdapter> {
+        &self.resource_loader
+    }
+}
+
+impl SourceFileTypeIdentifier for NgtscCompilerAdapter {
+    fn is_shim(&self, sf: P<SourceFile>) -> bool {
+        let name = sf.file_name();
+        name.ends_with(".ngtypecheck.ts")
+            || name.ends_with(".ngsummary.ts")
+            || name.ends_with(".ngfactory.ts")
+            || self.shim_paths.contains(name)
+    }
+
+    fn is_resource(&self, sf: P<SourceFile>) -> bool {
+        self.resource_paths.contains(sf.file_name())
+    }
+}
+
+impl NgCompilerAdapter for NgtscCompilerAdapter {
+    fn entry_point(&self) -> Option<&AbsoluteFsPath> {
+        self.entry_point.as_ref()
+    }
+
+    fn construction_diagnostics(&self) -> &[NgDiagnostic] {
+        &self.construction_diagnostics
+    }
+
+    fn ignore_for_emit(&self) -> &FxHashSet<P<SourceFile>> {
+        &self.ignore_for_emit
+    }
+
+    fn unified_module_name(&self, _file_name: &str) -> Option<String> {
+        self.unified_module_id.clone()
+    }
+
+    fn root_dirs(&self) -> &[AbsoluteFsPath] {
+        &self.root_dirs
+    }
+
+    fn file_exists(&self, file_name: &str) -> bool {
+        self.host.file_exists(file_name)
+    }
+
+    fn read_file(&self, file_name: &str) -> Option<String> {
+        self.host.read_file(file_name)
+    }
+
+    fn write_file(&self, file_name: &str, data: &str) -> Result<(), String> {
+        self.host.write_file(file_name, data).map_err(|e| e.to_string())
+    }
+
+    fn get_current_directory(&self) -> String {
+        self.host.get_current_directory()
+    }
+
+    fn get_canonical_file_name(&self, file_name: &str) -> String {
+        self.host.get_canonical_file_name(file_name)
+    }
+
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.host.use_case_sensitive_file_names()
+    }
+
+    fn realpath(&self, path: &str) -> String {
+        self.host.realpath(path)
+    }
+
+    fn resource_loader(&self) -> &dyn ComponentResourceLoader {
+        &self.resource_loader
+    }
+
+    fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
+        self.modified_resource_files.clone()
+    }
+}

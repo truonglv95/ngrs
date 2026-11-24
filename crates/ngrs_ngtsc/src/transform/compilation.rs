@@ -1,0 +1,941 @@
+//! `TraitCompiler` and `ClassRecord` — orchestrating decorator detection, analysis, symbol
+//! registration, resolution, template type-checking hooks, and Ivy field compilation across all
+//! classes in a TypeScript program.
+//!
+//! Port of `@angular/compiler-cli/src/ngtsc/transform/src/compilation.ts`.
+
+use std::any::Any;
+
+use indexmap::{IndexMap, IndexSet};
+use ngrs_compiler::ConstantPool;
+use rustc_hash::FxHashMap;
+use tsrs_ast::{Node, SourceFile};
+use tsrs_core::P;
+use tsrs_printer::EmitContext;
+
+use crate::diagnostics::{
+    ErrorCode, NgDiagnostic, NgDiagnosticCategory, make_diagnostic,
+};
+use crate::incremental::semantic_graph::{SemanticDepGraphUpdater, SemanticSymbolRef};
+use crate::incremental::{AnalyzedRecordsProvider, IncrementalBuild, NOOP_INCREMENTAL_BUILD};
+use crate::perf::{NOOP_PERF_RECORDER, PerfEvent, PerfRecorder};
+use crate::reflection::{ClassDeclaration, DeclarationNode, Decorator, ReflectionHost};
+use crate::util::typescript::{get_source_file, is_dts_path};
+
+use super::api::{
+    CompilationMode, CompileResult, DynDecoratorHandler, HandlerPrecedence,
+    NoopSourceFileTypeIdentifier, SourceFileTypeIdentifier, TraitData,
+};
+use super::declaration::{DtsTransformRegistry, IvyDeclarationField};
+use super::trait_::{TraitRecord, TraitState};
+
+/// Records all matched Angular traits and class-level meta-diagnostics for a single
+/// [`ClassDeclaration`].
+///
+/// Mirrors `ClassRecord` in `@angular/compiler-cli/src/ngtsc/transform/src/compilation.ts`.
+#[derive(Debug, Clone)]
+pub struct ClassRecord {
+    /// Class declaration to which Angular traits apply.
+    pub node: ClassDeclaration,
+    /// All traits matched on this class.
+    pub traits: Vec<TraitRecord>,
+    /// Class-level diagnostics (such as multiple incompatible `Primary` decorators or custom
+    /// decorators in local compilation mode).
+    pub meta_diagnostics: Option<Vec<NgDiagnostic>>,
+    /// Whether `traits` currently contains any `HandlerPrecedence::Weak` traits.
+    pub has_weak_handlers: bool,
+    /// Whether `traits` currently contains a `HandlerPrecedence::Primary` trait.
+    pub has_primary_handler: bool,
+}
+
+/// Configuration options for constructing a [`TraitCompiler`].
+pub struct TraitCompilerOptions<'a> {
+    pub perf: &'a dyn PerfRecorder,
+    pub incremental_build: &'a dyn IncrementalBuild<ClassRecord, ()>,
+    pub compile_non_exported_classes: bool,
+    pub compilation_mode: CompilationMode,
+    pub dts_transforms: &'a DtsTransformRegistry,
+    pub semantic_dep_graph_updater: Option<&'a mut SemanticDepGraphUpdater>,
+    pub source_file_type_identifier: &'a dyn SourceFileTypeIdentifier,
+    pub emit_declaration_only: bool,
+    pub emit_intermediate_ts: bool,
+}
+
+impl<'a> TraitCompilerOptions<'a> {
+    /// Creates baseline [`TraitCompilerOptions`] for `dts_transforms` with `CompilationMode::Full`
+    /// and `compile_non_exported_classes = true`.
+    pub fn new(dts_transforms: &'a DtsTransformRegistry) -> Self {
+        static NOOP_SF_ID: NoopSourceFileTypeIdentifier = NoopSourceFileTypeIdentifier;
+        Self {
+            perf: &NOOP_PERF_RECORDER,
+            incremental_build: &NOOP_INCREMENTAL_BUILD,
+            compile_non_exported_classes: true,
+            compilation_mode: CompilationMode::Full,
+            dts_transforms,
+            semantic_dep_graph_updater: None,
+            source_file_type_identifier: &NOOP_SF_ID,
+            emit_declaration_only: false,
+            emit_intermediate_ts: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_compilation_mode(mut self, mode: CompilationMode) -> Self {
+        self.compilation_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_compile_non_exported_classes(mut self, compile_non_exported: bool) -> Self {
+        self.compile_non_exported_classes = compile_non_exported;
+        self
+    }
+
+    #[must_use]
+    pub fn with_perf(mut self, perf: &'a dyn PerfRecorder) -> Self {
+        self.perf = perf;
+        self
+    }
+
+    #[must_use]
+    pub fn with_incremental_build(
+        mut self,
+        incremental_build: &'a dyn IncrementalBuild<ClassRecord, ()>,
+    ) -> Self {
+        self.incremental_build = incremental_build;
+        self
+    }
+
+    #[must_use]
+    pub fn with_semantic_dep_graph_updater(
+        mut self,
+        updater: &'a mut SemanticDepGraphUpdater,
+    ) -> Self {
+        self.semantic_dep_graph_updater = Some(updater);
+        self
+    }
+
+    #[must_use]
+    pub fn with_source_file_type_identifier(
+        mut self,
+        identifier: &'a dyn SourceFileTypeIdentifier,
+    ) -> Self {
+        self.source_file_type_identifier = identifier;
+        self
+    }
+
+    #[must_use]
+    pub fn with_emit_declaration_only(mut self, emit_declaration_only: bool) -> Self {
+        self.emit_declaration_only = emit_declaration_only;
+        self
+    }
+
+    #[must_use]
+    pub fn with_emit_intermediate_ts(mut self, emit_intermediate_ts: bool) -> Self {
+        self.emit_intermediate_ts = emit_intermediate_ts;
+        self
+    }
+}
+
+/// The heart of Angular Ivy compilation: scans classes in `SourceFile`s, matches
+/// [`super::api::DecoratorHandler`]s, enforces `Primary`/`Shared`/`Weak` precedence rules, drives
+/// traits through `analyze` -> `symbol` -> `register` -> `resolve` -> `compile`, populates
+/// [`DtsTransformRegistry`], and collects all diagnostics and re-exports.
+///
+/// Mirrors `TraitCompiler` in `@angular/compiler-cli/src/ngtsc/transform/src/compilation.ts`.
+pub struct TraitCompiler<'a> {
+    handlers: Vec<Box<dyn DynDecoratorHandler + 'a>>,
+    handlers_by_name: FxHashMap<String, usize>,
+    reflector: &'a dyn ReflectionHost,
+    perf: &'a dyn PerfRecorder,
+    incremental_build: &'a dyn IncrementalBuild<ClassRecord, ()>,
+    compile_non_exported_classes: bool,
+    compilation_mode: CompilationMode,
+    dts_transforms: &'a DtsTransformRegistry,
+    semantic_dep_graph_updater: Option<&'a mut SemanticDepGraphUpdater>,
+    source_file_type_identifier: &'a dyn SourceFileTypeIdentifier,
+    emit_declaration_only: bool,
+    #[allow(dead_code)]
+    emit_intermediate_ts: bool,
+
+    classes: IndexMap<ClassDeclaration, ClassRecord>,
+    file_to_classes: IndexMap<P<SourceFile>, IndexSet<ClassDeclaration>>,
+    files_without_traits: IndexSet<P<SourceFile>>,
+    /// `file_name -> (alias_name -> (from_module, symbol_name))`.
+    reexport_map: IndexMap<String, IndexMap<String, (String, String)>>,
+    compile_diagnostics: Vec<NgDiagnostic>,
+}
+
+impl<'a> TraitCompiler<'a> {
+    /// Creates a new [`TraitCompiler`] from heterogeneous boxed [`DynDecoratorHandler`]s and
+    /// [`TraitCompilerOptions`].
+    pub fn new(
+        handlers: Vec<Box<dyn DynDecoratorHandler + 'a>>,
+        reflector: &'a dyn ReflectionHost,
+        options: TraitCompilerOptions<'a>,
+    ) -> Self {
+        let mut handlers_by_name = FxHashMap::default();
+        for (idx, handler) in handlers.iter().enumerate() {
+            handlers_by_name.insert(handler.name().to_owned(), idx);
+        }
+        Self {
+            handlers,
+            handlers_by_name,
+            reflector,
+            perf: options.perf,
+            incremental_build: options.incremental_build,
+            compile_non_exported_classes: options.compile_non_exported_classes,
+            compilation_mode: options.compilation_mode,
+            dts_transforms: options.dts_transforms,
+            semantic_dep_graph_updater: options.semantic_dep_graph_updater,
+            source_file_type_identifier: options.source_file_type_identifier,
+            emit_declaration_only: options.emit_declaration_only,
+            emit_intermediate_ts: options.emit_intermediate_ts,
+            classes: IndexMap::new(),
+            file_to_classes: IndexMap::new(),
+            files_without_traits: IndexSet::new(),
+            reexport_map: IndexMap::new(),
+            compile_diagnostics: Vec::new(),
+        }
+    }
+
+    /// Registers an additional strongly-typed [`super::api::DecoratorHandler`] onto this compiler.
+    pub fn add_handler<H: super::api::DecoratorHandler + 'a>(&mut self, handler: H) {
+        let idx = self.handlers.len();
+        self.handlers_by_name
+            .insert(handler.name().to_owned(), idx);
+        self.handlers.push(Box::new(handler));
+    }
+
+    /// Returns the configured [`CompilationMode`].
+    #[inline]
+    pub const fn compilation_mode(&self) -> CompilationMode {
+        self.compilation_mode
+    }
+
+    /// Returns whether declaration-only emission is enabled.
+    #[inline]
+    pub const fn emit_declaration_only(&self) -> bool {
+        self.emit_declaration_only
+    }
+
+    /// Synchronously analyzes all classes in `sf` (`preanalyze = false`).
+    pub fn analyze_sync(&mut self, sf: P<SourceFile>) {
+        self.analyze_internal(sf, false);
+    }
+
+    /// Runs `preanalyze` followed by `analyze` on all classes in `sf` (`preanalyze = true`).
+    pub fn analyze_async(&mut self, sf: P<SourceFile>) {
+        self.analyze_internal(sf, true);
+    }
+
+    fn analyze_internal(&mut self, sf: P<SourceFile>, preanalyze: bool) {
+        if sf.is_declaration_file.get()
+            || is_dts_path(sf.file_name())
+            || self.source_file_type_identifier.is_shim(sf)
+            || self.source_file_type_identifier.is_resource(sf)
+        {
+            return;
+        }
+
+        let prior_work = if self.compilation_mode != CompilationMode::Local {
+            self.incremental_build.prior_analysis_for(sf)
+        } else {
+            None
+        };
+
+        if let Some(prior_work) = prior_work {
+            self.perf.event_count(PerfEvent::SourceFileReuseAnalysis);
+            if !prior_work.is_empty() {
+                let count = prior_work.len() as u64;
+                for prior_record in prior_work {
+                    self.adopt(prior_record);
+                }
+                self.perf.event_count_by(PerfEvent::TraitReuseAnalysis, count);
+            } else {
+                self.files_without_traits.insert(sf);
+            }
+            return;
+        }
+
+        self.visit_node_for_analysis(sf.as_node(), preanalyze);
+
+        if !self.file_to_classes.contains_key(&sf) {
+            self.files_without_traits.insert(sf);
+        }
+    }
+
+    fn visit_node_for_analysis(&mut self, node: P<Node>, preanalyze: bool) {
+        if let Some(clazz) = self.reflector.as_class_declaration(node) {
+            self.analyze_class(&clazz, preanalyze);
+        }
+        node.for_each_child(&mut |child| {
+            self.visit_node_for_analysis(child, preanalyze);
+            false
+        });
+    }
+
+    /// Returns the [`ClassRecord`] recorded for `clazz`, if any.
+    pub fn record_for(&self, clazz: &ClassDeclaration) -> Option<&ClassRecord> {
+        self.classes.get(clazz)
+    }
+
+    /// Returns all analyzed [`ClassRecord`]s grouped by [`SourceFile`] (including empty `Vec`
+    /// entries for analyzed files that contained no Angular traits).
+    pub fn get_analyzed_records(&self) -> IndexMap<P<SourceFile>, Vec<ClassRecord>> {
+        let mut result = IndexMap::new();
+        for (&sf, class_set) in &self.file_to_classes {
+            let mut records = Vec::with_capacity(class_set.len());
+            for clazz in class_set {
+                if let Some(record) = self.classes.get(clazz) {
+                    records.push(record.clone());
+                }
+            }
+            result.insert(sf, records);
+        }
+        for &sf in &self.files_without_traits {
+            result.insert(sf, Vec::new());
+        }
+        result
+    }
+
+    fn adopt(&mut self, prior_record: ClassRecord) {
+        let node = prior_record.node.clone();
+        let mut traits = Vec::with_capacity(prior_record.traits.len());
+
+        for prior_trait in prior_record.traits {
+            let Some(&handler_idx) = self.handlers_by_name.get(&prior_trait.handler_name) else {
+                continue;
+            };
+            let precedence = self.handlers[handler_idx].precedence();
+            let handler_name = self.handlers[handler_idx].name().to_owned();
+            let mut trait_rec =
+                TraitRecord::pending(handler_name, precedence, prior_trait.detected);
+            trait_rec.is_standalone = prior_trait.is_standalone;
+
+            match prior_trait.state {
+                TraitState::Analyzed | TraitState::Resolved => {
+                    let symbol = self.make_symbol_for_trait(
+                        handler_idx,
+                        &node,
+                        prior_trait.analysis.as_ref(),
+                    );
+                    if let Some(ref analysis) = prior_trait.analysis {
+                        self.handlers[handler_idx].register_erased(&node, analysis);
+                    }
+                    trait_rec.to_analyzed(
+                        prior_trait.analysis,
+                        prior_trait.analysis_diagnostics,
+                        symbol,
+                    );
+                }
+                TraitState::Skipped => {
+                    trait_rec.to_skipped();
+                }
+                TraitState::Pending => {}
+            }
+
+            traits.push(trait_rec);
+        }
+
+        let record = ClassRecord {
+            node: node.clone(),
+            traits,
+            meta_diagnostics: prior_record.meta_diagnostics,
+            has_weak_handlers: prior_record.has_weak_handlers,
+            has_primary_handler: prior_record.has_primary_handler,
+        };
+
+        if let Some(sf) = get_source_file(node.node) {
+            self.file_to_classes
+                .entry(sf)
+                .or_default()
+                .insert(node.clone());
+        }
+        self.classes.insert(node, record);
+    }
+
+    fn detect_traits(
+        &mut self,
+        clazz: &ClassDeclaration,
+        decorators: Option<&[Decorator]>,
+    ) -> bool {
+        let mut remaining_local_decorators: Option<Vec<Decorator>> =
+            (self.compilation_mode == CompilationMode::Local)
+                .then(|| decorators.map_or_else(Vec::new, <[Decorator]>::to_vec));
+
+        let mut matched_any = false;
+
+        for handler in &self.handlers {
+            let Some(detected) = handler.detect_erased(clazz, decorators) else {
+                continue;
+            };
+
+            if let (Some(rem), Some(matched_dec)) =
+                (&mut remaining_local_decorators, &detected.decorator)
+            {
+                rem.retain(|d| d.node != matched_dec.node);
+            }
+
+            let precedence = handler.precedence();
+            let is_primary = precedence == HandlerPrecedence::Primary;
+            let is_weak = precedence == HandlerPrecedence::Weak;
+            let trait_rec = TraitRecord::pending(handler.name(), precedence, detected);
+
+            if !self.classes.contains_key(clazz) {
+                let record = ClassRecord {
+                    node: clazz.clone(),
+                    traits: vec![trait_rec],
+                    meta_diagnostics: None,
+                    has_weak_handlers: is_weak,
+                    has_primary_handler: is_primary,
+                };
+                self.classes.insert(clazz.clone(), record);
+                if let Some(sf) = get_source_file(clazz.node) {
+                    self.file_to_classes
+                        .entry(sf)
+                        .or_default()
+                        .insert(clazz.clone());
+                }
+                matched_any = true;
+            } else {
+                let record = self.classes.get_mut(clazz).expect("checked contains_key");
+                if !is_weak && record.has_weak_handlers {
+                    record
+                        .traits
+                        .retain(|t| t.precedence != HandlerPrecedence::Weak);
+                    record.has_weak_handlers = false;
+                } else if is_weak && !record.has_weak_handlers {
+                    continue;
+                }
+
+                if is_primary && record.has_primary_handler {
+                    record.meta_diagnostics = Some(vec![make_diagnostic(
+                        ErrorCode::DecoratorCollision,
+                        clazz.node,
+                        "Two incompatible decorators on class",
+                        None,
+                    )]);
+                    record.traits.clear();
+                    matched_any = false;
+                    break;
+                }
+
+                record.traits.push(trait_rec);
+                record.has_primary_handler = record.has_primary_handler || is_primary;
+                matched_any = true;
+            }
+        }
+
+        if let Some(non_ng_decorators) = remaining_local_decorators
+            && !non_ng_decorators.is_empty()
+            && let Some(record) = self.classes.get_mut(clazz)
+            && record.meta_diagnostics.is_none()
+        {
+            let mode_name = if self.emit_declaration_only {
+                "experimental declaration-only emission"
+            } else {
+                "local compilation"
+            };
+            let diags = non_ng_decorators
+                .iter()
+                .map(|dec| {
+                    make_diagnostic(
+                        ErrorCode::DecoratorUnexpected,
+                        dec.node,
+                        format!(
+                            "In {mode_name} mode, Angular does not support custom decorators. Ensure all class decorators are from Angular."
+                        ),
+                        None,
+                    )
+                })
+                .collect();
+            record.meta_diagnostics = Some(diags);
+            record.traits.clear();
+            return false;
+        }
+
+        matched_any && self.classes.get(clazz).is_some_and(|r| !r.traits.is_empty())
+    }
+
+    fn make_symbol_for_trait(
+        &mut self,
+        handler_idx: usize,
+        decl: &ClassDeclaration,
+        analysis: Option<&TraitData>,
+    ) -> Option<SemanticSymbolRef> {
+        let analysis = analysis?;
+        let handler = &self.handlers[handler_idx];
+        let symbol = handler.symbol_erased(decl, analysis);
+        if let (Some(sym), Some(updater)) =
+            (symbol.as_ref(), self.semantic_dep_graph_updater.as_deref_mut())
+        {
+            assert!(
+                handler.precedence() == HandlerPrecedence::Primary,
+                "AssertionError: {} returned a symbol but is not a primary handler.",
+                handler.name()
+            );
+            updater.register_symbol(sym.clone());
+        }
+        symbol
+    }
+
+    fn analyze_class(&mut self, clazz: &ClassDeclaration, preanalyze: bool) {
+        let decorators = self.reflector.get_decorators_of_declaration(clazz.node);
+        if !self.detect_traits(clazz, decorators.as_deref()) {
+            return;
+        }
+
+        let trait_len = self.classes.get(clazz).map_or(0, |r| r.traits.len());
+        for trait_idx in 0..trait_len {
+            let (handler_name, metadata) = {
+                let record = self.classes.get(clazz).expect("class record exists");
+                let tr = &record.traits[trait_idx];
+                assert!(
+                    tr.state == TraitState::Pending,
+                    "Attempt to analyze trait of {} in state {} (expected Pending)",
+                    clazz.name,
+                    tr.state.as_str()
+                );
+                (tr.handler_name.clone(), tr.detected.metadata.clone())
+            };
+
+            let handler_idx = self.handlers_by_name[&handler_name];
+
+            if preanalyze
+                && let Err(err) = self.handlers[handler_idx].preanalyze_erased(clazz, &metadata)
+            {
+                let record = self.classes.get_mut(clazz).expect("class record exists");
+                record.traits[trait_idx].to_analyzed(None, Some(vec![err.to_diagnostic()]), None);
+                continue;
+            }
+
+            self.perf.event_count(PerfEvent::TraitAnalyze);
+
+            let result = match self.handlers[handler_idx].analyze_erased(clazz, &metadata) {
+                Ok(out) => out,
+                Err(err) => {
+                    let record = self.classes.get_mut(clazz).expect("class record exists");
+                    record.traits[trait_idx]
+                        .to_analyzed(None, Some(vec![err.to_diagnostic()]), None);
+                    continue;
+                }
+            };
+
+            let symbol =
+                self.make_symbol_for_trait(handler_idx, clazz, result.analysis.as_ref());
+
+            let is_statically_exported = self.reflector.is_statically_exported(clazz.node);
+            let is_standalone = result.is_standalone;
+            let should_skip_resolution =
+                !is_statically_exported && !self.compile_non_exported_classes && !is_standalone;
+
+            let mut analysis_result = result.analysis;
+            if should_skip_resolution {
+                analysis_result = None;
+            } else if let Some(ref analysis) = analysis_result {
+                self.handlers[handler_idx].register_erased(clazz, analysis);
+            }
+
+            let record = self.classes.get_mut(clazz).expect("class record exists");
+            record.traits[trait_idx].is_standalone = is_standalone;
+            record.traits[trait_idx].to_analyzed(analysis_result, result.diagnostics, symbol);
+        }
+    }
+
+    /// Runs whole-program resolution across all analyzed traits.
+    pub fn resolve(&mut self) {
+        let class_keys: Vec<ClassDeclaration> = self.classes.keys().cloned().collect();
+        for clazz in class_keys {
+            let trait_len = self.classes.get(&clazz).map_or(0, |r| r.traits.len());
+            for trait_idx in 0..trait_len {
+                let (state, handler_name, analysis, symbol) = {
+                    let record = self.classes.get(&clazz).expect("class record exists");
+                    let tr = &record.traits[trait_idx];
+                    (
+                        tr.state,
+                        tr.handler_name.clone(),
+                        tr.analysis.clone(),
+                        tr.symbol.clone(),
+                    )
+                };
+
+                match state {
+                    TraitState::Skipped => continue,
+                    TraitState::Pending => panic!(
+                        "Resolving a trait that hasn't been analyzed: {} / {handler_name}",
+                        clazz.name
+                    ),
+                    TraitState::Resolved => panic!("Resolving an already resolved trait"),
+                    TraitState::Analyzed => {}
+                }
+
+                let Some(analysis) = analysis else {
+                    continue;
+                };
+
+                let handler_idx = self.handlers_by_name[&handler_name];
+                let resolve_res = self.handlers[handler_idx].resolve_erased(
+                    &clazz,
+                    &analysis,
+                    symbol.as_ref(),
+                );
+
+                match resolve_res {
+                    Err(err) => {
+                        let record = self.classes.get_mut(&clazz).expect("class record exists");
+                        record.traits[trait_idx]
+                            .to_resolved(None, Some(vec![err.to_diagnostic()]));
+                    }
+                    Ok(res) => {
+                        if let Some(reexports) = res.reexports
+                            && !clazz.source_file_path.is_empty()
+                        {
+                            let file_reexports = self
+                                .reexport_map
+                                .entry(clazz.source_file_path.clone())
+                                .or_default();
+                            for reexport in reexports {
+                                file_reexports.insert(
+                                    reexport.as_alias,
+                                    (reexport.from_module, reexport.symbol_name),
+                                );
+                            }
+                        }
+                        let record = self.classes.get_mut(&clazz).expect("class record exists");
+                        record.traits[trait_idx].to_resolved(res.data, res.diagnostics);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Generates template type-checking code into `ctx` for resolved components in `sf`.
+    pub fn type_check(&self, sf: P<SourceFile>, ctx: &mut dyn Any) {
+        if self.compilation_mode == CompilationMode::Local {
+            return;
+        }
+        let Some(classes) = self.file_to_classes.get(&sf) else {
+            return;
+        };
+
+        for clazz in classes {
+            let Some(record) = self.classes.get(clazz) else {
+                continue;
+            };
+            for tr in &record.traits {
+                if tr.state != TraitState::Resolved {
+                    continue;
+                }
+                let Some(analysis) = tr.analysis.as_ref() else {
+                    continue;
+                };
+                let handler_idx = self.handlers_by_name[&tr.handler_name];
+                self.handlers[handler_idx].type_check_erased(
+                    ctx,
+                    clazz,
+                    analysis,
+                    tr.resolution.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Runs an arbitrary additional check closure over all matched classes/handlers in `sf`.
+    pub fn run_additional_checks(
+        &self,
+        sf: P<SourceFile>,
+        mut check: impl FnMut(&ClassDeclaration, &dyn DynDecoratorHandler) -> Option<Vec<NgDiagnostic>>,
+    ) -> Vec<NgDiagnostic> {
+        if self.compilation_mode == CompilationMode::Local {
+            return Vec::new();
+        }
+        let Some(classes) = self.file_to_classes.get(&sf) else {
+            return Vec::new();
+        };
+
+        let mut diagnostics = Vec::new();
+        for clazz in classes {
+            if !crate::reflection::is_named_class_declaration(clazz.node) {
+                continue;
+            }
+            let Some(record) = self.classes.get(clazz) else {
+                continue;
+            };
+            for tr in &record.traits {
+                let handler_idx = self.handlers_by_name[&tr.handler_name];
+                if let Some(more) = check(clazz, &*self.handlers[handler_idx]) {
+                    diagnostics.extend(more);
+                }
+            }
+        }
+        diagnostics
+    }
+
+    /// Populates `ctx` (`IndexingContext`) across all resolved traits.
+    pub fn index(&self, ctx: &mut dyn Any) {
+        for (clazz, record) in &self.classes {
+            for tr in &record.traits {
+                if tr.state != TraitState::Resolved {
+                    continue;
+                }
+                let Some(analysis) = tr.analysis.as_ref() else {
+                    continue;
+                };
+                let handler_idx = self.handlers_by_name[&tr.handler_name];
+                self.handlers[handler_idx].index_erased(
+                    ctx,
+                    clazz,
+                    analysis,
+                    tr.resolution.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Extracts i18n messages into `bundle` (`Xi18nContext`) across all analyzed/resolved traits.
+    pub fn xi18n(&self, bundle: &mut dyn Any) {
+        for (clazz, record) in &self.classes {
+            for tr in &record.traits {
+                if tr.state != TraitState::Analyzed && tr.state != TraitState::Resolved {
+                    continue;
+                }
+                let Some(analysis) = tr.analysis.as_ref() else {
+                    continue;
+                };
+                let handler_idx = self.handlers_by_name[&tr.handler_name];
+                self.handlers[handler_idx].xi18n_erased(bundle, clazz, analysis);
+            }
+        }
+    }
+
+    /// Updates external resources for `clazz` during incremental rebuilds.
+    pub fn update_resources(&self, clazz: DeclarationNode) {
+        if self.compilation_mode == CompilationMode::Local {
+            return;
+        }
+        let Some(cls_decl) = self.reflector.as_class_declaration(clazz) else {
+            return;
+        };
+        let Some(record) = self.classes.get(&cls_decl) else {
+            return;
+        };
+
+        for tr in &record.traits {
+            if tr.state != TraitState::Resolved {
+                continue;
+            }
+            let Some(analysis) = tr.analysis.as_ref() else {
+                continue;
+            };
+            let handler_idx = self.handlers_by_name[&tr.handler_name];
+            self.handlers[handler_idx].update_resources_erased(
+                &cls_decl,
+                analysis,
+                tr.resolution.as_ref(),
+            );
+        }
+    }
+
+    /// Compiles all resolved, error-free traits on `clazz` into static Ivy [`CompileResult`]s and
+    /// registers their `.d.ts` declaration types in [`DtsTransformRegistry`].
+    pub fn compile(
+        &mut self,
+        clazz: DeclarationNode,
+        constant_pool: &mut ConstantPool,
+    ) -> Option<Vec<CompileResult>> {
+        self.compile_with_context(clazz, constant_pool, None)
+    }
+
+    /// Variant of [`Self::compile`] resolving `EmitContext::most_original(clazz)` when `clazz`
+    /// may have been cloned/updated by an earlier AST pass.
+    pub fn compile_with_context(
+        &mut self,
+        clazz: DeclarationNode,
+        constant_pool: &mut ConstantPool,
+        emit_context: Option<P<EmitContext>>,
+    ) -> Option<Vec<CompileResult>> {
+        let original = emit_context
+            .and_then(|ctx| ctx.most_original(Some(clazz)))
+            .unwrap_or(clazz);
+
+        let current_cls = self.reflector.as_class_declaration(clazz)?;
+        let original_cls = self.reflector.as_class_declaration(original)?;
+        let record = self.classes.get(&original_cls)?;
+
+        let mut res: Vec<CompileResult> = Vec::new();
+
+        for tr in &record.traits {
+            if tr.state != TraitState::Resolved
+                || contains_errors(tr.analysis_diagnostics.as_deref())
+                || contains_errors(tr.resolve_diagnostics.as_deref())
+            {
+                continue;
+            }
+            let Some(analysis) = tr.analysis.as_ref() else {
+                continue;
+            };
+
+            let handler_idx = self.handlers_by_name[&tr.handler_name];
+            let handler = &self.handlers[handler_idx];
+
+            let compiled = match self.compilation_mode {
+                CompilationMode::Local => handler.compile_local_erased(
+                    &current_cls,
+                    analysis,
+                    tr.resolution.as_ref(),
+                    constant_pool,
+                ),
+                CompilationMode::Partial => handler
+                    .compile_partial_erased(&current_cls, analysis, tr.resolution.as_ref())
+                    .unwrap_or_else(|| {
+                        handler.compile_full_erased(
+                            &current_cls,
+                            analysis,
+                            tr.resolution.as_ref(),
+                            constant_pool,
+                        )
+                    }),
+                CompilationMode::Full => handler.compile_full_erased(
+                    &current_cls,
+                    analysis,
+                    tr.resolution.as_ref(),
+                    constant_pool,
+                ),
+            };
+
+            for item in compiled {
+                if !item.diagnostics.is_empty() {
+                    self.compile_diagnostics.extend(item.diagnostics.iter().cloned());
+                }
+                if !res.iter().any(|existing| existing.name == item.name) {
+                    res.push(item);
+                }
+            }
+        }
+
+        if let Some(sf) = get_source_file(original_cls.node) {
+            let fields: Vec<IvyDeclarationField> =
+                res.iter().map(IvyDeclarationField::from).collect();
+            self.dts_transforms
+                .get_ivy_declaration_transform(sf)
+                .add_fields(original_cls, fields);
+        }
+
+        (!res.is_empty()).then_some(res)
+    }
+
+    /// Generates an HMR update callback `FunctionDeclaration` for `clazz`, if any trait supports it.
+    pub fn compile_hmr_update_callback(
+        &self,
+        clazz: DeclarationNode,
+        emit_context: Option<P<EmitContext>>,
+    ) -> Option<P<Node>> {
+        let original = emit_context
+            .and_then(|ctx| ctx.most_original(Some(clazz)))
+            .unwrap_or(clazz);
+
+        let current_cls = self.reflector.as_class_declaration(clazz)?;
+        let original_cls = self.reflector.as_class_declaration(original)?;
+        let record = self.classes.get(&original_cls)?;
+
+        for tr in &record.traits {
+            if tr.state == TraitState::Resolved
+                && !contains_errors(tr.analysis_diagnostics.as_deref())
+                && !contains_errors(tr.resolve_diagnostics.as_deref())
+                && let Some(analysis) = tr.analysis.as_ref()
+            {
+                let handler_idx = self.handlers_by_name[&tr.handler_name];
+                if let Some(fn_decl) = self.handlers[handler_idx]
+                    .compile_hmr_update_declaration_erased(
+                        &current_cls,
+                        analysis,
+                        tr.resolution.as_ref(),
+                    )
+                {
+                    return Some(fn_decl);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Returns all `Kind::Decorator` AST nodes that triggered matched traits on `node` and should
+    /// be stripped from the emitted class declaration.
+    pub fn decorators_for(
+        &self,
+        node: P<Node>,
+        emit_context: Option<P<EmitContext>>,
+    ) -> Vec<P<Node>> {
+        let original = emit_context
+            .and_then(|ctx| ctx.most_original(Some(node)))
+            .unwrap_or(node);
+
+        let Some(original_cls) = self.reflector.as_class_declaration(original) else {
+            return Vec::new();
+        };
+        let Some(record) = self.classes.get(&original_cls) else {
+            return Vec::new();
+        };
+
+        let mut decorators = Vec::new();
+        for tr in &record.traits {
+            if self.compilation_mode != CompilationMode::Local && tr.state != TraitState::Resolved {
+                continue;
+            }
+            if let Some(trigger) = tr.detected.trigger
+                && tsrs_ast::is_decorator(trigger)
+            {
+                decorators.push(trigger);
+            }
+        }
+        decorators
+    }
+
+    /// Collects all meta, analysis, resolution, and compilation [`NgDiagnostic`]s accumulated by
+    /// this compiler.
+    pub fn diagnostics(&self) -> Vec<NgDiagnostic> {
+        let mut diagnostics = Vec::new();
+        for record in self.classes.values() {
+            if let Some(meta) = &record.meta_diagnostics {
+                diagnostics.extend(meta.iter().cloned());
+            }
+            for tr in &record.traits {
+                if (tr.state == TraitState::Analyzed || tr.state == TraitState::Resolved)
+                    && let Some(analysis_diags) = &tr.analysis_diagnostics
+                {
+                    diagnostics.extend(analysis_diags.iter().cloned());
+                }
+                if tr.state == TraitState::Resolved
+                    && let Some(resolve_diags) = &tr.resolve_diagnostics
+                {
+                    diagnostics.extend(resolve_diags.iter().cloned());
+                }
+            }
+        }
+        diagnostics.extend(self.compile_diagnostics.iter().cloned());
+        diagnostics
+    }
+
+    /// Returns the per-file alias re-exports (`file_name -> (alias_name -> (from_module, symbol_name))`)
+    /// collected during `resolve`.
+    #[inline]
+    pub fn export_statements(&self) -> &IndexMap<String, IndexMap<String, (String, String)>> {
+        &self.reexport_map
+    }
+}
+
+impl AnalyzedRecordsProvider<ClassRecord> for TraitCompiler<'_> {
+    fn get_analyzed_records(&self) -> IndexMap<P<SourceFile>, Vec<ClassRecord>> {
+        Self::get_analyzed_records(self)
+    }
+}
+
+fn contains_errors(diagnostics: Option<&[NgDiagnostic]>) -> bool {
+    diagnostics.is_some_and(|diags| {
+        diags
+            .iter()
+            .any(|diag| diag.category == NgDiagnosticCategory::Error)
+    })
+}
