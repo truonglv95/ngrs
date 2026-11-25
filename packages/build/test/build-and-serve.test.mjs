@@ -584,10 +584,21 @@ test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) c
   // 2. Full minified production CLI build (`ngrs-build build modern-app --base-href /subpath/`)
   const { stdout } = await execFileAsync(
     process.execPath,
-    [CLI_BIN, 'build', 'modern-app', '--base-href', '/subpath/'],
+    [CLI_BIN, 'build', 'modern-app', '--base-href', '/subpath/', '--no-color'],
     { cwd: dir },
   );
-  assert.match(stdout, /Application bundle generation complete/);
+  assert.match(
+    stdout,
+    /Initial chunk files\s*\|\s*Names\s*\|\s*Raw size\s*\|\s*Estimated transfer size/,
+  );
+  assert.match(stdout, /\|\s*Initial total\s*\|/);
+  assert.match(stdout, /Lazy chunk files\s*\|\s*Names\s*\|\s*Raw size\s*\|\s*Estimated transfer size/);
+  assert.match(
+    stdout,
+    /Application bundle generation complete\. \[\d+\.\d{3} seconds\] - \d{4}-\d{2}-\d{2}T/,
+  );
+  assert.match(stdout, /Output location: .*dist[\\/]modern-app/);
+  assert.doesNotMatch(stdout, /vite v\d+/i, 'Must not print raw Vite build banner');
 
   const files = fs.readdirSync(browserDir);
   const mainFile = files.find((f) => /^main-[A-Za-z0-9_-]+\.js$/.test(f));
@@ -722,7 +733,15 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
   const parsedMjsProxy = await loadProxyConfiguration(dir, 'proxy.conf.mjs');
   assert.ok('/v1' in parsedMjsProxy && '/v2' in parsedMjsProxy);
 
-  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const serveInfoLogs = [];
+  const captureLogger = {
+    info(msg) {
+      serveInfoLogs.push(String(msg));
+    },
+    warn() {},
+    error() {},
+    debug() {},
+  };
 
   // Start `serveApplication` on an ephemeral localhost (`port: 0`), run live HTTP requests,
   // verify incremental rebuild, and break out of `for await` so `finally` closes the server cleanly!
@@ -730,18 +749,34 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
   for await (const srv of serveApplication(
     {
       port: 0,
-      watch: false,
+      watch: true,
       prebundle: false,
+      colors: false,
     },
     {
       workspaceRoot: dir,
       target: { project: 'modern-app', target: 'serve', configuration: 'development' },
-      logger: silentLogger,
+      logger: captureLogger,
     },
   )) {
     assert.equal(srv.success, true);
     assert.ok(srv.port > 0);
     closedHttpServer = srv.server.httpServer;
+
+    const joinedServeStartup = serveInfoLogs.join('\n');
+    assert.match(joinedServeStartup, /Initial chunk files\s*\|\s*Names\s*\|\s*Raw size/);
+    assert.doesNotMatch(joinedServeStartup, /Estimated transfer size/);
+    assert.match(joinedServeStartup, /\|\s*Initial total\s*\|/);
+    assert.match(
+      joinedServeStartup,
+      /Application bundle generation complete\. \[\d+\.\d{3} seconds\] - \d{4}-\d{2}-\d{2}T/,
+    );
+    assert.match(joinedServeStartup, /Watch mode enabled\. Watching for file changes\.\.\./);
+    assert.match(
+      joinedServeStartup,
+      /NOTE: Raw file sizes do not reflect development server per-request transformations\./,
+    );
+    assert.match(joinedServeStartup, /Local:\s+http:\/\/localhost:/);
 
     // 1. Real HTTP fetch to `/` -> transformed index.html + custom header
     const indexRes = await fetch(srv.baseUrl);

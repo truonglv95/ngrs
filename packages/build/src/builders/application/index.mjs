@@ -3,11 +3,19 @@ import fs from 'node:fs';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { angular } from '@ngrs/vite';
+import { angular, formatDiagnostics } from '@ngrs/vite';
 import * as vite from 'vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
-import { checkBudgets, formatSize } from '../../budgets.mjs';
+import { checkBudgets } from '../../budgets.mjs';
 import { transformIndexHtmlContent } from '../../index-html.mjs';
+import {
+  calculateEstimatedTransferSizes,
+  formatBuildMessage,
+  generateEsbuildBuildStatsTable,
+  getEntryPointName,
+  resolveColorsOption,
+  withProgress,
+} from '../../stats-table.mjs';
 import {
   isSubDirectory,
   loadWorkspace,
@@ -66,7 +74,6 @@ export function resolvePolyfillImportSpecifier(specifier, workspaceRoot, project
   if (fs.existsSync(candidateProject) && fs.statSync(candidateProject).isFile()) {
     return toPosixPath(candidateProject);
   }
-  // Resolve bare module specifiers (e.g. 'zone.js', '@angular/localize/init') from project/workspace
   const bases = [projectRoot, workspaceRoot, process.cwd()];
   for (const base of bases) {
     try {
@@ -116,7 +123,7 @@ function createVirtualEntryPlugin(appOptions) {
   };
 }
 
-async function compileGlobalStyleBundle(bundle, appOptions) {
+export async function compileGlobalStyleBundle(bundle, appOptions) {
   const parts = [];
   for (const rawFile of bundle.files) {
     const absFile = resolvePolyfillImportSpecifier(
@@ -226,6 +233,85 @@ async function compileGlobalScriptBundle(bundle, appOptions) {
   return js;
 }
 
+function classifyBundlerOutputs(emittedOutputs) {
+  const chunkByFileName = new Map();
+  const initialChunkNames = new Map();
+
+  for (const item of emittedOutputs) {
+    if (item.type === 'chunk') {
+      chunkByFileName.set(item.fileName, item);
+      if (item.isEntry) {
+        const entryName =
+          item.name ||
+          (item.facadeModuleId && !item.facadeModuleId.startsWith('\0')
+            ? getEntryPointName(item.facadeModuleId)
+            : '-');
+        initialChunkNames.set(item.fileName, entryName);
+      }
+    }
+  }
+
+  // BFS transitive static imports from entry chunks (1:1 with `findTransitiveInitialFiles` in @angular/build)
+  const queue = [...initialChunkNames.keys()];
+  for (let i = 0; i < queue.length; i++) {
+    const fileName = queue[i];
+    const chunk = chunkByFileName.get(fileName);
+    if (!chunk) continue;
+    for (const staticImp of chunk.imports || []) {
+      if (!initialChunkNames.has(staticImp) && chunkByFileName.has(staticImp)) {
+        initialChunkNames.set(staticImp, '-');
+        queue.push(staticImp);
+      }
+    }
+  }
+
+  const classified = [];
+  for (const item of emittedOutputs) {
+    if (item.type === 'chunk') {
+      const isInitial = initialChunkNames.has(item.fileName);
+      let displayName = '-';
+      if (isInitial) {
+        displayName = initialChunkNames.get(item.fileName) ?? '-';
+      } else if (item.isDynamicEntry) {
+        if (item.facadeModuleId && !item.facadeModuleId.startsWith('\0')) {
+          displayName = getEntryPointName(item.facadeModuleId);
+        } else if (item.name && item.name !== 'chunk') {
+          displayName = item.name.replace(/[\\/.]/g, '-');
+        }
+      }
+      classified.push({
+        kind: 'chunk',
+        item,
+        fileName: item.fileName,
+        name: displayName,
+        initial: isInitial,
+        contents: item.code,
+        size: Buffer.byteLength(item.code, 'utf8'),
+      });
+    } else if (item.type === 'asset') {
+      const size =
+        typeof item.source === 'string'
+          ? Buffer.byteLength(item.source, 'utf8')
+          : item.source.byteLength;
+      const isCss = item.fileName.endsWith('.css');
+      const stem = isCss
+        ? path.basename(item.fileName, '.css').replace(/-[A-Za-z0-9_-]{8,}$/, '') || '-'
+        : '-';
+      classified.push({
+        kind: 'asset',
+        item,
+        fileName: item.fileName,
+        name: stem,
+        initial: isCss,
+        contents: item.source,
+        size,
+      });
+    }
+  }
+
+  return classified;
+}
+
 /**
  * Executes a single production/development browser (and optional server) build for a normalized
  * `@ngrs/build` application configuration using Vite 8's native Rust Rolldown bundler
@@ -240,391 +326,493 @@ export async function executeApplicationBuild(
   logger = createConsoleLogger(appOptions.verbose),
   extensions = {},
 ) {
+  const colors = resolveColorsOption(appOptions.colors);
+  const progressTitle = extensions?.rebuild ? 'Changes detected. Rebuilding...' : 'Building...';
   const startTime = performance.now();
   const { outputOptions } = appOptions;
   const browserOutDir = outputOptions.browserDir;
 
-  if (
-    outputOptions.clean &&
-    outputOptions.base !== appOptions.workspaceRoot &&
-    isSubDirectory(appOptions.workspaceRoot, outputOptions.base)
-  ) {
-    await rm(outputOptions.base, { recursive: true, force: true });
-  }
-  await mkdir(browserOutDir, { recursive: true });
+  const compilerWarnings = [];
+  const compilerErrors = [];
 
-  const hashBundles =
-    appOptions.outputHashing === 'all' || appOptions.outputHashing === 'bundles';
-  const hashMedia =
-    appOptions.outputHashing === 'all' || appOptions.outputHashing === 'media';
-
-  /** @type {Array<{ file: string, css: string, size: number }>} */
-  let collectedComponentStyles = [];
-
-  const entryInputs = {
-    ...(appOptions.polyfills.length > 0 ? { polyfills: VIRTUAL_POLYFILLS_ID } : {}),
-    main: VIRTUAL_ENTRY_ID,
+  const recordDiagnostics = (diags) => {
+    const formatted = formatDiagnostics(diags, appOptions.workspaceRoot);
+    for (const w of formatted.warnings) {
+      if (!compilerWarnings.includes(w)) compilerWarnings.push(w);
+    }
+    for (const e of formatted.errors) {
+      if (!compilerErrors.includes(e)) compilerErrors.push(e);
+    }
   };
 
-  const defineMap = {
-    ...(appOptions.optimization.scripts
-      ? {
-          ngDevMode: 'false',
-          ngI18nClosureMode: 'false',
-          ...(appOptions.aot !== false ? { ngJitMode: 'false' } : {}),
+  let executionOutcome;
+  try {
+    executionOutcome = await withProgress(
+      progressTitle,
+      appOptions.progress ?? true,
+      colors,
+      logger,
+      async () => {
+        if (
+          outputOptions.clean &&
+          outputOptions.base !== appOptions.workspaceRoot &&
+          isSubDirectory(appOptions.workspaceRoot, outputOptions.base)
+        ) {
+          await rm(outputOptions.base, { recursive: true, force: true });
         }
-      : {}),
-    ngServerMode: 'false',
-    ...(appOptions.define || {}),
-  };
+        await mkdir(browserOutDir, { recursive: true });
 
-  const externalPatterns = appOptions.externalDependencies.map(
-    (dep) => new RegExp(`^${dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|\\/)`),
-  );
+        const hashBundles =
+          appOptions.outputHashing === 'all' || appOptions.outputHashing === 'bundles';
+        const hashMedia =
+          appOptions.outputHashing === 'all' || appOptions.outputHashing === 'media';
 
-  const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
-  const browserBundlerOptions = {
-    input: entryInputs,
-    external: externalPatterns.length > 0 ? externalPatterns : undefined,
-    output: {
-      format: 'es',
-      entryFileNames: hashBundles ? '[name]-[hash].js' : '[name].js',
-      chunkFileNames: appOptions.namedChunks
-        ? hashBundles
-          ? '[name]-[hash].js'
-          : '[name].js'
-        : hashBundles
-          ? 'chunk-[hash].js'
-          : 'chunk-[name].js',
-      assetFileNames: hashMedia
-        ? `${outputOptions.media}/[name]-[hash][extname]`
-        : `${outputOptions.media}/[name][extname]`,
-    },
-  };
+        /** @type {Array<{ file: string, css: string, size: number }>} */
+        let collectedComponentStyles = [];
 
-  const prebuildGlobalStylesPromise = Promise.all(
-    appOptions.globalStyles.map((styleBundle) => compileGlobalStyleBundle(styleBundle, appOptions)),
-  );
-  const prebuildGlobalScriptsPromise = Promise.all(
-    appOptions.globalScripts.map((scriptBundle) =>
-      compileGlobalScriptBundle(scriptBundle, appOptions),
-    ),
-  );
-  const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
-  // Prevent unhandled rejection noise if viteBuild fails before awaiting these tasks
-  prebuildGlobalStylesPromise.catch(() => {});
-  prebuildGlobalScriptsPromise.catch(() => {});
-  prebuildAssetsPromise.catch(() => {});
+        const entryInputs = {
+          ...(appOptions.polyfills.length > 0 ? { polyfills: VIRTUAL_POLYFILLS_ID } : {}),
+          main: VIRTUAL_ENTRY_ID,
+        };
 
-  let buildOutput;
-  try {
-    buildOutput = await viteBuild({
-      configFile: false,
-      envDir: false,
-      root: appOptions.workspaceRoot,
-      base: appOptions.deployUrl || appOptions.baseHref || './',
-      mode: appOptions.optimization.scripts ? 'production' : 'development',
-      logLevel: appOptions.verbose ? 'info' : 'warn',
-      publicDir: false,
-      define: defineMap,
-      resolve: {
-        preserveSymlinks: appOptions.preserveSymlinks,
-        alias: appOptions.fileReplacements.map((r) => ({
-          find: r.replace,
-          replacement: r.with,
-        })),
-        ...(appOptions.conditions ? { conditions: appOptions.conditions } : {}),
-      },
-      css: {
-        preprocessorOptions: {
-          scss: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
-          sass: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
-        },
-      },
-      plugins: [
-        createVirtualEntryPlugin(appOptions),
-        ...angular({
-          tsconfig: appOptions.tsconfigPath,
-          workspaceRoot: appOptions.workspaceRoot,
-          fileReplacements: appOptions.fileReplacements,
-          hmr: false,
-          sourceMap: appOptions.sourceMap.scripts,
-          inlineStyleLanguage: appOptions.inlineStyleLanguage,
-          stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
-          jit: !appOptions.aot,
-          onComponentStylesCollected(styles) {
-            collectedComponentStyles = styles;
-          },
-        }),
-        ...(extensions?.plugins || []),
-      ],
-      build: {
-        outDir: browserOutDir,
-        emptyOutDir: false,
-        target: 'es2022',
-        minify: appOptions.optimization.scripts ? (isRolldownVite ? 'oxc' : 'esbuild') : false,
-        cssMinify: appOptions.optimization.styles.minify
-          ? isRolldownVite
-            ? 'lightningcss'
-            : true
-          : false,
-        sourcemap: appOptions.sourceMap.scripts
-          ? appOptions.sourceMap.hidden
-            ? 'hidden'
-            : true
-          : false,
-        [bundlerOptionsKey]: browserBundlerOptions,
-      },
-    });
-  } catch (err) {
-    logger.error(err instanceof Error ? err.message : String(err));
-    return {
-      success: false,
-      outputPath: outputOptions.base,
-      browserOutputPath: browserOutDir,
-      errors: [err instanceof Error ? err.message : String(err)],
-    };
-  }
+        const defineMap = {
+          ...(appOptions.optimization.scripts
+            ? {
+                ngDevMode: 'false',
+                ngI18nClosureMode: 'false',
+                ...(appOptions.aot !== false ? { ngJitMode: 'false' } : {}),
+              }
+            : {}),
+          ngServerMode: 'false',
+          ...(appOptions.define || {}),
+        };
 
-  const bundlerResults = Array.isArray(buildOutput) ? buildOutput : [buildOutput];
-  const emittedOutputs = bundlerResults.flatMap((r) => r.output || []);
+        const externalPatterns = appOptions.externalDependencies.map(
+          (dep) => new RegExp(`^${dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|\\/)`),
+        );
 
-  // Track chunks and assets for index.html injection and Angular budget checks
-  /** @type {Array<{ files: string[], names: string[], initial: boolean }>} */
-  const budgetChunks = [];
-  /** @type {Array<{ name: string, size: number, componentStyle?: boolean }>} */
-  const budgetAssets = [];
-
-  let polyfillsBundleFile = null;
-  let polyfillsContent = '';
-  let mainBundleFile = null;
-  let mainContent = '';
-
-  for (const item of emittedOutputs) {
-    if (item.type === 'chunk') {
-      const codeBytes = Buffer.byteLength(item.code, 'utf8');
-      const isInitial = Boolean(item.isEntry);
-      budgetChunks.push({
-        files: [item.fileName],
-        names: item.name ? [item.name] : [],
-        initial: isInitial,
-      });
-      budgetAssets.push({
-        name: item.fileName,
-        size: codeBytes,
-      });
-      if (item.name === 'polyfills' && item.isEntry) {
-        polyfillsBundleFile = item.fileName;
-        polyfillsContent = item.code;
-      } else if (item.name === 'main' && item.isEntry) {
-        mainBundleFile = item.fileName;
-        mainContent = item.code;
-      }
-    } else if (item.type === 'asset') {
-      const sourceBytes =
-        typeof item.source === 'string'
-          ? Buffer.byteLength(item.source, 'utf8')
-          : item.source.byteLength;
-      budgetAssets.push({
-        name: item.fileName,
-        size: sourceBytes,
-      });
-    }
-  }
-
-  let compiledGlobalStyles;
-  let compiledGlobalScripts;
-  let resolvedAssetFiles;
-  try {
-    [compiledGlobalStyles, compiledGlobalScripts, resolvedAssetFiles] = await Promise.all([
-      prebuildGlobalStylesPromise,
-      prebuildGlobalScriptsPromise,
-      prebuildAssetsPromise,
-    ]);
-  } catch (err) {
-    logger.error(err instanceof Error ? err.message : String(err));
-    return {
-      success: false,
-      outputPath: outputOptions.base,
-      browserOutputPath: browserOutDir,
-      errors: [err instanceof Error ? err.message : String(err)],
-    };
-  }
-
-  // Emit global styles
-  const injectedStylesForHtml = [];
-  for (let i = 0; i < appOptions.globalStyles.length; i++) {
-    const styleBundle = appOptions.globalStyles[i];
-    const css = compiledGlobalStyles[i];
-    const fileName = hashBundles
-      ? `${styleBundle.name}-${shortContentHash(css)}.css`
-      : `${styleBundle.name}.css`;
-    await writeFile(path.join(browserOutDir, fileName), css, 'utf8');
-    const size = Buffer.byteLength(css, 'utf8');
-    budgetChunks.push({
-      files: [fileName],
-      names: [styleBundle.name],
-      initial: styleBundle.initial,
-    });
-    budgetAssets.push({ name: fileName, size });
-    if (styleBundle.initial) {
-      injectedStylesForHtml.push({ href: fileName, content: css });
-    }
-  }
-
-  // Emit global scripts
-  const injectedScriptsForHtml = [];
-  for (let i = 0; i < appOptions.globalScripts.length; i++) {
-    const scriptBundle = appOptions.globalScripts[i];
-    const js = compiledGlobalScripts[i];
-    const fileName = hashBundles
-      ? `${scriptBundle.name}-${shortContentHash(js)}.js`
-      : `${scriptBundle.name}.js`;
-    await writeFile(path.join(browserOutDir, fileName), js, 'utf8');
-    const size = Buffer.byteLength(js, 'utf8');
-    budgetChunks.push({
-      files: [fileName],
-      names: [scriptBundle.name],
-      initial: scriptBundle.initial,
-    });
-    budgetAssets.push({ name: fileName, size });
-    if (scriptBundle.initial) {
-      injectedScriptsForHtml.push({
-        src: fileName,
-        isModule: false,
-        defer: true,
-        content: js,
-      });
-    }
-  }
-
-  // Copy static assets (e.g. "public", "src/assets", { glob, input, output }) into browserOutDir
-  await Promise.all(
-    resolvedAssetFiles.map(async (asset) => {
-      const destAbs = path.join(browserOutDir, asset.destination);
-      await mkdir(path.dirname(destAbs), { recursive: true });
-      await copyFile(asset.source, destAbs);
-    }),
-  );
-
-  // Transform and write index.html
-  if (appOptions.indexHtmlOptions && fs.existsSync(appOptions.indexHtmlOptions.input)) {
-    const rawHtml = await readFile(appOptions.indexHtmlOptions.input, 'utf8');
-    const htmlScripts = [...injectedScriptsForHtml];
-    if (polyfillsBundleFile) {
-      htmlScripts.push({
-        src: polyfillsBundleFile,
-        isModule: true,
-        content: polyfillsContent,
-      });
-    }
-    if (mainBundleFile) {
-      htmlScripts.push({
-        src: mainBundleFile,
-        isModule: true,
-        content: mainContent,
-      });
-    }
-
-    let finalHtml = transformIndexHtmlContent({
-      html: rawHtml,
-      baseHref: appOptions.baseHref,
-      deployUrl: appOptions.deployUrl,
-      crossOrigin: appOptions.crossOrigin,
-      sri: appOptions.subresourceIntegrity,
-      styles: injectedStylesForHtml,
-      scripts: htmlScripts,
-    });
-
-    if (typeof extensions?.indexHtmlTransformer === 'function') {
-      finalHtml = await extensions.indexHtmlTransformer(finalHtml);
-    }
-
-    const outHtmlPath = path.join(browserOutDir, appOptions.indexHtmlOptions.output);
-    await mkdir(path.dirname(outHtmlPath), { recursive: true });
-    await writeFile(outHtmlPath, finalHtml, 'utf8');
-  }
-
-  // Optional SSR server bundle when configured
-  if (appOptions.ssr && appOptions.serverEntry && fs.existsSync(appOptions.serverEntry)) {
-    await mkdir(outputOptions.serverDir, { recursive: true });
-    await viteBuild({
-      configFile: false,
-      envDir: false,
-      root: appOptions.workspaceRoot,
-      mode: appOptions.optimization.scripts ? 'production' : 'development',
-      logLevel: appOptions.verbose ? 'info' : 'warn',
-      publicDir: false,
-      define: {
-        ...defineMap,
-        ngServerMode: 'true',
-      },
-      resolve: {
-        preserveSymlinks: appOptions.preserveSymlinks,
-        alias: appOptions.fileReplacements.map((r) => ({
-          find: r.replace,
-          replacement: r.with,
-        })),
-      },
-      plugins: [
-        ...angular({
-          tsconfig: appOptions.tsconfigPath,
-          workspaceRoot: appOptions.workspaceRoot,
-          fileReplacements: appOptions.fileReplacements,
-          hmr: false,
-          sourceMap: appOptions.sourceMap.scripts,
-          inlineStyleLanguage: appOptions.inlineStyleLanguage,
-          stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
-          jit: !appOptions.aot,
-        }),
-      ],
-      build: {
-        ssr: appOptions.serverEntry,
-        outDir: outputOptions.serverDir,
-        emptyOutDir: false,
-        target: 'es2022',
-        minify: false,
-        sourcemap: appOptions.sourceMap.scripts,
-        [bundlerOptionsKey]: {
+        const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
+        const browserBundlerOptions = {
+          input: entryInputs,
+          external: externalPatterns.length > 0 ? externalPatterns : undefined,
           output: {
             format: 'es',
-            entryFileNames: '[name].mjs',
+            entryFileNames: hashBundles ? '[name]-[hash].js' : '[name].js',
+            chunkFileNames: appOptions.namedChunks
+              ? hashBundles
+                ? '[name]-[hash].js'
+                : '[name].js'
+              : hashBundles
+                ? 'chunk-[hash].js'
+                : 'chunk-[name].js',
+            assetFileNames: hashMedia
+              ? `${outputOptions.media}/[name]-[hash][extname]`
+              : `${outputOptions.media}/[name][extname]`,
           },
-        },
+        };
+
+        const prebuildGlobalStylesPromise = Promise.all(
+          appOptions.globalStyles.map((styleBundle) =>
+            compileGlobalStyleBundle(styleBundle, appOptions),
+          ),
+        );
+        const prebuildGlobalScriptsPromise = Promise.all(
+          appOptions.globalScripts.map((scriptBundle) =>
+            compileGlobalScriptBundle(scriptBundle, appOptions),
+          ),
+        );
+        const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
+        prebuildGlobalStylesPromise.catch(() => {});
+        prebuildGlobalScriptsPromise.catch(() => {});
+        prebuildAssetsPromise.catch(() => {});
+
+        const buildOutput = await viteBuild({
+          configFile: false,
+          envDir: false,
+          root: appOptions.workspaceRoot,
+          base: appOptions.deployUrl || appOptions.baseHref || './',
+          mode: appOptions.optimization.scripts ? 'production' : 'development',
+          logLevel: 'silent',
+          publicDir: false,
+          define: defineMap,
+          resolve: {
+            preserveSymlinks: appOptions.preserveSymlinks,
+            alias: appOptions.fileReplacements.map((r) => ({
+              find: r.replace,
+              replacement: r.with,
+            })),
+            ...(appOptions.conditions ? { conditions: appOptions.conditions } : {}),
+          },
+          css: {
+            preprocessorOptions: {
+              scss: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
+              sass: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
+            },
+          },
+          plugins: [
+            createVirtualEntryPlugin(appOptions),
+            ...angular({
+              tsconfig: appOptions.tsconfigPath,
+              workspaceRoot: appOptions.workspaceRoot,
+              fileReplacements: appOptions.fileReplacements,
+              hmr: false,
+              sourceMap: appOptions.sourceMap.scripts,
+              inlineStyleLanguage: appOptions.inlineStyleLanguage,
+              stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
+              jit: !appOptions.aot,
+              suppressViteDiagnosticsLog: true,
+              onDiagnostics: recordDiagnostics,
+              onComponentStylesCollected(styles) {
+                collectedComponentStyles = styles;
+              },
+            }),
+            ...(extensions?.plugins || []),
+          ],
+          build: {
+            outDir: browserOutDir,
+            emptyOutDir: false,
+            target: 'es2022',
+            minify: appOptions.optimization.scripts ? (isRolldownVite ? 'oxc' : 'esbuild') : false,
+            cssMinify: appOptions.optimization.styles.minify
+              ? isRolldownVite
+                ? 'lightningcss'
+                : true
+              : false,
+            sourcemap: appOptions.sourceMap.scripts
+              ? appOptions.sourceMap.hidden
+                ? 'hidden'
+                : true
+              : false,
+            [bundlerOptionsKey]: browserBundlerOptions,
+          },
+        });
+
+        const bundlerResults = Array.isArray(buildOutput) ? buildOutput : [buildOutput];
+        const emittedOutputs = bundlerResults.flatMap((r) => r.output || []);
+        const classifiedBrowser = classifyBundlerOutputs(emittedOutputs);
+
+        /** @type {Array<{ files: string[], names: string[], initial: boolean }>} */
+        const budgetChunks = [];
+        /** @type {Array<{ name: string, size: number, componentStyle?: boolean }>} */
+        const budgetAssets = [];
+        /** @type {Array<{ path: string, contents: Buffer | Uint8Array | string, size: number, initial: boolean, name: string }>} */
+        const statsFiles = [];
+
+        let polyfillsBundleFile = null;
+        let polyfillsContent = '';
+        let mainBundleFile = null;
+        let mainContent = '';
+
+        for (const entry of classifiedBrowser) {
+          if (entry.kind === 'chunk') {
+            budgetChunks.push({
+              files: [entry.fileName],
+              names: entry.name !== '-' ? [entry.name] : [],
+              initial: entry.initial,
+            });
+            budgetAssets.push({
+              name: entry.fileName,
+              size: entry.size,
+            });
+            statsFiles.push({
+              path: entry.fileName,
+              contents: entry.contents,
+              size: entry.size,
+              initial: entry.initial,
+              name: entry.name,
+            });
+            if (entry.item.name === 'polyfills' && entry.item.isEntry) {
+              polyfillsBundleFile = entry.fileName;
+              polyfillsContent = entry.contents;
+            } else if (entry.item.name === 'main' && entry.item.isEntry) {
+              mainBundleFile = entry.fileName;
+              mainContent = entry.contents;
+            }
+          } else {
+            budgetAssets.push({
+              name: entry.fileName,
+              size: entry.size,
+            });
+            if (/\.(?:css|m?js)$/.test(entry.fileName)) {
+              statsFiles.push({
+                path: entry.fileName,
+                contents: entry.contents,
+                size: entry.size,
+                initial: entry.initial,
+                name: entry.name,
+              });
+            }
+          }
+        }
+
+        const [compiledGlobalStyles, compiledGlobalScripts, resolvedAssetFiles] =
+          await Promise.all([
+            prebuildGlobalStylesPromise,
+            prebuildGlobalScriptsPromise,
+            prebuildAssetsPromise,
+          ]);
+
+        // Emit global styles
+        const injectedStylesForHtml = [];
+        for (let i = 0; i < appOptions.globalStyles.length; i++) {
+          const styleBundle = appOptions.globalStyles[i];
+          const css = compiledGlobalStyles[i];
+          const fileName = hashBundles
+            ? `${styleBundle.name}-${shortContentHash(css)}.css`
+            : `${styleBundle.name}.css`;
+          await writeFile(path.join(browserOutDir, fileName), css, 'utf8');
+          const size = Buffer.byteLength(css, 'utf8');
+          budgetChunks.push({
+            files: [fileName],
+            names: [styleBundle.name],
+            initial: styleBundle.initial,
+          });
+          budgetAssets.push({ name: fileName, size });
+          statsFiles.push({
+            path: fileName,
+            contents: css,
+            size,
+            initial: styleBundle.initial,
+            name: styleBundle.name,
+          });
+          if (styleBundle.initial) {
+            injectedStylesForHtml.push({ href: fileName, content: css });
+          }
+        }
+
+        // Emit global scripts
+        const injectedScriptsForHtml = [];
+        for (let i = 0; i < appOptions.globalScripts.length; i++) {
+          const scriptBundle = appOptions.globalScripts[i];
+          const js = compiledGlobalScripts[i];
+          const fileName = hashBundles
+            ? `${scriptBundle.name}-${shortContentHash(js)}.js`
+            : `${scriptBundle.name}.js`;
+          await writeFile(path.join(browserOutDir, fileName), js, 'utf8');
+          const size = Buffer.byteLength(js, 'utf8');
+          budgetChunks.push({
+            files: [fileName],
+            names: [scriptBundle.name],
+            initial: scriptBundle.initial,
+          });
+          budgetAssets.push({ name: fileName, size });
+          statsFiles.push({
+            path: fileName,
+            contents: js,
+            size,
+            initial: scriptBundle.initial,
+            name: scriptBundle.name,
+          });
+          if (scriptBundle.initial) {
+            injectedScriptsForHtml.push({
+              src: fileName,
+              isModule: false,
+              defer: true,
+              content: js,
+            });
+          }
+        }
+
+        // Copy static assets
+        await Promise.all(
+          resolvedAssetFiles.map(async (asset) => {
+            const destAbs = path.join(browserOutDir, asset.destination);
+            await mkdir(path.dirname(destAbs), { recursive: true });
+            await copyFile(asset.source, destAbs);
+          }),
+        );
+
+        // Transform and write index.html
+        if (appOptions.indexHtmlOptions && fs.existsSync(appOptions.indexHtmlOptions.input)) {
+          const rawHtml = await readFile(appOptions.indexHtmlOptions.input, 'utf8');
+          const htmlScripts = [...injectedScriptsForHtml];
+          if (polyfillsBundleFile) {
+            htmlScripts.push({
+              src: polyfillsBundleFile,
+              isModule: true,
+              content: polyfillsContent,
+            });
+          }
+          if (mainBundleFile) {
+            htmlScripts.push({
+              src: mainBundleFile,
+              isModule: true,
+              content: mainContent,
+            });
+          }
+
+          let finalHtml = transformIndexHtmlContent({
+            html: rawHtml,
+            baseHref: appOptions.baseHref,
+            deployUrl: appOptions.deployUrl,
+            crossOrigin: appOptions.crossOrigin,
+            sri: appOptions.subresourceIntegrity,
+            styles: injectedStylesForHtml,
+            scripts: htmlScripts,
+          });
+
+          if (typeof extensions?.indexHtmlTransformer === 'function') {
+            finalHtml = await extensions.indexHtmlTransformer(finalHtml);
+          }
+
+          const outHtmlPath = path.join(browserOutDir, appOptions.indexHtmlOptions.output);
+          await mkdir(path.dirname(outHtmlPath), { recursive: true });
+          await writeFile(outHtmlPath, finalHtml, 'utf8');
+        }
+
+        // Optional SSR server bundle when configured
+        const serverStats = [];
+        if (appOptions.ssr && appOptions.serverEntry && fs.existsSync(appOptions.serverEntry)) {
+          await mkdir(outputOptions.serverDir, { recursive: true });
+          const serverBuildOut = await viteBuild({
+            configFile: false,
+            envDir: false,
+            root: appOptions.workspaceRoot,
+            mode: appOptions.optimization.scripts ? 'production' : 'development',
+            logLevel: 'silent',
+            publicDir: false,
+            define: {
+              ...defineMap,
+              ngServerMode: 'true',
+            },
+            resolve: {
+              preserveSymlinks: appOptions.preserveSymlinks,
+              alias: appOptions.fileReplacements.map((r) => ({
+                find: r.replace,
+                replacement: r.with,
+              })),
+            },
+            plugins: [
+              ...angular({
+                tsconfig: appOptions.tsconfigPath,
+                workspaceRoot: appOptions.workspaceRoot,
+                fileReplacements: appOptions.fileReplacements,
+                hmr: false,
+                sourceMap: appOptions.sourceMap.scripts,
+                inlineStyleLanguage: appOptions.inlineStyleLanguage,
+                stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
+                jit: !appOptions.aot,
+                suppressViteDiagnosticsLog: true,
+                onDiagnostics: recordDiagnostics,
+              }),
+            ],
+            build: {
+              ssr: appOptions.serverEntry,
+              outDir: outputOptions.serverDir,
+              emptyOutDir: false,
+              target: 'es2022',
+              minify: false,
+              sourcemap: appOptions.sourceMap.scripts,
+              [bundlerOptionsKey]: {
+                output: {
+                  format: 'es',
+                  entryFileNames: '[name].mjs',
+                },
+              },
+            },
+          });
+
+          const srvResults = Array.isArray(serverBuildOut) ? serverBuildOut : [serverBuildOut];
+          const srvClassified = classifyBundlerOutputs(
+            srvResults.flatMap((r) => r.output || []),
+          );
+          for (const entry of srvClassified) {
+            if (/\.(?:css|m?js)$/.test(entry.fileName)) {
+              serverStats.push({
+                initial: entry.initial,
+                stats: [entry.fileName, entry.name, entry.size, '-'],
+              });
+            }
+          }
+        }
+
+        // Add component stylesheets for `anyComponentStyle` budget checks
+        for (const compStyle of collectedComponentStyles) {
+          budgetAssets.push({
+            name: path.relative(appOptions.workspaceRoot, compStyle.file),
+            size: compStyle.size,
+            componentStyle: true,
+          });
+        }
+
+        const budgetResults = checkBudgets(appOptions.budgets, {
+          chunks: budgetChunks,
+          assets: budgetAssets,
+        });
+
+        const showTransferSizes = Boolean(
+          appOptions.optimization.scripts || appOptions.optimization.styles.minify,
+        );
+        const estimatedTransferSizes = showTransferSizes
+          ? await calculateEstimatedTransferSizes(statsFiles)
+          : undefined;
+
+        const browserStats = statsFiles.map((f) => ({
+          initial: f.initial,
+          stats: [
+            f.path,
+            f.name ?? '-',
+            f.size,
+            estimatedTransferSizes?.get(f.path) ?? '-',
+          ],
+        }));
+
+        if (appOptions.statsJson) {
+          await writeFile(
+            path.join(outputOptions.base, 'stats.json'),
+            JSON.stringify({ chunks: budgetChunks, assets: budgetAssets }, null, 2),
+            'utf8',
+          );
+        }
+
+        return {
+          budgetChunks,
+          budgetAssets,
+          budgetResults,
+          browserStats,
+          serverStats,
+          showTransferSizes,
+        };
       },
-    });
+    );
+  } catch (err) {
+    const durationSec = ((performance.now() - startTime) / 1000).toFixed(3);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    logger.info(
+      `Application bundle generation failed. [${durationSec} seconds] - ${new Date().toISOString()}\n`,
+    );
+    const allErrors = compilerErrors.length > 0 ? compilerErrors : [rawMsg];
+    if (compilerWarnings.length > 0) {
+      logger.warn(compilerWarnings.map((w) => formatBuildMessage(w, 'warning', colors)).join('\n'));
+    }
+    logger.error(allErrors.map((e) => formatBuildMessage(e, 'error', colors)).join('\n'));
+    return {
+      success: false,
+      outputPath: outputOptions.base,
+      browserOutputPath: browserOutDir,
+      errors: allErrors,
+    };
   }
 
-  // Add component stylesheets for `anyComponentStyle` budget checks
-  for (const compStyle of collectedComponentStyles) {
-    budgetAssets.push({
-      name: path.relative(appOptions.workspaceRoot, compStyle.file),
-      size: compStyle.size,
-      componentStyle: true,
-    });
-  }
+  const {
+    budgetChunks,
+    budgetAssets,
+    budgetResults,
+    browserStats,
+    serverStats,
+    showTransferSizes,
+  } = executionOutcome;
 
-  const budgetResults = checkBudgets(appOptions.budgets, {
-    chunks: budgetChunks,
-    assets: budgetAssets,
-  });
-
+  const warnings = [...compilerWarnings];
+  const errors = [...compilerErrors];
   let hasBudgetError = false;
   for (const br of budgetResults) {
     if (br.severity === 'error') {
       hasBudgetError = true;
-      logger.error(`Error: ${br.message}`);
+      errors.push(br.message);
     } else {
-      logger.warn(`Warning: ${br.message}`);
+      warnings.push(br.message);
     }
-  }
-
-  if (appOptions.statsJson) {
-    await writeFile(
-      path.join(outputOptions.base, 'stats.json'),
-      JSON.stringify({ chunks: budgetChunks, assets: budgetAssets }, null, 2),
-      'utf8',
-    );
   }
 
   const durationSec = ((performance.now() - startTime) / 1000).toFixed(3);
@@ -636,14 +824,42 @@ export async function executeApplicationBuild(
       return sum + (asset?.size ?? 0);
     }, 0);
 
-  logger.info(
-    `Initial chunk files | Total: ${formatSize(initialTotal)}\n` +
-      `Output location: ${outputOptions.base}\n` +
-      `Application bundle generation ${hasBudgetError ? 'failed' : 'complete'}. [${durationSec} seconds]`,
+  const tableText = generateEsbuildBuildStatsTable(
+    [browserStats, serverStats],
+    colors,
+    true,
+    showTransferSizes,
+    budgetResults,
+    appOptions.verbose,
   );
 
+  const hasError = hasBudgetError || errors.length > 0;
+  const logs = [];
+  if (tableText) {
+    logs.push(tableText + '\n');
+  }
+  logs.push(
+    `Application bundle generation ${hasError ? 'failed' : 'complete'}. [${durationSec} seconds] - ${new Date().toISOString()}\n`,
+  );
+  logger.info(logs.join('\n'));
+
+  if (warnings.length > 0) {
+    logger.warn(warnings.map((w) => formatBuildMessage(w, 'warning', colors)).join('\n'));
+  }
+  if (errors.length > 0) {
+    logger.error(errors.map((e) => formatBuildMessage(e, 'error', colors)).join('\n'));
+  }
+
+  if (appOptions.watch && !extensions?.rebuild && (appOptions.progress ?? true)) {
+    logger.info('Watch mode enabled. Watching for file changes...');
+  }
+
+  if (!hasError && !extensions?.skipOutputLocationLog) {
+    logger.info(`Output location: ${outputOptions.base}\n`);
+  }
+
   return {
-    success: !hasBudgetError,
+    success: !hasError,
     outputPath: outputOptions.base,
     browserOutputPath: browserOutDir,
     stats: {
@@ -756,13 +972,16 @@ export async function* buildApplication(options = {}, context = {}, extensions) 
         resolveNext = resolve;
       });
       if (closed) break;
+      if (normalized.clearScreen) {
+        console.clear();
+      }
       const nextResult = await executeApplicationBuild(
         {
           ...normalized,
           outputOptions: { ...normalized.outputOptions, clean: false },
         },
         logger,
-        extensions,
+        { ...(extensions || {}), rebuild: true },
       );
       yield nextResult;
     }

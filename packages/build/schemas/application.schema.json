@@ -277,6 +277,7 @@
     "poll": { "type": "number" },
     "verbose": { "type": "boolean", "default": false },
     "progress": { "type": "boolean", "default": true },
+    "colors": { "type": "boolean" },
     "clearScreen": { "type": "boolean", "default": false },
     "serviceWorker": {
       "oneOf": [{ "type": "boolean" }, { "type": "string" }],

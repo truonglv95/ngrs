@@ -11,6 +11,16 @@ export {
   checkBudgets,
   formatSize,
 } from './budgets.mjs';
+export {
+  ansiColors,
+  calculateEstimatedTransferSizes,
+  formatBuildMessage,
+  generateEsbuildBuildStatsTable,
+  getEntryPointName,
+  resolveColorsOption,
+  supportColor,
+  withProgress,
+} from './stats-table.mjs';
 export { transformIndexHtmlContent } from './index-html.mjs';
 export {
   loadProxyConfiguration,

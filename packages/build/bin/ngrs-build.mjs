@@ -236,6 +236,20 @@ function parseCliArgs(argv) {
         case '--verbose':
           overrides.verbose = parseBooleanInline(long.value, true);
           break;
+        case '--progress':
+          overrides.progress = parseBooleanInline(long.value, true);
+          break;
+        case '--no-progress':
+          overrides.progress = false;
+          break;
+        case '--color':
+        case '--colors':
+          overrides.colors = parseBooleanInline(long.value, true);
+          break;
+        case '--no-color':
+        case '--no-colors':
+          overrides.colors = false;
+          break;
         case '--port':
           overrides.port = Number(takeValue(long.value));
           break;

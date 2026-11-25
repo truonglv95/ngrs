@@ -529,9 +529,12 @@ export function angularCompilerPlugin(options = {}) {
     options.onDiagnostics?.(diagnostics);
     const { warnings, errors, firstError } = formatDiagnostics(diagnostics, workspaceRoot);
     const logger = resolvedConfig?.logger ?? console;
+    const suppressLog = Boolean(options.suppressViteDiagnosticsLog);
 
-    for (const warn of warnings) {
-      logger.warn(warn);
+    if (!suppressLog) {
+      for (const warn of warnings) {
+        logger.warn(warn);
+      }
     }
 
     if (errors.length > 0) {
@@ -550,7 +553,9 @@ export function angularCompilerPlugin(options = {}) {
               : undefined,
         });
       } else {
-        logger.error(combined);
+        if (!suppressLog) {
+          logger.error(combined);
+        }
         if (viteServer?.ws) {
           viteServer.ws.send({
             type: 'error',
@@ -806,6 +811,7 @@ export function angularCompilerPlugin(options = {}) {
       } else {
         surfaceDiagnostics(compiler.getDiagnostics(), this, null);
       }
+      options.onCompilerReady?.(compiler);
     },
 
     async generateBundle() {
@@ -961,9 +967,13 @@ export function angularCompilerPlugin(options = {}) {
 
         if (rebuildTargets.length === 0) {
           // Global stylesheet or unrelated static HTML file — let Vite handle natively
+          if (/\.(?:css|scss|sass|less)$/i.test(normFile)) {
+            options.onDevServerUpdate?.({ kind: 'style-update', file: cleanFile });
+          }
           return undefined;
         }
 
+        const resourceRebuildStart = performance.now();
         if (affectedStylePaths.size > 0) {
           try {
             const overrides = await preprocessComponentStyles([...affectedStylePaths]);
@@ -972,16 +982,20 @@ export function angularCompilerPlugin(options = {}) {
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            resolvedConfig?.logger?.error(msg);
+            if (!options.suppressViteDiagnosticsLog) {
+              resolvedConfig?.logger?.error(msg);
+            }
             ctx.server.ws.send({
               type: 'error',
               err: { message: msg, stack: '', id: cleanFile, plugin: 'ngrs:angular-compiler' },
             });
+            options.onDevServerUpdate?.({ kind: 'error', file: cleanFile, message: msg });
             return [];
           }
         }
 
         const rebuildResult = compiler.rebuild(rebuildTargets);
+        const resourceRebuildMs = performance.now() - resourceRebuildStart;
         for (const target of rebuildTargets) {
           recordSnapshot(target);
         }
@@ -1021,18 +1035,34 @@ export function angularCompilerPlugin(options = {}) {
             }
           }
           if (sentLiveHmr) {
+            options.onDevServerUpdate?.({
+              kind: 'component-update',
+              file: cleanFile,
+              durationMs: resourceRebuildMs,
+            });
             return passthroughCssMods;
           }
         }
 
         if (invalidatedOwnerMods.length > 0) {
+          options.onDevServerUpdate?.({
+            kind: 'reload',
+            file: cleanFile,
+            durationMs: resourceRebuildMs,
+          });
           return [...invalidatedOwnerMods, ...passthroughCssMods];
         }
         ctx.server.ws.send({ type: 'full-reload', path: '*' });
+        options.onDevServerUpdate?.({
+          kind: 'reload',
+          file: cleanFile,
+          durationMs: resourceRebuildMs,
+        });
         return [];
       }
 
       // 2. Handle .ts / fileReplacements / tsconfig.json changes
+      const tsRebuildStart = performance.now();
       compiler.rebuild([cleanFile]);
       recordSnapshot(cleanFile);
 
@@ -1051,6 +1081,7 @@ export function angularCompilerPlugin(options = {}) {
         }
       }
 
+      const tsRebuildMs = performance.now() - tsRebuildStart;
       surfaceDiagnostics(compiler.getDiagnostics(), null, ctx.server);
 
       // Refresh HMR cache for modified .ts components if applicable and invalidate Vite moduleGraph
@@ -1068,6 +1099,12 @@ export function angularCompilerPlugin(options = {}) {
           }
         }
       }
+
+      options.onDevServerUpdate?.({
+        kind: 'reload',
+        file: cleanFile,
+        durationMs: tsRebuildMs,
+      });
 
       const invalidated = invalidateOwnerModules(ctx.server, changedTsPaths);
       if (invalidated.length > 0) {

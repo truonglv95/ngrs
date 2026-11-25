@@ -58,6 +58,13 @@
     "verbose": {
       "type": "boolean"
     },
+    "progress": {
+      "type": "boolean",
+      "default": true
+    },
+    "colors": {
+      "type": "boolean"
+    },
     "liveReload": {
       "type": "boolean",
       "default": true

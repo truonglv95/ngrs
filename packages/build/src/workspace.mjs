@@ -664,6 +664,7 @@ export function normalizeApplicationOptions(
     poll: rawOptions.poll,
     verbose: Boolean(rawOptions.verbose ?? false),
     progress: Boolean(rawOptions.progress ?? true),
+    colors: typeof rawOptions.colors === 'boolean' ? rawOptions.colors : undefined,
     clearScreen: Boolean(rawOptions.clearScreen ?? false),
     ssr: rawOptions.ssr ?? false,
   };
@@ -733,5 +734,8 @@ export function normalizeDevServerOptions(
     watch: rawServeOptions.watch ?? true,
     poll: rawServeOptions.poll,
     verbose: Boolean(rawServeOptions.verbose ?? false),
+    progress: Boolean(rawServeOptions.progress ?? true),
+    colors: typeof rawServeOptions.colors === 'boolean' ? rawServeOptions.colors : undefined,
+    clearScreen: Boolean(rawServeOptions.clearScreen ?? false),
   };
 }
