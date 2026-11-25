@@ -304,7 +304,38 @@ impl NgCompilerHost {
     /// Creates a `tsrs_compiler::Program` for `self.input_files` with `ts_options` (disabling
     /// `canonical_diagnostics` so per-file semantic diagnostics remain queryable).
     pub fn create_program(&self, ts_options: P<CompilerOptions>) -> &'static Program {
+        self.create_or_reuse_program(ts_options, None, None)
+    }
+
+    /// Creates a `tsrs_compiler::Program` respecting `ts_options.single_threaded`, attempting
+    /// `Program::reuse_program` first when `old_program` and `single_changed_file` are supplied
+    /// and structurally compatible.
+    pub fn create_or_reuse_program(
+        &self,
+        ts_options: P<CompilerOptions>,
+        old_program: Option<&'static Program>,
+        single_changed_file: Option<&str>,
+    ) -> &'static Program {
+        let want_single_threaded = ts_options.single_threaded.is_true();
         let (program_files, host) = self.prepare_program_inputs_and_host();
+
+        if let (Some(old_prog), Some(changed_file)) = (old_program, single_changed_file)
+            && old_prog.single_threaded() == want_single_threaded
+            && program_files == old_prog.command_line().file_names()
+        {
+            let cwd = self.delegate.get_current_directory();
+            let cs = self.delegate.use_case_sensitive_file_names();
+            let norm = tspath::get_normalized_absolute_path(changed_file, &cwd);
+            let changed_path = tspath::to_path(&norm, &cwd, cs);
+            if old_prog.files_by_path().contains_key(&changed_path) {
+                let (reused_prog, _, reused) =
+                    old_prog.reuse_program(&changed_path, Arc::clone(&host), None, None);
+                if reused && let Some(prog) = reused_prog {
+                    return prog;
+                }
+            }
+        }
+
         let cmd = P::new(new_parsed_command_line(
             ts_options,
             program_files,

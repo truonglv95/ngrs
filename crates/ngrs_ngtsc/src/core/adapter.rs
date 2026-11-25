@@ -73,6 +73,15 @@ pub trait NgCompilerAdapter: SourceFileTypeIdentifier {
     /// Writes `data` to `file_name` in the underlying [`FileSystem`](crate::file_system::FileSystem).
     fn write_file(&self, file_name: &str, data: &str) -> Result<(), String>;
 
+    /// Writes a batch of `(file_name, data)` output files (parallelizing I/O when supported by the
+    /// underlying host).
+    fn write_files(&self, files: &[(String, String)], _parallel: bool) -> Result<(), String> {
+        for (file_name, data) in files {
+            self.write_file(file_name, data)?;
+        }
+        Ok(())
+    }
+
     /// Returns the current working directory.
     fn get_current_directory(&self) -> String;
 
@@ -331,6 +340,25 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
             obs(file_name, data);
         }
         res
+    }
+
+    fn write_files(&self, files: &[(String, String)], parallel: bool) -> Result<(), String> {
+        if parallel && files.len() > 4 && self.write_file_observer.is_none() {
+            use rayon::prelude::*;
+            let host = &self.host;
+            tsrs_compiler::worker_pool().install(|| {
+                files
+                    .par_iter()
+                    .try_for_each(|(file_name, data)| {
+                        host.write_file(file_name, data).map_err(|e| e.to_string())
+                    })
+            })
+        } else {
+            for (file_name, data) in files {
+                self.write_file(file_name, data)?;
+            }
+            Ok(())
+        }
     }
 
     fn get_current_directory(&self) -> String {

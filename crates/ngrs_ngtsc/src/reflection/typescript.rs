@@ -98,6 +98,29 @@ impl<'a> TypeScriptReflectionHost<'a> {
         }
     }
 
+    fn with_checker_for_node<R>(
+        &self,
+        node: P<Node>,
+        f: impl FnOnce(&mut Checker) -> R,
+    ) -> Option<R> {
+        match &self.backend {
+            CheckerBackend::Borrowed(cell) => Some(f(&mut cell.borrow_mut())),
+            CheckerBackend::Program(program) => {
+                let ctx = Context::default();
+                if let Some(prog_sf) = tsrs_ast::get_source_file_of_node(node)
+                    .and_then(|sf| program.get_source_file_by_path(sf.path()))
+                {
+                    let mut handle = program.get_type_checker_for_file(&ctx, prog_sf);
+                    Some(f(&mut handle))
+                } else {
+                    let mut handle = program.get_type_checker(&ctx);
+                    Some(f(&mut handle))
+                }
+            }
+            CheckerBackend::Syntactic => None,
+        }
+    }
+
     fn checker_symbol_at_location(&self, node: P<Node>) -> Option<P<Symbol>> {
         if !tsrs_ast::is_source_file(node) && node.parent().is_none() {
             return None;
@@ -105,7 +128,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
         if tsrs_ast::is_source_file(node) && node.symbol().is_none() {
             tsrs_binder::bind_source_file(node.as_source_file_p());
         }
-        self.with_checker(|checker| {
+        self.with_checker_for_node(node, |checker| {
             let sym = checker.get_symbol_at_location_exported(node)?;
             (!checker.is_unknown_symbol(sym)).then_some(sym)
         })
@@ -113,7 +136,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
     }
 
     fn checker_shorthand_value_symbol(&self, node: P<Node>) -> Option<P<Symbol>> {
-        self.with_checker(|checker| {
+        self.with_checker_for_node(node, |checker| {
             let sym = checker.get_shorthand_assignment_value_symbol(Some(node))?;
             (!checker.is_unknown_symbol(sym)).then_some(sym)
         })
@@ -121,7 +144,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
     }
 
     fn checker_export_specifier_target(&self, node: P<Node>) -> Option<P<Symbol>> {
-        self.with_checker(|checker| {
+        self.with_checker_for_node(node, |checker| {
             let sym = checker.get_export_specifier_local_target_symbol(node)?;
             (!checker.is_unknown_symbol(sym)).then_some(sym)
         })
@@ -168,6 +191,49 @@ impl<'a> TypeScriptReflectionHost<'a> {
     }
 
     fn get_direct_import_of_identifier(&self, id: P<Node>) -> Option<Import> {
+        // Fast zero-checker binder lookup for standard `.ts` files without `declare module`:
+        // every ES `ImportDeclaration` is top-level and bound into `sf.locals()`, avoiding spinning
+        // up `CheckerPool` or locking checkers across thousands of identifier inspections!
+        if let Some(sf) = tsrs_ast::get_source_file_of_node(id)
+            && !sf.is_declaration_file()
+            && !sf
+                .statements()
+                .nodes()
+                .iter()
+                .any(|&s| s.kind() == Kind::ModuleDeclaration)
+        {
+            if sf.symbol().is_none() {
+                tsrs_binder::bind_source_file(sf);
+            }
+            if let Some(locals) = sf.locals() {
+                let top_sym = (*locals).get(id.text())?;
+                if top_sym.declarations().len() != 1 {
+                    return None;
+                }
+                let decl = top_sym.declarations()[0];
+                let import_decl = get_containing_import_declaration(decl)?;
+                let is_member_rhs = id.parent().is_some_and(|p| {
+                    (p.kind() == Kind::PropertyAccessExpression
+                        && p.as_property_access_expression().name() == id)
+                        || (p.kind() == Kind::QualifiedName && p.as_qualified_name().right() == id)
+                        || (p.kind() == Kind::PropertyAssignment
+                            && p.as_property_assignment().name() == id)
+                });
+                if is_member_rhs {
+                    return None;
+                }
+                if !is_shadowed_locally(id, id.text()) {
+                    let spec = import_decl.as_import_declaration().module_specifier();
+                    return tsrs_ast::is_string_literal(spec).then(|| Import {
+                        name: get_exported_name(decl, id),
+                        from: spec.text().to_string(),
+                        node: import_decl,
+                    });
+                }
+                return None;
+            }
+        }
+
         if let Some(symbol) = self.checker_symbol_at_location(id) {
             if symbol.declarations().len() == 1 {
                 let decl = symbol.declarations()[0];

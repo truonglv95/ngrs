@@ -1558,6 +1558,29 @@ pub trait TemplateTypeChecker {
     /// Returns the underlying `tsrs_compiler::Program` containing the latest generated TCBs.
     fn get_type_check_program(&self) -> &'static tsrs_compiler::Program;
 
+    /// Returns `true` if any analyzed file required an inline TCB modification on the user `.ts`
+    /// source file rather than an isolated `.ngtypecheck.ts` shim.
+    fn has_any_inline_type_check_blocks(&self) -> bool {
+        false
+    }
+
+    /// Returns all generated `.ngtypecheck.ts` shim paths associated with `sf`.
+    fn get_shim_paths_for_file(&self, _sf: P<SourceFile>) -> Vec<AbsoluteFsPath> {
+        Vec::new()
+    }
+
+    /// Variant of [`Self::get_diagnostics_for_file`] that reuses pre-collected semantic diagnostics
+    /// for `.ngtypecheck.ts` shims (avoiding redundant per-file checker passes when shims were
+    /// already batch-checked in parallel across `CheckerPool`).
+    fn get_diagnostics_for_file_with_precomputed_shims(
+        &mut self,
+        sf: P<SourceFile>,
+        optimize_for: OptimizeFor,
+        _precomputed_shims: &rustc_hash::FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>>,
+    ) -> Vec<TemplateDiagnostic> {
+        self.get_diagnostics_for_file(sf, optimize_for)
+    }
+
     /// Constructs a [`TemplateDiagnostic`] for `source_span` in `clazz`'s template.
     fn make_template_diagnostic(
         &self,

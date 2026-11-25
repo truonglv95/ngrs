@@ -52,6 +52,7 @@ pub struct IvyTransformOptions<'a, 'e> {
     pub enable_type_reification: bool,
     pub target: ScriptTarget,
     pub emit_context: Option<P<EmitContext>>,
+    pub precomputed_constant_pool: Option<ConstantPool>,
 }
 
 impl Default for IvyTransformOptions<'_, '_> {
@@ -68,6 +69,7 @@ impl Default for IvyTransformOptions<'_, '_> {
             enable_type_reification: false,
             target: ScriptTarget::ES2022,
             emit_context: None,
+            precomputed_constant_pool: None,
         }
     }
 }
@@ -383,7 +385,10 @@ fn transform_ivy_source_file_inner(
         .unwrap_or_else(default_translator_emit_context);
     let factory = ctx.factory.as_node_factory().clone();
 
-    let mut constant_pool = ConstantPool::new(options.is_closure_compiler_enabled);
+    let mut constant_pool = options
+        .precomputed_constant_pool
+        .take()
+        .unwrap_or_else(|| ConstantPool::new(options.is_closure_compiler_enabled));
     let mut im_config = preset_import_manager_force_namespace_imports();
     if let Some(rewriter) = options.import_rewriter.take() {
         im_config = im_config.with_rewriter(rewriter);

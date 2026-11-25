@@ -12,7 +12,13 @@ const {
   NapiProjectCompiler,
   needsLinking,
   linkFile,
+  linkFileAsync,
 } = napi;
+
+const linkFileAsyncFn =
+  typeof linkFileAsync === 'function'
+    ? linkFileAsync
+    : (filePath, source, opts) => Promise.resolve(linkFile(filePath, source, opts));
 
 /**
  * True when running under Vite 8+ powered by native Rust Rolldown (`'rolldownVersion' in vite`).
@@ -301,6 +307,13 @@ export function angularCompilerPlugin(options = {}) {
   const activeHmrUpdates = new Map();
   /** @type {Map<string, string>} normalizedAbsFilePath -> last compiled disk contents */
   const fileContentSnapshots = new Map();
+
+  /** @type {Set<string>} clean paths already served via `load` during one-shot build */
+  const servedViaLoad = new Set();
+
+  function isOneShotBuild() {
+    return resolvedConfig?.command === 'build' && !resolvedConfig?.build?.watch;
+  }
 
   function readDiskTextSafe(absPath) {
     try {
@@ -723,6 +736,9 @@ export function angularCompilerPlugin(options = {}) {
       componentStyleToPartials.clear();
       compiledComponentStyleCss.clear();
       fileContentSnapshots.clear();
+      servedViaLoad.clear();
+
+      const oneShot = isOneShotBuild();
 
       compiler = NapiProjectCompiler.open(tsconfigPath, {
         fileReplacements: normalizedReplacements,
@@ -732,8 +748,10 @@ export function angularCompilerPlugin(options = {}) {
       });
 
       const allResources = compiler.getAllResources();
-      for (const res of allResources) {
-        recordSnapshot(res);
+      if (!oneShot) {
+        for (const res of allResources) {
+          recordSnapshot(res);
+        }
       }
       const sassOverrides = await preprocessComponentStyles(allResources);
       if (sassOverrides.length > 0) {
@@ -745,52 +763,101 @@ export function angularCompilerPlugin(options = {}) {
       surfaceDiagnostics(compiler.getDiagnostics(), this, null);
     },
 
-    async transform(_code, id) {
-      if (!compiler || id.startsWith('\0')) {
-        return null;
-      }
-      const query = getQueryString(id);
-      if (query && VITE_SPECIAL_QUERY_RE.test(query)) {
-        return null;
-      }
-      const cleanId = stripQueryAndHash(id);
-      const posixId = toPosixPath(cleanId);
-      if (
-        posixId.includes('/node_modules/') ||
-        DTS_FILE_RE.test(posixId) ||
-        !TS_FILE_RE.test(posixId)
-      ) {
-        return null;
-      }
+    load: {
+      filter: {
+        id: {
+          include: TS_FILE_RE,
+          exclude: [/\/node_modules\//, DTS_FILE_RE],
+        },
+      },
+      handler(id) {
+        if (!compiler || !isOneShotBuild() || id.startsWith('\0')) {
+          return null;
+        }
+        const query = getQueryString(id);
+        if (query && VITE_SPECIAL_QUERY_RE.test(query)) {
+          return null;
+        }
+        const cleanId = stripQueryAndHash(id);
+        const posixId = toPosixPath(cleanId);
+        if (
+          posixId.includes('/node_modules/') ||
+          DTS_FILE_RE.test(posixId) ||
+          !TS_FILE_RE.test(posixId)
+        ) {
+          return null;
+        }
+        const emittedJs = compiler.getEmittedJs(cleanId);
+        if (emittedJs === null || emittedJs === undefined) {
+          return null;
+        }
+        servedViaLoad.add(cleanId);
+        const out = enableSourceMap
+          ? extractInlineSourceMap(emittedJs)
+          : { code: emittedJs, map: null };
+        return isRolldownVite ? { ...out, moduleType: 'js' } : out;
+      },
+    },
 
-      if (resolvedConfig?.command === 'serve') {
-        await syncOnDiskChangesForTs(cleanId, null);
-      }
+    transform: {
+      filter: {
+        id: {
+          include: TS_FILE_RE,
+          exclude: [/\/node_modules\//, DTS_FILE_RE],
+        },
+      },
+      async handler(_code, id) {
+        if (!compiler || id.startsWith('\0')) {
+          return null;
+        }
+        const query = getQueryString(id);
+        if (query && VITE_SPECIAL_QUERY_RE.test(query)) {
+          return null;
+        }
+        const cleanId = stripQueryAndHash(id);
+        if (servedViaLoad.has(cleanId)) {
+          return null;
+        }
+        const posixId = toPosixPath(cleanId);
+        if (
+          posixId.includes('/node_modules/') ||
+          DTS_FILE_RE.test(posixId) ||
+          !TS_FILE_RE.test(posixId)
+        ) {
+          return null;
+        }
 
-      const emittedJs = compiler.getEmittedJs(cleanId);
-      if (emittedJs === null || emittedJs === undefined) {
-        return null;
-      }
+        if (resolvedConfig?.command === 'serve') {
+          await syncOnDiskChangesForTs(cleanId, null);
+        }
 
-      recordSnapshot(cleanId);
-      const resourceDeps = compiler.getResourceDependencies(cleanId);
-      for (const dep of resourceDeps) {
-        recordSnapshot(dep);
-        this.addWatchFile(dep);
-        const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
-        const partials = componentStyleToPartials.get(normDep);
-        if (partials) {
-          for (const partialPath of partials) {
-            recordSnapshot(partialPath);
-            this.addWatchFile(partialPath);
+        const emittedJs = compiler.getEmittedJs(cleanId);
+        if (emittedJs === null || emittedJs === undefined) {
+          return null;
+        }
+
+        if (!isOneShotBuild()) {
+          recordSnapshot(cleanId);
+          const resourceDeps = compiler.getResourceDependencies(cleanId);
+          for (const dep of resourceDeps) {
+            recordSnapshot(dep);
+            this.addWatchFile(dep);
+            const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
+            const partials = componentStyleToPartials.get(normDep);
+            if (partials) {
+              for (const partialPath of partials) {
+                recordSnapshot(partialPath);
+                this.addWatchFile(partialPath);
+              }
+            }
           }
         }
-      }
 
-      if (enableSourceMap) {
-        return extractInlineSourceMap(emittedJs);
-      }
-      return { code: emittedJs, map: null };
+        if (enableSourceMap) {
+          return extractInlineSourceMap(emittedJs);
+        }
+        return { code: emittedJs, map: null };
+      },
     },
 
     async handleHotUpdate(ctx) {
@@ -1022,61 +1089,67 @@ export function angularLinkerPlugin(options = {}) {
         (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
     },
 
-    transform(code, id) {
-      if (id.startsWith('\0')) {
-        return null;
-      }
-      const cleanId = stripQueryAndHash(id);
-      const posixId = toPosixPath(cleanId);
-      if (!posixId.includes('/node_modules/') || !JS_MODULE_RE.test(posixId)) {
-        return null;
-      }
-      if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
-        return null;
-      }
-
-      const result = linkFile(cleanId, code, {
-        sourceMapping,
-        linkerJitMode,
-        unknownDeclarationVersionHandling,
-      });
-
-      if (result.diagnostics?.length) {
-        const { warnings, errors } = formatDiagnostics(
-          result.diagnostics,
-          resolvedConfig?.root ?? process.cwd(),
-        );
-        const logger = resolvedConfig?.logger ?? console;
-        for (const warn of warnings) {
-          logger.warn(warn);
+    transform: {
+      filter: {
+        id: /\/node_modules\/.*\.[cm]?js(?:$|\?)/,
+        code: /(?:ɵɵngDeclare|\\u0275)/,
+      },
+      async handler(code, id) {
+        if (id.startsWith('\0')) {
+          return null;
         }
-        if (errors.length > 0) {
-          const msg = errors.join('\n');
-          if (resolvedConfig?.command === 'build') {
-            this.error(msg);
-          } else {
-            logger.error(msg);
+        const cleanId = stripQueryAndHash(id);
+        const posixId = toPosixPath(cleanId);
+        if (!posixId.includes('/node_modules/') || !JS_MODULE_RE.test(posixId)) {
+          return null;
+        }
+        if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
+          return null;
+        }
+
+        const result = await linkFileAsyncFn(cleanId, code, {
+          sourceMapping,
+          linkerJitMode,
+          unknownDeclarationVersionHandling,
+        });
+
+        if (result.diagnostics?.length) {
+          const { warnings, errors } = formatDiagnostics(
+            result.diagnostics,
+            resolvedConfig?.root ?? process.cwd(),
+          );
+          const logger = resolvedConfig?.logger ?? console;
+          for (const warn of warnings) {
+            logger.warn(warn);
+          }
+          if (errors.length > 0) {
+            const msg = errors.join('\n');
+            if (resolvedConfig?.command === 'build') {
+              this.error(msg);
+            } else {
+              logger.error(msg);
+            }
           }
         }
-      }
 
-      if (!result.linked) {
-        return null;
-      }
-
-      let map = null;
-      if (sourceMapping && result.sourceMap) {
-        try {
-          map = JSON.parse(result.sourceMap);
-        } catch {
-          map = null;
+        if (!result.linked) {
+          return null;
         }
-      }
 
-      return {
-        code: result.code,
-        map,
-      };
+        let map = null;
+        if (sourceMapping && result.sourceMap) {
+          try {
+            map = JSON.parse(result.sourceMap);
+          } catch {
+            map = null;
+          }
+        }
+
+        return {
+          code: result.code,
+          map,
+        };
+      },
     },
   };
 }

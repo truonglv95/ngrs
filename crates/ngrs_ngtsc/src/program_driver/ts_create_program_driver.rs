@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{SourceFile, SourceFileParseOptions};
-use tsrs_compiler::{CompilerHost, Program, ProgramOptions, new_compiler_host, new_program};
+use tsrs_compiler::{CompilerHost, Program, ProgramOptions, new_program};
 use tsrs_core::tspath::{self, ComparePathsOptions, Path};
 use tsrs_core::{CompilerOptions, P, Tristate};
 use tsrs_diagnostics::Message;
@@ -19,7 +19,6 @@ use tsrs_vfs::{Entries, FS, FileInfo, FileMode};
 
 use crate::file_system::{
     AbsoluteFsPath, NgtscCompilerHost, absolute_from_source_file, is_file_system_configured,
-    try_absolute_from,
 };
 use crate::shims::{
     ShimReferenceTagger, copy_file_shim_data, is_extended, is_shim, make_shim_file_name,
@@ -305,7 +304,7 @@ impl UpdatedProgramHost {
         let sf_path = if is_file_system_configured() {
             absolute_from_source_file(&sf)
         } else {
-            try_absolute_from(sf.file_name())
+            AbsoluteFsPath::try_new(sf.file_name())
                 .unwrap_or_else(|_| AbsoluteFsPath::new_unchecked(sf.file_name()))
         };
         self.shim_suffixes.iter().all(|suffix| {
@@ -396,7 +395,15 @@ impl CompilerHost for UpdatedProgramHost {
             return Some(old_shim);
         }
 
-        let sf = self.inner.get_source_file(opts)?;
+        let sf = if !self.all_overlay_paths.contains(&opts.path)
+            && let Some(orig) = delegate_sf
+        {
+            tsrs_ast::use_id_blocks();
+            let script_kind = tsrs_core::ensure_script_kind_from_file_name(&opts.file_name);
+            tsrs_parser::parse_source_file(opts, orig.text(), script_kind)
+        } else {
+            self.inner.get_source_file(opts)?
+        };
         if let Some(orig) = delegate_sf {
             copy_file_shim_data(orig, sf);
         }
@@ -684,7 +691,7 @@ impl ProgramDriver for TsCreateProgramDriver {
             Arc::clone(&self.original_host),
             overlay_map,
         ));
-        let base_updated_host = new_compiler_host(
+        let base_updated_host = tsrs_compiler::new_cached_fs_compiler_host(
             current_dir,
             overlay_vfs,
             self.original_host.default_library_path(),
@@ -759,6 +766,7 @@ impl ProgramDriver for TsCreateProgramDriver {
         } else {
             self.options.single_threaded
         };
+        prog_opts.canonical_diagnostics = false;
 
         let new_prog = new_program(prog_opts);
         tagging_host.post_program_creation_cleanup();

@@ -35,6 +35,7 @@ tsrs_transformers = "7.1.0-beta.tsrs4"
 tsrs_declarations = "7.1.0-beta.tsrs4"
 
 # Core
+rayon = "1"
 rustc-hash = "2"
 indexmap = "2"
 serde = { version = "1", features = ["derive"] }

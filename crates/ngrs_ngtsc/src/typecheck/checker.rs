@@ -728,7 +728,11 @@ where
         let class_decl = find_class_decl_containing(sf.as_node(), sym_ref.position)?;
         let name_node = class_decl.name().unwrap_or(class_decl);
         let ctx = TsCompilerContext::default();
-        let mut checker = program.get_type_checker(&ctx);
+        let mut checker = if let Some(prog_sf) = program.get_source_file_by_path(sf.path()) {
+            program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            program.get_type_checker(&ctx)
+        };
         checker.get_symbol_at_location_exported(name_node)
     }
 
@@ -738,7 +742,13 @@ where
         is_pipe_class_symbol: bool,
     ) -> Option<P<TsSymbol>> {
         let ctx = TsCompilerContext::default();
-        let mut checker = program.get_type_checker(&ctx);
+        let mut checker = if let Some(prog_sf) =
+            get_source_file_of_node(node).and_then(|sf| program.get_source_file_by_path(sf.path()))
+        {
+            program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            program.get_type_checker(&ctx)
+        };
 
         if is_pipe_class_symbol {
             let t = checker.get_type_at_location(node);
@@ -778,7 +788,13 @@ where
         let program = self.program_driver.get_program();
         {
             let ctx = TsCompilerContext::default();
-            let mut checker = program.get_type_checker(&ctx);
+            let mut checker = if let Some(prog_sf) = get_source_file_of_node(dep.r#ref.node.name_node)
+                .and_then(|sf| program.get_source_file_by_path(sf.path()))
+            {
+                program.get_type_checker_for_file(&ctx, prog_sf)
+            } else {
+                program.get_type_checker(&ctx)
+            };
             let ts_sym = checker.get_symbol_at_location_exported(dep.r#ref.node.name_node);
             if !is_symbol_with_value_declaration(ts_sym) {
                 return None;
@@ -922,7 +938,12 @@ where
                 {
                     let program = self.program_driver.get_program();
                     let ctx = TsCompilerContext::default();
-                    let mut checker = program.get_type_checker(&ctx);
+                    let mut checker =
+                        if let Some(prog_sf) = program.get_source_file_by_path(context_sf.path()) {
+                            program.get_type_checker_for_file(&ctx, prog_sf)
+                        } else {
+                            program.get_type_checker(&ctx)
+                        };
                     let decl = checker
                         .get_type_at_location(raw_node)
                         .symbol()
@@ -996,6 +1017,27 @@ where
         sf: P<SourceFile>,
         optimize_for: OptimizeFor,
     ) -> Vec<TemplateDiagnostic> {
+        let empty = FxHashMap::default();
+        self.get_diagnostics_for_file_with_precomputed_shims(sf, optimize_for, &empty)
+    }
+
+    fn has_any_inline_type_check_blocks(&self) -> bool {
+        self.state.values().any(|fd| fd.has_inlines)
+    }
+
+    fn get_shim_paths_for_file(&self, sf: P<SourceFile>) -> Vec<AbsoluteFsPath> {
+        let sf_path = source_file_to_abs_path(&sf);
+        self.state
+            .get(&sf_path)
+            .map_or_else(Vec::new, |fd| fd.shim_data.keys().cloned().collect())
+    }
+
+    fn get_diagnostics_for_file_with_precomputed_shims(
+        &mut self,
+        sf: P<SourceFile>,
+        optimize_for: OptimizeFor,
+        precomputed_shims: &FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>>,
+    ) -> Vec<TemplateDiagnostic> {
         match optimize_for {
             OptimizeFor::WholeProgram => self.ensure_all_shims_for_all_files(),
             OptimizeFor::SingleFile => self.ensure_all_shims_for_one_file(sf),
@@ -1024,8 +1066,11 @@ where
 
             for (shim_path, shim_record) in &file_record.shim_data {
                 if let Some(shim_sf) = type_check_program.get_source_file(shim_path.as_str()) {
-                    let semantic_diags =
-                        type_check_program.get_semantic_diagnostics(&ctx, Some(shim_sf));
+                    let semantic_diags = if let Some(pre) = precomputed_shims.get(shim_path) {
+                        pre.clone()
+                    } else {
+                        type_check_program.get_semantic_diagnostics(&ctx, Some(shim_sf))
+                    };
                     let filtered = self.filter_shim_diagnostics(shim_sf, semantic_diags);
                     for diag in filtered {
                         if let Some(converted) =
@@ -1188,7 +1233,13 @@ where
         let node = self.resolve_node_at_tcb_location(location)?;
         let program = self.program_driver.get_program();
         let ctx = TsCompilerContext::default();
-        let mut checker = program.get_type_checker(&ctx);
+        let mut checker = if let Some(prog_sf) =
+            get_source_file_of_node(node).and_then(|sf| program.get_source_file_by_path(sf.path()))
+        {
+            program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            program.get_type_checker(&ctx)
+        };
         Some(checker.get_type_at_location(node))
     }
 
@@ -1276,9 +1327,15 @@ where
         let program = self.program_driver.get_program();
         let perf = self.perf;
         let engine = self.completion_cache.get(&component.id)?;
+        let comp_sf = get_source_file_of_node(component.node)
+            .and_then(|sf| program.get_source_file_by_path(sf.path()));
         in_phase_dyn(perf, PerfPhase::TtcAutocompletion, || {
             let ctx = TsCompilerContext::default();
-            let mut checker = program.get_type_checker(&ctx);
+            let mut checker = if let Some(sf) = comp_sf {
+                program.get_type_checker_for_file(&ctx, sf)
+            } else {
+                program.get_type_checker(&ctx)
+            };
             engine.collect_expression_completions(&expr, &mut checker)
         })
     }

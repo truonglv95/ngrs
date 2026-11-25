@@ -329,6 +329,8 @@ pub struct ComponentDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn Reflec
     element_schema_registry: DomElementSchemaRegistry,
     preanalyze_template_cache: RefCell<HashMap<DeclarationNode, ParsedTemplateWithSource>>,
     preanalyze_styles_cache: RefCell<HashMap<DeclarationNode, Option<Vec<String>>>>,
+    precompiled_cache:
+        RefCell<HashMap<ClassDeclaration, crate::transform::api::PrecompiledComponentOutput>>,
 }
 
 impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
@@ -388,6 +390,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             element_schema_registry: DomElementSchemaRegistry::new(),
             preanalyze_template_cache: RefCell::new(HashMap::new()),
             preanalyze_styles_cache: RefCell::new(HashMap::new()),
+            precompiled_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1542,33 +1545,40 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             return Vec::new();
         }
 
-        let mut resolution_mut = resolution.clone();
-        let per_component_deferred_deps = self
-            .can_defer_deps()
-            .then(|| self.resolve_all_deferred_dependencies(&mut resolution_mut));
-
-        let defer = Self::compile_defer_blocks(&resolution_mut);
-        let foreign_imports = Self::resolve_foreign_component_imports(analysis);
-
-        let mut meta = analysis.meta.clone();
-        meta.declarations.clone_from(&resolution_mut.declarations);
-        meta.declaration_list_emit_mode = resolution_mut.declaration_list_emit_mode;
-        meta.has_directive_dependencies = resolution_mut.has_directive_dependencies;
-        meta.defer = defer.clone();
-        meta.foreign_imports = foreign_imports;
-
         let fac = compile_ng_factory_def_field(&to_factory_metadata(
-            &meta.directive,
+            &analysis.meta.directive,
             FactoryTarget::Component,
         ));
+
+        let (def, per_component_deferred_deps, defer) =
+            if let Some(pre) = self.precompiled_cache.borrow_mut().remove(node) {
+                (pre.def, pre.per_component_deferred_deps, pre.defer)
+            } else {
+                let mut resolution_mut = resolution.clone();
+                let per_component_deferred_deps = self
+                    .can_defer_deps()
+                    .then(|| self.resolve_all_deferred_dependencies(&mut resolution_mut));
+
+                let defer = Self::compile_defer_blocks(&resolution_mut);
+                let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+                let mut meta = analysis.meta.clone();
+                meta.declarations.clone_from(&resolution_mut.declarations);
+                meta.declaration_list_emit_mode = resolution_mut.declaration_list_emit_mode;
+                meta.has_directive_dependencies = resolution_mut.has_directive_dependencies;
+                meta.defer = defer.clone();
+                meta.foreign_imports = foreign_imports;
+
+                let mut binding_parser = make_binding_parser();
+                let def = compile_component_from_metadata(&meta, pool, &mut binding_parser);
+                (def, per_component_deferred_deps, defer)
+            };
 
         let mut class_meta_data = analysis.class_metadata.clone();
         if let (Some(cm), Some(def_deps)) = (&mut class_meta_data, &per_component_deferred_deps) {
             remove_deferrable_types_from_class_metadata(cm, def_deps);
         }
 
-        let mut binding_parser = make_binding_parser();
-        let def = compile_component_from_metadata(&meta, pool, &mut binding_parser);
         let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
 
         let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
@@ -1726,33 +1736,41 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         resolution: &ComponentResolutionData,
         pool: &mut ConstantPool,
     ) -> Vec<CompileResult> {
-        let deferrable_types = if self.can_defer_deps() {
-            analysis.explicitly_deferred_types.clone()
-        } else {
-            None
-        };
+        let fac = compile_ng_factory_def_field(&to_factory_metadata(
+            &analysis.meta.directive,
+            FactoryTarget::Component,
+        ));
 
-        let defer = Self::compile_defer_blocks(resolution);
-        let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+        let (def, deferrable_types, defer) =
+            if let Some(pre) = self.precompiled_cache.borrow_mut().remove(node) {
+                (pre.def, pre.per_component_deferred_deps, pre.defer)
+            } else {
+                let deferrable_types = if self.can_defer_deps() {
+                    analysis.explicitly_deferred_types.clone()
+                } else {
+                    None
+                };
 
-        let mut meta = analysis.meta.clone();
-        meta.declarations.clone_from(&resolution.declarations);
-        meta.declaration_list_emit_mode = resolution.declaration_list_emit_mode;
-        meta.has_directive_dependencies = resolution.has_directive_dependencies;
-        meta.defer = defer.clone();
-        meta.foreign_imports = foreign_imports;
+                let defer = Self::compile_defer_blocks(resolution);
+                let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+                let mut meta = analysis.meta.clone();
+                meta.declarations.clone_from(&resolution.declarations);
+                meta.declaration_list_emit_mode = resolution.declaration_list_emit_mode;
+                meta.has_directive_dependencies = resolution.has_directive_dependencies;
+                meta.defer = defer.clone();
+                meta.foreign_imports = foreign_imports;
+
+                let mut binding_parser = make_binding_parser();
+                let def = compile_component_from_metadata(&meta, pool, &mut binding_parser);
+                (def, deferrable_types, defer)
+            };
 
         let mut class_meta_data = analysis.class_metadata.clone();
         if let (Some(cm), Some(def_types)) = (&mut class_meta_data, &deferrable_types) {
             remove_deferrable_types_from_class_metadata(cm, def_types);
         }
 
-        let fac = compile_ng_factory_def_field(&to_factory_metadata(
-            &meta.directive,
-            FactoryTarget::Component,
-        ));
-        let mut binding_parser = make_binding_parser();
-        let def = compile_component_from_metadata(&meta, pool, &mut binding_parser);
         let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
 
         let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
@@ -3248,5 +3266,77 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         let res = resolution?;
         ComponentDecoratorHandler::compile_hmr_update_declaration(self, node, analysis, res)
             .map(|decl| decl.ts_node)
+    }
+
+    fn prepare_component_precompile(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &Self::Analysis,
+        resolution: Option<&Self::Resolution>,
+        mode: CompilationMode,
+    ) -> Option<crate::transform::api::PreparedComponentPrecompile> {
+        let default_res = ComponentResolutionData::default();
+        let res = resolution.unwrap_or(&default_res);
+
+        match mode {
+            CompilationMode::Partial => None,
+            CompilationMode::Full => {
+                if analysis.template.errors().is_some_and(|e| !e.is_empty()) {
+                    return None;
+                }
+                let mut resolution_mut = res.clone();
+                let per_component_deferred_deps = self
+                    .can_defer_deps()
+                    .then(|| self.resolve_all_deferred_dependencies(&mut resolution_mut));
+                let defer = Self::compile_defer_blocks(&resolution_mut);
+                let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+                let mut meta = analysis.meta.clone();
+                meta.declarations.clone_from(&resolution_mut.declarations);
+                meta.declaration_list_emit_mode = resolution_mut.declaration_list_emit_mode;
+                meta.has_directive_dependencies = resolution_mut.has_directive_dependencies;
+                meta.defer = defer.clone();
+                meta.foreign_imports = foreign_imports;
+
+                Some(crate::transform::api::PreparedComponentPrecompile {
+                    class_decl: node.clone(),
+                    meta,
+                    per_component_deferred_deps,
+                    defer,
+                })
+            }
+            CompilationMode::Local => {
+                let per_component_deferred_deps = if self.can_defer_deps() {
+                    analysis.explicitly_deferred_types.clone()
+                } else {
+                    None
+                };
+                let defer = Self::compile_defer_blocks(res);
+                let foreign_imports = Self::resolve_foreign_component_imports(analysis);
+
+                let mut meta = analysis.meta.clone();
+                meta.declarations.clone_from(&res.declarations);
+                meta.declaration_list_emit_mode = res.declaration_list_emit_mode;
+                meta.has_directive_dependencies = res.has_directive_dependencies;
+                meta.defer = defer.clone();
+                meta.foreign_imports = foreign_imports;
+
+                Some(crate::transform::api::PreparedComponentPrecompile {
+                    class_decl: node.clone(),
+                    meta,
+                    per_component_deferred_deps,
+                    defer,
+                })
+            }
+        }
+    }
+
+    fn store_precompiled_component(
+        &self,
+        output: crate::transform::api::PrecompiledComponentOutput,
+    ) {
+        self.precompiled_cache
+            .borrow_mut()
+            .insert(output.class_decl.clone(), output);
     }
 }

@@ -77,6 +77,7 @@ export interface NapiProjectOptions {
   sourceMap?: boolean;
   compilationMode?: string;
   resourceOverrides?: Array<NapiVirtualFile>;
+  singleThreaded?: boolean;
 }
 
 export interface NapiExtractI18nOptions {
@@ -157,5 +158,11 @@ export declare function linkFile(
   source: string,
   options?: NapiLinkerOptions | null,
 ): NapiLinkResult;
+
+export declare function linkFileAsync(
+  path: string,
+  source: string,
+  options?: NapiLinkerOptions | null,
+): Promise<NapiLinkResult>;
 
 export declare function version(): string;

@@ -1847,14 +1847,25 @@ impl NgCompiler {
         self.ensure_analyzed();
 
         let effective_mode = self.effective_compilation_mode();
+        let checked_files = self.diagnostic_source_files();
 
-        // Global / program / config TypeScript diagnostics (in non-Local mode)
+        let mut precomputed_shim_diags: FxHashMap<
+            AbsoluteFsPath,
+            Vec<P<tsrs_ast::Diagnostic>>,
+        > = FxHashMap::default();
+
         if effective_mode != CompilationMode::Local {
+            if let Some(pipeline) = &mut self.pipeline {
+                pipeline
+                    .layer5
+                    .template_type_checker
+                    .generate_all_type_check_blocks();
+            }
+            precomputed_shim_diags = self.populate_whole_program_diagnostics(&checked_files);
             all.extend(self.collect_global_ts_diagnostics());
         }
 
-        // Per-file TypeScript diagnostics
-        let checked_files = self.diagnostic_source_files();
+        // Per-file TypeScript diagnostics (instant cache hit when populated above)
         for sf in &checked_files {
             all.extend(self.collect_ts_diagnostics_for_file(*sf));
         }
@@ -1895,7 +1906,11 @@ impl NgCompiler {
                     }
 
                     let ttc = &mut *pipeline.layer5.template_type_checker;
-                    for tpl_diag in ttc.get_diagnostics_for_file(*sf, OptimizeFor::WholeProgram) {
+                    for tpl_diag in ttc.get_diagnostics_for_file_with_precomputed_shims(
+                        *sf,
+                        OptimizeFor::WholeProgram,
+                        &precomputed_shim_diags,
+                    ) {
                         let mut diag = tpl_diag.into_ng_diagnostic();
                         enrich_diagnostic_guide(&mut diag);
                         per_file_ng.push(diag);
@@ -2103,10 +2118,46 @@ impl NgCompiler {
         let cwd = self.adapter.get_current_directory();
         let case_sensitive = self.adapter.use_case_sensitive_file_names();
 
-        // Step 1: Run `ivy_source_file_transformer` on every non-skipped emittable project `.ts` file!
+        let is_parallel = !self.program.single_threaded();
+
+        // Step 1A: Parallel precompilation of `@Component` 75-phase template IR + `ShadowCss`
+        // across all worker threads when emitting multiple JS files in multi-threaded mode.
+        let mut precomputed_pools = if is_parallel
+            && !emit_declaration_only
+            && files_to_emit.len() > 1
+            && custom_transformers.is_none()
+        {
+            let pipeline = self.pipeline.as_ref().expect("pipeline initialized");
+            pipeline
+                .l4()
+                .trait_compiler
+                .precompile_components_parallel(&files_to_emit, is_closure)
+        } else {
+            FxHashMap::default()
+        };
+
+        // Step 1B: Run `ivy_source_file_transformer` on every non-skipped emittable project `.ts` file!
+        #[allow(clippy::items_after_statements)]
+        struct PendingJsEmit {
+            orig_sf: P<SourceFile>,
+            transformed_sf: P<SourceFile>,
+            emit_ctx: P<tsrs_printer::EmitContext>,
+            raw_overrides: Vec<(String, String)>,
+            js_out_path: String,
+        }
+        let mut pending_js_emits: Vec<PendingJsEmit> = if !emit_declaration_only {
+            Vec::with_capacity(files_to_emit.len())
+        } else {
+            Vec::new()
+        };
+
+        // Clear any leftover thread-local `$localize` overrides prior to per-file AST translation.
+        let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
+
         for &sf in &files_to_emit {
-            let emit_ctx = default_translator_emit_context();
+            let emit_ctx = tsrs_printer::new_emit_context();
             let mut default_import_tracker = DefaultImportTracker::new();
+            let precomputed_constant_pool = precomputed_pools.remove(&sf);
 
             let transformed_sf = {
                 let pipeline = self.pipeline.as_mut().expect("pipeline initialized");
@@ -2140,6 +2191,7 @@ impl NgCompiler {
                         enable_type_reification: false,
                         target,
                         emit_context: Some(emit_ctx),
+                        precomputed_constant_pool,
                     },
                 );
 
@@ -2201,19 +2253,102 @@ impl NgCompiler {
                 transformed
             };
 
+            let raw_overrides =
+                crate::translator::typescript_ast_factory::take_raw_template_overrides();
+
             if !emit_declaration_only {
-                let js_text = emit_js_with_program_and_comments(
-                    self.program,
-                    transformed_sf,
-                    ts_options,
-                    emit_ctx,
-                    is_closure,
-                    self.options.enable_i18n_legacy_message_id_format,
-                );
                 let js_out_path = compute_js_output_path(sf, &ts_options, self.program);
-                let _ = self.adapter.write_file(&js_out_path, &js_text);
-                emitted_files.insert(js_out_path, js_text);
-                self.incremental.record_successful_emit(sf);
+                pending_js_emits.push(PendingJsEmit {
+                    orig_sf: sf,
+                    transformed_sf,
+                    emit_ctx,
+                    raw_overrides,
+                    js_out_path,
+                });
+            }
+        }
+
+        // Step 1C: Lower TS -> JS, restore synthetic pure/closure comments, print JS, and write!
+        if !pending_js_emits.is_empty() {
+            let legacy_i18n = self.options.enable_i18n_legacy_message_id_format;
+            if is_parallel && pending_js_emits.len() > 1 {
+                use rayon::prelude::*;
+
+                let program = self.program;
+                let orig_sfs: Vec<P<SourceFile>> =
+                    pending_js_emits.iter().map(|p| p.orig_sf).collect();
+                let lowered_slots: Vec<Mutex<Option<P<SourceFile>>>> = (0..pending_js_emits.len())
+                    .map(|_| Mutex::new(None))
+                    .collect();
+
+                program.bind_source_files();
+                program.for_each_checker_group(&orig_sfs, |checker, idx, _| {
+                    tsrs_ast::use_id_blocks();
+                    let p = &pending_js_emits[idx];
+                    let js_sf = lower_transformed_sf_with_checker(
+                        program,
+                        checker,
+                        p.transformed_sf,
+                        ts_options,
+                        p.emit_ctx,
+                    );
+                    *lowered_slots[idx].lock().unwrap() = Some(js_sf);
+                });
+
+                let lowered_pairs: Vec<(PendingJsEmit, P<SourceFile>)> = pending_js_emits
+                    .into_iter()
+                    .zip(lowered_slots)
+                    .map(|(p, slot)| {
+                        let js_sf = slot.into_inner().unwrap().unwrap_or(p.transformed_sf);
+                        (p, js_sf)
+                    })
+                    .collect();
+
+                let js_writes: Vec<(P<SourceFile>, String, String)> =
+                    tsrs_compiler::worker_pool().install(|| {
+                        lowered_pairs
+                            .into_par_iter()
+                            .map(|(p, js_sf)| {
+                                tsrs_ast::use_id_blocks();
+                                let js_text = print_lowered_js_with_comments(
+                                    p.transformed_sf,
+                                    js_sf,
+                                    ts_options,
+                                    p.emit_ctx,
+                                    is_closure,
+                                    legacy_i18n,
+                                    &p.raw_overrides,
+                                );
+                                (p.orig_sf, p.js_out_path, js_text)
+                            })
+                            .collect()
+                    });
+
+                let disk_batch: Vec<(String, String)> = js_writes
+                    .iter()
+                    .map(|(_, path, text)| (path.clone(), text.clone()))
+                    .collect();
+                let _ = self.adapter.write_files(&disk_batch, true);
+
+                for (orig_sf, out_path, js_text) in js_writes {
+                    emitted_files.insert(out_path, js_text);
+                    self.incremental.record_successful_emit(orig_sf);
+                }
+            } else {
+                for p in pending_js_emits {
+                    let js_text = emit_js_with_program_and_comments(
+                        self.program,
+                        p.transformed_sf,
+                        ts_options,
+                        p.emit_ctx,
+                        is_closure,
+                        legacy_i18n,
+                        &p.raw_overrides,
+                    );
+                    let _ = self.adapter.write_file(&p.js_out_path, &js_text);
+                    emitted_files.insert(p.js_out_path, js_text);
+                    self.incremental.record_successful_emit(p.orig_sf);
+                }
             }
         }
 
@@ -2267,62 +2402,173 @@ impl NgCompiler {
             }
 
             let dts_entries = captured_dts.into_inner().unwrap();
-            if let Some(pipeline) = &self.pipeline {
+            if let Some(pipeline) = &self.pipeline
+                && !dts_entries.is_empty()
+            {
                 let l1 = pipeline.l1();
                 let l2 = pipeline.l2();
 
-                for (dts_path, raw_dts_text, orig_sf_opt) in dts_entries {
-                    let emit_ctx = default_translator_emit_context();
-                    // Use the original `.ts` file's source-tree path as `dts_sf`'s `file_name`
-                    // (while marking `is_declaration_file = true`) so `RelativePathStrategy`
-                    // computes relative `.d.ts` imports relative to the source directory rather
-                    // than `outDir`, and `alias_transform` matches `export_statements` keys!
-                    let logical_dts_file_name = orig_sf_opt
-                        .map_or_else(|| dts_path.clone(), |sf| sf.file_name().to_owned());
-                    let parse_opts = SourceFileParseOptions {
-                        file_name: logical_dts_file_name.clone(),
-                        path: tspath::to_path(&logical_dts_file_name, &cwd, case_sensitive),
-                        external_module_indicator_options: ExternalModuleIndicatorOptions::default(),
-                    };
-                    let dts_sf = parse_source_file(parse_opts, &raw_dts_text, ScriptKind::TS);
-                    dts_sf.is_declaration_file.set(true);
+                if is_parallel && dts_entries.len() > 1 {
+                    use rayon::prelude::*;
 
-                    if let Some(orig_sf) = orig_sf_opt {
-                        emit_ctx.set_original_ex(dts_sf.as_node(), orig_sf.as_node(), true);
-                    }
+                    let parsed_dts: Vec<(String, P<SourceFile>, Option<P<SourceFile>>)> =
+                        tsrs_compiler::worker_pool().install(|| {
+                            dts_entries
+                                .into_par_iter()
+                                .map(|(dts_path, raw_dts_text, orig_sf_opt)| {
+                                    tsrs_ast::use_id_blocks();
+                                    let logical_dts_file_name = orig_sf_opt
+                                        .map_or_else(|| dts_path.clone(), |sf| sf.file_name().to_owned());
+                                    let parse_opts = SourceFileParseOptions {
+                                        file_name: logical_dts_file_name.clone(),
+                                        path: tspath::to_path(
+                                            &logical_dts_file_name,
+                                            &cwd,
+                                            case_sensitive,
+                                        ),
+                                        external_module_indicator_options:
+                                            ExternalModuleIndicatorOptions::default(),
+                                    };
+                                    let dts_sf =
+                                        parse_source_file(parse_opts, &raw_dts_text, ScriptKind::TS);
+                                    dts_sf.is_declaration_file.set(true);
+                                    (dts_path, dts_sf, orig_sf_opt)
+                                })
+                                .collect()
+                        });
 
-                    let mut transformed_dts = transform_dts_source_file(
-                        dts_sf,
-                        &l1.dts_transforms,
-                        &l1.reflector,
-                        &l2.ref_emitter,
-                        None,
-                        Some(emit_ctx),
-                    );
+                    let mut transformed_dts_entries: Vec<(
+                        String,
+                        P<SourceFile>,
+                        P<tsrs_printer::EmitContext>,
+                        Option<P<SourceFile>>,
+                    )> = Vec::with_capacity(parsed_dts.len());
 
-                    if l2.alias_exports_in_dts {
-                        transformed_dts = alias_transform(
-                            transformed_dts,
-                            pipeline.l4().trait_compiler.export_statements(),
+                    for (dts_path, dts_sf, orig_sf_opt) in parsed_dts {
+                        let emit_ctx = tsrs_printer::new_emit_context();
+                        if let Some(orig_sf) = orig_sf_opt {
+                            emit_ctx.set_original_ex(dts_sf.as_node(), orig_sf.as_node(), true);
+                        }
+                        let mut transformed_dts = transform_dts_source_file(
+                            dts_sf,
+                            &l1.dts_transforms,
+                            &l1.reflector,
+                            &l2.ref_emitter,
+                            None,
                             Some(emit_ctx),
                         );
+                        if l2.alias_exports_in_dts {
+                            transformed_dts = alias_transform(
+                                transformed_dts,
+                                pipeline.l4().trait_compiler.export_statements(),
+                                Some(emit_ctx),
+                            );
+                        }
+                        transformed_dts_entries.push((
+                            dts_path,
+                            transformed_dts,
+                            emit_ctx,
+                            orig_sf_opt,
+                        ));
                     }
 
-                    let mut final_dts_text = print_source_file(transformed_dts, Some(emit_ctx));
-                    if let (Some(flat_id), Some(flat_ts)) =
-                        (self.options.flat_module_id.as_deref(), flat_index_ts_path.as_ref())
-                        && orig_sf_opt.is_some_and(|sf| sf.file_name() == flat_ts.as_str())
-                        && !final_dts_text.contains("<amd-module")
-                    {
-                        final_dts_text =
-                            format!("/// <amd-module name=\"{flat_id}\" />\n{final_dts_text}");
+                    let flat_module_id = self.options.flat_module_id.as_deref();
+                    let flat_ts_ref = flat_index_ts_path.as_ref();
+
+                    let printed_dts: Vec<(String, String, Option<P<SourceFile>>)> =
+                        tsrs_compiler::worker_pool().install(|| {
+                            transformed_dts_entries
+                                .into_par_iter()
+                                .map(|(dts_path, transformed_dts, emit_ctx, orig_sf_opt)| {
+                                    tsrs_ast::use_id_blocks();
+                                    let mut final_dts_text =
+                                        print_source_file(transformed_dts, Some(emit_ctx));
+                                    if let (Some(flat_id), Some(flat_ts)) =
+                                        (flat_module_id, flat_ts_ref)
+                                        && orig_sf_opt
+                                            .is_some_and(|sf| sf.file_name() == flat_ts.as_str())
+                                        && !final_dts_text.contains("<amd-module")
+                                    {
+                                        final_dts_text = format!(
+                                            "/// <amd-module name=\"{flat_id}\" />\n{final_dts_text}"
+                                        );
+                                    }
+                                    (dts_path, final_dts_text, orig_sf_opt)
+                                })
+                                .collect()
+                        });
+
+                    let dts_disk_batch: Vec<(String, String)> = printed_dts
+                        .iter()
+                        .map(|(p, t, _)| (p.clone(), t.clone()))
+                        .collect();
+                    let _ = self.adapter.write_files(&dts_disk_batch, true);
+
+                    for (dts_path, final_dts_text, orig_sf_opt) in printed_dts {
+                        emitted_files.insert(dts_path, final_dts_text);
+                        if let Some(orig_sf) = orig_sf_opt
+                            && !orig_sf.is_declaration_file()
+                        {
+                            self.incremental.record_successful_emit(orig_sf);
+                        }
                     }
-                    let _ = self.adapter.write_file(&dts_path, &final_dts_text);
-                    emitted_files.insert(dts_path, final_dts_text);
-                    if let Some(orig_sf) = orig_sf_opt
-                        && !orig_sf.is_declaration_file()
-                    {
-                        self.incremental.record_successful_emit(orig_sf);
+                } else {
+                    for (dts_path, raw_dts_text, orig_sf_opt) in dts_entries {
+                        let emit_ctx = tsrs_printer::new_emit_context();
+                        // Use the original `.ts` file's source-tree path as `dts_sf`'s `file_name`
+                        // (while marking `is_declaration_file = true`) so `RelativePathStrategy`
+                        // computes relative `.d.ts` imports relative to the source directory rather
+                        // than `outDir`, and `alias_transform` matches `export_statements` keys!
+                        let logical_dts_file_name = orig_sf_opt
+                            .map_or_else(|| dts_path.clone(), |sf| sf.file_name().to_owned());
+                        let parse_opts = SourceFileParseOptions {
+                            file_name: logical_dts_file_name.clone(),
+                            path: tspath::to_path(&logical_dts_file_name, &cwd, case_sensitive),
+                            external_module_indicator_options:
+                                ExternalModuleIndicatorOptions::default(),
+                        };
+                        let dts_sf = parse_source_file(parse_opts, &raw_dts_text, ScriptKind::TS);
+                        dts_sf.is_declaration_file.set(true);
+
+                        if let Some(orig_sf) = orig_sf_opt {
+                            emit_ctx.set_original_ex(dts_sf.as_node(), orig_sf.as_node(), true);
+                        }
+
+                        let mut transformed_dts = transform_dts_source_file(
+                            dts_sf,
+                            &l1.dts_transforms,
+                            &l1.reflector,
+                            &l2.ref_emitter,
+                            None,
+                            Some(emit_ctx),
+                        );
+
+                        if l2.alias_exports_in_dts {
+                            transformed_dts = alias_transform(
+                                transformed_dts,
+                                pipeline.l4().trait_compiler.export_statements(),
+                                Some(emit_ctx),
+                            );
+                        }
+
+                        let mut final_dts_text =
+                            print_source_file(transformed_dts, Some(emit_ctx));
+                        if let (Some(flat_id), Some(flat_ts)) = (
+                            self.options.flat_module_id.as_deref(),
+                            flat_index_ts_path.as_ref(),
+                        ) && orig_sf_opt.is_some_and(|sf| sf.file_name() == flat_ts.as_str())
+                            && !final_dts_text.contains("<amd-module")
+                        {
+                            final_dts_text =
+                                format!("/// <amd-module name=\"{flat_id}\" />\n{final_dts_text}");
+                        }
+                        let _ = self.adapter.write_file(&dts_path, &final_dts_text);
+                        emitted_files.insert(dts_path, final_dts_text);
+                        if let Some(orig_sf) = orig_sf_opt
+                            && !orig_sf.is_declaration_file()
+                        {
+                            self.incremental.record_successful_emit(orig_sf);
+                        }
                     }
                 }
             }
@@ -2388,6 +2634,7 @@ impl NgCompiler {
                         enable_type_reification: true,
                         target,
                         emit_context: Some(emit_ctx),
+                        precomputed_constant_pool: None,
                     },
                 );
 
@@ -2711,6 +2958,227 @@ impl NgCompiler {
             .find(|&sf| source_file_to_abs_path(&sf) == target_abs)
     }
 
+    /// Populates whole-program TypeScript diagnostics (`self.ts_diagnostics_cache` and
+    /// `self.global_ts_diagnostics_cached`) AND `.ngtypecheck.ts` shim semantic diagnostics in a
+    /// **single unified parallel `CheckerPool` pass** on `tc_prog` whenever no inline TCBs or
+    /// `noLib` ambient shims altered user `.ts` semantics, falling back to two parallel
+    /// `CheckerPool` batch passes (`self.program` + `tc_prog`) otherwise.
+    fn populate_whole_program_diagnostics(
+        &mut self,
+        checked_files: &[P<SourceFile>],
+    ) -> FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>> {
+        let mut shim_diag_map: FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>> =
+            FxHashMap::default();
+        let Some(pipeline) = &self.pipeline else {
+            return shim_diag_map;
+        };
+
+        let ttc = &*pipeline.layer5.template_type_checker;
+        let tc_prog = ttc.get_type_check_program();
+        let no_lib = self.options.ts_options.no_lib.is_true();
+        let no_resolve = self.options.ts_options.no_resolve.is_true();
+        let no_check = self.options.ts_options.no_check.is_true();
+        let has_inlines = ttc.has_any_inline_type_check_blocks();
+
+        // Collect shim files that still need semantic diagnostics on `tc_prog`.
+        let mut needed_shims: Vec<(AbsoluteFsPath, P<SourceFile>)> = Vec::new();
+        let mut seen_shims: FxHashSet<AbsoluteFsPath> = FxHashSet::default();
+        for &orig_sf in checked_files {
+            if self.ng_file_diagnostics_cache.contains_key(orig_sf.file_name()) {
+                continue;
+            }
+            for shim_path in ttc.get_shim_paths_for_file(orig_sf) {
+                if seen_shims.insert(shim_path.clone())
+                    && let Some(shim_sf) = tc_prog.get_source_file(shim_path.as_str())
+                {
+                    needed_shims.push((shim_path, shim_sf));
+                }
+            }
+        }
+
+        // Collect uncached user `.ts` files.
+        let uncached_orig: Vec<P<SourceFile>> = checked_files
+            .iter()
+            .copied()
+            .filter(|sf| !self.ts_diagnostics_cache.contains_key(sf.file_name()))
+            .collect();
+
+        // Check whether every uncached user `.ts` file is present and unmodified in `tc_prog`.
+        let can_unify = !has_inlines
+            && !no_lib
+            && !no_resolve
+            && uncached_orig.iter().all(|&orig_sf| {
+                tc_prog
+                    .get_source_file_by_path(orig_sf.path())
+                    .is_some_and(|tc_sf| tc_sf.text() == orig_sf.text())
+            });
+
+        let ctx = Context::default();
+
+        if can_unify {
+            // Map `tc_prog` SourceFile handles back to `self.program` SourceFile handles so
+            // `NgDiagnostic.file` and `related_information[..].file` preserve exact identity.
+            let mut tc_to_orig: FxHashMap<P<SourceFile>, P<SourceFile>> = FxHashMap::default();
+            for &orig_sf in self.program.get_source_files() {
+                if let Some(tc_sf) = tc_prog.get_source_file_by_path(orig_sf.path()) {
+                    tc_to_orig.insert(tc_sf, orig_sf);
+                }
+            }
+
+            let mut batch_files: Vec<P<SourceFile>> =
+                Vec::with_capacity(uncached_orig.len() + needed_shims.len());
+            let mut orig_batch_entries: Vec<(P<SourceFile>, P<SourceFile>, usize)> =
+                Vec::with_capacity(uncached_orig.len());
+            for &orig_sf in &uncached_orig {
+                let tc_sf = tc_prog
+                    .get_source_file_by_path(orig_sf.path())
+                    .expect("verified above");
+                let idx = batch_files.len();
+                batch_files.push(tc_sf);
+                orig_batch_entries.push((orig_sf, tc_sf, idx));
+            }
+
+            let mut shim_batch_entries: Vec<(AbsoluteFsPath, usize)> =
+                Vec::with_capacity(needed_shims.len());
+            for (shim_path, shim_sf) in needed_shims {
+                let idx = batch_files.len();
+                batch_files.push(shim_sf);
+                shim_batch_entries.push((shim_path, idx));
+            }
+
+            let mut collected: Vec<Vec<P<tsrs_ast::Diagnostic>>> =
+                vec![Vec::new(); batch_files.len()];
+            if !no_check && !batch_files.is_empty() {
+                tc_prog.bind_source_files();
+                let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..batch_files.len())
+                    .map(|_| Mutex::new(Vec::new()))
+                    .collect();
+                tc_prog.for_each_checker_group(&batch_files, |checker, idx, file| {
+                    tsrs_ast::use_id_blocks();
+                    let sem = tc_prog.get_semantic_diagnostics_with_checker(&ctx, checker, file);
+                    *slots[idx].lock().unwrap() =
+                        tsrs_compiler::sort_and_deduplicate_diagnostics(&sem);
+                });
+                collected = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap())
+                    .collect();
+            } else if !batch_files.is_empty() {
+                tc_prog.bind_source_files();
+            }
+
+            // Populate global TS diagnostics using `self.program` config/program metadata + `tc_prog`
+            // global diagnostics so `self.program`'s `CheckerPool` never needs to spin up!
+            if self.global_ts_diagnostics_cached.is_none() {
+                let mut global_out = Vec::new();
+                for d in self.program.get_config_file_parsing_diagnostics() {
+                    let diag = NgDiagnostic::from_ts_diagnostic(d);
+                    if !diag.flatten_message().contains("target=ES5") {
+                        global_out.push(diag);
+                    }
+                }
+                for d in self.program.get_program_diagnostics() {
+                    let diag = NgDiagnostic::from_ts_diagnostic(d);
+                    if !diag.flatten_message().contains("target=ES5") {
+                        global_out.push(diag);
+                    }
+                }
+                for d in tc_prog.get_global_diagnostics(&ctx) {
+                    let mut diag = NgDiagnostic::from_ts_diagnostic(d);
+                    remap_ng_diagnostic_files(&mut diag, &tc_to_orig);
+                    global_out.push(diag);
+                }
+                self.global_ts_diagnostics_cached = Some(global_out);
+            }
+
+            for (orig_sf, tc_sf, idx) in orig_batch_entries {
+                let mut diags = Vec::new();
+                for d in self.program.get_syntactic_diagnostics(&ctx, Some(orig_sf)) {
+                    diags.push(NgDiagnostic::from_ts_diagnostic(d));
+                }
+                for d in tc_prog.get_bind_diagnostics(&ctx, Some(tc_sf)) {
+                    let mut ng_d = NgDiagnostic::from_ts_diagnostic(d);
+                    remap_ng_diagnostic_files(&mut ng_d, &tc_to_orig);
+                    diags.push(ng_d);
+                }
+                for &d in &collected[idx] {
+                    let mut ng_d = NgDiagnostic::from_ts_diagnostic(d);
+                    remap_ng_diagnostic_files(&mut ng_d, &tc_to_orig);
+                    diags.push(ng_d);
+                }
+                self.ts_diagnostics_cache
+                    .insert(orig_sf.file_name().to_owned(), diags);
+            }
+
+            for (shim_path, idx) in shim_batch_entries {
+                shim_diag_map.insert(shim_path, std::mem::take(&mut collected[idx]));
+            }
+
+            return shim_diag_map;
+        }
+
+        // Fallback when inline TCBs, `noLib`, or `noResolve` are active: batch-check user files on
+        // `self.program` in parallel, and batch-check `.ngtypecheck.ts` shims on `tc_prog` in parallel!
+        if !uncached_orig.is_empty() {
+            let program = self.program;
+            program.bind_source_files();
+            let mut sem_per_file: Vec<Vec<P<tsrs_ast::Diagnostic>>> =
+                vec![Vec::new(); uncached_orig.len()];
+            if !no_check {
+                let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..uncached_orig.len())
+                    .map(|_| Mutex::new(Vec::new()))
+                    .collect();
+                program.for_each_checker_group(&uncached_orig, |checker, idx, file| {
+                    tsrs_ast::use_id_blocks();
+                    let sem = program.get_semantic_diagnostics_with_checker(&ctx, checker, file);
+                    *slots[idx].lock().unwrap() =
+                        tsrs_compiler::sort_and_deduplicate_diagnostics(&sem);
+                });
+                sem_per_file = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap())
+                    .collect();
+            }
+
+            for (idx, orig_sf) in uncached_orig.into_iter().enumerate() {
+                let mut diags = Vec::new();
+                for d in program.get_syntactic_diagnostics(&ctx, Some(orig_sf)) {
+                    diags.push(NgDiagnostic::from_ts_diagnostic(d));
+                }
+                for d in program.get_bind_diagnostics(&ctx, Some(orig_sf)) {
+                    diags.push(NgDiagnostic::from_ts_diagnostic(d));
+                }
+                for &d in &sem_per_file[idx] {
+                    if no_lib && d.code() == 2318 {
+                        continue;
+                    }
+                    diags.push(NgDiagnostic::from_ts_diagnostic(d));
+                }
+                self.ts_diagnostics_cache
+                    .insert(orig_sf.file_name().to_owned(), diags);
+            }
+        }
+
+        if !no_check && !needed_shims.is_empty() {
+            tc_prog.bind_source_files();
+            let shim_sfs: Vec<P<SourceFile>> = needed_shims.iter().map(|(_, sf)| *sf).collect();
+            let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..shim_sfs.len())
+                .map(|_| Mutex::new(Vec::new()))
+                .collect();
+            tc_prog.for_each_checker_group(&shim_sfs, |checker, idx, file| {
+                tsrs_ast::use_id_blocks();
+                let sem = tc_prog.get_semantic_diagnostics_with_checker(&ctx, checker, file);
+                *slots[idx].lock().unwrap() =
+                    tsrs_compiler::sort_and_deduplicate_diagnostics(&sem);
+            });
+            for ((shim_path, _), slot) in needed_shims.into_iter().zip(slots) {
+                shim_diag_map.insert(shim_path, slot.into_inner().unwrap());
+            }
+        }
+
+        shim_diag_map
+    }
+
     fn collect_global_ts_diagnostics(&mut self) -> Vec<NgDiagnostic> {
         if let Some(cached) = &self.global_ts_diagnostics_cached {
             return cached.clone();
@@ -2928,106 +3396,128 @@ fn wrap_closure_metadata_provider_functions(
         .map_or(sf, |n| n.as_source_file_p())
 }
 
-/// Emits JavaScript from an Ivy-transformed `SourceFile` backed by `program`'s `EmitResolver`
-/// (supporting TypeScript `enum`s, `emitDecoratorMetadata`, and module lowering) while preserving
-/// synthetic leading `/*@__PURE__*/`, `/** @pureOrBreakMyCode */`, and `/** @nocollapse */`
-/// comments across `tsrs_transformers` AST node updates!
-fn emit_js_with_program_and_comments(
+fn remap_ng_diagnostic_files(
+    diag: &mut NgDiagnostic,
+    tc_to_orig: &FxHashMap<P<SourceFile>, P<SourceFile>>,
+) {
+    if let Some(f) = diag.file
+        && let Some(&orig) = tc_to_orig.get(&f)
+    {
+        diag.file = Some(orig);
+    }
+    for rel in &mut diag.related_information {
+        if let Some(rf) = rel.file
+            && let Some(&orig) = tc_to_orig.get(&rf)
+        {
+            rel.file = Some(orig);
+        }
+    }
+}
+
+/// Lowers an Ivy-transformed `SourceFile` to JavaScript AST using an already-acquired `Checker`
+/// (allowing grouped parallel execution across `Program::for_each_checker_group`).
+fn lower_transformed_sf_with_checker(
     program: &'static Program,
+    checker: &mut tsrs_checker::Checker,
     transformed_sf: P<SourceFile>,
+    ts_options: P<CompilerOptions>,
+    emit_ctx: P<tsrs_printer::EmitContext>,
+) -> P<SourceFile> {
+    use tsrs_core::ModuleKind;
+    use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
+
+    let emit_resolver = checker.new_emit_resolver(emit_ctx);
+    let checker_slot = P::new(tsrs_checker::CheckerSlot::default());
+    let resolver = tsrs_transformers::Resolver::new(emit_resolver, checker_slot);
+
+    checker_slot.lend(checker, || {
+        let import_elision_enabled = !ts_options.verbatim_module_syntax.is_true()
+            && !tsrs_ast::is_in_js_file(Some(transformed_sf.as_node()));
+
+        let tx_opts = TransformOptions {
+            context: emit_ctx,
+            compiler_options: ts_options,
+            resolver: ReferenceResolverRef::Emit(resolver),
+            emit_resolver: Some(resolver),
+            get_emit_module_format_of_file: Rc::new(move |file| {
+                let orig_file = emit_ctx
+                    .most_original(Some(file.as_node()))
+                    .filter(|&n| tsrs_ast::is_source_file(n))
+                    .map_or(file, |n| n.as_source_file_p());
+                program.get_emit_module_format_of_file(orig_file)
+            }),
+            content_mapper_extension_rewrites:
+                tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
+                    program,
+                ),
+            use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
+        };
+
+        let mut tx: Vec<P<tsrs_transformers::Transformer>> = Vec::new();
+        if ts_options.emit_decorator_metadata.is_true() {
+            tx.extend(tstransforms::new_metadata_transformer(&tx_opts));
+        }
+        tx.extend(tstransforms::new_type_eraser_transformer(&tx_opts));
+        if import_elision_enabled {
+            tx.extend(tstransforms::new_import_elision_transformer(&tx_opts));
+        }
+        tx.extend(tstransforms::new_runtime_syntax_transformer(&tx_opts));
+        if ts_options.experimental_decorators.is_true() {
+            tx.extend(tstransforms::new_legacy_decorators_transformer(&tx_opts));
+        }
+        if let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts) {
+            tx.push(es_tx);
+        }
+        tx.extend(tsrs_transformers::estransforms::new_use_strict_transformer(&tx_opts));
+        let module_tx = match ts_options.get_emit_module_kind() {
+            ModuleKind::PRESERVE => {
+                tsrs_transformers::moduletransforms::new_es_module_transformer(&tx_opts)
+            }
+            ModuleKind::ES_NEXT
+            | ModuleKind::ES2022
+            | ModuleKind::ES2020
+            | ModuleKind::ES2015
+            | ModuleKind::NODE20
+            | ModuleKind::NODE18
+            | ModuleKind::NODE16
+            | ModuleKind::NODE_NEXT
+            | ModuleKind::COMMON_JS => {
+                tsrs_transformers::moduletransforms::new_implied_module_transformer(&tx_opts)
+            }
+            _ => tsrs_transformers::moduletransforms::new_common_js_module_transformer(&tx_opts),
+        };
+        tx.extend(module_tx);
+        if !ts_options.get_isolated_modules() {
+            tx.extend(tsrs_transformers::inliners::new_const_enum_inlining_transformer(
+                &tx_opts,
+            ));
+        }
+
+        let mut current = transformed_sf;
+        for transformer in tx {
+            current = transformer.transform_source_file(current);
+        }
+        if !ts_options.emit_decorator_metadata.is_true() {
+            current = elide_unused_imports_syntactic(current, emit_ctx);
+        }
+        current
+    })
+}
+
+/// Restores synthetic `/*@__PURE__*/`, `/** @pureOrBreakMyCode */`, and `/** @nocollapse */`
+/// comments on `js_sf` and prints final JavaScript text (thread-safe across worker threads).
+fn print_lowered_js_with_comments(
+    transformed_sf: P<SourceFile>,
+    js_sf: P<SourceFile>,
     ts_options: P<CompilerOptions>,
     emit_ctx: P<tsrs_printer::EmitContext>,
     is_closure: bool,
     enable_i18n_legacy_message_id_format: bool,
+    raw_overrides: &[(String, String)],
 ) -> String {
     use tsrs_ast::{Kind, Node};
-    use tsrs_core::ModuleKind;
     use tsrs_printer::{PrintHandlers, PrinterOptions, new_printer};
-    use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
 
-    let js_sf = {
-        let mut checker_handle = program.get_type_checker(&Context::default());
-        let checker: &mut tsrs_checker::Checker = &mut checker_handle;
-        let emit_resolver = checker.new_emit_resolver(emit_ctx);
-        let checker_slot = P::new(tsrs_checker::CheckerSlot::default());
-        let resolver = tsrs_transformers::Resolver::new(emit_resolver, checker_slot);
-
-        checker_slot.lend(checker, || {
-            let import_elision_enabled = !ts_options.verbatim_module_syntax.is_true()
-                && !tsrs_ast::is_in_js_file(Some(transformed_sf.as_node()));
-
-            let tx_opts = TransformOptions {
-                context: emit_ctx,
-                compiler_options: ts_options,
-                resolver: ReferenceResolverRef::Emit(resolver),
-                emit_resolver: Some(resolver),
-                get_emit_module_format_of_file: Rc::new(move |file| {
-                    let orig_file = emit_ctx
-                        .most_original(Some(file.as_node()))
-                        .filter(|&n| tsrs_ast::is_source_file(n))
-                        .map_or(file, |n| n.as_source_file_p());
-                    program.get_emit_module_format_of_file(orig_file)
-                }),
-                content_mapper_extension_rewrites:
-                    tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
-                        program,
-                    ),
-                use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
-            };
-
-            let mut tx: Vec<P<tsrs_transformers::Transformer>> = Vec::new();
-            if ts_options.emit_decorator_metadata.is_true() {
-                tx.extend(tstransforms::new_metadata_transformer(&tx_opts));
-            }
-            tx.extend(tstransforms::new_type_eraser_transformer(&tx_opts));
-            if import_elision_enabled {
-                tx.extend(tstransforms::new_import_elision_transformer(&tx_opts));
-            }
-            tx.extend(tstransforms::new_runtime_syntax_transformer(&tx_opts));
-            if ts_options.experimental_decorators.is_true() {
-                tx.extend(tstransforms::new_legacy_decorators_transformer(&tx_opts));
-            }
-            if let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts) {
-                tx.push(es_tx);
-            }
-            tx.extend(tsrs_transformers::estransforms::new_use_strict_transformer(&tx_opts));
-            let module_tx = match ts_options.get_emit_module_kind() {
-                ModuleKind::PRESERVE => {
-                    tsrs_transformers::moduletransforms::new_es_module_transformer(&tx_opts)
-                }
-                ModuleKind::ES_NEXT
-                | ModuleKind::ES2022
-                | ModuleKind::ES2020
-                | ModuleKind::ES2015
-                | ModuleKind::NODE20
-                | ModuleKind::NODE18
-                | ModuleKind::NODE16
-                | ModuleKind::NODE_NEXT
-                | ModuleKind::COMMON_JS => {
-                    tsrs_transformers::moduletransforms::new_implied_module_transformer(&tx_opts)
-                }
-                _ => tsrs_transformers::moduletransforms::new_common_js_module_transformer(&tx_opts),
-            };
-            tx.extend(module_tx);
-            if !ts_options.get_isolated_modules() {
-                tx.extend(tsrs_transformers::inliners::new_const_enum_inlining_transformer(
-                    &tx_opts,
-                ));
-            }
-
-            let mut current = transformed_sf;
-            for transformer in tx {
-                current = transformer.transform_source_file(current);
-            }
-            if !ts_options.emit_decorator_metadata.is_true() {
-                current = elide_unused_imports_syntactic(current, emit_ctx);
-            }
-            current
-        })
-    };
-
-    // Propagate synthetic leading pure (`/*@__PURE__*/`, `/** @pureOrBreakMyCode */`) and
-    // `@nocollapse` comments across any AST nodes cloned by `tsrs_transformers`!
     #[allow(clippy::items_after_statements)]
     fn restore_comments_rec(
         node: P<Node>,
@@ -3153,7 +3643,14 @@ fn emit_js_with_program_and_comments(
 
     let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_ctx));
     let mut printed = printer.emit_source_file(js_sf);
-    printed = crate::translator::typescript_ast_factory::apply_raw_template_overrides(printed);
+    if !raw_overrides.is_empty() {
+        printed = crate::translator::typescript_ast_factory::apply_raw_template_overrides_list(
+            printed,
+            raw_overrides,
+        );
+    } else {
+        printed = crate::translator::typescript_ast_factory::apply_raw_template_overrides(printed);
+    }
     printed = unalias_synthetic_ivy_class_self_refs(printed);
     if !enable_i18n_legacy_message_id_format && printed.contains('\u{241F}') {
         printed = strip_spurious_legacy_i18n_ids(&printed);
@@ -3165,6 +3662,40 @@ fn emit_js_with_program_and_comments(
         printed = downlevel_es5_compat(printed);
     }
     printed
+}
+
+/// Emits JavaScript from an Ivy-transformed `SourceFile` backed by `program`'s `EmitResolver`
+/// (supporting TypeScript `enum`s, `emitDecoratorMetadata`, and module lowering) while preserving
+/// synthetic leading `/*@__PURE__*/`, `/** @pureOrBreakMyCode */`, and `/** @nocollapse */`
+/// comments across `tsrs_transformers` AST node updates!
+fn emit_js_with_program_and_comments(
+    program: &'static Program,
+    transformed_sf: P<SourceFile>,
+    ts_options: P<CompilerOptions>,
+    emit_ctx: P<tsrs_printer::EmitContext>,
+    is_closure: bool,
+    enable_i18n_legacy_message_id_format: bool,
+    raw_overrides: &[(String, String)],
+) -> String {
+    let js_sf = {
+        let mut checker_handle = program.get_type_checker(&Context::default());
+        lower_transformed_sf_with_checker(
+            program,
+            &mut checker_handle,
+            transformed_sf,
+            ts_options,
+            emit_ctx,
+        )
+    };
+    print_lowered_js_with_comments(
+        transformed_sf,
+        js_sf,
+        ts_options,
+        emit_ctx,
+        is_closure,
+        enable_i18n_legacy_message_id_format,
+        raw_overrides,
+    )
 }
 
 /// Strips spurious `\u{241F}<legacyId>` suffixes from `$localize` metadata blocks when

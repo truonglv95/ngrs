@@ -24,7 +24,8 @@ use crate::util::typescript::{get_source_file, is_dts_path};
 
 use super::api::{
     CompilationMode, CompileResult, DynDecoratorHandler, HandlerPrecedence,
-    NoopSourceFileTypeIdentifier, SourceFileTypeIdentifier, TraitData,
+    NoopSourceFileTypeIdentifier, PrecompiledComponentOutput, PreparedComponentPrecompile,
+    SourceFileTypeIdentifier, TraitData,
 };
 use super::declaration::{DtsTransformRegistry, IvyDeclarationField};
 use super::trait_::{TraitRecord, TraitState};
@@ -752,6 +753,138 @@ impl<'a> TraitCompiler<'a> {
                 }
             }
         }
+    }
+
+    /// Precompiles all `@Component` templates and stylesheets across `files` in parallel on
+    /// `tsrs_compiler::worker_pool()`, returning the populated per-file [`ConstantPool`]s for
+    /// files whose components were precompiled.
+    pub fn precompile_components_parallel(
+        &self,
+        files: &[P<SourceFile>],
+        is_closure_compiler_enabled: bool,
+    ) -> FxHashMap<P<SourceFile>, ConstantPool> {
+        if self.compilation_mode == CompilationMode::Partial
+            || self.emit_declaration_only
+            || files.len() <= 1
+        {
+            return FxHashMap::default();
+        }
+        let Some(&comp_handler_idx) = self.handlers_by_name.get("ComponentDecoratorHandler") else {
+            return FxHashMap::default();
+        };
+
+        let mut file_jobs: Vec<(P<SourceFile>, Vec<PreparedComponentPrecompile>)> = Vec::new();
+
+        for &sf in files {
+            let Some(class_set) = self.file_to_classes.get(&sf) else {
+                continue;
+            };
+            if class_set.is_empty() {
+                continue;
+            }
+
+            // Ensure top-level AST statement order covers all matched classes in `sf` and no
+            // `@Directive` handler in `sf` shares the file-level `ConstantPool`.
+            let mut top_level_classes: Vec<ClassDeclaration> = Vec::with_capacity(class_set.len());
+            for &stmt in sf.statements().nodes() {
+                if let Some(cls) = self.reflector.as_class_declaration(stmt)
+                    && class_set.contains(&cls)
+                {
+                    top_level_classes.push(cls);
+                }
+            }
+            if top_level_classes.len() != class_set.len() {
+                continue;
+            }
+
+            let mut can_precompile_file = true;
+            let mut prepared_for_sf: Vec<PreparedComponentPrecompile> = Vec::new();
+
+            for cls in &top_level_classes {
+                let Some(record) = self.classes.get(cls) else {
+                    continue;
+                };
+                for tr in &record.traits {
+                    if tr.state != TraitState::Resolved
+                        || contains_errors(tr.analysis_diagnostics.as_deref())
+                        || contains_errors(tr.resolve_diagnostics.as_deref())
+                    {
+                        continue;
+                    }
+                    if tr.handler_name == "DirectiveDecoratorHandler" {
+                        can_precompile_file = false;
+                        break;
+                    }
+                    if tr.handler_name == "ComponentDecoratorHandler"
+                        && let Some(analysis) = tr.analysis.as_ref()
+                        && let Some(prep) = self.handlers[comp_handler_idx]
+                            .prepare_component_precompile_erased(
+                                cls,
+                                analysis,
+                                tr.resolution.as_ref(),
+                                self.compilation_mode,
+                            )
+                    {
+                        prepared_for_sf.push(prep);
+                    }
+                }
+                if !can_precompile_file {
+                    break;
+                }
+            }
+
+            if can_precompile_file && !prepared_for_sf.is_empty() {
+                file_jobs.push((sf, prepared_for_sf));
+            }
+        }
+
+        if file_jobs.len() <= 1 {
+            return FxHashMap::default();
+        }
+
+        let compiled_files: Vec<(P<SourceFile>, ConstantPool, Vec<PrecompiledComponentOutput>)> = {
+            use ngrs_compiler::render3::view::compiler::compile_component_from_metadata;
+            use ngrs_compiler::render3::view::template::make_binding_parser;
+            use rayon::prelude::*;
+
+            tsrs_compiler::worker_pool().install(|| {
+                file_jobs
+                    .into_par_iter()
+                    .map(|(sf, comps)| {
+                        let mut pool = ConstantPool::new(is_closure_compiler_enabled);
+                        let mut outputs = Vec::with_capacity(comps.len());
+                        for comp in comps {
+                            let mut binding_parser = make_binding_parser();
+                            let def = compile_component_from_metadata(
+                                &comp.meta,
+                                &mut pool,
+                                &mut binding_parser,
+                            );
+                            outputs.push(PrecompiledComponentOutput {
+                                class_decl: comp.class_decl,
+                                def,
+                                per_component_deferred_deps: comp.per_component_deferred_deps,
+                                defer: comp.defer,
+                            });
+                        }
+                        (sf, pool, outputs)
+                    })
+                    .collect()
+            })
+        };
+
+        let comp_handler = &self.handlers[comp_handler_idx];
+        let mut pools = FxHashMap::with_capacity_and_hasher(
+            compiled_files.len(),
+            rustc_hash::FxBuildHasher,
+        );
+        for (sf, pool, outputs) in compiled_files {
+            for out in outputs {
+                comp_handler.store_precompiled_component_erased(out);
+            }
+            pools.insert(sf, pool);
+        }
+        pools
     }
 
     /// Compiles all resolved, error-free traits on `clazz` into static Ivy [`CompileResult`]s and

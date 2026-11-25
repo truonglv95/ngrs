@@ -106,6 +106,7 @@ const {
   compileProjectOnDisk,
   needsLinking,
   linkFile,
+  linkFileAsync,
   NapiProjectCompiler,
   version,
 } = nativeBinding;
@@ -118,6 +119,8 @@ module.exports.compileProjectOnDisk = compileProjectOnDisk;
 module.exports.extractI18nFromTemplate = extractI18n;
 module.exports.extractI18nForProject = extractI18nProject;
 module.exports.needsLinking = needsLinking;
+module.exports.linkFile = linkFile;
+module.exports.linkFileAsync = linkFileAsync;
 module.exports.linkFile = linkFile;
 module.exports.NapiProjectCompiler = NapiProjectCompiler;
 module.exports.version = version;

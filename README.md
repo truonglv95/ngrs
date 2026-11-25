@@ -20,16 +20,16 @@
 
 Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](file:///Users/truong/Documents/product/ngrs/benchmarks/run-benchmarks.mjs), raw data in [`benchmarks/results.json`](file:///Users/truong/Documents/product/ngrs/benchmarks/results.json)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `tsrs`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
 
-| Benchmark Workload | `ngrs` (Rust) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
+| Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **187.26 ms** | 1,115.73 ms | **`5.96x`** | **70.7 MiB** vs 426.8 MiB (**`6.04x` lower**) |
-| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **881.30 ms** | 2,490.59 ms | **`2.83x`** | **202.5 MiB** vs 590.3 MiB (**`2.92x` lower**) |
-| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **2,852.99 ms** | 5,949.07 ms | **`2.09x`** | **584.1 MiB** vs 884.0 MiB (**`1.51x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.23 ms** | 321.80 ms | **`8.20x`** | **123.8 MiB** vs 394.6 MiB (**`3.19x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`)** | **142.09 ms** | 376.00 ms | **`2.65x`** | **123.8 MiB** vs 394.6 MiB (**`3.19x` lower**) |
-| **Incremental `.html` Template Rebuild (150-Component App)** | **11.57 ms** | 414.86 ms | **`35.86x`** | **332.9 MiB** vs 650.5 MiB (**`1.95x` lower**) |
-| **Incremental `.ts` Class Rebuild (150-Component App)** | **85.23 ms** | 414.79 ms | **`4.87x`** | **332.9 MiB** vs 650.5 MiB (**`1.95x` lower**) |
-| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **1,048.42 ms** | 3,124.42 ms | **`2.98x`** | **501.4 MiB** vs 1,534.6 MiB (**`3.06x` lower**) |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **149.75 ms** | 1,117.05 ms | **`7.46x`** | **94.8 MiB** vs 426.1 MiB (**`4.49x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **537.48 ms** | 2,622.49 ms | **`4.88x`** | **273.6 MiB** vs 589.6 MiB (**`2.16x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **1,754.54 ms** | 6,168.37 ms | **`3.52x`** | **783.8 MiB** vs 888.0 MiB (**`1.13x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.12 ms** | 307.98 ms | **`7.87x`** | **124.3 MiB** vs 399.7 MiB (**`3.22x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`)** | **142.52 ms** | 335.01 ms | **`2.35x`** | **124.3 MiB** vs 399.7 MiB (**`3.22x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **12.36 ms** | 418.56 ms | **`33.86x`** | **390.1 MiB** vs 652.4 MiB (**`1.67x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **72.25 ms** | 415.05 ms | **`5.74x`** | **390.1 MiB** vs 652.4 MiB (**`1.67x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **813.13 ms** | 3,390.74 ms | **`4.17x`** | **551.0 MiB** vs 1,535.5 MiB (**`2.79x` lower**) |
 
 See [`benchmarks/README.md`](file:///Users/truong/Documents/product/ngrs/benchmarks/README.md) for instructions to reproduce all suites locally.
 
@@ -172,7 +172,7 @@ export default defineConfig({
 ```
 
 `angular()` registers two coordinated Vite plugins:
-1. **`ngrs:angular-compiler`** — Opens an incremental single-threaded `NapiProjectCompiler` on `tsconfig`, preprocesses external `.scss`/`.sass` component `styleUrls`, emits Ivy JavaScript + source maps, surfaces Angular (`NGxxxx`) and TypeScript (`TSxxxx`) diagnostics, and performs live component template/style HMR (`/@ng/component`).
+1. **`ngrs:angular-compiler`** — Opens an incremental multi-core `NapiProjectCompiler` on `tsconfig`, preprocesses external `.scss`/`.sass` component `styleUrls`, emits Ivy JavaScript + source maps, surfaces Angular (`NGxxxx`) and TypeScript (`TSxxxx`) diagnostics, and performs live component template/style HMR (`/@ng/component`).
 2. **`ngrs:ivy-linker`** — Links partially compiled Angular `node_modules` libraries (`ɵɵngDeclare*` -> `ɵɵdefine*`) both during Vite 8 Rolldown dependency pre-bundling (`optimizeDeps.rolldownOptions.plugins` via `ngrs:rolldown-ivy-linker`, with fallback to `optimizeDeps.esbuildOptions.plugins` on Vite 6/7) and during `vite serve` / `vite build` using the native Rust Ivy Linker (zero `@babel/core`).
 
 ---
@@ -243,6 +243,7 @@ const {
   extractI18nForProject,
   needsLinking,
   linkFile,
+  linkFileAsync,
   version,
 } = require('@ngrs/napi');
 

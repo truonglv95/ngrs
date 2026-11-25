@@ -195,13 +195,9 @@ impl FS for NgtscVfsAdapter {
                 mod_time: None,
             })
         } else if st.is_file() {
-            let size = self
-                .fs
-                .read_file_buffer(&abs_path)
-                .map_or(0, |buf| buf.len() as i64);
             Some(FileInfo {
                 name,
-                size,
+                size: 0,
                 mode: FileMode::None,
                 mod_time: None,
             })
@@ -246,7 +242,7 @@ impl NgtscCompilerHost {
             tsrs_vfs::bundled::default_lib_path()
         };
         let vfs = into_tsrs_vfs(Arc::clone(&fs));
-        let tsrs_host = tsrs_compiler::new_compiler_host(
+        let tsrs_host = tsrs_compiler::new_cached_fs_compiler_host(
             &current_directory,
             Arc::clone(&vfs),
             &effective_tsrs_lib,

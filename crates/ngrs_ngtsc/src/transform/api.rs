@@ -9,6 +9,10 @@ use std::thread::ThreadId;
 
 use ngrs_compiler::ConstantPool;
 use ngrs_compiler::output::output_ast::{Expression, Statement, Type};
+use ngrs_compiler::render3::util::R3CompiledExpression;
+use ngrs_compiler::render3::view::api::{
+    R3ComponentDeferMetadata, R3ComponentMetadata, R3DeferPerComponentDependency,
+};
 use rustc_hash::FxHashSet;
 use tsrs_ast::{Node, SourceFile};
 use tsrs_core::P;
@@ -527,6 +531,37 @@ pub trait DecoratorHandler {
     ) -> Option<P<Node>> {
         None
     }
+
+    /// Optional hook extracting thread-safe component inputs for parallel precompilation.
+    fn prepare_component_precompile(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _resolution: Option<&Self::Resolution>,
+        _mode: CompilationMode,
+    ) -> Option<PreparedComponentPrecompile> {
+        None
+    }
+
+    /// Stores a precompiled component output produced on a worker thread.
+    fn store_precompiled_component(&self, _output: PrecompiledComponentOutput) {}
+}
+
+/// Thread-safe component compilation inputs extracted on the main thread for parallel 75-phase
+/// template IR + `ShadowCss` compilation across worker threads.
+pub struct PreparedComponentPrecompile {
+    pub class_decl: ClassDeclaration,
+    pub meta: R3ComponentMetadata,
+    pub per_component_deferred_deps: Option<Vec<R3DeferPerComponentDependency>>,
+    pub defer: R3ComponentDeferMetadata,
+}
+
+/// Completed parallel component compilation output ready to be consumed during AST transformation.
+pub struct PrecompiledComponentOutput {
+    pub class_decl: ClassDeclaration,
+    pub def: R3CompiledExpression,
+    pub per_component_deferred_deps: Option<Vec<R3DeferPerComponentDependency>>,
+    pub defer: R3ComponentDeferMetadata,
 }
 
 /// Object-safe erased [`DecoratorHandler`] trait stored by [`super::compilation::TraitCompiler`].
@@ -619,6 +654,14 @@ pub trait DynDecoratorHandler {
         analysis: &TraitData,
         resolution: Option<&TraitData>,
     ) -> Option<P<Node>>;
+    fn prepare_component_precompile_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+        mode: CompilationMode,
+    ) -> Option<PreparedComponentPrecompile>;
+    fn store_precompiled_component_erased(&self, output: PrecompiledComponentOutput);
 }
 
 impl<H: DecoratorHandler> DynDecoratorHandler for H {
@@ -821,6 +864,24 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
             .expect("TraitData analysis type mismatch in compile_hmr_update_declaration");
         let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
         DecoratorHandler::compile_hmr_update_declaration(self, node, a, r)
+    }
+
+    fn prepare_component_precompile_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        resolution: Option<&TraitData>,
+        mode: CompilationMode,
+    ) -> Option<PreparedComponentPrecompile> {
+        let a = analysis
+            .downcast_ref::<H::Analysis>()
+            .expect("TraitData analysis type mismatch in prepare_component_precompile");
+        let r = resolution.and_then(|d| d.downcast_ref::<H::Resolution>());
+        DecoratorHandler::prepare_component_precompile(self, node, a, r, mode)
+    }
+
+    fn store_precompiled_component_erased(&self, output: PrecompiledComponentOutput) {
+        DecoratorHandler::store_precompiled_component(self, output);
     }
 }
 

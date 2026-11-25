@@ -33,6 +33,7 @@ tsrs_transformers = { workspace = true }
 tsrs_declarations = { workspace = true }
 
 # Core
+rayon = { workspace = true }
 rustc-hash = { workspace = true }
 indexmap = { workspace = true }
 serde = { workspace = true }

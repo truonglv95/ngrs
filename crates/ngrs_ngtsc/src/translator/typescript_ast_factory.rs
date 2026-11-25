@@ -32,22 +32,34 @@ thread_local! {
     static RAW_TEMPLATE_OVERRIDES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drains and returns any pending raw template-literal text overrides recorded on the current
+/// thread during AST translation.
+pub(crate) fn take_raw_template_overrides() -> Vec<(String, String)> {
+    RAW_TEMPLATE_OVERRIDES.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
+/// Applies an explicit list of `(printed_cooked, expected_raw)` template-literal overrides to `js`.
+pub(crate) fn apply_raw_template_overrides_list(
+    mut js: String,
+    overrides: &[(String, String)],
+) -> String {
+    for (printed_cooked, expected_raw) in overrides {
+        if printed_cooked != expected_raw && js.contains(printed_cooked) {
+            js = js.replace(printed_cooked, expected_raw);
+        }
+    }
+    js
+}
+
 /// Applies any pending raw template-literal text overrides (for `NoSubstitutionTemplateLiteral`
 /// nodes whose `raw` text differs from `tsrs_printer`'s default backtick escaping of `cooked`,
 /// such as `$localize` metadata `:` -> `\:` and `${` -> `$\{`).
-pub(crate) fn apply_raw_template_overrides(mut js: String) -> String {
-    RAW_TEMPLATE_OVERRIDES.with(|slot| {
-        let mut overrides = slot.borrow_mut();
-        if overrides.is_empty() {
-            return;
-        }
-        for (printed_cooked, expected_raw) in overrides.drain(..) {
-            if printed_cooked != expected_raw && js.contains(&printed_cooked) {
-                js = js.replace(&printed_cooked, &expected_raw);
-            }
-        }
-    });
-    js
+pub(crate) fn apply_raw_template_overrides(js: String) -> String {
+    let overrides = take_raw_template_overrides();
+    if overrides.is_empty() {
+        return js;
+    }
+    apply_raw_template_overrides_list(js, &overrides)
 }
 
 /// Returns the thread-local default [`EmitContext`] used by standalone translator calls when an

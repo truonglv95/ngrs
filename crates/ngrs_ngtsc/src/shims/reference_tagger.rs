@@ -9,7 +9,7 @@ use rustc_hash::FxHashSet;
 use tsrs_ast::{FileReference, SourceFile};
 use tsrs_core::{P, ResolutionMode, TextRange, alloc_vec};
 
-use crate::file_system::{AbsoluteFsPath, absolute_from_source_file, try_absolute_from};
+use crate::file_system::{AbsoluteFsPath, absolute_from_source_file};
 use crate::util::typescript::is_non_declaration_ts_path;
 
 use super::expando::{is_shim, with_sf_extension_data_mut};
@@ -66,7 +66,7 @@ impl ShimReferenceTagger {
         let sf_path = if crate::file_system::is_file_system_configured() {
             absolute_from_source_file(&sf)
         } else {
-            try_absolute_from(sf.file_name())
+            AbsoluteFsPath::try_new(sf.file_name())
                 .unwrap_or_else(|_| AbsoluteFsPath::new_unchecked(sf.file_name()))
         };
 

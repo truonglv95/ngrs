@@ -192,6 +192,7 @@ pub struct NapiProjectOptions {
     pub source_map: Option<bool>,
     pub compilation_mode: Option<String>,
     pub resource_overrides: Option<Vec<NapiVirtualFile>>,
+    pub single_threaded: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -527,8 +528,10 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
         };
     }
 
-    // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program execution inside Node.js!
-    config.ts_options.single_threaded = Tristate::True;
+    // Enable multi-core parallel parsing, binding, type-checking, and emit for disk projects!
+    if config.ts_options.single_threaded == Tristate::Unknown {
+        config.ts_options.single_threaded = Tristate::False;
+    }
     config.ng_options.ts_options = P::new(config.ts_options.clone());
 
     let res = perform_compilation(
@@ -700,8 +703,9 @@ pub fn extract_i18n_for_project(
         };
     }
 
-    // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program execution inside Node.js!
-    config.ts_options.single_threaded = Tristate::True;
+    if config.ts_options.single_threaded == Tristate::Unknown {
+        config.ts_options.single_threaded = Tristate::False;
+    }
     config.ts_options.no_emit = Tristate::False;
     config.ng_options.ts_options = P::new(config.ts_options.clone());
     config.emit_flags = EmitFlags::I18nBundle;
@@ -849,6 +853,46 @@ pub fn link_file(
             }
         }
     }
+}
+
+/// Background libuv worker task executing [`link_file`] off the Node.js main thread so bundlers
+/// (Rolldown / Vite) can link all `@angular/*` packages in parallel across CPU cores.
+pub struct LinkFileAsyncTask {
+    path: String,
+    source: String,
+    options: Option<NapiLinkerOptions>,
+}
+
+#[napi]
+impl napi::Task for LinkFileAsyncTask {
+    type Output = NapiLinkResult;
+    type JsValue = NapiLinkResult;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        Ok(link_file(
+            std::mem::take(&mut self.path),
+            std::mem::take(&mut self.source),
+            self.options.take(),
+        ))
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+/// Asynchronous worker-pool variant of [`link_file`] returning `Promise<NapiLinkResult>`.
+#[napi]
+pub fn link_file_async(
+    path: String,
+    source: String,
+    options: Option<NapiLinkerOptions>,
+) -> napi::bindgen_prelude::AsyncTask<LinkFileAsyncTask> {
+    napi::bindgen_prelude::AsyncTask::new(LinkFileAsyncTask {
+        path,
+        source,
+        options,
+    })
 }
 
 /// Returns the `ngrs_napi` crate version.
@@ -1438,8 +1482,7 @@ impl NapiProjectCompiler {
                 let single_changed = (!needs_config_reload && changed_ts_files.len() == 1)
                     .then(|| changed_ts_files[0].as_str());
 
-                // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program creation!
-                let new_program = host.create_or_reuse_single_threaded_program(
+                let new_program = host.create_or_reuse_program(
                     config.ng_options.ts_options,
                     Some(old_program),
                     single_changed,
@@ -1472,8 +1515,7 @@ impl NapiProjectCompiler {
                 });
                 host = host.with_custom_tsrs_host(caching_host);
 
-                // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program creation!
-                let program = host.create_single_threaded_program(config.ng_options.ts_options);
+                let program = host.create_program(config.ng_options.ts_options);
                 self.sync_program_file_versions(program);
                 let adapter = host.create_adapter(program, &config.ng_options);
                 let ticket = fresh_compilation_ticket(
@@ -2135,9 +2177,11 @@ fn load_project_configuration(
         config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
     }
 
-    // MANDATORY TSRS SAFETY RULE: Always enforce `single_threaded = Tristate::True` on real disk
-    // `tsconfig.json` compilations while respecting the user's `lib` / `noLib` settings!
-    config.ts_options.single_threaded = Tristate::True;
+    config.ts_options.single_threaded = if project_options.single_threaded == Some(true) {
+        Tristate::True
+    } else {
+        Tristate::False
+    };
     // Ensure in-memory JS emission is never suppressed by `"noEmit": true` in Vite tsconfigs.
     config.ts_options.no_emit = Tristate::False;
     if config.ng_options.compilation_mode == CompilationMode::Local {
@@ -3570,6 +3614,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 source_map: Some(true),
                 compilation_mode: Some("full".to_owned()),
                 resource_overrides: None,
+                single_threaded: None,
             }),
         )
         .expect("NapiProjectCompiler::open should succeed");

@@ -476,7 +476,12 @@ fn main_with_config_internal(
         return code;
     }
 
-    let result = perform_compilation(PerformCompilationOptions::from_config(config).with_fs(fs));
+    let mut compile_opts = PerformCompilationOptions::from_config(config).with_fs(fs);
+    if compile_opts.ts_options.single_threaded == Tristate::Unknown {
+        compile_opts.ts_options.single_threaded = Tristate::False;
+        compile_opts.ng_options.ts_options = tsrs_core::P::new(compile_opts.ts_options.clone());
+    }
+    let result = perform_compilation(compile_opts);
     report_errors_and_exit(&result.diagnostics, Some(&base_path), use_colors, stderr)
 }
 
@@ -1023,19 +1028,54 @@ fn link_directory_tree(
 
     let in_place = in_dir.as_str() == out_dir.as_str();
     let mut written_maps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut js_files: Vec<(AbsoluteFsPath, AbsoluteFsPath)> = Vec::new();
     let mut non_js_files: Vec<(AbsoluteFsPath, AbsoluteFsPath)> = Vec::new();
 
     for src_file in files {
         let rel = fs.relative_str(in_dir.as_str(), src_file.as_str());
         let dst_file = fs.resolve(&[out_dir.as_str(), rel.as_str()]);
         if is_linkable_js_file(src_file.as_str()) {
-            let wrote_map =
-                link_one_file(fs, &src_file, &dst_file, emit_source_map, plugin_opts, stderr)?;
-            if let Some(map_path) = wrote_map {
-                written_maps.insert(map_path);
-            }
+            js_files.push((src_file, dst_file));
         } else if !in_place {
             non_js_files.push((src_file, dst_file));
+        }
+    }
+
+    if js_files.len() > 1 {
+        use rayon::prelude::*;
+        let outcomes: Vec<(Result<Option<String>, ()>, Vec<u8>)> =
+            tsrs_compiler::worker_pool().install(|| {
+                js_files
+                    .par_iter()
+                    .map(|(src_file, dst_file)| {
+                        let mut buf = Vec::new();
+                        let res = link_one_file(
+                            fs,
+                            src_file,
+                            dst_file,
+                            emit_source_map,
+                            plugin_opts,
+                            &mut buf,
+                        );
+                        (res, buf)
+                    })
+                    .collect()
+            });
+        for (res, err_bytes) in outcomes {
+            if !err_bytes.is_empty() {
+                let _ = stderr.write_all(&err_bytes);
+            }
+            if let Some(map_path) = res? {
+                written_maps.insert(map_path);
+            }
+        }
+    } else {
+        for (src_file, dst_file) in js_files {
+            if let Some(map_path) =
+                link_one_file(fs, &src_file, &dst_file, emit_source_map, plugin_opts, stderr)?
+            {
+                written_maps.insert(map_path);
+            }
         }
     }
 

@@ -268,6 +268,20 @@ export async function executeApplicationBuild(
     },
   };
 
+  const prebuildGlobalStylesPromise = Promise.all(
+    appOptions.globalStyles.map((styleBundle) => compileGlobalStyleBundle(styleBundle, appOptions)),
+  );
+  const prebuildGlobalScriptsPromise = Promise.all(
+    appOptions.globalScripts.map((scriptBundle) =>
+      compileGlobalScriptBundle(scriptBundle, appOptions),
+    ),
+  );
+  const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
+  // Prevent unhandled rejection noise if viteBuild fails before awaiting these tasks
+  prebuildGlobalStylesPromise.catch(() => {});
+  prebuildGlobalScriptsPromise.catch(() => {});
+  prebuildAssetsPromise.catch(() => {});
+
   let buildOutput;
   try {
     buildOutput = await viteBuild({
@@ -384,10 +398,30 @@ export async function executeApplicationBuild(
     }
   }
 
-  // Compile and emit global styles
+  let compiledGlobalStyles;
+  let compiledGlobalScripts;
+  let resolvedAssetFiles;
+  try {
+    [compiledGlobalStyles, compiledGlobalScripts, resolvedAssetFiles] = await Promise.all([
+      prebuildGlobalStylesPromise,
+      prebuildGlobalScriptsPromise,
+      prebuildAssetsPromise,
+    ]);
+  } catch (err) {
+    logger.error(err instanceof Error ? err.message : String(err));
+    return {
+      success: false,
+      outputPath: outputOptions.base,
+      browserOutputPath: browserOutDir,
+      errors: [err instanceof Error ? err.message : String(err)],
+    };
+  }
+
+  // Emit global styles
   const injectedStylesForHtml = [];
-  for (const styleBundle of appOptions.globalStyles) {
-    const css = await compileGlobalStyleBundle(styleBundle, appOptions);
+  for (let i = 0; i < appOptions.globalStyles.length; i++) {
+    const styleBundle = appOptions.globalStyles[i];
+    const css = compiledGlobalStyles[i];
     const fileName = hashBundles
       ? `${styleBundle.name}-${shortContentHash(css)}.css`
       : `${styleBundle.name}.css`;
@@ -404,10 +438,11 @@ export async function executeApplicationBuild(
     }
   }
 
-  // Compile and emit global scripts
+  // Emit global scripts
   const injectedScriptsForHtml = [];
-  for (const scriptBundle of appOptions.globalScripts) {
-    const js = await compileGlobalScriptBundle(scriptBundle, appOptions);
+  for (let i = 0; i < appOptions.globalScripts.length; i++) {
+    const scriptBundle = appOptions.globalScripts[i];
+    const js = compiledGlobalScripts[i];
     const fileName = hashBundles
       ? `${scriptBundle.name}-${shortContentHash(js)}.js`
       : `${scriptBundle.name}.js`;
@@ -430,12 +465,13 @@ export async function executeApplicationBuild(
   }
 
   // Copy static assets (e.g. "public", "src/assets", { glob, input, output }) into browserOutDir
-  const resolvedAssetFiles = await resolveAssets(appOptions.assets, appOptions.workspaceRoot);
-  for (const asset of resolvedAssetFiles) {
-    const destAbs = path.join(browserOutDir, asset.destination);
-    await mkdir(path.dirname(destAbs), { recursive: true });
-    await copyFile(asset.source, destAbs);
-  }
+  await Promise.all(
+    resolvedAssetFiles.map(async (asset) => {
+      const destAbs = path.join(browserOutDir, asset.destination);
+      await mkdir(path.dirname(destAbs), { recursive: true });
+      await copyFile(asset.source, destAbs);
+    }),
+  );
 
   // Transform and write index.html
   if (appOptions.indexHtmlOptions && fs.existsSync(appOptions.indexHtmlOptions.input)) {
