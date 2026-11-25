@@ -1,0 +1,828 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import * as vite from 'vite';
+import {
+  applicationBuilder,
+  buildApplication,
+  BuilderSymbol,
+  checkBudgets,
+  devServerBuilder,
+  executeApplicationBuild,
+  extractI18nBuilder,
+  loadProxyConfiguration,
+  loadWorkspace,
+  normalizeApplicationOptions,
+  normalizeDevServerOptions,
+  resolveProjectName,
+  resolveTargetOptions,
+  serveApplication,
+  transformIndexHtmlContent,
+} from '../src/index.mjs';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const CLI_BIN = path.resolve(__dirname, '..', 'bin', 'ngrs-build.mjs');
+const UPSTREAM_SYNC_SCRIPT = path.resolve(REPO_ROOT, 'scripts', 'upstream-sync.sh');
+
+const MINIMAL_ANGULAR_CORE_DTS = `
+export interface Component {
+  selector?: string;
+  standalone?: boolean;
+  template?: string;
+  templateUrl?: string;
+  styles?: string[];
+  styleUrls?: string[];
+  styleUrl?: string;
+  imports?: any[];
+}
+export interface Directive {
+  selector?: string;
+  standalone?: boolean;
+}
+export declare function Component( meta: Component ): ClassDecorator;
+export declare function Directive( meta: Directive ): ClassDecorator;
+export declare const ɵɵFactoryTarget: {
+  readonly Directive: 0;
+  readonly Component: 1;
+  readonly Injectable: 2;
+  readonly Pipe: 3;
+  readonly NgModule: 4;
+};
+export type ɵɵFactoryDeclaration<T, CtorDependencies> = unknown;
+export type ɵɵComponentDeclaration<T, Selector, ExportAs, InputMap, OutputMap, QueryFields, NgContentSelectors, IsStandalone, HostDirectives> = unknown;
+export type ɵɵDirectiveDeclaration<T, Selector, ExportAs, InputMap, OutputMap, QueryFields, Never, IsStandalone, HostDirectives> = unknown;
+export declare function ɵɵdefineComponent( def: any ): any;
+export declare function ɵɵngDeclareComponent( decl: any ): any;
+export declare function ɵɵdefineDirective( def: any ): any;
+export declare function ɵɵngDeclareDirective( decl: any ): any;
+export declare function ɵɵdefineFactory( def: any ): any;
+export declare function ɵɵngDeclareFactory( decl: any ): any;
+`;
+
+const MINIMAL_ANGULAR_CORE_MJS = `
+export function Component() { return (cls) => cls; }
+export function Directive() { return (cls) => cls; }
+export const ɵɵFactoryTarget = { Directive: 0, Component: 1, Injectable: 2, Pipe: 3, NgModule: 4 };
+export function ɵɵdefineComponent(def) { globalThis.__ng = def; return def; }
+export function ɵɵdefineDirective(def) { globalThis.__ngDir = def; return def; }
+export function ɵɵdefineFactory(def) { return def.factory; }
+export function ɵɵelementStart(...a) { globalThis.__ng = a; return ɵɵelementStart; }
+export function ɵɵelementEnd(...a) { globalThis.__ng = a; return ɵɵelementEnd; }
+export function ɵɵelement(...a) { globalThis.__ng = a; return ɵɵelement; }
+export function ɵɵdomElementStart(...a) { globalThis.__ng = a; return ɵɵdomElementStart; }
+export function ɵɵdomElementEnd(...a) { globalThis.__ng = a; return ɵɵdomElementEnd; }
+export function ɵɵdomElement(...a) { globalThis.__ng = a; return ɵɵdomElement; }
+export function ɵɵdomTemplate(...a) { globalThis.__ng = a; return ɵɵdomTemplate; }
+export function ɵɵtemplate(...a) { globalThis.__ng = a; return ɵɵtemplate; }
+export function ɵɵconditional(...a) { globalThis.__ng = a; return ɵɵconditional; }
+export function ɵɵconditionalCreate(...a) { globalThis.__ng = a; return ɵɵconditionalCreate; }
+export function ɵɵconditionalBranchCreate(...a) { globalThis.__ng = a; return ɵɵconditionalBranchCreate; }
+export function ɵɵrepeaterCreate(...a) { globalThis.__ng = a; return ɵɵrepeaterCreate; }
+export function ɵɵrepeater(...a) { globalThis.__ng = a; return ɵɵrepeater; }
+export function ɵɵrepeaterTrackByIdentity(v) { return v; }
+export function ɵɵrepeaterTrackByIndex(i) { return i; }
+export function ɵɵnextContext(...a) { return globalThis.__ng; }
+export function ɵɵtext(...a) { globalThis.__ng = a; }
+export function ɵɵtextInterpolate(...a) { globalThis.__ng = a; }
+export function ɵɵtextInterpolate1(...a) { globalThis.__ng = a; }
+export function ɵɵtextInterpolate2(...a) { globalThis.__ng = a; }
+export function ɵɵi18n(...a) { globalThis.__ng = a; }
+export function ɵɵi18nStart(...a) { globalThis.__ng = a; }
+export function ɵɵi18nEnd(...a) { globalThis.__ng = a; }
+export function ɵɵi18nExp(...a) { globalThis.__ng = a; return ɵɵi18nExp; }
+export function ɵɵi18nApply(...a) { globalThis.__ng = a; }
+export function ɵɵsetComponentScope(...a) { globalThis.__ng = a; }
+export function ɵsetClassMetadata(...a) { globalThis.__ng = a; }
+export function ɵsetClassDebugInfo(...a) { globalThis.__ng = a; }
+export function ɵɵsetClassMetadata(...a) { globalThis.__ng = a; }
+export function ɵɵsetClassDebugInfo(...a) { globalThis.__ng = a; }
+export function ɵɵadvance(...a) { globalThis.__ng = a; }
+export function ɵɵreplaceMetadata(...a) { globalThis.__ng = a; }
+export function ɵɵgetReplaceMetadataURL(id, t) { return '/@ng/component?c=' + id + '&t=' + t; }
+`;
+
+async function createAngularWorkspaceFixture(dir) {
+  await mkdir(path.join(dir, 'node_modules', '@angular', 'core'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'package.json'),
+    JSON.stringify({
+      name: '@angular/core',
+      version: '21.0.0',
+      type: 'module',
+      main: './index.mjs',
+      module: './index.mjs',
+      types: './index.d.ts',
+    }),
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'index.d.ts'),
+    MINIMAL_ANGULAR_CORE_DTS,
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'index.mjs'),
+    MINIMAL_ANGULAR_CORE_MJS,
+  );
+
+  // Partial-Ivy library `node_modules/my-ng-lib/index.mjs` (`ɵɵngDeclareComponent` + `ɵɵngDeclareDirective`)
+  await mkdir(path.join(dir, 'node_modules', 'my-ng-lib'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'node_modules', 'my-ng-lib', 'package.json'),
+    JSON.stringify({
+      name: 'my-ng-lib',
+      version: '2.0.0',
+      type: 'module',
+      main: './index.mjs',
+      module: './index.mjs',
+      types: './index.d.ts',
+    }),
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', 'my-ng-lib', 'index.d.ts'),
+    `import * as i0 from '@angular/core';
+export declare class LibTooltipDirective {
+  static ɵfac: i0.ɵɵFactoryDeclaration<LibTooltipDirective, never>;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<LibTooltipDirective, "[libTooltip]", never, {}, {}, never, never, true, never>;
+}
+export declare class LibBannerComponent {
+  static ɵfac: i0.ɵɵFactoryDeclaration<LibBannerComponent, never>;
+  static ɵcmp: i0.ɵɵComponentDeclaration<LibBannerComponent, "lib-banner", never, {}, {}, never, never, true, never>;
+}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', 'my-ng-lib', 'index.mjs'),
+    `import * as i0 from '@angular/core';
+export class LibTooltipDirective {}
+LibTooltipDirective.ɵfac = i0.ɵɵngDeclareFactory({
+  minVersion: "12.0.0",
+  version: "21.0.0",
+  ngImport: i0,
+  type: LibTooltipDirective,
+  deps: [],
+  target: i0.ɵɵFactoryTarget.Directive
+});
+LibTooltipDirective.ɵdir = i0.ɵɵngDeclareDirective({
+  minVersion: "14.0.0",
+  version: "21.0.0",
+  type: LibTooltipDirective,
+  isStandalone: true,
+  selector: "[libTooltip]",
+  ngImport: i0
+});
+export class LibBannerComponent {}
+LibBannerComponent.ɵfac = i0.ɵɵngDeclareFactory({
+  minVersion: "12.0.0",
+  version: "21.0.0",
+  ngImport: i0,
+  type: LibBannerComponent,
+  deps: [],
+  target: i0.ɵɵFactoryTarget.Component
+});
+LibBannerComponent.ɵcmp = i0.ɵɵngDeclareComponent({
+  minVersion: "14.0.0",
+  version: "21.0.0",
+  type: LibBannerComponent,
+  isStandalone: true,
+  selector: "lib-banner",
+  ngImport: i0,
+  template: "<aside class=\\"lib-banner\\">Linked From my-ng-lib</aside>",
+  isInline: true
+});
+`,
+  );
+
+  // Mock `zone.js` polyfill package in node_modules
+  await mkdir(path.join(dir, 'node_modules', 'zone.js'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'node_modules', 'zone.js', 'package.json'),
+    JSON.stringify({
+      name: 'zone.js',
+      version: '0.15.0',
+      main: './index.js',
+    }),
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', 'zone.js', 'index.js'),
+    `globalThis.__ZONE_LOADED__ = true;\n`,
+  );
+
+  await mkdir(path.join(dir, 'public'), { recursive: true });
+  await mkdir(path.join(dir, 'src', 'assets'), { recursive: true });
+  await mkdir(path.join(dir, 'src', 'styles'), { recursive: true });
+  await mkdir(path.join(dir, 'src', 'environments'), { recursive: true });
+  await mkdir(path.join(dir, 'src', 'app'), { recursive: true });
+
+  await writeFile(path.join(dir, 'public', 'favicon.ico'), 'ICONDATA');
+  await writeFile(path.join(dir, 'src', 'assets', 'config.json'), '{"ok":true}');
+  await writeFile(path.join(dir, 'src', 'styles', '_vars.scss'), '$primary: #1a73e8;\n');
+  await writeFile(
+    path.join(dir, 'src', 'styles.scss'),
+    `@use 'vars';\n$local-gap: 12px;\nbody { border-color: vars.$primary; padding: $local-gap; }\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'theme-dark.scss'),
+    `.dark-theme { background: #111; }\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'vendor-init.js'),
+    `window.__VENDOR_SCRIPT__ = 42;\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'index.html'),
+    `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Demo Angular App</title>
+  <base href="/">
+</head>
+<body>
+  <app-root></app-root>
+</body>
+</html>
+`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'environments', 'environment.ts'),
+    `export const envName = 'development-env-token';\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'environments', 'environment.prod.ts'),
+    `export const envName = 'production-env-token';\n`,
+  );
+
+  // Standalone child component using modern `@if` and `@for` control flow
+  await writeFile(
+    path.join(dir, 'src', 'app', 'feature-list.component.ts'),
+    `import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-feature-list',
+  standalone: true,
+  template: \`
+    @if (items.length > 0) {
+      <ul class="feature-list">
+        @for (item of items; track item) {
+          <li>{{ item }}</li>
+        }
+      </ul>
+    }
+  \`,
+})
+export class FeatureListComponent {
+  items = ['Rolldown', 'IvyLinker', 'IncrementalNapi'];
+}
+`,
+  );
+
+  // Root AppComponent with `templateUrl`, `styleUrl` (`:host` CSS shimming), child component, and Partial-Ivy lib
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.html'),
+    `<main libTooltip i18n="@@greetingId">Running in {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.scss'),
+    `@use 'vars';\n:host { display: block; border-top: 2px solid vars.$primary; }\nmain { color: vars.$primary; }\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.ts'),
+    `import { Component } from '@angular/core';
+import { LibBannerComponent, LibTooltipDirective } from 'my-ng-lib';
+import { envName } from '../environments/environment';
+import { FeatureListComponent } from './feature-list.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [FeatureListComponent, LibBannerComponent, LibTooltipDirective],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = envName;
+}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'main.ts'),
+    `import { AppComponent } from './app/app.component';\nconsole.log(new AppComponent().env);\n`,
+  );
+  await writeFile(
+    path.join(dir, 'tsconfig.app.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ES2022',
+        moduleResolution: 'bundler',
+        experimentalDecorators: true,
+        strict: true,
+      },
+      files: ['src/main.ts'],
+    }),
+  );
+
+  // `angular.json` with BOTH a modern `@angular/build:application` project (`outputPath` object)
+  // AND a legacy `@angular-devkit/build-angular:browser` project (`main`, `src/assets`, string `outputPath`)!
+  const angularJson = {
+    $schema: './node_modules/@angular/cli/lib/config/schema.json',
+    version: 1,
+    projects: {
+      'modern-app': {
+        projectType: 'application',
+        root: '',
+        sourceRoot: 'src',
+        architect: {
+          build: {
+            builder: '@angular/build:application',
+            options: {
+              outputPath: {
+                base: 'dist/modern-app',
+                browser: 'browser',
+                server: 'server',
+                media: 'media',
+              },
+              index: 'src/index.html',
+              browser: 'src/main.ts',
+              polyfills: ['zone.js'],
+              tsConfig: 'tsconfig.app.json',
+              inlineStyleLanguage: 'scss',
+              stylePreprocessorOptions: {
+                includePaths: ['src/styles'],
+              },
+              assets: [
+                'public',
+                { glob: '**/*', input: 'src/assets', output: '/assets' },
+              ],
+              styles: [
+                'src/styles.scss',
+                { input: 'src/theme-dark.scss', bundleName: 'dark-theme', inject: false },
+              ],
+              scripts: ['src/vendor-init.js'],
+            },
+            configurations: {
+              production: {
+                fileReplacements: [
+                  {
+                    replace: 'src/environments/environment.ts',
+                    with: 'src/environments/environment.prod.ts',
+                  },
+                ],
+                outputHashing: 'all',
+                subresourceIntegrity: true,
+                budgets: [
+                  { type: 'initial', maximumWarning: '500kB', maximumError: '1MB' },
+                  { type: 'anyComponentStyle', maximumWarning: '4kB', maximumError: '8kB' },
+                ],
+              },
+              development: {
+                optimization: false,
+                sourceMap: true,
+              },
+            },
+            defaultConfiguration: 'production',
+          },
+          serve: {
+            builder: '@angular/build:dev-server',
+            options: {
+              headers: { 'X-Ngrs-Dev': 'active' },
+            },
+            configurations: {
+              production: { buildTarget: 'modern-app:build:production' },
+              development: { buildTarget: 'modern-app:build:development' },
+            },
+            defaultConfiguration: 'development',
+          },
+        },
+      },
+      'legacy-app': {
+        projectType: 'application',
+        root: '',
+        sourceRoot: 'src',
+        architect: {
+          build: {
+            builder: '@angular-devkit/build-angular:browser',
+            options: {
+              outputPath: 'dist/legacy-app',
+              index: 'src/index.html',
+              main: 'src/main.ts',
+              polyfills: 'zone.js',
+              tsConfig: 'tsconfig.app.json',
+              assets: ['src/favicon.ico', 'src/assets'],
+              stylePreprocessorOptions: {
+                includePaths: ['src/styles'],
+              },
+            },
+            configurations: {
+              production: {
+                fileReplacements: [
+                  {
+                    replace: 'src/environments/environment.ts',
+                    replaceWith: 'src/environments/environment.prod.ts',
+                  },
+                ],
+              },
+            },
+          },
+          serve: {
+            builder: '@angular-devkit/build-angular:dev-server',
+            options: {
+              browserTarget: 'legacy-app:build',
+            },
+          },
+        },
+      },
+    },
+  };
+
+  await writeFile(path.join(dir, 'angular.json'), JSON.stringify(angularJson, null, 2));
+}
+
+test('Vite 8 Rolldown engine check & angular.json workspace resolution (modern application + legacy browser)', async (t) => {
+  assert.equal(Boolean(vite.rolldownVersion), true, 'Expected Vite 8 native Rust Rolldown engine');
+  assert.equal(applicationBuilder[BuilderSymbol], true);
+  assert.equal(devServerBuilder[BuilderSymbol], true);
+  assert.equal(extractI18nBuilder[BuilderSymbol], true);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-build-ws-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await createAngularWorkspaceFixture(dir);
+
+  const { workspace, workspaceRoot } = await loadWorkspace(dir);
+  assert.equal(resolveProjectName(workspace), 'modern-app');
+  assert.equal(resolveProjectName(workspace, 'legacy-app'), 'legacy-app');
+
+  // Modern `@angular/build:application`: production vs development configuration merging, outputPath object, styles & fileReplacements
+  const modernProdRaw = resolveTargetOptions(
+    workspace,
+    { project: 'modern-app', target: 'build', configuration: 'production' },
+  );
+  const modernProdNorm = normalizeApplicationOptions(
+    modernProdRaw,
+    workspace.projects['modern-app'],
+    workspaceRoot,
+    'modern-app',
+  );
+  assert.equal(modernProdNorm.outputOptions.browserDir, path.join(dir, 'dist', 'modern-app', 'browser'));
+  assert.equal(modernProdNorm.outputHashing, 'all');
+  assert.equal(modernProdNorm.optimization.scripts, true);
+  assert.equal(modernProdNorm.fileReplacements.length, 1);
+  assert.equal(modernProdNorm.budgets.length, 2);
+  assert.equal(modernProdNorm.globalStyles.length, 2);
+  assert.deepEqual(
+    modernProdNorm.globalStyles.map((b) => ({ name: b.name, initial: b.initial })),
+    [
+      { name: 'styles', initial: true },
+      { name: 'dark-theme', initial: false },
+    ],
+  );
+
+  const modernDevRaw = resolveTargetOptions(
+    workspace,
+    { project: 'modern-app', target: 'build', configuration: 'development' },
+  );
+  const modernDevNorm = normalizeApplicationOptions(
+    modernDevRaw,
+    workspace.projects['modern-app'],
+    workspaceRoot,
+    'modern-app',
+  );
+  assert.equal(modernDevNorm.optimization.scripts, false);
+  assert.equal(modernDevNorm.sourceMap.scripts, true);
+  assert.equal(modernDevNorm.fileReplacements.length, 0);
+
+  // Legacy `browser` builder: `main` + string `polyfills` + `src/assets` + legacy `replaceWith` + `browserTarget`
+  const legacyRaw = resolveTargetOptions(
+    workspace,
+    { project: 'legacy-app', target: 'build', configuration: 'production' },
+  );
+  const legacyNorm = normalizeApplicationOptions(
+    legacyRaw,
+    workspace.projects['legacy-app'],
+    workspaceRoot,
+    'legacy-app',
+  );
+  assert.equal(legacyNorm.browserEntry, path.join(dir, 'src', 'main.ts'));
+  assert.deepEqual(legacyNorm.polyfills, ['zone.js']);
+  assert.equal(legacyNorm.outputOptions.browserDir, path.join(dir, 'dist', 'legacy-app', 'browser'));
+  assert.equal(legacyNorm.fileReplacements.length, 1);
+  assert.ok(legacyNorm.assets.some((a) => a.input === 'src/assets' && a.output === 'assets'));
+
+  const legacyServeRaw = resolveTargetOptions(workspace, { project: 'legacy-app', target: 'serve' });
+  const legacyServeNorm = normalizeDevServerOptions(
+    legacyServeRaw,
+    workspace,
+    'legacy-app',
+    workspaceRoot,
+  );
+  assert.equal(legacyServeNorm.buildTarget.project, 'legacy-app');
+  assert.equal(legacyServeNorm.host, 'localhost');
+
+  // Direct `transformIndexHtmlContent` check (`baseHref`, styles, scripts, SRI)
+  const transformedHtml = transformIndexHtmlContent({
+    html: '<!doctype html><html><head><base href="/"></head><body><app-root></app-root></body></html>',
+    baseHref: '/app/',
+    sri: true,
+    styles: [{ href: 'styles.css', content: 'body{margin:0}' }],
+    scripts: [{ src: 'main.js', isModule: true, content: 'console.log(1);' }],
+  });
+  assert.match(transformedHtml, /<base href="\/app\/">/);
+  assert.match(transformedHtml, /<link rel="stylesheet" href="styles\.css" crossorigin="anonymous" integrity="sha384-/);
+  assert.match(transformedHtml, /<script src="main\.js" type="module" crossorigin="anonymous" integrity="sha384-/);
+});
+
+test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) compiles multi-component @if/@for app, links my-ng-lib, shims :host SCSS, copies assets & enforces budgets', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-build-e2e-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await createAngularWorkspaceFixture(dir);
+
+  // 1. Programmatic `buildApplication` with non-minified output first so we can inspect exact Ivy & Rolldown output
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const buildOutputs = [];
+  for await (const out of buildApplication(
+    {
+      configuration: 'production',
+      optimization: { scripts: false, styles: true },
+      baseHref: '/app-root/',
+    },
+    { workspaceRoot: dir, target: { project: 'modern-app', target: 'build' }, logger: silentLogger },
+  )) {
+    buildOutputs.push(out);
+  }
+  assert.equal(buildOutputs.length, 1);
+  assert.equal(buildOutputs[0].success, true);
+  assert.equal(buildOutputs[0].budgetResults.length, 0, 'Expected default production budgets to pass');
+
+  const browserDir = path.join(dir, 'dist', 'modern-app', 'browser');
+  const unminifiedMainFile = fs.readdirSync(browserDir).find((f) => /^main-[A-Za-z0-9_-]+\.js$/.test(f));
+  assert.ok(unminifiedMainFile);
+  const unminifiedMainJs = await readFile(path.join(browserDir, unminifiedMainFile), 'utf8');
+
+  // Verify AppComponent + FeatureListComponent (`@if` / `@for`) compiled to Ivy `ɵɵdefineComponent`
+  assert.match(unminifiedMainJs, /ɵɵdefineComponent/);
+  assert.match(unminifiedMainJs, /ɵɵconditional/);
+  assert.match(unminifiedMainJs, /ɵɵrepeaterCreate/);
+  assert.match(unminifiedMainJs, /IncrementalNapi/);
+  // Verify `:host` CSS shimmed to `[_nghost-...]` + `$primary` (`#1a73e8`) resolved via SCSS includePaths
+  assert.match(unminifiedMainJs, /\[_nghost-/);
+  assert.match(unminifiedMainJs, /#1a73e8/i);
+  // Verify Partial-Ivy `my-ng-lib` linked (`ɵɵdefineComponent` + `ɵɵdefineDirective`, zero `ɵɵngDeclare*` left!)
+  assert.match(unminifiedMainJs, /Linked From my-ng-lib/);
+  assert.match(unminifiedMainJs, /ɵɵdefineDirective/);
+  assert.doesNotMatch(unminifiedMainJs, /ɵɵngDeclare/);
+  // Verify `fileReplacements` (`production-env-token` instead of `development-env-token`)
+  assert.match(unminifiedMainJs, /production-env-token/);
+  assert.doesNotMatch(unminifiedMainJs, /development-env-token/);
+
+  // 2. Full minified production CLI build (`ngrs-build build modern-app --base-href /subpath/`)
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [CLI_BIN, 'build', 'modern-app', '--base-href', '/subpath/'],
+    { cwd: dir },
+  );
+  assert.match(stdout, /Application bundle generation complete/);
+
+  const files = fs.readdirSync(browserDir);
+  const mainFile = files.find((f) => /^main-[A-Za-z0-9_-]+\.js$/.test(f));
+  const polyfillsFile = files.find((f) => /^polyfills-[A-Za-z0-9_-]+\.js$/.test(f));
+  const stylesFile = files.find((f) => /^styles-[A-Za-z0-9_-]+\.css$/.test(f));
+  const darkThemeFile = files.find((f) => /^dark-theme-[A-Za-z0-9_-]+\.css$/.test(f));
+  const scriptsFile = files.find((f) => /^scripts-[A-Za-z0-9_-]+\.js$/.test(f));
+
+  assert.ok(mainFile, `Expected hashed main-*.js in [${files.join(', ')}]`);
+  assert.ok(polyfillsFile, `Expected hashed polyfills-*.js in [${files.join(', ')}]`);
+  assert.ok(stylesFile, `Expected hashed styles-*.css in [${files.join(', ')}]`);
+  assert.ok(darkThemeFile, `Expected hashed dark-theme-*.css in [${files.join(', ')}]`);
+  assert.ok(scriptsFile, `Expected hashed scripts-*.js in [${files.join(', ')}]`);
+
+  const prodMainJs = await readFile(path.join(browserDir, mainFile), 'utf8');
+  assert.match(prodMainJs, /production-env-token/);
+  assert.doesNotMatch(prodMainJs, /development-env-token/);
+  assert.match(prodMainJs, /Linked From my-ng-lib/);
+  assert.doesNotMatch(prodMainJs, /ɵɵngDeclare/);
+
+  // Global SCSS compiled & minified with LightningCSS (`$primary: #1a73e8`)
+  const globalStylesCss = await readFile(path.join(browserDir, stylesFile), 'utf8');
+  assert.match(globalStylesCss, /#1a73e8/i);
+
+  // Verify assets copied from both `"public"` and `{ glob: "**/*", input: "src/assets", output: "/assets" }`
+  assert.equal(await readFile(path.join(browserDir, 'favicon.ico'), 'utf8'), 'ICONDATA');
+  assert.equal(
+    await readFile(path.join(browserDir, 'assets', 'config.json'), 'utf8'),
+    '{"ok":true}',
+  );
+
+  // Verify index.html `<base href="/subpath/">`, SRI hashes, injected styles/scripts, and non-injected dark-theme exclusion
+  const indexHtml = await readFile(path.join(browserDir, 'index.html'), 'utf8');
+  assert.match(indexHtml, /<base href="\/subpath\/">/);
+  assert.ok(indexHtml.includes(stylesFile));
+  assert.ok(!indexHtml.includes(darkThemeFile), 'inject: false style must not be in index.html');
+  assert.ok(indexHtml.includes(scriptsFile));
+  assert.ok(indexHtml.includes(polyfillsFile));
+  assert.ok(indexHtml.includes(mainFile));
+  assert.match(indexHtml, /integrity="sha384-/);
+
+  // 3. Verify extract-i18n subcommand
+  await execFileAsync(
+    process.execPath,
+    [CLI_BIN, 'extract-i18n', 'modern-app', '--format', 'xlf2', '--out-file', 'extracted.xlf'],
+    { cwd: dir },
+  );
+  const extractedXlf = await readFile(path.join(dir, 'extracted.xlf'), 'utf8');
+  assert.match(extractedXlf, /greetingId/);
+
+  // 4. Verify budget warning (build still succeeds) AND budget error (build fails)
+  const { workspace, workspaceRoot } = await loadWorkspace(dir);
+  const warnBudgetOpts = normalizeApplicationOptions(
+    {
+      ...resolveTargetOptions(workspace, { project: 'modern-app', target: 'build' }, 'production'),
+      budgets: [{ type: 'initial', maximumWarning: '1b', maximumError: '10MB' }],
+    },
+    workspace.projects['modern-app'],
+    workspaceRoot,
+    'modern-app',
+  );
+  const warnBuild = await executeApplicationBuild(warnBudgetOpts, silentLogger);
+  assert.equal(warnBuild.success, true);
+  assert.ok(warnBuild.budgetResults.some((b) => b.severity === 'warning'));
+
+  const errorBudgetOpts = normalizeApplicationOptions(
+    {
+      ...resolveTargetOptions(workspace, { project: 'modern-app', target: 'build' }, 'production'),
+      budgets: [{ type: 'anyComponentStyle', maximumError: '1b' }],
+    },
+    workspace.projects['modern-app'],
+    workspaceRoot,
+    'modern-app',
+  );
+  const failedBuild = await executeApplicationBuild(errorBudgetOpts, silentLogger);
+  assert.equal(failedBuild.success, false);
+  assert.ok(failedBuild.budgetResults.some((b) => b.severity === 'error'));
+
+  // 5. Verify native `bins/ngrs` CLI delegation (`ngrs build`)
+  const nativeNgrsCandidates = [
+    path.resolve(REPO_ROOT, 'target', 'release', 'ngrs'),
+    path.resolve(REPO_ROOT, 'target', 'debug', 'ngrs'),
+  ];
+  const nativeNgrs = nativeNgrsCandidates.find((p) => fs.existsSync(p));
+  assert.ok(nativeNgrs, 'Expected native bins/ngrs binary in target/{debug,release}/ngrs');
+
+  const { stdout: serveHelpOut } = await execFileAsync(nativeNgrs, ['serve', '--help'], {
+    cwd: dir,
+  });
+  assert.match(serveHelpOut, /SERVE OPTIONS/);
+
+  const { stdout: nativeBuildOut } = await execFileAsync(
+    nativeNgrs,
+    ['build', 'legacy-app', '-c', 'production'],
+    { cwd: dir },
+  );
+  assert.match(nativeBuildOut, /Application bundle generation complete/);
+  const legacyMainJs = await readFile(
+    path.join(dir, 'dist', 'legacy-app', 'browser', 'main.js'),
+    'utf8',
+  );
+  assert.match(legacyMainJs, /production-env-token/);
+  assert.doesNotMatch(legacyMainJs, /ɵɵngDeclare/);
+});
+
+test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compilation, Rust Ivy linking, and incremental template rebuilds cleanly', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-serve-e2e-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await createAngularWorkspaceFixture(dir);
+
+  // Test JSONC & MJS proxy configurations
+  await writeFile(
+    path.join(dir, 'proxy.conf.json'),
+    `{
+      // JSONC comment
+      "/api/**": {
+        "target": "http://localhost:9000",
+        "secure": false,
+        "pathRewrite": { "^/api": "" },
+      }
+    }`,
+  );
+  const parsedJsonProxy = await loadProxyConfiguration(dir, 'proxy.conf.json');
+  const proxyKeys = Object.keys(parsedJsonProxy);
+  assert.equal(proxyKeys.length, 1);
+  assert.equal(parsedJsonProxy[proxyKeys[0]].rewrite('/api/users'), '/users');
+
+  await writeFile(
+    path.join(dir, 'proxy.conf.mjs'),
+    `export default [{ context: ['/v1', '/v2'], target: 'http://localhost:9001' }];\n`,
+  );
+  const parsedMjsProxy = await loadProxyConfiguration(dir, 'proxy.conf.mjs');
+  assert.ok('/v1' in parsedMjsProxy && '/v2' in parsedMjsProxy);
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+
+  // Start `serveApplication` on an ephemeral localhost (`port: 0`), run live HTTP requests,
+  // verify incremental rebuild, and break out of `for await` so `finally` closes the server cleanly!
+  let closedHttpServer = null;
+  for await (const srv of serveApplication(
+    {
+      port: 0,
+      watch: false,
+      prebundle: false,
+    },
+    {
+      workspaceRoot: dir,
+      target: { project: 'modern-app', target: 'serve', configuration: 'development' },
+      logger: silentLogger,
+    },
+  )) {
+    assert.equal(srv.success, true);
+    assert.ok(srv.port > 0);
+    closedHttpServer = srv.server.httpServer;
+
+    // 1. Real HTTP fetch to `/` -> transformed index.html + custom header
+    const indexRes = await fetch(srv.baseUrl);
+    assert.equal(indexRes.status, 200);
+    assert.equal(indexRes.headers.get('x-ngrs-dev'), 'active');
+    const indexHtml = await indexRes.text();
+    assert.match(indexHtml, /\/@ngrs\/entry\.js/);
+    assert.match(indexHtml, /\/@ngrs\/scripts\/scripts\.js/);
+
+    // 2. Real HTTP fetch to `/src/app/app.component.ts` -> live Ivy `ɵɵdefineComponent` + `:host` shimming
+    const appCompRes1 = await fetch(`${srv.baseUrl}src/app/app.component.ts`);
+    assert.equal(appCompRes1.status, 200);
+    const appCompJs1 = await appCompRes1.text();
+    assert.match(appCompJs1, /ɵɵdefineComponent/);
+    assert.match(appCompJs1, /\[_nghost-/);
+    assert.match(appCompJs1, /Running in/);
+
+    // 3. Real HTTP fetch to Partial-Ivy `node_modules/my-ng-lib/index.mjs` -> live Rust Ivy linking!
+    const libRes = await fetch(`${srv.baseUrl}node_modules/my-ng-lib/index.mjs`);
+    assert.equal(libRes.status, 200);
+    const libJs = await libRes.text();
+    assert.match(libJs, /ɵɵdefineComponent/);
+    assert.match(libJs, /ɵɵdefineDirective/);
+    assert.match(libJs, /Linked From my-ng-lib/);
+    assert.doesNotMatch(libJs, /ɵɵngDeclare/);
+
+    // 4. Fetch static assets & global script
+    const iconRes = await fetch(`${srv.baseUrl}favicon.ico`);
+    assert.equal(iconRes.status, 200);
+    assert.equal(await iconRes.text(), 'ICONDATA');
+
+    const assetJsonRes = await fetch(`${srv.baseUrl}assets/config.json`);
+    assert.equal(assetJsonRes.status, 200);
+    assert.equal(await assetJsonRes.text(), '{"ok":true}');
+
+    const scriptRes = await fetch(`${srv.baseUrl}@ngrs/scripts/scripts.js`);
+    assert.equal(scriptRes.status, 200);
+    assert.match(await scriptRes.text(), /__VENDOR_SCRIPT__ = 42/);
+
+    // 5. Modify `src/app/app.component.html` on disk and re-fetch `/src/app/app.component.ts`
+    // -> incremental `NapiProjectCompiler::rebuild` serves updated template immediately!
+    await writeFile(
+      path.join(dir, 'src', 'app', 'app.component.html'),
+      `<main libTooltip>Hot Reloaded Banner: {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,
+    );
+    const appCompRes2 = await fetch(`${srv.baseUrl}src/app/app.component.ts`);
+    assert.equal(appCompRes2.status, 200);
+    const appCompJs2 = await appCompRes2.text();
+    assert.match(appCompJs2, /Hot Reloaded Banner:/);
+    assert.doesNotMatch(appCompJs2, /Running in/);
+
+    break;
+  }
+
+  assert.ok(closedHttpServer);
+  assert.equal(closedHttpServer.listening, false, 'Expected dev server HTTP socket to close cleanly');
+});
+
+test('checkBudgets computes initial, bundle, anyScript, and anyComponentStyle thresholds accurately', () => {
+  const results = checkBudgets(
+    [
+      { type: 'initial', maximumWarning: '10kB', maximumError: '20kB' },
+      { type: 'anyComponentStyle', maximumWarning: '1kB', maximumError: '2kB' },
+    ],
+    {
+      chunks: [{ files: ['main.js'], names: ['main'], initial: true }],
+      assets: [
+        { name: 'main.js', size: 15_000 },
+        { name: 'app.component.scss', size: 2_500, componentStyle: true },
+      ],
+    },
+  );
+  assert.equal(results.length, 3);
+  assert.equal(results.filter((r) => r.severity === 'warning').length, 2);
+  assert.equal(results.filter((r) => r.severity === 'error').length, 1);
+});
+
+test('Upstream sync script (`./scripts/upstream-sync.sh ensure`) succeeds with exit code 0', async () => {
+  const { stdout } = await execFileAsync('bash', [UPSTREAM_SYNC_SCRIPT, 'ensure'], {
+    cwd: REPO_ROOT,
+  });
+  assert.match(stdout, /\[angular\] Ready at/);
+  assert.match(stdout, /\[angular-cli\] Ready at/);
+});

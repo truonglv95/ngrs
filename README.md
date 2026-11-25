@@ -1,6 +1,18 @@
-# `ngrs` — Angular Compiler & CLI in Rust
+# `ngrs` — 100% Rust Angular Compiler, Linker, Vite 8 (Rolldown) Plugin & CLI
 
-`ngrs` is a native Rust Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), CLI (`ngc` / `ng-xi18n`), and Node.js N-API toolchain powered in-process by **`tsrs`** (TypeScript 7 in Rust).
+`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), CLI (`ngrs` / `ngc` / `ng-xi18n`), Node.js N-API toolchain (`@ngrs/napi`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), and 1:1 Angular CLI compatible build system (`@ngrs/build`), powered in-process by **`tsrs`** (TypeScript 7 in Rust) and **Vite 8's native Rust Rolldown bundler** (Rolldown + Oxc + LightningCSS).
+
+---
+
+## End-to-End 100% Rust Pipeline
+
+| Stage | Engine | Language |
+| :--- | :--- | :--- |
+| **TypeScript Analysis, Scope & TCB Type-Checking** | `ngrs_ngtsc` + `tsrs` | **Rust** |
+| **Angular Ivy Template, Defer, i18n & ShadowCss Codegen** | `ngrs_compiler` | **Rust** |
+| **Partial-Ivy Library Linking (`node_modules`)** | `ngrs_ngtsc::linker` (`@ngrs/napi`) | **Rust** (zero Babel) |
+| **Dependency Pre-Bundling & Production Bundling** | **Vite 8 + Rolldown** (`rolldownOptions`) | **Rust** |
+| **JS & CSS Production Minification** | **Oxc** + **LightningCSS** | **Rust** |
 
 ---
 
@@ -11,187 +23,218 @@ ngrs/
 ├── crates/
 │   ├── ngrs_compiler/   # Core Angular template, expression, CSS, i18n, Defer & Ivy R3 codegen
 │   └── ngrs_ngtsc/      # Static TypeScript analysis, scope resolution, TCB template type-checking,
-│                        # extended diagnostics, incremental graph, watch mode, xi18n & CLI driver
+│                        # extended diagnostics, incremental graph, watch mode, xi18n, linker & CLI
 ├── bins/
-│   └── ngrs/            # Native `ngrs` CLI binary (`ngc` + `ng-xi18n` drop-in compatible)
-└── napi/                # `ngrs_napi` Node.js / Vite / Bundler N-API native bindings (`cdylib`)
+│   └── ngrs/            # Native `ngrs` CLI binary (`build`, `serve`, `compile`, `watch`, `xi18n`, `link`)
+├── napi/                # `@ngrs/napi` Node.js N-API native bindings (`cdylib`)
+├── packages/
+│   ├── vite/            # `@ngrs/vite` Vite 8 (Rolldown) compiler & native Rust Ivy linker plugins
+│   └── build/           # `@ngrs/build` 1:1 `angular.json` Application Builder, Vite 8 Dev-Server & CLI
+├── scripts/
+│   └── upstream-sync.sh # Upstream `angular/angular` & `angular/angular-cli` sync & diff tool
+└── UPSTREAM.json        # Pinned upstream Angular & Angular CLI commit manifest
 ```
 
-### Crate Overview
+### Package & Crate Overview
 
-| Crate | Responsibility |
+| Target | Responsibility |
 | :--- | :--- |
 | **`ngrs_compiler`** | HTML/XML/ICU lexer & AST (`ml_parser`), Angular expression parser & validator (`expression_parser`), `ShadowCss` & CSS keyframes/variable scoping, `ConstantPool`, `SelectorMatcher`, XLIFF 1.2 / XLIFF 2.0 / XMB `i18n` pipeline, `@if`/`@for`/`@switch`/`@let`/`@defer` R3 AST, `TemplatePipeline` (70+ compilation phases), partial linker declarations (`ɵɵngDeclare*`), and JS emitter with source maps. |
-| **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, template indexer, API docs extractor, incremental dependency graph, Angular Ivy Linker (`linker`), `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
-| **`ngrs` (`bins/ngrs`)** | Standalone native CLI executable supporting both drop-in `ngc` flags and explicit `compile`, `watch`, `xi18n`, and `link` subcommands. |
-| **`ngrs_napi` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing template compilation, CSS encapsulation shimming, in-memory multi-file compilation, on-disk `tsconfig.json` builds, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile`) for Vite/esbuild/Rspack/Rolldown/Webpack plugins. |
-
-### Powered by `tsrs`
-
-`ngrs_ngtsc` runs entirely in-process on top of `tsrs` (`7.1.0-beta.tsrs4`) with zero external `node` or `tsc` subprocesses:
-- **`tsrs_parser` / `tsrs_scanner` / `tsrs_ast`** — ECMAScript & TypeScript AST parsing and synthetic Ivy AST construction.
-- **`tsrs_binder` / `tsrs_checker` / `tsrs_compiler`** — Full TypeScript symbol binding and semantic type-checking over both user `.ts` files and generated `.ngtypecheck.ts` Type Check Blocks (including Signal inputs, generic directives, control-flow narrowing, and `@let` declarations).
-- **`tsrs_tsoptions` / `tsrs_module` / `tsrs_vfs`** — `tsconfig.json` (`extends`, JSONC, globs) parsing, bundler/Node module resolution, and virtual/physical filesystem integration.
-- **`tsrs_transformers` / `tsrs_declarations` / `tsrs_printer` / `tsrs_sourcemap`** — TypeScript decorator stripping, ES2022 type erasure, `.d.ts` declaration emission with `static ɵcmp` / `ɵdir` / `ɵpipe` / `ɵmod` / `ɵfac` type signatures, and source map generation.
+| **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, incremental dependency graph, Angular Ivy Linker (`linker`), `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
+| **`ngrs` (`bins/ngrs`)** | Unified native CLI executable supporting `ngrs build`, `ngrs serve`, `ngrs compile`, `ngrs watch`, `ngrs xi18n`, `ngrs link`, and drop-in `ngc` flags. |
+| **`@ngrs/napi` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NapiProjectCompiler`, template/style compilation, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile`). |
+| **`@ngrs/vite` (`packages/vite/`)** | Vite 8 (Rolldown) plugin suite (`ngrs:angular-compiler` + `ngrs:ivy-linker`) compiling Angular TypeScript, templates, and `.scss` stylesheets incrementally with live HMR while linking `node_modules` Angular packages in native Rust via `optimizeDeps.rolldownOptions.plugins` (with Vite 6/7 `esbuildOptions` fallback). |
+| **`@ngrs/build` (`packages/build/`)** | 1:1 `angular.json` Application Builder (`build.rolldownOptions` + Oxc + LightningCSS), Vite 8 Dev-Server (`serveApplication`), and `@angular-devkit/architect` builders (`application`, `browser-esbuild`, `browser`, `dev-server`, `extract-i18n`). |
 
 ---
 
-## CLI Usage (`ngrs`)
+## Quick Start: Existing Angular (`angular.json`) Projects
 
-`ngrs` accepts standard `ngc` flags directly as well as explicit subcommands (`compile`, `watch`, `xi18n`, `link`).
+### 1. Zero-Config `ngrs serve` & `ngrs build`
 
-### Build an Angular Project (`full` Ivy mode)
-
-```bash
-# Drop-in ngc invocation
-ngrs -p tsconfig.json
-
-# Explicit subcommand with CLI overrides
-ngrs compile ./tsconfig.app.json --outDir ./dist --declaration --sourceMap
-```
-
-### Type-Check Templates Without Emitting (`--noEmit`)
+Run `ngrs serve` or `ngrs build` directly inside **any existing Angular 15–21+ workspace** (`@angular/build:application`, `@angular-devkit/build-angular:browser-esbuild`, or `@angular-devkit/build-angular:browser`) **with zero edits to `angular.json`**:
 
 ```bash
-ngrs -p tsconfig.json --noEmit
+# Start the Vite 8 (Rolldown) dev server with Angular HMR (defaults to `development` configuration)
+ngrs serve
+ngrs serve my-app --open --proxy-config proxy.conf.json
+
+# Build optimized Rolldown production bundles into dist/<project>/browser/ (defaults to `production` configuration)
+ngrs build
+ngrs build my-app -c production --base-href /app/ --source-map
 ```
 
-Runs full TypeScript + Angular TCB template type-checking and extended diagnostics (`NG8xxx`), formatting diagnostics with file/line/column code frames and returning exit code `1` on errors without writing output files.
+Supported `angular.json` options out of the box:
+- Entry points & polyfills: `browser` / legacy `main`, `server`, `ssr`, and `polyfills` (`["zone.js"]` array or legacy string path)
+- HTML & global bundles: `index` (`"src/index.html"` or `{ input, output }`), `baseHref`, `deployUrl`, `styles` & `scripts` (strings and `{ input, bundleName, inject }` objects, CSS & SCSS), `stylePreprocessorOptions.includePaths`, `crossOrigin`, and `subresourceIntegrity`
+- Static assets: `assets` (`"public"`, `"src/assets"`, and `{ glob, input, output, ignore }` objects — served via middleware in `serve` and copied in `build`)
+- Build & optimization: `fileReplacements` (`replace` / `with`), `define`, `externalDependencies`, `sourceMap`, `optimization`, `outputHashing` (`"none" | "all" | "media" | "bundles"`), and `budgets` (`initial`, `anyComponentStyle`, `any`, `anyScript`, `all`, `allScript`, `bundle`)
+- Dev server: `buildTarget` / `browserTarget`, `host`, `open`, `ssl` (`sslKey`, `sslCert`), `proxyConfig` (`.json`, `.js`, `.mjs`, `.cjs` with glob contexts & `pathRewrite`), `hmr`, `liveReload`, `headers`, and `allowedHosts`
 
-### Incremental Watch Mode (`-w` / `watch`)
+---
 
-```bash
-ngrs -p tsconfig.json -w
-# or
-ngrs watch ./tsconfig.app.json
-```
+### 2. Using `@ngrs/build` Builders in `angular.json` (`ng build` / `ng serve`)
 
-Watches `.ts`, `.html`, `.css`/`.scss`, and `tsconfig.json` files via OS file notifications (`notify`), debouncing bursts and incrementally reusing `NgCompiler` analysis and semantic dependency state.
-
-### Extract `i18n` Messages (`xi18n`)
-
-```bash
-# Extract XLIFF 1.2 (default), XLIFF 2.0 (xlf2), or XMB (xmb)
-ngrs xi18n -p tsconfig.json --i18nFormat xlf2 --outFile messages.xlf --locale en-US
-```
-
-### Link Partially Compiled Angular Libraries (`link`)
-
-Links partially compiled Angular Ivy `.js` / `.mjs` packages (`ɵɵngDeclareComponent`, `ɵɵngDeclareDirective`, `ɵɵngDeclarePipe`, `ɵɵngDeclareInjectable`, `ɵɵngDeclareNgModule`, `ɵɵngDeclareFactory`, etc.) into finalized `ɵɵdefine*` Ivy runtime definitions without Babel:
-
-```bash
-# Link a single .mjs/.js file into an output file
-ngrs link ./dist-lib/fesm2022/my-lib.mjs -o ./dist-linked/my-lib.mjs
-
-# Link an entire directory tree with flattened Source Map v3 (.map) emission
-ngrs link ./dist-lib -o ./dist-linked --source-map
-
-# Link in-place when -o is omitted
-ngrs link ./node_modules/@acme/ui/fesm2022
-```
-
-### Compilation Modes (`angularCompilerOptions.compilationMode`)
-
-Configure `"angularCompilerOptions"` in `tsconfig.json` (including across single or array `"extends"` chains):
+`@ngrs/build` ships `@angular-devkit/architect`-compatible builders in [`builders.json`](file:///Users/truong/Documents/product/ngrs/packages/build/builders.json) (`application`, `browser-esbuild`, `browser`, `dev-server`, and `extract-i18n`), so standard `ng build`, `ng serve`, and `ng extract-i18n` delegate directly to `ngrs` + Vite 8 Rolldown:
 
 ```jsonc
 {
-  "extends": "./tsconfig.base.json",
-  "compilerOptions": {
-    "target": "es2022",
-    "module": "es2022",
-    "moduleResolution": "bundler",
-    "experimentalDecorators": true,
-    "strict": true,
-    "declaration": true,
-    "outDir": "./dist"
-  },
-  "angularCompilerOptions": {
-    "strictTemplates": true,
-    // "full" (default)       -> emits ɵɵdefineComponent / ɵɵdefineDirective (application build)
-    // "partial"              -> emits ɵɵngDeclareComponent / ɵɵngDeclare* (npm library publishing)
-    // "experimental-local"   -> fast single-file compile with ɵɵgetComponentDepsFactory (dev/Vite)
-    "compilationMode": "full"
+  "projects": {
+    "my-app": {
+      "projectType": "application",
+      "root": "",
+      "sourceRoot": "src",
+      "architect": {
+        "build": {
+          "builder": "@ngrs/build:application",
+          "options": {
+            "browser": "src/main.ts",
+            "polyfills": ["zone.js"],
+            "tsConfig": "tsconfig.app.json",
+            "assets": [{ "glob": "**/*", "input": "public" }],
+            "styles": ["src/styles.scss"]
+          },
+          "configurations": {
+            "production": {
+              "outputHashing": "all",
+              "budgets": [
+                { "type": "initial", "maximumWarning": "500kB", "maximumError": "1MB" },
+                { "type": "anyComponentStyle", "maximumWarning": "4kB", "maximumError": "8kB" }
+              ]
+            },
+            "development": {
+              "optimization": false,
+              "sourceMap": true
+            }
+          },
+          "defaultConfiguration": "production"
+        },
+        "serve": {
+          "builder": "@ngrs/build:dev-server",
+          "configurations": {
+            "production": { "buildTarget": "my-app:build:production" },
+            "development": { "buildTarget": "my-app:build:development" }
+          },
+          "defaultConfiguration": "development"
+        },
+        "extract-i18n": {
+          "builder": "@ngrs/build:extract-i18n"
+        }
+      }
+    }
   }
 }
 ```
 
 ---
 
-## Node.js / Vite N-API Usage (`ngrs_napi`)
+### 3. Standalone `@ngrs/vite` Usage (`vite.config.ts`)
 
-Build the native `.dylib` / `.so` / `.dll` N-API addon:
+Use `@ngrs/vite` directly in any **Vite 8 (Rolldown)** setup (also backwards-compatible with Vite 6/7) without `angular.json`:
 
-```bash
-cargo build --release -p ngrs_napi
+```ts
+import { defineConfig } from 'vite';
+import angular from '@ngrs/vite';
+
+export default defineConfig({
+  plugins: [
+    angular({
+      tsconfig: './tsconfig.app.json',
+      hmr: true,
+      stylePreprocessorOptions: {
+        includePaths: ['src/styles'],
+      },
+      fileReplacements: [
+        // Optional environment swaps
+      ],
+    }),
+  ],
+});
 ```
 
-Exported N-API functions:
+`angular()` registers two coordinated Vite plugins:
+1. **`ngrs:angular-compiler`** — Opens an incremental single-threaded `NapiProjectCompiler` on `tsconfig`, preprocesses external `.scss`/`.sass` component `styleUrls`, emits Ivy JavaScript + source maps, surfaces Angular (`NGxxxx`) and TypeScript (`TSxxxx`) diagnostics, and performs live component template/style HMR (`/@ng/component`).
+2. **`ngrs:ivy-linker`** — Links partially compiled Angular `node_modules` libraries (`ɵɵngDeclare*` -> `ɵɵdefine*`) both during Vite 8 Rolldown dependency pre-bundling (`optimizeDeps.rolldownOptions.plugins` via `ngrs:rolldown-ivy-linker`, with fallback to `optimizeDeps.esbuildOptions.plugins` on Vite 6/7) and during `vite serve` / `vite build` using the native Rust Ivy Linker (zero `@babel/core`).
+
+---
+
+## Compiler & Linker CLI Usage (`ngrs`)
+
+Alongside `ngrs build` and `ngrs serve`, `ngrs` is 100% drop-in compatible with `ngc` and `ng-xi18n`:
+
+```bash
+# Compile an Angular TypeScript project (`full`, `partial`, or `experimental-local` mode)
+ngrs -p tsconfig.json
+ngrs compile ./tsconfig.app.json --outDir ./dist --declaration --sourceMap
+
+# Type-check templates and extended diagnostics (`NG8xxx`) without emitting files
+ngrs -p tsconfig.json --noEmit
+
+# Incremental OS-watched compilation
+ngrs watch ./tsconfig.app.json
+
+# Extract i18n messages into XLIFF 1.2 (xlf), XLIFF 2.0 (xlf2), or XMB (xmb)
+ngrs xi18n -p tsconfig.json --i18nFormat xlf2 --outFile messages.xlf --locale en-US
+
+# Link partially compiled Angular Ivy JS/MJS packages without Babel
+ngrs link ./dist-lib -o ./dist-linked --source-map
+```
+
+---
+
+## Upstream Angular Synchronization (`upstream-sync.sh` & `UPSTREAM.json`)
+
+[`UPSTREAM.json`](file:///Users/truong/Documents/product/ngrs/UPSTREAM.json) records the exact upstream commits of `angular/angular` (`packages/compiler`, `packages/compiler-cli`) and `angular/angular-cli` (`packages/angular/build`, `packages/angular/cli`) mirrored 1:1 by `ngrs`.
+
+Use [`./scripts/upstream-sync.sh`](file:///Users/truong/Documents/product/ngrs/scripts/upstream-sync.sh) to inspect new upstream commits, view diffs on tracked paths, pull updates into `_submodules/`, and record newly synced SHAs:
+
+```bash
+# 1. Clone `_submodules/angular` and `_submodules/angular-cli` at pinned SHAs if not present
+./scripts/upstream-sync.sh ensure
+
+# 2. Fetch upstream and list new commits touching tracked compiler/CLI paths since UPSTREAM.json
+./scripts/upstream-sync.sh status
+
+# 3. Inspect exact upstream git diffs since the pinned SHA (all or a specific repo)
+./scripts/upstream-sync.sh diff angular
+./scripts/upstream-sync.sh diff angular-cli
+
+# 4. Fast-forward `_submodules/*` to latest `origin/main` to mirror changes into Rust / packages/*
+./scripts/upstream-sync.sh pull
+
+# 5. After verifying all tests, update `UPSTREAM.json` with the new HEAD SHAs
+./scripts/upstream-sync.sh record
+```
+
+---
+
+## Node.js N-API Reference (`@ngrs/napi`)
 
 ```js
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
 const {
+  NapiProjectCompiler,
   compileTemplate,
   shimStyles,
   transformAngularFiles,
   compileProjectOnDisk,
   extractI18nFromTemplate,
+  extractI18nForProject,
   needsLinking,
   linkFile,
   version,
-} = require('./ngrs_napi.node');
+} = require('@ngrs/napi');
 
-// 1. Standalone HTML template + style compilation
-const tpl = compileTemplate(
-  '@if (ready) { <button class="cta" (click)="save()">{{ label }}</button> }',
-  'SaveButtonComponent',
-  'app-save-btn',
-  {
-    encapsulation: 'Emulated',
-    styles: ['.cta { color: royalblue; }'],
-    compilationMode: 'full',
-  },
-);
-
-// 2. Fast ViewEncapsulation.Emulated CSS shimming
-const scopedCss = shimStyles(
-  ':host { display: block; } .card { padding: 1rem; }',
-  '_ngcontent-ng-c1',
-  '_nghost-ng-c1',
-);
-
-// 3. In-memory multi-file TypeScript + Angular compilation (full | partial | experimental-local)
-const memBuild = transformAngularFiles(
-  [{ path: '/src/app.component.ts', content: '/* ... */' }],
-  {
-    compilationMode: 'experimental-local',
-    sourceMap: true,
-    strictTemplates: false,
-    additionalFiles: [{ path: '/src/app.component.html', content: '<h1>Hello</h1>' }],
-  },
-);
-
-// 4. Full tsconfig.json compilation on disk
-const diskBuild = compileProjectOnDisk('./tsconfig.json');
-
-// 5. Extract i18n messages (xlf | xlf2 | xmb)
-const i18n = extractI18nFromTemplate(
-  '<h1 i18n="@@welcomeTitle">Hello {{ user }}!</h1>',
-  'xlf2',
-  'en',
-);
-
-// 6. Native Rust Angular Ivy Linker for Vite / esbuild / Rspack / Rolldown / Webpack plugins
-if (needsLinking(filePath, code)) {
-  const linked = linkFile(filePath, code, {
-    sourceMapping: true,
-    linkerJitMode: false,
-    unknownDeclarationVersionHandling: 'error', // 'ignore' | 'warn' | 'error'
-  });
-  // linked.code        -> transformed JS with ɵɵdefine*
-  // linked.sourceMap   -> optional Source Map v3 JSON string
-  // linked.linked      -> boolean
-  // linked.diagnostics -> structured errors/warnings
-}
+// Stateful incremental project compiler (used by @ngrs/vite & @ngrs/build)
+const compiler = NapiProjectCompiler.open('./tsconfig.app.json', {
+  hmr: true,
+  sourceMap: true,
+  fileReplacements: [{ replace: 'src/env.ts', with: 'src/env.prod.ts' }],
+});
+const mainJs = compiler.getEmittedJs('src/main.ts');
+const rebuild = compiler.rebuild(['src/app/app.component.html']);
 ```
 
 ---
@@ -199,13 +242,19 @@ if (needsLinking(filePath, code)) {
 ## Development & Verification
 
 ```bash
-# Type-check & lint with zero warnings
+# Install Node workspace dependencies (Vite 8 + Rolldown)
+npm install
+
+# Type-check & lint Rust workspace with zero warnings
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build CLI binary + N-API cdylib
-cargo build --workspace
+# Build native CLI (`bins/ngrs`) and N-API addon (`napi/`)
+cargo build -p ngrs_napi -p ngrs
 
-# Run full test suite across all crates
-perl -e 'alarm 45; exec @ARGV' cargo test --workspace
+# Run Rust test suite
+perl -e 'alarm 180; exec @ARGV' cargo test --workspace
+
+# Run @ngrs/vite and @ngrs/build Vite 8 (Rolldown) E2E test suites
+perl -e 'alarm 120; exec @ARGV' npm test
 ```

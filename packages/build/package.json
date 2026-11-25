@@ -1,0 +1,56 @@
+{
+  "name": "@ngrs/build",
+  "version": "0.1.0",
+  "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/napi and @ngrs/vite",
+  "type": "module",
+  "builders": "./builders.json",
+  "bin": {
+    "ngrs-build": "./bin/ngrs-build.mjs"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs"
+    },
+    "./workspace": {
+      "types": "./src/workspace.d.ts",
+      "import": "./src/workspace.mjs"
+    },
+    "./builders/application": {
+      "import": "./src/builders/application/index.mjs",
+      "require": "./src/builders/application/index.cjs"
+    },
+    "./builders/dev-server": {
+      "import": "./src/builders/dev-server/index.mjs",
+      "require": "./src/builders/dev-server/index.cjs"
+    },
+    "./builders/extract-i18n": {
+      "import": "./src/builders/extract-i18n/index.mjs",
+      "require": "./src/builders/extract-i18n/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "builders.json",
+    "schemas",
+    "src"
+  ],
+  "dependencies": {
+    "@ngrs/napi": "0.1.0",
+    "@ngrs/vite": "0.1.0",
+    "jsonc-parser": "^3.3.1",
+    "mrmime": "^2.0.1",
+    "picomatch": "^4.0.2",
+    "sass": "^1.85.0",
+    "vite": "^8.3.8"
+  },
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "license": "MIT"
+}

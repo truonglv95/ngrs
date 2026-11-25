@@ -6,13 +6,15 @@
 //! - In-memory TypeScript + Angular transformation (`transform_angular_files` in `full`, `partial`,
 //!   and `experimental-local` modes)
 //! - Full disk-based `tsconfig.json` compilation (`compile_project_on_disk`)
+//! - Stateful incremental `tsconfig.json` project compilation (`NapiProjectCompiler`)
 //! - Template i18n message extraction (`extract_i18n_from_template` in `xlf`, `xlf2`, and `xmb`)
 //! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use indexmap::{IndexMap, IndexSet};
 use napi_derive::napi;
 use ngrs_compiler::core::ViewEncapsulation;
 use ngrs_compiler::i18n::{MessageBundle, Serializer, Xliff, Xliff2, Xmb};
@@ -36,26 +38,36 @@ use ngrs_compiler::{
     make_binding_parser, parse_template,
 };
 use ngrs_ngtsc::core::{
-    DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgCompilerHost, NgCompilerOptions, NgEmitResult,
+    CompilationTicket, DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgCompilerHost, NgCompilerOptions,
+    NgEmitResult, NgIncrementalState, fresh_compilation_ticket, incremental_from_state_ticket,
 };
 use ngrs_ngtsc::diagnostics::{
     ErrorCode, NgDiagnostic, NgDiagnosticCategory, ng_error_code,
 };
 use ngrs_ngtsc::file_system::testing::MockFileSystemPosix;
 use ngrs_ngtsc::file_system::{
-    AbsoluteFsPath, FileSystem, OsFileSystem, ReadonlyFileSystem, set_file_system,
+    AbsoluteFsPath, FileStats, FileSystem, FileSystemError, FsResult, OsFileSystem,
+    PathManipulation, PathSegment, ReadonlyFileSystem, RelativePath, set_file_system,
 };
+use ngrs_ngtsc::incremental::{path_str_to_abs_path, source_file_to_abs_path};
 use ngrs_ngtsc::linker::{LinkerPluginOptions, UnknownDeclarationVersionHandling};
 use ngrs_ngtsc::logging::{Logger, MockLogger};
 use ngrs_ngtsc::perform_compile::{
-    DEFAULT_ERROR_CODE, PerformCompilationOptions, exit_code_from_result, perform_compilation,
+    DEFAULT_ERROR_CODE, EmitFlags, ParsedConfiguration, PerformCompilationOptions,
+    calc_project_file_and_base_path, exit_code_from_result, perform_compilation,
     read_configuration_with_fs,
 };
+use ngrs_ngtsc::reflection::ClassDeclaration;
+use ngrs_ngtsc::sourcemaps::{RawSourceMap, SourceMapSegment, encode_vlq_mappings};
 use ngrs_ngtsc::transform::CompilationMode;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_ast::{SourceFile, SourceFileParseOptions};
+use tsrs_compiler::{CompilerHost, Program};
 use tsrs_core::{
     CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate,
-    compute_ecma_line_starts, position_to_line_and_byte_offset,
+    compute_ecma_line_starts, position_to_line_and_byte_offset, tspath,
 };
+use tsrs_tsoptions::outputpaths::{self, ForceEmitPaths};
 
 const CONTENT_ATTR_PLACEHOLDER: &str = "_ngcontent-%COMP%";
 const HOST_ATTR_PLACEHOLDER: &str = "_nghost-%COMP%";
@@ -160,6 +172,53 @@ pub struct NapiLinkResult {
     pub source_map: Option<String>,
     pub linked: bool,
     pub diagnostics: Vec<NapiDiagnostic>,
+}
+
+/// File replacement rule (`angular.json` `fileReplacements` entry) mapping `replace` -> `with`.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NapiFileReplacement {
+    pub replace: String,
+    pub with: String,
+}
+
+/// Options controlling stateful project compilation via [`NapiProjectCompiler::open`].
+#[napi(object)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NapiProjectOptions {
+    pub file_replacements: Option<Vec<NapiFileReplacement>>,
+    pub hmr: Option<bool>,
+    pub source_map: Option<bool>,
+    pub compilation_mode: Option<String>,
+    pub resource_overrides: Option<Vec<NapiVirtualFile>>,
+}
+
+/// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
+#[napi(object)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NapiExtractI18nOptions {
+    pub format: Option<String>,
+    pub locale: Option<String>,
+    pub output_path: Option<String>,
+    pub out_file: Option<String>,
+}
+
+/// Output of [`extract_i18n_for_project`].
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NapiProjectI18nResult {
+    pub output_files: Vec<String>,
+    pub diagnostics: Vec<NapiDiagnostic>,
+    pub exit_code: i32,
+}
+
+/// Output returned by [`NapiProjectCompiler::rebuild`].
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NapiRebuildResult {
+    pub emitted_files: Vec<NapiEmittedFile>,
+    pub diagnostics: Vec<NapiDiagnostic>,
+    pub exit_code: i32,
 }
 
 // ============================================================================
@@ -456,7 +515,7 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
     let os_fs: Arc<dyn FileSystem> = Arc::new(OsFileSystem::new());
     set_file_system(Arc::clone(&os_fs));
 
-    let config = read_configuration_with_fs(&tsconfig_path, None, None, &os_fs);
+    let mut config = read_configuration_with_fs(&tsconfig_path, None, None, &os_fs);
     if !config.errors.is_empty() {
         let exit_code = exit_code_from_result(&config.errors);
         let diagnostics = deduplicate_napi_diagnostics(&config.errors, &*os_fs);
@@ -466,6 +525,10 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
             exit_code,
         };
     }
+
+    // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program execution inside Node.js!
+    config.ts_options.single_threaded = Tristate::True;
+    config.ng_options.ts_options = P::new(config.ts_options.clone());
 
     let res = perform_compilation(
         PerformCompilationOptions::from_config(&config).with_fs(Arc::clone(&os_fs)),
@@ -486,7 +549,7 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
 
 /// Extracts `i18n` messages from an Angular HTML template and serializes them into `xlf`
 /// (XLIFF 1.2, default), `xlf2` (XLIFF 2.0), or `xmb`.
-#[napi]
+#[napi(js_name = "extractI18nFromTemplate")]
 #[allow(clippy::needless_pass_by_value)]
 pub fn extract_i18n_from_template(
     html: String,
@@ -576,6 +639,86 @@ pub fn extract_i18n_from_template(
                 diagnostics,
             }
         }
+    }
+}
+
+/// Extracts `i18n` messages across an entire Angular `tsconfig.json` project on disk and writes
+/// the resulting translation bundle (`messages.xlf`, `messages.xmb`, etc.).
+#[napi(js_name = "extractI18nForProject")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn extract_i18n_for_project(
+    tsconfig_path: String,
+    options: Option<NapiExtractI18nOptions>,
+) -> NapiProjectI18nResult {
+    let opts = options.unwrap_or_default();
+    let os_fs: Arc<dyn FileSystem> = Arc::new(OsFileSystem::new());
+    set_file_system(Arc::clone(&os_fs));
+
+    let fmt_for_ext = opts.format.as_deref().unwrap_or("xlf");
+    let default_ext = if fmt_for_ext.eq_ignore_ascii_case("xmb") {
+        "xmb"
+    } else {
+        "xlf"
+    };
+    let resolved_out_file = match (
+        opts.output_path.filter(|s| !s.trim().is_empty()),
+        opts.out_file.filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(out_dir), Some(out_name)) => {
+            Some(os_fs.resolve(&[out_dir.as_str(), out_name.as_str()]).into_string())
+        }
+        (Some(out_dir), None) => Some(
+            os_fs
+                .resolve(&[out_dir.as_str(), &format!("messages.{default_ext}")])
+                .into_string(),
+        ),
+        (None, Some(out_name)) => Some(out_name),
+        (None, None) => None,
+    };
+
+    let ng_overrides = NgCompilerOptions {
+        i18n_out_format: opts.format,
+        i18n_out_locale: opts.locale,
+        i18n_out_file: resolved_out_file,
+        ..NgCompilerOptions::default()
+    };
+
+    let mut config = read_configuration_with_fs(
+        &tsconfig_path,
+        None,
+        Some(&ng_overrides),
+        &os_fs,
+    );
+    if !config.errors.is_empty() {
+        let exit_code = exit_code_from_result(&config.errors);
+        let diagnostics = deduplicate_napi_diagnostics(&config.errors, &*os_fs);
+        return NapiProjectI18nResult {
+            output_files: Vec::new(),
+            diagnostics,
+            exit_code,
+        };
+    }
+
+    // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program execution inside Node.js!
+    config.ts_options.single_threaded = Tristate::True;
+    config.ts_options.no_emit = Tristate::False;
+    config.ng_options.ts_options = P::new(config.ts_options.clone());
+    config.emit_flags = EmitFlags::I18nBundle;
+
+    let res = perform_compilation(
+        PerformCompilationOptions::from_config(&config).with_fs(Arc::clone(&os_fs)),
+    );
+    let exit_code = exit_code_from_result(&res.diagnostics);
+    let diagnostics = deduplicate_napi_diagnostics(&res.diagnostics, &*os_fs);
+    let output_files = res
+        .emit_result
+        .as_ref()
+        .map_or_else(Vec::new, |er| er.emitted_files.keys().cloned().collect());
+
+    NapiProjectI18nResult {
+        output_files,
+        diagnostics,
+        exit_code,
     }
 }
 
@@ -711,6 +854,1416 @@ pub fn link_file(
 #[napi]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+// ============================================================================
+// Stateful Incremental Project Compiler (`NapiProjectCompiler`)
+// ============================================================================
+
+/// Stateful, incremental Angular TypeScript project compiler backed by [`OsFileSystem`] (with
+/// in-memory output capture and optional `fileReplacements` overlay) for Vite dev-server and
+/// `@ngrs/build` production builds.
+#[napi]
+pub struct NapiProjectCompiler {
+    tsconfig_path: String,
+    project_file: AbsoluteFsPath,
+    base_path: AbsoluteFsPath,
+    project_options: NapiProjectOptions,
+    os_fs: Arc<OsFileSystem>,
+    overlay_fs: Arc<ProjectOverlayFileSystem>,
+    fs_dyn: Arc<dyn FileSystem>,
+    cached_config: ParsedConfiguration,
+    has_explicit_files_list: bool,
+    prior_program: Option<&'static Program>,
+    prior_state: Option<NgIncrementalState>,
+    file_versions: IndexMap<AbsoluteFsPath, String>,
+    source_file_cache: Arc<Mutex<FxHashMap<String, P<SourceFile>>>>,
+    cached_js: HashMap<String, String>,
+    emitted_by_output_path: IndexMap<String, NapiEmittedFile>,
+    source_to_output_path: HashMap<String, String>,
+    diagnostics: Vec<NapiDiagnostic>,
+    ts_to_resources: HashMap<String, Vec<String>>,
+    resource_to_owners: HashMap<String, Vec<String>>,
+    hmr_updates: HashMap<String, String>,
+    file_to_hmr_ids: HashMap<String, Vec<String>>,
+}
+
+#[napi]
+impl NapiProjectCompiler {
+    /// Opens an Angular project from `tsconfig.json` / `tsconfig.app.json` (or its directory) on
+    /// disk, applies any `fileReplacements` / HMR / sourcemap / compilation-mode overrides, builds
+    /// a single-threaded TypeScript + Angular program, and caches initial emitted JS, `.d.ts`,
+    /// diagnostics, and external template/style resource dependencies.
+    #[napi(factory)]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn open(tsconfig_path: String, options: Option<NapiProjectOptions>) -> napi::Result<Self> {
+        let os_fs = Arc::new(OsFileSystem::new());
+        let resolved_paths = calc_project_file_and_base_path(&tsconfig_path, &*os_fs);
+        if !os_fs.exists(&resolved_paths.project_file)
+            || !os_fs
+                .stat(&resolved_paths.project_file)
+                .is_ok_and(|s| s.is_file())
+        {
+            return Err(napi::Error::from_reason(format!(
+                "Cannot read tsconfig file '{}'.",
+                resolved_paths.project_file
+            )));
+        }
+
+        let project_options = options.unwrap_or_default();
+        let overlay_fs = Arc::new(
+            ProjectOverlayFileSystem::new(
+                Arc::clone(&os_fs),
+                &resolved_paths.base_path,
+                project_options.file_replacements.as_deref().unwrap_or(&[]),
+            )
+            .map_err(napi::Error::from_reason)?,
+        );
+        if let Some(overrides) = &project_options.resource_overrides {
+            overlay_fs.upsert_resource_overrides(&resolved_paths.base_path, overrides);
+        }
+        let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&overlay_fs) as Arc<dyn FileSystem>;
+        set_file_system(Arc::clone(&fs_dyn));
+
+        let has_explicit_files_list =
+            tsconfig_has_explicit_files(&resolved_paths.project_file, &*fs_dyn);
+        let cached_config = load_project_configuration(
+            &tsconfig_path,
+            &project_options,
+            &fs_dyn,
+        );
+
+        let mut instance = Self {
+            tsconfig_path,
+            project_file: resolved_paths.project_file,
+            base_path: resolved_paths.base_path,
+            project_options,
+            os_fs,
+            overlay_fs,
+            fs_dyn,
+            cached_config,
+            has_explicit_files_list,
+            prior_program: None,
+            prior_state: None,
+            file_versions: IndexMap::new(),
+            source_file_cache: Arc::new(Mutex::new(FxHashMap::default())),
+            cached_js: HashMap::new(),
+            emitted_by_output_path: IndexMap::new(),
+            source_to_output_path: HashMap::new(),
+            diagnostics: Vec::new(),
+            ts_to_resources: HashMap::new(),
+            resource_to_owners: HashMap::new(),
+            hmr_updates: HashMap::new(),
+            file_to_hmr_ids: HashMap::new(),
+        };
+
+        let _ = instance.execute_compilation(None, false);
+        Ok(instance)
+    }
+
+    /// Looks up cached emitted JavaScript for `file_path` (accepting `.ts`/`.tsx`/`.mts`/`.cts`
+    /// source paths, `.js`/`.mjs`/`.cjs` output paths, relative paths, symlinked or canonical
+    /// `realpath` paths, and Vite module IDs with `?` query suffixes).
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_emitted_js(&self, file_path: String) -> Option<String> {
+        for candidate in self.lookup_keys_for_path(&file_path) {
+            if let Some(js) = self.cached_js.get(&candidate) {
+                return Some(js.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns all currently cached emitted JavaScript / `.d.ts` files for the project.
+    #[napi]
+    pub fn get_all_emitted_files(&self) -> Vec<NapiEmittedFile> {
+        self.emitted_by_output_path.values().cloned().collect()
+    }
+
+    /// Returns diagnostics from the most recent compilation (`open` or `rebuild`).
+    #[napi]
+    pub fn get_diagnostics(&self) -> Vec<NapiDiagnostic> {
+        self.diagnostics.clone()
+    }
+
+    /// Returns absolute paths of external template and stylesheet resources (`.html`, `.css`,
+    /// `.scss`, etc.) referenced by a `.ts` component file.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_resource_dependencies(&self, file_path: String) -> Vec<String> {
+        for candidate in self.lookup_keys_for_path(&file_path) {
+            if let Some(deps) = self.ts_to_resources.get(&candidate) {
+                return deps.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Returns absolute `.ts` component file paths referencing `resource_path` via `templateUrl`,
+    /// `styleUrl`, or `styleUrls`.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_owners_for_resource(&self, resource_path: String) -> Vec<String> {
+        for candidate in self.lookup_keys_for_path(&resource_path) {
+            if let Some(owners) = self.resource_to_owners.get(&candidate) {
+                return owners.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Alias for [`Self::get_owners_for_resource`] returning `.ts` component files affected when
+    /// `resource_path` changes.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_affected_components_for_resource(&self, resource_path: String) -> Vec<String> {
+        self.get_owners_for_resource(resource_path)
+    }
+
+    /// Returns all unique external template and stylesheet resource paths referenced across the
+    /// project.
+    #[napi]
+    pub fn get_all_resources(&self) -> Vec<String> {
+        let mut seen = IndexSet::new();
+        for deps in self.ts_to_resources.values() {
+            for dep in deps {
+                seen.insert(dep.clone());
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// Registers in-memory preprocessed resource contents (e.g. `.scss` / `.sass` stylesheets
+    /// compiled to CSS via Dart Sass) so subsequent [`Self::rebuild`] calls encapsulate the
+    /// preprocessed CSS directly.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_resource_overrides(&self, files: Vec<NapiVirtualFile>) {
+        self.overlay_fs
+            .upsert_resource_overrides(&self.base_path, &files);
+    }
+
+    /// Clears all in-memory resource overrides registered via [`Self::set_resource_overrides`].
+    #[napi]
+    pub fn clear_resource_overrides(&self) {
+        self.overlay_fs.clear_resource_overrides();
+    }
+
+    /// Returns the ESM HMR metadata update module (`export default function ...`) for `hmr_id`
+    /// (accepting either the URL-encoded or decoded `file@ClassName` component ID) when `hmr` is
+    /// enabled.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_hmr_update_module(&self, hmr_id: String) -> Option<String> {
+        self.hmr_updates.get(&hmr_id).cloned()
+    }
+
+    /// Returns the encoded Angular HMR component IDs (`file%40ClassName`) declared in `file_path`
+    /// when `hmr` is enabled.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_hmr_ids_for_file(&self, file_path: String) -> Vec<String> {
+        for candidate in self.lookup_keys_for_path(&file_path) {
+            if let Some(ids) = self.file_to_hmr_ids.get(&candidate) {
+                return ids.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Incrementally recompiles the project after `changed_files` (`.ts`, `.html`, `.css`, `.scss`,
+    /// `fileReplacements` targets, or `tsconfig.json`) are modified on disk, updating cached JS,
+    /// `.d.ts`, diagnostics, and resource dependency graphs.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn rebuild(&mut self, changed_files: Vec<String>) -> NapiRebuildResult {
+        set_file_system(Arc::clone(&self.fs_dyn));
+
+        let mut modified_resources: FxHashSet<String> = FxHashSet::default();
+        let mut any_ts_or_config_change = false;
+        let mut needs_config_reload = false;
+        let mut reset_incremental = false;
+
+        let project_keys = self.lookup_keys_for_path(self.project_file.as_str());
+
+        if changed_files.is_empty() {
+            // When no explicit paths are supplied, scan tracked files for disk content changes.
+            let existing_roots = self.cached_config.root_names.clone();
+            for root in &existing_roots {
+                if self.refresh_ts_file_if_changed(root) {
+                    any_ts_or_config_change = true;
+                }
+            }
+            for res_key in self.resource_to_owners.keys() {
+                modified_resources.insert(res_key.clone());
+            }
+        } else {
+            let known_roots: FxHashSet<String> = self
+                .cached_config
+                .root_names
+                .iter()
+                .flat_map(|r| self.lookup_keys_for_path(r))
+                .collect();
+
+            for raw in &changed_files {
+                let clean = strip_query_and_hash(raw);
+                if clean.is_empty() {
+                    continue;
+                }
+                let keys = self.lookup_keys_for_path(clean);
+
+                if keys.iter().any(|k| {
+                    project_keys.contains(k)
+                        || k.ends_with("/tsconfig.json")
+                        || (Path::new(k)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                            && k.contains("tsconfig"))
+                }) {
+                    needs_config_reload = true;
+                    reset_incremental = true;
+                    any_ts_or_config_change = true;
+                    continue;
+                }
+
+                // Expand `fileReplacements` `with` targets back to their logical `replace` files!
+                let mut replaced_targets = Vec::new();
+                for key in &keys {
+                    let key_abs = AbsoluteFsPath::new_unchecked(key.clone());
+                    if let Some(mapped_replaces) = self.overlay_fs.replaces_for_with(&key_abs) {
+                        for rep_abs in mapped_replaces {
+                            replaced_targets.push(rep_abs.as_str().to_owned());
+                        }
+                    }
+                }
+                for rep_path in replaced_targets {
+                    self.invalidate_ts_path(&rep_path);
+                    any_ts_or_config_change = true;
+                }
+
+                let primary = &keys[0];
+                if is_non_dts_ts_source_path(primary) {
+                    for k in &keys {
+                        self.invalidate_ts_path(k);
+                    }
+                    let abs_primary = AbsoluteFsPath::new_unchecked(primary.clone());
+                    let exists_now = self.fs_dyn.exists(&abs_primary);
+                    let was_known_root = keys.iter().any(|k| known_roots.contains(k));
+                    if (!exists_now && was_known_root)
+                        || (exists_now && !was_known_root && !self.has_explicit_files_list)
+                    {
+                        needs_config_reload = true;
+                    }
+                    any_ts_or_config_change = true;
+                } else if is_dts_file_path(primary) {
+                    for k in &keys {
+                        self.evict_cached_source_file(k);
+                    }
+                    reset_incremental = true;
+                    any_ts_or_config_change = true;
+                }
+
+                if is_component_resource_path(primary)
+                    || keys.iter().any(|k| self.resource_to_owners.contains_key(k))
+                {
+                    for k in &keys {
+                        modified_resources.insert(k.clone());
+                        // Also include exact resource dependency paths owned by matching components
+                        // so `IncrementalCompilation` matches regardless of symlink spelling.
+                        if let Some(owners) = self.resource_to_owners.get(k) {
+                            for owner in owners {
+                                if let Some(owner_deps) = self.ts_to_resources.get(owner) {
+                                    for dep in owner_deps {
+                                        let dep_keys = self.lookup_keys_for_path(dep);
+                                        if dep_keys.iter().any(|dk| keys.contains(dk)) {
+                                            modified_resources.insert(dep.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !is_non_dts_ts_source_path(primary) && !is_dts_file_path(primary) {
+                    any_ts_or_config_change = true;
+                }
+            }
+        }
+
+        if reset_incremental {
+            self.prior_program = None;
+            self.prior_state = None;
+            self.file_versions.clear();
+            self.source_file_cache.lock().unwrap().clear();
+        }
+
+        if needs_config_reload {
+            self.has_explicit_files_list =
+                tsconfig_has_explicit_files(&self.project_file, &*self.fs_dyn);
+            self.cached_config = load_project_configuration(
+                &self.tsconfig_path,
+                &self.project_options,
+                &self.fs_dyn,
+            );
+        }
+
+        let only_resources_changed = !any_ts_or_config_change
+            && !modified_resources.is_empty()
+            && self.prior_program.is_some()
+            && self.prior_state.is_some();
+        let mod_opt = (!modified_resources.is_empty()).then_some(modified_resources);
+
+        self.execute_compilation(mod_opt, only_resources_changed)
+    }
+
+    fn lookup_keys_for_path(&self, raw_path: &str) -> Vec<String> {
+        let stripped = strip_query_and_hash(raw_path);
+        if stripped.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::with_capacity(3);
+        let resolved = if self.os_fs.is_rooted(stripped) {
+            self.os_fs.resolve(&[stripped])
+        } else {
+            let from_base = self.os_fs.resolve(&[self.base_path.as_str(), stripped]);
+            if self.fs_dyn.exists(&from_base) {
+                from_base
+            } else {
+                let from_pwd = self.os_fs.resolve(&[stripped]);
+                if self.fs_dyn.exists(&from_pwd) {
+                    from_pwd
+                } else {
+                    from_base
+                }
+            }
+        };
+
+        let resolved_norm = normalize_forward_slashes(resolved.as_str());
+        push_unique_string(&mut out, resolved_norm);
+
+        let canonical = canonicalize_with_existing_ancestor(&resolved, &self.os_fs);
+        let canonical_norm = normalize_forward_slashes(canonical.as_str());
+        push_unique_string(&mut out, canonical_norm);
+
+        out
+    }
+
+    fn evict_cached_source_file(&self, path: &str) {
+        let norm = normalize_forward_slashes(path);
+        self.source_file_cache.lock().unwrap().remove(&norm);
+    }
+
+    fn invalidate_ts_path(&mut self, path: &str) {
+        self.evict_cached_source_file(path);
+        let abs = self.fs_dyn.resolve(&[path]);
+        if let Ok(content) = self.fs_dyn.read_file(&abs) {
+            let fp = fingerprint_source_text(&content);
+            self.file_versions.insert(abs.clone(), fp.clone());
+            let canon = canonicalize_with_existing_ancestor(&abs, &self.os_fs);
+            if canon != abs {
+                self.file_versions.insert(canon, fp);
+            }
+        } else {
+            self.file_versions.shift_remove(&abs);
+            let canon = canonicalize_with_existing_ancestor(&abs, &self.os_fs);
+            self.file_versions.shift_remove(&canon);
+        }
+    }
+
+    fn refresh_ts_file_if_changed(&mut self, path: &str) -> bool {
+        let abs = self.fs_dyn.resolve(&[path]);
+        let Ok(content) = self.fs_dyn.read_file(&abs) else {
+            let existed = self.file_versions.shift_remove(&abs).is_some();
+            if existed {
+                for k in self.lookup_keys_for_path(path) {
+                    self.evict_cached_source_file(&k);
+                }
+            }
+            return existed;
+        };
+        let fp = fingerprint_source_text(&content);
+        if self.file_versions.get(&abs) == Some(&fp) {
+            return false;
+        }
+        for k in self.lookup_keys_for_path(path) {
+            self.evict_cached_source_file(&k);
+            self.file_versions
+                .insert(AbsoluteFsPath::new_unchecked(k), fp.clone());
+        }
+        true
+    }
+
+    fn seed_missing_file_versions(&mut self, root_names: &[String]) {
+        for root in root_names {
+            let abs = self.fs_dyn.resolve(&[root.as_str()]);
+            if !self.file_versions.contains_key(&abs)
+                && let Ok(content) = self.fs_dyn.read_file(&abs)
+            {
+                let fp = fingerprint_source_text(&content);
+                self.file_versions.insert(abs.clone(), fp.clone());
+                let canon = canonicalize_with_existing_ancestor(&abs, &self.os_fs);
+                if canon != abs {
+                    self.file_versions.insert(canon, fp);
+                }
+            }
+        }
+    }
+
+    fn sync_program_file_versions(&mut self, program: &Program) {
+        for &sf in program.get_source_files() {
+            if sf.is_declaration_file()
+                || program.is_source_file_from_external_library(sf)
+                || program.is_source_file_default_library(sf.path())
+                || sf.file_name().ends_with(".ngtypecheck.ts")
+            {
+                continue;
+            }
+            let sf_abs = source_file_to_abs_path(&sf);
+            if !self.file_versions.contains_key(&sf_abs) {
+                let fp = fingerprint_source_text(sf.text());
+                self.file_versions.insert(sf_abs, fp);
+            }
+        }
+    }
+
+    fn execute_compilation(
+        &mut self,
+        modified_resources: Option<FxHashSet<String>>,
+        only_resources_changed: bool,
+    ) -> NapiRebuildResult {
+        let config = self.cached_config.clone();
+        if !config.errors.is_empty() && config.root_names.is_empty() {
+            let exit_code = exit_code_from_result(&config.errors);
+            let diagnostics = deduplicate_napi_diagnostics(&config.errors, &*self.fs_dyn);
+            self.diagnostics.clone_from(&diagnostics);
+            return NapiRebuildResult {
+                emitted_files: Vec::new(),
+                diagnostics,
+                exit_code,
+            };
+        }
+
+        self.seed_missing_file_versions(&config.root_names);
+
+        let modified_abs_set: Option<IndexSet<AbsoluteFsPath>> = modified_resources
+            .as_ref()
+            .map(|set| set.iter().map(|s| path_str_to_abs_path(s)).collect());
+
+        let mut host = NgCompilerHost::wrap_with_resources(
+            Arc::clone(&self.fs_dyn),
+            config.root_names.iter().cloned(),
+            &config.ng_options,
+            modified_resources,
+            None,
+        );
+
+        let prior_pair = self.prior_program.take().zip(self.prior_state.take());
+
+        let ticket = match prior_pair {
+            Some((old_program, old_state))
+                if only_resources_changed
+                    && modified_abs_set.as_ref().is_some_and(|m| !m.is_empty()) =>
+            {
+                let adapter = host.create_adapter(old_program, &config.ng_options);
+                CompilationTicket::ResourceChange {
+                    program: old_program,
+                    old_state,
+                    adapter: Box::new(adapter),
+                    modified_resource_files: modified_abs_set.unwrap_or_default(),
+                }
+            }
+            Some((old_program, old_state)) => {
+                if let Some(shims) = old_state.prior_type_check_shim_texts()
+                    && !shims.is_empty()
+                {
+                    host.set_prior_shim_texts(shims.clone());
+                }
+                let caching_host = Arc::new(ProjectSourceFileCacheHost {
+                    inner: host.effective_tsrs_host(),
+                    cache: Arc::clone(&self.source_file_cache),
+                    old_program: Some(old_program),
+                    fs: Arc::clone(&self.fs_dyn),
+                });
+                host = host.with_custom_tsrs_host(caching_host);
+
+                // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program creation!
+                let new_program = host.create_single_threaded_program(config.ng_options.ts_options);
+                self.sync_program_file_versions(new_program);
+                let adapter = host.create_adapter(new_program, &config.ng_options);
+                incremental_from_state_ticket(
+                    old_program,
+                    old_state,
+                    new_program,
+                    Box::new(adapter),
+                    Some(self.file_versions.clone()),
+                    modified_abs_set,
+                )
+            }
+            None => {
+                let caching_host = Arc::new(ProjectSourceFileCacheHost {
+                    inner: host.effective_tsrs_host(),
+                    cache: Arc::clone(&self.source_file_cache),
+                    old_program: None,
+                    fs: Arc::clone(&self.fs_dyn),
+                });
+                host = host.with_custom_tsrs_host(caching_host);
+
+                // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program creation!
+                let program = host.create_single_threaded_program(config.ng_options.ts_options);
+                self.sync_program_file_versions(program);
+                let adapter = host.create_adapter(program, &config.ng_options);
+                fresh_compilation_ticket(
+                    program,
+                    Box::new(adapter),
+                    Some(self.file_versions.clone()),
+                )
+            }
+        };
+
+        let mut compiler = NgCompiler::from_ticket(ticket, config.ng_options.clone());
+
+        let mut raw_diags = config.errors.clone();
+        raw_diags.extend(compiler.get_diagnostics());
+
+        self.refresh_resource_dependency_caches(&mut compiler);
+
+        let has_blocking_error = config.ng_options.compilation_mode != CompilationMode::Local
+            && raw_diags
+                .iter()
+                .any(|d| d.category == NgDiagnosticCategory::Error);
+
+        let emitted_this_build = if has_blocking_error {
+            Vec::new()
+        } else {
+            let emit_result = compiler.emit();
+            raw_diags.extend(emit_result.diagnostics.iter().cloned());
+            let outputs =
+                self.update_emitted_caches(compiler.program(), &config.ts_options, &emit_result);
+            if config.ng_options.enable_hmr {
+                self.refresh_hmr_update_caches(&mut compiler);
+            }
+            outputs
+        };
+
+        let has_any_error = raw_diags
+            .iter()
+            .any(|d| d.category == NgDiagnosticCategory::Error);
+        let exit_code = i32::from(has_any_error);
+        let diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
+        self.diagnostics.clone_from(&diagnostics);
+
+        self.prior_program = Some(compiler.program());
+        self.prior_state = Some(compiler.incremental_state());
+
+        NapiRebuildResult {
+            emitted_files: emitted_this_build,
+            diagnostics,
+            exit_code,
+        }
+    }
+
+    fn refresh_resource_dependency_caches(&mut self, compiler: &mut NgCompiler) {
+        let mut new_ts_to_res: HashMap<String, Vec<String>> = HashMap::new();
+        let mut new_res_to_owners: HashMap<String, Vec<String>> = HashMap::new();
+
+        let program = compiler.program();
+        let source_files: Vec<String> = program
+            .get_source_files()
+            .iter()
+            .copied()
+            .filter(|&sf| {
+                !sf.is_declaration_file()
+                    && !is_dts_file_path(sf.file_name())
+                    && !program.is_source_file_from_external_library(sf)
+                    && !program.is_source_file_default_library(sf.path())
+                    && !sf.file_name().ends_with(".ngtypecheck.ts")
+            })
+            .map(|sf| sf.file_name().to_owned())
+            .collect();
+
+        for sf_name in source_files {
+            let deps = compiler.get_resource_dependencies(&sf_name);
+            let sf_keys = self.lookup_keys_for_path(&sf_name);
+            for sf_key in sf_keys {
+                new_ts_to_res.insert(sf_key, deps.clone());
+            }
+
+            for dep in &deps {
+                for res_key in self.lookup_keys_for_path(dep) {
+                    let owners = new_res_to_owners.entry(res_key).or_default();
+                    push_unique_string(owners, sf_name.clone());
+                }
+            }
+        }
+
+        self.ts_to_resources = new_ts_to_res;
+        self.resource_to_owners = new_res_to_owners;
+    }
+
+    fn refresh_hmr_update_caches(&mut self, compiler: &mut NgCompiler) {
+        let program = compiler.program();
+        let mut sf_classes: Vec<(String, Vec<(String, ClassDeclaration)>)> = Vec::new();
+
+        for &sf in program.get_source_files() {
+            if sf.is_declaration_file()
+                || is_dts_file_path(sf.file_name())
+                || program.is_source_file_from_external_library(sf)
+                || program.is_source_file_default_library(sf.path())
+                || sf.file_name().ends_with(".ngtypecheck.ts")
+            {
+                continue;
+            }
+            let mut classes_in_sf = Vec::new();
+            for &stmt in sf.statements.nodes() {
+                if let Some(class_decl) = ClassDeclaration::try_from_node(stmt) {
+                    classes_in_sf.push((class_decl.name.clone(), class_decl));
+                }
+            }
+            if !classes_in_sf.is_empty() {
+                sf_classes.push((sf.file_name().to_owned(), classes_in_sf));
+            }
+        }
+
+        let mut new_updates = HashMap::new();
+        let mut new_file_ids: HashMap<String, Vec<String>> = HashMap::new();
+
+        for (sf_name, classes) in sf_classes {
+            let emitted_js = self
+                .lookup_keys_for_path(&sf_name)
+                .into_iter()
+                .find_map(|k| self.cached_js.get(&k).cloned())
+                .unwrap_or_default();
+
+            let mut ids_for_sf = Vec::new();
+            for (class_name, class_decl) in classes {
+                let Some(update_js) = compiler.emit_hmr_update_module(&class_decl) else {
+                    continue;
+                };
+                if let Some(encoded_id) = extract_hmr_id_from_emitted_js(&emitted_js, &class_name) {
+                    let decoded_id = percent_decode_str(&encoded_id);
+                    new_updates.insert(encoded_id.clone(), update_js.clone());
+                    new_updates.insert(decoded_id, update_js);
+                    push_unique_string(&mut ids_for_sf, encoded_id);
+                }
+            }
+
+            if !ids_for_sf.is_empty() {
+                for key in self.lookup_keys_for_path(&sf_name) {
+                    new_file_ids.insert(key, ids_for_sf.clone());
+                }
+            }
+        }
+
+        self.hmr_updates = new_updates;
+        self.file_to_hmr_ids = new_file_ids;
+    }
+
+    fn update_emitted_caches(
+        &mut self,
+        program: &Program,
+        ts_options: &CompilerOptions,
+        emit_result: &NgEmitResult,
+    ) -> Vec<NapiEmittedFile> {
+        let attach_inline_sourcemap =
+            ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
+        let mut active_output_paths: HashSet<String> = HashSet::new();
+        let mut current_source_to_output: HashMap<String, String> = HashMap::new();
+        let mut build_outputs: IndexMap<String, NapiEmittedFile> = IndexMap::new();
+
+        for &sf in program.get_source_files() {
+            if sf.is_declaration_file()
+                || is_dts_file_path(sf.file_name())
+                || program.is_source_file_from_external_library(sf)
+                || program.is_source_file_default_library(sf.path())
+                || sf.file_name().ends_with(".ngtypecheck.ts")
+            {
+                continue;
+            }
+
+            let sf_name = sf.file_name();
+            let js_out_path = compute_source_js_output_path(sf, ts_options, program);
+            active_output_paths.insert(js_out_path.clone());
+            current_source_to_output.insert(sf_name.to_owned(), js_out_path.clone());
+
+            if let Some(raw_js) = emit_result.get(&js_out_path) {
+                let final_js = if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
+                    append_inline_source_map(raw_js, &js_out_path, sf_name, sf.text())
+                } else {
+                    raw_js.to_owned()
+                };
+
+                let dts_path = matching_dts_path(&js_out_path);
+                let dts_code = emit_result.get(&dts_path).map(str::to_owned).or_else(|| {
+                    self.emitted_by_output_path
+                        .get(&js_out_path)
+                        .and_then(|prev| prev.dts.clone())
+                });
+
+                let entry = NapiEmittedFile {
+                    path: js_out_path.clone(),
+                    js: final_js.clone(),
+                    dts: dts_code,
+                };
+                self.emitted_by_output_path
+                    .insert(js_out_path.clone(), entry.clone());
+                build_outputs.insert(js_out_path.clone(), entry);
+
+                let stem_js = default_stem_js_path(sf_name);
+                for key in self
+                    .lookup_keys_for_path(sf_name)
+                    .into_iter()
+                    .chain(self.lookup_keys_for_path(&js_out_path))
+                    .chain(self.lookup_keys_for_path(&stem_js))
+                {
+                    self.cached_js.insert(key, final_js.clone());
+                }
+            }
+        }
+
+        // Also capture any synthetic / flat-module outputs emitted directly in `emit_result`.
+        for emitted in collect_emitted_files(emit_result) {
+            active_output_paths.insert(emitted.path.clone());
+            if build_outputs.contains_key(&emitted.path) {
+                continue;
+            }
+            if !emitted.js.is_empty() {
+                for key in self.lookup_keys_for_path(&emitted.path) {
+                    self.cached_js.insert(key, emitted.js.clone());
+                }
+            }
+            self.emitted_by_output_path
+                .insert(emitted.path.clone(), emitted.clone());
+            build_outputs.insert(emitted.path.clone(), emitted);
+        }
+
+        // Prune removed `.ts` files from caches.
+        let prev_map = std::mem::replace(&mut self.source_to_output_path, current_source_to_output);
+        for (old_src, old_out) in prev_map {
+            if !self.source_to_output_path.contains_key(&old_src)
+                && !active_output_paths.contains(&old_out)
+            {
+                self.emitted_by_output_path.shift_remove(&old_out);
+                let stem_js = default_stem_js_path(&old_src);
+                for key in self
+                    .lookup_keys_for_path(&old_src)
+                    .into_iter()
+                    .chain(self.lookup_keys_for_path(&old_out))
+                    .chain(self.lookup_keys_for_path(&stem_js))
+                {
+                    self.cached_js.remove(&key);
+                }
+            }
+        }
+
+        build_outputs.into_values().collect()
+    }
+}
+
+/// Overlay [`FileSystem`] wrapping [`OsFileSystem`] for [`NapiProjectCompiler`]:
+/// 1. Transparently redirects `fileReplacements` (`replace` -> `with`) on file reads/stats while
+///    preserving `replace`'s logical path identity.
+/// 2. Keeps synthesized `.ts` shims in memory and ignores `.js`/`.d.ts`/`.map` writes so the user's
+///    working tree on disk is never polluted by in-memory dev/bundler compilations.
+struct ProjectOverlayFileSystem {
+    os_fs: Arc<OsFileSystem>,
+    replacements: HashMap<AbsoluteFsPath, AbsoluteFsPath>,
+    reverse_replacements: HashMap<AbsoluteFsPath, Vec<AbsoluteFsPath>>,
+    memory_shims: Mutex<HashMap<AbsoluteFsPath, Vec<u8>>>,
+    resource_overrides: Mutex<HashMap<AbsoluteFsPath, Vec<u8>>>,
+}
+
+impl ProjectOverlayFileSystem {
+    fn new(
+        os_fs: Arc<OsFileSystem>,
+        base_path: &AbsoluteFsPath,
+        file_replacements: &[NapiFileReplacement],
+    ) -> Result<Self, String> {
+        let mut replacements = HashMap::new();
+        let mut reverse_replacements: HashMap<AbsoluteFsPath, Vec<AbsoluteFsPath>> = HashMap::new();
+
+        for entry in file_replacements {
+            let with_abs = resolve_project_path(&os_fs, base_path, &entry.with);
+            if !os_fs.exists(&with_abs) || !os_fs.stat(&with_abs).is_ok_and(|s| s.is_file()) {
+                return Err(format!(
+                    "The '{with_abs}' path in file replacements does not exist."
+                ));
+            }
+            let with_canon = canonicalize_with_existing_ancestor(&with_abs, &os_fs);
+
+            let replace_abs = if os_fs.is_rooted(&entry.replace) {
+                os_fs.resolve(&[entry.replace.as_str()])
+            } else {
+                let candidate_base = os_fs.resolve(&[base_path.as_str(), entry.replace.as_str()]);
+                if os_fs.exists(&candidate_base) || !os_fs.exists(&os_fs.resolve(&[entry.replace.as_str()])) {
+                    candidate_base
+                } else {
+                    os_fs.resolve(&[entry.replace.as_str()])
+                }
+            };
+            let replace_canon = canonicalize_with_existing_ancestor(&replace_abs, &os_fs);
+
+            replacements.insert(replace_abs.clone(), with_canon.clone());
+            replacements.insert(replace_canon.clone(), with_canon.clone());
+
+            for wk in [with_abs, with_canon] {
+                let vec = reverse_replacements.entry(wk).or_default();
+                if !vec.contains(&replace_abs) {
+                    vec.push(replace_abs.clone());
+                }
+                if !vec.contains(&replace_canon) {
+                    vec.push(replace_canon.clone());
+                }
+            }
+        }
+
+        Ok(Self {
+            os_fs,
+            replacements,
+            reverse_replacements,
+            memory_shims: Mutex::new(HashMap::new()),
+            resource_overrides: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn upsert_resource_overrides(&self, base_path: &AbsoluteFsPath, files: &[NapiVirtualFile]) {
+        let mut overrides = self.resource_overrides.lock().unwrap();
+        for vf in files {
+            let abs = resolve_project_path(&self.os_fs, base_path, &vf.path);
+            let canon = canonicalize_with_existing_ancestor(&abs, &self.os_fs);
+            let bytes = vf.content.as_bytes().to_vec();
+            overrides.insert(abs.clone(), bytes.clone());
+            if canon != abs {
+                overrides.insert(canon, bytes);
+            }
+        }
+    }
+
+    fn clear_resource_overrides(&self) {
+        self.resource_overrides.lock().unwrap().clear();
+    }
+
+    #[inline]
+    fn mapped_target<'a>(&'a self, path: &'a AbsoluteFsPath) -> &'a AbsoluteFsPath {
+        self.replacements.get(path).unwrap_or(path)
+    }
+
+    fn replaces_for_with(&self, with_path: &AbsoluteFsPath) -> Option<&[AbsoluteFsPath]> {
+        self.reverse_replacements.get(with_path).map(Vec::as_slice)
+    }
+}
+
+impl PathManipulation for ProjectOverlayFileSystem {
+    fn extname(&self, path: &str) -> String {
+        self.os_fs.extname(path)
+    }
+
+    fn is_root(&self, path: &AbsoluteFsPath) -> bool {
+        self.os_fs.is_root(path)
+    }
+
+    fn is_rooted(&self, path: &str) -> bool {
+        self.os_fs.is_rooted(path)
+    }
+
+    fn dirname_str(&self, file: &str) -> String {
+        self.os_fs.dirname_str(file)
+    }
+
+    fn join_str(&self, base_path: &str, paths: &[&str]) -> String {
+        self.os_fs.join_str(base_path, paths)
+    }
+
+    fn relative_str(&self, from: &str, to: &str) -> RelativePath {
+        self.os_fs.relative_str(from, to)
+    }
+
+    fn basename(&self, file_path: &str, extension: Option<&str>) -> PathSegment {
+        self.os_fs.basename(file_path, extension)
+    }
+
+    fn normalize_str(&self, path: &str) -> String {
+        self.os_fs.normalize_str(path)
+    }
+
+    fn resolve(&self, paths: &[&str]) -> AbsoluteFsPath {
+        self.os_fs.resolve(paths)
+    }
+
+    fn pwd(&self) -> AbsoluteFsPath {
+        self.os_fs.pwd()
+    }
+
+    fn chdir(&self, path: &AbsoluteFsPath) {
+        self.os_fs.chdir(path);
+    }
+}
+
+impl ReadonlyFileSystem for ProjectOverlayFileSystem {
+    fn is_case_sensitive(&self) -> bool {
+        self.os_fs.is_case_sensitive()
+    }
+
+    fn exists(&self, path: &AbsoluteFsPath) -> bool {
+        if self.memory_shims.lock().unwrap().contains_key(path)
+            || self.resource_overrides.lock().unwrap().contains_key(path)
+        {
+            return true;
+        }
+        let target = self.mapped_target(path);
+        if self.resource_overrides.lock().unwrap().contains_key(target) {
+            return true;
+        }
+        self.os_fs.exists(target)
+    }
+
+    fn read_file(&self, path: &AbsoluteFsPath) -> FsResult<String> {
+        if let Some(bytes) = self.memory_shims.lock().unwrap().get(path).cloned() {
+            return String::from_utf8(bytes).map_err(|e| FileSystemError::Io {
+                path: path.as_str().to_owned(),
+                message: e.to_string(),
+            });
+        }
+        let target = self.mapped_target(path);
+        let override_bytes = {
+            let guard = self.resource_overrides.lock().unwrap();
+            guard.get(path).or_else(|| guard.get(target)).cloned()
+        };
+        if let Some(bytes) = override_bytes {
+            return String::from_utf8(bytes).map_err(|e| FileSystemError::Io {
+                path: path.as_str().to_owned(),
+                message: e.to_string(),
+            });
+        }
+        self.os_fs.read_file(target)
+    }
+
+    fn read_file_buffer(&self, path: &AbsoluteFsPath) -> FsResult<Vec<u8>> {
+        if let Some(bytes) = self.memory_shims.lock().unwrap().get(path).cloned() {
+            return Ok(bytes);
+        }
+        let target = self.mapped_target(path);
+        let override_bytes = {
+            let guard = self.resource_overrides.lock().unwrap();
+            guard.get(path).or_else(|| guard.get(target)).cloned()
+        };
+        if let Some(bytes) = override_bytes {
+            return Ok(bytes);
+        }
+        self.os_fs.read_file_buffer(target)
+    }
+
+    fn readdir(&self, path: &AbsoluteFsPath) -> FsResult<Vec<PathSegment>> {
+        self.os_fs.readdir(path)
+    }
+
+    fn lstat(&self, path: &AbsoluteFsPath) -> FsResult<FileStats> {
+        if self.memory_shims.lock().unwrap().contains_key(path)
+            || self.resource_overrides.lock().unwrap().contains_key(path)
+        {
+            return Ok(FileStats::file());
+        }
+        let target = self.mapped_target(path);
+        if self.resource_overrides.lock().unwrap().contains_key(target) {
+            return Ok(FileStats::file());
+        }
+        self.os_fs.lstat(target)
+    }
+
+    fn stat(&self, path: &AbsoluteFsPath) -> FsResult<FileStats> {
+        if self.memory_shims.lock().unwrap().contains_key(path)
+            || self.resource_overrides.lock().unwrap().contains_key(path)
+        {
+            return Ok(FileStats::file());
+        }
+        let target = self.mapped_target(path);
+        if self.resource_overrides.lock().unwrap().contains_key(target) {
+            return Ok(FileStats::file());
+        }
+        self.os_fs.stat(target)
+    }
+
+    fn realpath(&self, file_path: &AbsoluteFsPath) -> FsResult<AbsoluteFsPath> {
+        if self.memory_shims.lock().unwrap().contains_key(file_path)
+            || self.resource_overrides.lock().unwrap().contains_key(file_path)
+            || self.replacements.contains_key(file_path)
+        {
+            return Ok(canonicalize_with_existing_ancestor(file_path, &self.os_fs));
+        }
+        self.os_fs.realpath(file_path)
+    }
+
+    fn get_default_lib_location(&self) -> AbsoluteFsPath {
+        self.os_fs.get_default_lib_location()
+    }
+}
+
+impl FileSystem for ProjectOverlayFileSystem {
+    fn write_file(&self, path: &AbsoluteFsPath, data: &[u8], _exclusive: bool) -> FsResult<()> {
+        if is_non_dts_ts_source_path(path.as_str()) {
+            let canon = canonicalize_with_existing_ancestor(path, &self.os_fs);
+            let mut shims = self.memory_shims.lock().unwrap();
+            shims.insert(path.clone(), data.to_vec());
+            if canon != *path {
+                shims.insert(canon, data.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &AbsoluteFsPath) -> FsResult<()> {
+        self.memory_shims.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    fn symlink(&self, _target: &AbsoluteFsPath, _path: &AbsoluteFsPath) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn copy_file(&self, _from: &AbsoluteFsPath, _to: &AbsoluteFsPath) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn move_file(&self, _from: &AbsoluteFsPath, _to: &AbsoluteFsPath) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn ensure_dir(&self, _path: &AbsoluteFsPath) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn remove_deep(&self, path: &AbsoluteFsPath) -> FsResult<()> {
+        let prefix = format!("{}/", path.as_str().trim_end_matches('/'));
+        self.memory_shims
+            .lock()
+            .unwrap()
+            .retain(|k, _| k != path && !k.as_str().starts_with(&prefix));
+        Ok(())
+    }
+}
+
+/// `tsrs_compiler::CompilerHost` wrapper caching parsed `P<SourceFile>` ASTs across incremental
+/// [`NapiProjectCompiler::rebuild`] runs so unchanged `.ts`, `.d.ts`, and `bundled:///libs/*`
+/// files preserve pointer identity for `IncrementalCompilation`.
+struct ProjectSourceFileCacheHost {
+    inner: Arc<dyn CompilerHost>,
+    cache: Arc<Mutex<FxHashMap<String, P<SourceFile>>>>,
+    old_program: Option<&'static Program>,
+    fs: Arc<dyn FileSystem>,
+}
+
+impl CompilerHost for ProjectSourceFileCacheHost {
+    fn fs(&self) -> &dyn tsrs_vfs::FS {
+        self.inner.fs()
+    }
+
+    fn default_library_path(&self) -> &str {
+        self.inner.default_library_path()
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.inner.get_current_directory()
+    }
+
+    fn trace(&self, msg: &'static tsrs_diagnostics::Message, args: &[&dyn std::fmt::Display]) {
+        self.inner.trace(msg, args);
+    }
+
+    fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
+        let norm = normalize_forward_slashes(&opts.file_name);
+        if let Some(&cached_sf) = self.cache.lock().unwrap().get(&norm)
+            && cached_sf.canonical_source_file().is_none()
+        {
+            return Some(cached_sf);
+        }
+
+        if let Some(old_prog) = self.old_program
+            && let Some(old_sf) = old_prog.get_source_file_by_path(&opts.path)
+            && old_sf.canonical_source_file().is_none()
+        {
+            if opts.file_name.starts_with("bundled:///") {
+                self.cache.lock().unwrap().insert(norm, old_sf);
+                return Some(old_sf);
+            }
+            let abs = self.fs.resolve(&[opts.file_name.as_str()]);
+            if let Ok(disk_text) = self.fs.read_file(&abs)
+                && disk_text == old_sf.text()
+            {
+                self.cache.lock().unwrap().insert(norm, old_sf);
+                return Some(old_sf);
+            }
+        }
+
+        let parsed = self.inner.get_source_file(opts)?;
+        if parsed.canonical_source_file().is_none() {
+            self.cache.lock().unwrap().insert(norm, parsed);
+        }
+        Some(parsed)
+    }
+
+    fn get_content_mapped_source_files(
+        &self,
+        parse_options: SourceFileParseOptions,
+        mapper: &tsrs_contentmapper::Mapper,
+    ) -> Result<tsrs_contentmapper::SourceFiles, tsrs_contentmapper::Error> {
+        self.inner
+            .get_content_mapped_source_files(parse_options, mapper)
+    }
+
+    fn content_mapper_project(&self) -> Option<Arc<dyn tsrs_contentmapper::Project>> {
+        self.inner.content_mapper_project()
+    }
+
+    fn get_resolved_project_reference(
+        &self,
+        file_name: &str,
+        path: tspath::Path,
+    ) -> Option<P<tsrs_tsoptions::ParsedCommandLine>> {
+        self.inner.get_resolved_project_reference(file_name, path)
+    }
+}
+
+fn load_project_configuration(
+    tsconfig_path: &str,
+    project_options: &NapiProjectOptions,
+    fs: &Arc<dyn FileSystem>,
+) -> ParsedConfiguration {
+    let mut config = read_configuration_with_fs(tsconfig_path, None, None, fs);
+
+    if let Some(mode_str) = project_options.compilation_mode.as_deref() {
+        config.ng_options.compilation_mode = parse_compilation_mode(Some(mode_str));
+    }
+    if let Some(hmr) = project_options.hmr {
+        config.ng_options.enable_hmr = hmr;
+    }
+    if let Some(sm) = project_options.source_map {
+        config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
+    }
+
+    // MANDATORY TSRS SAFETY RULE: Always enforce `single_threaded = Tristate::True` on real disk
+    // `tsconfig.json` compilations while respecting the user's `lib` / `noLib` settings!
+    config.ts_options.single_threaded = Tristate::True;
+    // Ensure in-memory JS emission is never suppressed by `"noEmit": true` in Vite tsconfigs.
+    config.ts_options.no_emit = Tristate::False;
+    if config.ng_options.compilation_mode == CompilationMode::Local {
+        config.ts_options.no_emit_on_error = Tristate::False;
+    }
+    config.ng_options.ts_options = P::new(config.ts_options.clone());
+    config
+}
+
+fn tsconfig_has_explicit_files(project_file: &AbsoluteFsPath, fs: &dyn FileSystem) -> bool {
+    let Ok(raw) = fs.read_file(project_file) else {
+        return false;
+    };
+    raw.contains("\"files\"")
+}
+
+fn resolve_project_path(
+    os_fs: &OsFileSystem,
+    base_path: &AbsoluteFsPath,
+    raw: &str,
+) -> AbsoluteFsPath {
+    if os_fs.is_rooted(raw) {
+        return os_fs.resolve(&[raw]);
+    }
+    let from_base = os_fs.resolve(&[base_path.as_str(), raw]);
+    if os_fs.exists(&from_base) {
+        return from_base;
+    }
+    let from_pwd = os_fs.resolve(&[raw]);
+    if os_fs.exists(&from_pwd) {
+        return from_pwd;
+    }
+    from_base
+}
+
+fn canonicalize_with_existing_ancestor(
+    path: &AbsoluteFsPath,
+    os_fs: &OsFileSystem,
+) -> AbsoluteFsPath {
+    if let Ok(real) = os_fs.realpath(path) {
+        return real;
+    }
+    let mut current = path.clone();
+    let mut tail_segments: Vec<String> = Vec::new();
+    while !os_fs.is_root(&current) {
+        let base = os_fs.basename(current.as_str(), None).into_string();
+        let parent = os_fs.resolve(&[&os_fs.dirname_str(current.as_str())]);
+        if parent == current {
+            break;
+        }
+        tail_segments.push(base);
+        current = parent;
+        if let Ok(real_ancestor) = os_fs.realpath(&current) {
+            let mut rebuilt = real_ancestor.into_string();
+            for seg in tail_segments.iter().rev() {
+                rebuilt = os_fs.join_str(&rebuilt, &[seg.as_str()]);
+            }
+            return os_fs.resolve(&[rebuilt.as_str()]);
+        }
+    }
+    path.clone()
+}
+
+fn strip_query_and_hash(raw: &str) -> &str {
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    without_query
+        .split('#')
+        .next()
+        .unwrap_or(without_query)
+        .trim()
+}
+
+fn normalize_forward_slashes(path: &str) -> String {
+    let forward = path.replace('\\', "/");
+    if forward.len() > 1 {
+        forward.trim_end_matches('/').to_owned()
+    } else {
+        forward
+    }
+}
+
+fn push_unique_string(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn extract_hmr_id_from_emitted_js(emitted_js: &str, class_name: &str) -> Option<String> {
+    let fn_marker = format!("function {class_name}_HmrLoad(");
+    let fn_pos = emitted_js.find(&fn_marker)?;
+    let prefix = &emitted_js[..fn_pos];
+    let id_decl_pos = prefix.rfind("const id = ")?;
+    let after_decl = &prefix[id_decl_pos + "const id = ".len()..];
+    let quote = after_decl.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &after_decl[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_owned())
+}
+
+fn percent_decode_str(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| encoded.to_owned())
+}
+
+fn fingerprint_source_text(content: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in content.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{}:{hash:016x}", content.len())
+}
+
+fn is_dts_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+}
+
+fn is_non_dts_ts_source_path(path: &str) -> bool {
+    !is_dts_file_path(path) && is_typescript_source_path(path)
+}
+
+fn is_component_resource_path(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("html")
+            || ext.eq_ignore_ascii_case("htm")
+            || ext.eq_ignore_ascii_case("svg")
+            || ext.eq_ignore_ascii_case("css")
+            || ext.eq_ignore_ascii_case("scss")
+            || ext.eq_ignore_ascii_case("sass")
+            || ext.eq_ignore_ascii_case("less")
+    })
+}
+
+fn default_stem_js_path(ts_path: &str) -> String {
+    if let Some(stem) = ts_path.strip_suffix(".tsx") {
+        format!("{stem}.js")
+    } else if let Some(stem) = ts_path.strip_suffix(".mts") {
+        format!("{stem}.mjs")
+    } else if let Some(stem) = ts_path.strip_suffix(".cts") {
+        format!("{stem}.cjs")
+    } else if let Some(stem) = ts_path.strip_suffix(".ts") {
+        format!("{stem}.js")
+    } else {
+        format!("{ts_path}.js")
+    }
+}
+
+fn compute_source_js_output_path(
+    sf: P<SourceFile>,
+    ts_options: &CompilerOptions,
+    program: &Program,
+) -> String {
+    let out_paths = outputpaths::get_output_paths_for(
+        sf,
+        ts_options,
+        program,
+        ForceEmitPaths::default(),
+    );
+    let js_path = out_paths.js_file_path();
+    if !js_path.is_empty() {
+        js_path.to_owned()
+    } else {
+        default_stem_js_path(sf.file_name())
+    }
+}
+
+fn append_inline_source_map(
+    js_code: &str,
+    js_out_path: &str,
+    source_path: &str,
+    source_text: &str,
+) -> String {
+    let src_line_count = source_text.lines().count().max(1);
+    let js_lines: Vec<&str> = js_code.lines().collect();
+    let mut line_mappings: Vec<Vec<SourceMapSegment>> = Vec::with_capacity(js_lines.len());
+    for (gen_idx, line) in js_lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            line_mappings.push(Vec::new());
+        } else {
+            let src_line = gen_idx.min(src_line_count - 1);
+            line_mappings.push(vec![SourceMapSegment::mapped(0, 0, src_line, 0)]);
+        }
+    }
+    let file_name = Path::new(js_out_path)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned());
+    let map = RawSourceMap {
+        version: 3,
+        file: file_name,
+        source_root: None,
+        sources: vec![source_path.to_owned()],
+        names: Vec::new(),
+        sources_content: Some(vec![Some(source_text.to_owned())]),
+        mappings: encode_vlq_mappings(&line_mappings),
+    };
+    let mut out = js_code.to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&map.to_inline_comment());
+    out.push('\n');
+    out
 }
 
 // ============================================================================
@@ -1730,5 +3283,348 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         assert!(!invalid_opt_res.linked);
         assert_eq!(invalid_opt_res.diagnostics.len(), 1);
         assert_eq!(invalid_opt_res.diagnostics[0].category, "error");
+    }
+
+    struct TempProjectGuard {
+        os_fs: Arc<OsFileSystem>,
+        dir: AbsoluteFsPath,
+    }
+
+    impl TempProjectGuard {
+        fn new(tag: &str) -> Self {
+            let os_fs = Arc::new(OsFileSystem::new());
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp_base = std::env::temp_dir().to_string_lossy().into_owned();
+            let sub = format!("ngrs_napi_proj_{tag}_{}_{stamp}", std::process::id());
+            let dir = os_fs.resolve(&[tmp_base.as_str(), sub.as_str()]);
+            let _ = os_fs.remove_deep(&dir);
+            os_fs.ensure_dir(&dir).unwrap();
+
+            let core_dir = os_fs.resolve(&[dir.as_str(), "node_modules/@angular/core"]);
+            os_fs.ensure_dir(&core_dir).unwrap();
+            os_fs
+                .write_file(
+                    &os_fs.resolve(&[core_dir.as_str(), "index.d.ts"]),
+                    DEFAULT_ANGULAR_CORE_DTS.as_bytes(),
+                    false,
+                )
+                .unwrap();
+
+            Self { os_fs, dir }
+        }
+
+        fn path(&self, rel: &str) -> AbsoluteFsPath {
+            self.os_fs.resolve(&[self.dir.as_str(), rel])
+        }
+
+        fn write(&self, rel: &str, content: &str) -> AbsoluteFsPath {
+            let full = self.path(rel);
+            let parent = AbsoluteFsPath::new_unchecked(self.os_fs.dirname_str(full.as_str()));
+            self.os_fs.ensure_dir(&parent).unwrap();
+            self.os_fs
+                .write_file(&full, content.as_bytes(), false)
+                .unwrap();
+            full
+        }
+    }
+
+    impl Drop for TempProjectGuard {
+        fn drop(&mut self) {
+            let _ = self.os_fs.remove_deep(&self.dir);
+        }
+    }
+
+    #[test]
+    fn napi_project_compiler_open_validates_missing_tsconfig_and_missing_file_replacement() {
+        let missing_err = NapiProjectCompiler::open(
+            "/nonexistent/ngrs/project/tsconfig.json".to_owned(),
+            None,
+        )
+        .err()
+        .expect("expected error on missing tsconfig.json");
+        assert!(
+            missing_err.reason.contains("Cannot read tsconfig file"),
+            "unexpected error reason: {}",
+            missing_err.reason
+        );
+
+        let proj = TempProjectGuard::new("bad_replacement");
+        proj.write("src/env.ts", "export const ENV = 'dev';\n");
+        let tsconfig = proj.write(
+            "tsconfig.json",
+            r#"{
+                "compilerOptions": {
+                    "target": "es2022",
+                    "module": "es2022",
+                    "moduleResolution": "bundler",
+                    "experimentalDecorators": true,
+                    "strict": true,
+                    "noLib": true
+                },
+                "files": ["src/env.ts"]
+            }"#,
+        );
+
+        let rep_err = NapiProjectCompiler::open(
+            tsconfig.as_str().to_owned(),
+            Some(NapiProjectOptions {
+                file_replacements: Some(vec![NapiFileReplacement {
+                    replace: "src/env.ts".to_owned(),
+                    with: "src/env.missing.ts".to_owned(),
+                }]),
+                ..NapiProjectOptions::default()
+            }),
+        )
+        .err()
+        .expect("expected error when fileReplacements `with` target is missing");
+        assert!(
+            rep_err.reason.contains("file replacements does not exist"),
+            "unexpected replacement error: {}",
+            rep_err.reason
+        );
+    }
+
+    #[test]
+    fn napi_project_compiler_supports_file_replacements_resources_hmr_symlinks_and_incremental_rebuild() {
+        let proj = TempProjectGuard::new("incremental_full");
+
+        // 1. Seed environments (`environment.ts` vs `environment.prod.ts`)
+        let env_dev = proj.write(
+            "src/environments/environment.ts",
+            "export const environment = { production: false, apiBase: 'http://localhost:4200' };\n",
+        );
+        let env_prod = proj.write(
+            "src/environments/environment.prod.ts",
+            "export const environment = { production: true, apiBase: 'https://prod.example.com' };\n",
+        );
+
+        // 2. Seed pipe + standalone component with external `.html` and `.css`
+        let badge_pipe = proj.write(
+            "src/app/badge.pipe.ts",
+            r"
+            import { Pipe, PipeTransform } from '@angular/core';
+            @Pipe({ name: 'badgeLabel' })
+            export class BadgePipe implements PipeTransform {
+                transform(v: string): string { return '[' + v + ']'; }
+            }
+            ",
+        );
+        let app_html = proj.write(
+            "src/app/app.component.html",
+            "<section class=\"banner\"><h1>{{ title | badgeLabel }}</h1><p>{{ apiUrl }}</p></section>",
+        );
+        let app_css = proj.write(
+            "src/app/app.component.css",
+            ".banner { background: navy; color: white; }",
+        );
+        let app_ts = proj.write(
+            "src/app/app.component.ts",
+            r"
+            import { Component } from '@angular/core';
+            import { environment } from '../environments/environment';
+            import { BadgePipe } from './badge.pipe';
+
+            @Component({
+                selector: 'app-root',
+                imports: [BadgePipe],
+                templateUrl: './app.component.html',
+                styleUrls: ['./app.component.css'],
+            })
+            export class AppComponent {
+                title = 'Dashboard';
+                isProd = environment.production;
+                apiUrl = environment.apiBase;
+            }
+            ",
+        );
+
+        // Include `"noEmit": true` and `"outDir": "./dist"` to verify `NapiProjectCompiler` still
+        // emits JS in-memory and never pollutes disk!
+        let tsconfig = proj.write(
+            "tsconfig.app.json",
+            r#"{
+                "compilerOptions": {
+                    "target": "es2022",
+                    "module": "es2022",
+                    "moduleResolution": "bundler",
+                    "experimentalDecorators": true,
+                    "declaration": true,
+                    "noEmit": true,
+                    "strict": true,
+                    "noLib": true,
+                    "rootDir": "./src",
+                    "outDir": "./dist"
+                },
+                "files": ["src/app/app.component.ts"],
+                "angularCompilerOptions": {
+                    "strictTemplates": true
+                }
+            }"#,
+        );
+
+        let mut compiler = NapiProjectCompiler::open(
+            tsconfig.as_str().to_owned(),
+            Some(NapiProjectOptions {
+                file_replacements: Some(vec![NapiFileReplacement {
+                    replace: "src/environments/environment.ts".to_owned(),
+                    with: "src/environments/environment.prod.ts".to_owned(),
+                }]),
+                hmr: Some(true),
+                source_map: Some(true),
+                compilation_mode: Some("full".to_owned()),
+                resource_overrides: None,
+            }),
+        )
+        .expect("NapiProjectCompiler::open should succeed");
+
+        // Initial diagnostics must be empty, and disk `dist/` must NOT be polluted!
+        assert!(
+            compiler.get_diagnostics().is_empty(),
+            "expected zero initial diagnostics, got: {:#?}",
+            compiler.get_diagnostics()
+        );
+        assert!(
+            !proj.os_fs.exists(&proj.path("dist")),
+            "NapiProjectCompiler should keep emitted JS in-memory without writing dist/ to disk"
+        );
+
+        // Verify `fileReplacements` overlay: `environment.ts` emitted JS has `production: true` & prod URL!
+        let env_js = compiler
+            .get_emitted_js(env_dev.as_str().to_owned())
+            .expect("expected emitted JS for replaced environment.ts");
+        assert!(
+            env_js.contains("https://prod.example.com"),
+            "expected prod replacement content in environment.ts JS:\n{env_js}"
+        );
+        assert!(!env_js.contains("http://localhost:4200"));
+
+        // Verify `get_emitted_js` works across `.ts` path, canonical `realpath`, relative path, and Vite `?import` query!
+        let app_js = compiler
+            .get_emitted_js(app_ts.as_str().to_owned())
+            .expect("expected emitted JS for app.component.ts");
+        assert!(app_js.contains("ɵɵdefineComponent"));
+        assert!(app_js.contains("ɵɵreplaceMetadata"), "expected HMR initializer in:\n{app_js}");
+        assert!(app_js.contains(".banner[_ngcontent-%COMP%] { background: navy; color: white; }"));
+        assert!(app_js.contains("sourceMappingURL="));
+
+        let real_app_ts = proj.os_fs.realpath(&app_ts).unwrap();
+        assert_eq!(
+            compiler.get_emitted_js(real_app_ts.as_str().to_owned()).as_deref(),
+            Some(app_js.as_str())
+        );
+        assert_eq!(
+            compiler
+                .get_emitted_js("src/app/app.component.ts?import&v=42".to_owned())
+                .as_deref(),
+            Some(app_js.as_str())
+        );
+        assert_eq!(compiler.get_all_emitted_files().len(), 3);
+
+        // Verify `get_resource_dependencies` & `get_owners_for_resource` (and alias `get_affected_components_for_resource`)
+        let res_deps = compiler.get_resource_dependencies(app_ts.as_str().to_owned());
+        assert_eq!(res_deps.len(), 2);
+        assert!(res_deps.iter().any(|p| p.ends_with("src/app/app.component.html")));
+        assert!(res_deps.iter().any(|p| p.ends_with("src/app/app.component.css")));
+
+        let html_owners = compiler.get_owners_for_resource(app_html.as_str().to_owned());
+        assert_eq!(html_owners.len(), 1);
+        assert!(html_owners[0].ends_with("src/app/app.component.ts"));
+        let real_html = proj.os_fs.realpath(&app_html).unwrap();
+        assert_eq!(
+            compiler.get_affected_components_for_resource(real_html.as_str().to_owned()),
+            html_owners
+        );
+        let css_owners = compiler.get_owners_for_resource(app_css.as_str().to_owned());
+        assert_eq!(css_owners, html_owners);
+
+        // 3. Incremental rebuild #1: modify ONLY external `app.component.html` + `app.component.css`!
+        proj.write(
+            "src/app/app.component.html",
+            "<section class=\"banner updated\"><h2>Updated: {{ title | badgeLabel }}</h2></section>",
+        );
+        proj.write(
+            "src/app/app.component.css",
+            ".banner.updated { background: darkgreen; }",
+        );
+
+        let rebuild_res_1 = compiler.rebuild(vec![
+            app_html.as_str().to_owned(),
+            app_css.as_str().to_owned(),
+        ]);
+        assert_eq!(
+            rebuild_res_1.exit_code, 0,
+            "unexpected resource rebuild diagnostics: {:#?}",
+            rebuild_res_1.diagnostics
+        );
+        assert!(rebuild_res_1.diagnostics.is_empty());
+        // Incremental emit MUST only re-emit the affected `app.component.js` (not unchanged `badge.pipe.js` or `environment.js`)!
+        assert_eq!(
+            rebuild_res_1.emitted_files.len(),
+            1,
+            "expected only affected component to re-emit on resource change, got: {:#?}",
+            rebuild_res_1
+                .emitted_files
+                .iter()
+                .map(|f| &f.path)
+                .collect::<Vec<_>>()
+        );
+        let updated_app_js = compiler
+            .get_emitted_js(app_ts.as_str().to_owned())
+            .expect("updated app JS");
+        assert!(updated_app_js.contains("Updated: "));
+        assert!(updated_app_js.contains(".banner.updated[_ngcontent-%COMP%] { background: darkgreen; }"));
+        // Unchanged `badge.pipe.ts` MUST still remain in `get_emitted_js` & `get_all_emitted_files`!
+        assert!(compiler.get_emitted_js(badge_pipe.as_str().to_owned()).is_some());
+        assert_eq!(compiler.get_all_emitted_files().len(), 3);
+
+        // 4. Incremental rebuild #2: edit `environment.prod.ts` (the `with` target of `fileReplacements`)!
+        proj.write(
+            "src/environments/environment.prod.ts",
+            "export const environment = { production: true, apiBase: 'https://v2.prod.example.com' };\n",
+        );
+        let rebuild_res_2 = compiler.rebuild(vec![env_prod.as_str().to_owned()]);
+        assert_eq!(rebuild_res_2.exit_code, 0);
+        let env_js_v2 = compiler
+            .get_emitted_js(env_dev.as_str().to_owned())
+            .expect("env JS after prod replacement edit");
+        assert!(
+            env_js_v2.contains("https://v2.prod.example.com"),
+            "expected updated prod URL in environment.ts JS:\n{env_js_v2}"
+        );
+
+        // 5. Incremental rebuild #3: introduce a strict template type error, then fix it in rebuild #4!
+        proj.write(
+            "src/app/app.component.html",
+            "<div>{{ nonExistentProperty }}</div>",
+        );
+        let rebuild_err = compiler.rebuild(vec![app_html.as_str().to_owned()]);
+        assert_eq!(rebuild_err.exit_code, 1);
+        assert!(rebuild_err.emitted_files.is_empty());
+        assert!(!compiler.get_diagnostics().is_empty());
+        assert!(
+            compiler.get_diagnostics().iter().any(|d| d.code == 2339),
+            "expected TS2339 template diagnostic, got: {:#?}",
+            compiler.get_diagnostics()
+        );
+
+        // Fix the template error and verify full recovery!
+        proj.write(
+            "src/app/app.component.html",
+            "<main class=\"recovered\">Recovered {{ title | badgeLabel }}</main>",
+        );
+        let rebuild_recovered = compiler.rebuild(vec![app_html.as_str().to_owned()]);
+        assert_eq!(
+            rebuild_recovered.exit_code, 0,
+            "expected clean recovery, got: {:#?}",
+            rebuild_recovered.diagnostics
+        );
+        assert!(compiler.get_diagnostics().is_empty());
+        assert_eq!(rebuild_recovered.emitted_files.len(), 1);
+        let recovered_js = compiler
+            .get_emitted_js(app_ts.as_str().to_owned())
+            .expect("recovered app JS");
+        assert!(recovered_js.contains("Recovered "));
     }
 }

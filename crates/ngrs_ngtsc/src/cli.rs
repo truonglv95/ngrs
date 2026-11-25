@@ -36,12 +36,16 @@ ngrs — Angular Compiler CLI in Rust (1:1 port of @angular/compiler-cli)
 
 USAGE:
   ngrs [OPTIONS]
+  ngrs build [PROJECT] [-c|--configuration <NAME>] [BUILD_OPTIONS]
+  ngrs serve [PROJECT] [-c|--configuration <NAME>] [SERVE_OPTIONS]
   ngrs compile [PROJECT] [OPTIONS]
   ngrs watch [PROJECT] [OPTIONS]
   ngrs xi18n [PROJECT] [XI18N_OPTIONS]
   ngrs link <INPUT_FILE_OR_DIR> [-o <OUTPUT_FILE_OR_DIR>] [--source-map]
 
 SUBCOMMANDS:
+  build     Build an Angular application from angular.json via @ngrs/build & Vite
+  serve     Start the Vite development server for an angular.json project with HMR
   compile   Compile an Angular TypeScript project (default when no subcommand is given)
   watch     Compile an Angular project and watch for file changes
   xi18n     Extract i18n messages from Angular templates into xlf, xlf2, or xmb
@@ -552,11 +556,13 @@ pub fn main_diagnostics_for_test_with_reuse_program(
 }
 
 /// Unified `bins/ngrs` CLI dispatcher supporting BOTH:
-/// - Explicit subcommands: `ngrs compile [project] ...`, `ngrs watch [project] ...`,
+/// - Explicit subcommands: `ngrs build [project] ...`, `ngrs serve [project] ...`,
+///   `ngrs compile [project] ...`, `ngrs watch [project] ...`,
 ///   `ngrs xi18n [project] ...`, `ngrs link <input-file-or-dir> [-o <output-file-or-dir>] [--source-map]`
 /// - Standard `ngc` flags directly: `ngrs [-p <path>] [-w] [--noEmit] [--outDir <dir>] ...`
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
+        Some("build" | "serve") => delegate_ngrs_build(args, stderr),
         Some("link") => main_link(&args[1..], stdout, stderr),
         Some("-h" | "--help" | "help") => {
             let _ = stdout.write_all(HELP_TEXT.as_bytes());
@@ -649,6 +655,150 @@ fn take_flag_value(
     let next = args.get(*index + 1)?;
     *index += 1;
     Some(next.clone())
+}
+
+// ============================================================================
+// `ngrs build` & `ngrs serve` Delegation (`@ngrs/build`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NgrsBuildLauncher {
+    NodeScript(std::path::PathBuf),
+    PathBinary(std::path::PathBuf),
+}
+
+fn find_script_in_ancestors(start: &Path) -> Option<std::path::PathBuf> {
+    const RELATIVE_CANDIDATES: &[&str] = &[
+        "packages/build/bin/ngrs-build.mjs",
+        "node_modules/@ngrs/build/bin/ngrs-build.mjs",
+        "lib/node_modules/@ngrs/build/bin/ngrs-build.mjs",
+        "ngrs-build.mjs",
+    ];
+    for ancestor in start.ancestors().take(8) {
+        for rel in RELATIVE_CANDIDATES {
+            let candidate = ancestor.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_binary_on_path(bin_name: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["cmd", "exe", "bat"] {
+                let with_ext = dir.join(format!("{bin_name}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_ngrs_build_launcher() -> Option<NgrsBuildLauncher> {
+    if let Some(override_bin) = std::env::var_os("NGRS_BUILD_BIN") {
+        let path = std::path::PathBuf::from(override_bin);
+        if path.is_file() {
+            let is_js = path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mjs")
+                    || ext.eq_ignore_ascii_case("js")
+                    || ext.eq_ignore_ascii_case("cjs")
+            });
+            return Some(if is_js {
+                NgrsBuildLauncher::NodeScript(path)
+            } else {
+                NgrsBuildLauncher::PathBinary(path)
+            });
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(script) = find_script_in_ancestors(&cwd)
+    {
+        return Some(NgrsBuildLauncher::NodeScript(script));
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent()
+            && let Some(script) = find_script_in_ancestors(parent)
+        {
+            return Some(NgrsBuildLauncher::NodeScript(script));
+        }
+        if let Ok(canon_exe) = std::fs::canonicalize(&exe_path)
+            && let Some(parent) = canon_exe.parent()
+            && let Some(script) = find_script_in_ancestors(parent)
+        {
+            return Some(NgrsBuildLauncher::NodeScript(script));
+        }
+    }
+
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(script) = find_script_in_ancestors(manifest_root) {
+        return Some(NgrsBuildLauncher::NodeScript(script));
+    }
+
+    find_binary_on_path("ngrs-build").map(NgrsBuildLauncher::PathBinary)
+}
+
+fn delegate_ngrs_build(args: &[String], stderr: &mut dyn Write) -> i32 {
+    let Some(launcher) = resolve_ngrs_build_launcher() else {
+        let sub = args.first().map_or("build", String::as_str);
+        let _ = writeln!(
+            stderr,
+            "error: Could not locate '@ngrs/build' CLI ('packages/build/bin/ngrs-build.mjs' or 'ngrs-build' on PATH) to run 'ngrs {sub}'."
+        );
+        return 1;
+    };
+
+    let mut cmd = match launcher {
+        NgrsBuildLauncher::NodeScript(script_path) => {
+            let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+            let mut c = std::process::Command::new(node_bin);
+            c.arg(script_path);
+            c
+        }
+        NgrsBuildLauncher::PathBinary(bin_path) => std::process::Command::new(bin_path),
+    };
+
+    cmd.args(args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+
+    match cmd.status() {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                code
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    status.signal().map_or(1, |sig| 128 + sig)
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "error: Failed to spawn '@ngrs/build' process: {err}"
+            );
+            1
+        }
+    }
 }
 
 // ============================================================================
@@ -1256,5 +1406,59 @@ mod tests {
             );
             assert!(String::from_utf8_lossy(&stderr).contains("does not exist"));
         });
+    }
+
+    #[test]
+    fn cli_build_and_serve_delegate_to_node_script_preserving_exit_code() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ngrs_cli_delegate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mock_script = tmp_dir.join("mock-ngrs-build.mjs");
+        let args_out = tmp_dir.join("forwarded-args.json");
+        std::fs::write(
+            &mock_script,
+            format!(
+                "import fs from 'node:fs';\nfs.writeFileSync({:?}, JSON.stringify(process.argv.slice(2)));\nprocess.exit(process.argv.includes('--fail-test') ? 7 : 0);\n",
+                args_out.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        // SAFETY: Scoped test-only override for `NGRS_BUILD_BIN`.
+        unsafe {
+            std::env::set_var("NGRS_BUILD_BIN", &mock_script);
+        }
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code_ok = run_cli(
+            &[
+                "build".to_owned(),
+                "demo-app".to_owned(),
+                "-c".to_owned(),
+                "production".to_owned(),
+            ],
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code_ok, 0);
+        let recorded = std::fs::read_to_string(&args_out).unwrap();
+        assert_eq!(recorded, r#"["build","demo-app","-c","production"]"#);
+
+        let code_fail = run_cli(
+            &["serve".to_owned(), "--fail-test".to_owned()],
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code_fail, 7);
+
+        unsafe {
+            std::env::remove_var("NGRS_BUILD_BIN");
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

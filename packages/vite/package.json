@@ -1,0 +1,36 @@
+{
+  "name": "@ngrs/vite",
+  "version": "0.1.0",
+  "description": "Native Rust Angular compiler & Ivy linker plugins for Vite, powered by @ngrs/napi",
+  "type": "module",
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src"
+  ],
+  "dependencies": {
+    "@ngrs/napi": "0.1.0"
+  },
+  "peerDependencies": {
+    "sass": ">=1.60.0",
+    "vite": ">=6.0.0 || ^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "sass": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "license": "MIT"
+}

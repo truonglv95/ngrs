@@ -1,0 +1,1094 @@
+import fs from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as viteNamespace from 'vite';
+
+const require = createRequire(import.meta.url);
+const napi = require('@ngrs/napi');
+
+const {
+  NapiProjectCompiler,
+  needsLinking,
+  linkFile,
+} = napi;
+
+/**
+ * True when running under Vite 8+ powered by native Rust Rolldown (`'rolldownVersion' in vite`).
+ */
+export const isRolldownVite =
+  'rolldownVersion' in viteNamespace && Boolean(viteNamespace.rolldownVersion);
+
+const INLINE_SOURCEMAP_RE =
+  /\n?\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,([A-Za-z0-9+/=]+)\s*$/;
+const TS_FILE_RE = /\.[cm]?tsx?$/;
+const DTS_FILE_RE = /\.d\.[cm]?ts$/;
+const JS_MODULE_RE = /\.[cm]?js$/;
+const RESOURCE_FILE_RE = /\.(?:html?|svg|css|scss|sass|less)$/i;
+const SASS_FILE_RE = /\.(?:scss|sass)$/i;
+const VITE_SPECIAL_QUERY_RE = /(?:^|&)(?:raw|url|worker|sharedworker|inline|commonjs-proxy)(?:&|=|$)/;
+const ANGULAR_HMR_COMPONENT_PATH = '/@ng/component';
+
+function stripQueryAndHash(id) {
+  const qIdx = id.indexOf('?');
+  const withoutQuery = qIdx === -1 ? id : id.slice(0, qIdx);
+  const hIdx = withoutQuery.indexOf('#');
+  return hIdx === -1 ? withoutQuery : withoutQuery.slice(0, hIdx);
+}
+
+function getQueryString(id) {
+  const qIdx = id.indexOf('?');
+  return qIdx === -1 ? '' : id.slice(qIdx + 1);
+}
+
+function toPosixPath(p) {
+  return p.replace(/\\/g, '/');
+}
+
+function resolveDefaultTsconfig(rootDir, explicitTsconfig) {
+  if (explicitTsconfig) {
+    return path.resolve(rootDir, explicitTsconfig);
+  }
+  const appTsconfig = path.resolve(rootDir, 'tsconfig.app.json');
+  if (fs.existsSync(appTsconfig)) {
+    return appTsconfig;
+  }
+  return path.resolve(rootDir, 'tsconfig.json');
+}
+
+function extractInlineSourceMap(jsCode) {
+  const match = INLINE_SOURCEMAP_RE.exec(jsCode);
+  if (!match) {
+    return { code: jsCode, map: null };
+  }
+  const stripped = jsCode.slice(0, match.index) + '\n';
+  try {
+    const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+    return { code: stripped, map: JSON.parse(decoded) };
+  } catch {
+    return { code: jsCode, map: null };
+  }
+}
+
+let cachedSassModule;
+async function loadSassPreprocessor(fromRoot) {
+  if (cachedSassModule !== undefined) {
+    return cachedSassModule;
+  }
+  const candidates = [
+    () => import('sass'),
+    () => {
+      const rootReq = createRequire(path.join(fromRoot, 'package.json'));
+      return Promise.resolve(rootReq('sass'));
+    },
+  ];
+  for (const loader of candidates) {
+    try {
+      const mod = await loader();
+      cachedSassModule = typeof mod?.compile === 'function' ? mod : (mod?.default ?? mod);
+      return cachedSassModule;
+    } catch {
+      // Try next candidate
+    }
+  }
+  cachedSassModule = null;
+  return null;
+}
+
+async function compileSassResource(filePath, includePaths, sassOptions, workspaceRoot) {
+  const sass = await loadSassPreprocessor(workspaceRoot);
+  if (!sass) {
+    throw new Error(
+      `Component stylesheet "${filePath}" uses Sass/SCSS, but the "sass" package is not installed. Install "sass" to compile .scss/.sass files.`,
+    );
+  }
+  const isIndented = filePath.toLowerCase().endsWith('.sass');
+  const result = sass.compile(filePath, {
+    loadPaths: includePaths,
+    syntax: isIndented ? 'indented' : 'scss',
+    style: 'expanded',
+    ...(sassOptions || {}),
+  });
+
+  const loadedFiles = [];
+  if (Array.isArray(result.loadedUrls)) {
+    for (const u of result.loadedUrls) {
+      if (u && u.protocol === 'file:') {
+        try {
+          loadedFiles.push(toPosixPath(fileURLToPath(u)));
+        } catch {
+          // Ignore non-file URLs
+        }
+      }
+    }
+  }
+
+  return {
+    css: result.css,
+    loadedFiles,
+  };
+}
+
+/**
+ * Formats an array of `@ngrs/napi` diagnostics into human-readable compiler messages.
+ *
+ * @param {import('@ngrs/napi').NapiDiagnostic[]} diagnostics
+ * @param {string} [rootDir]
+ * @returns {{ warnings: string[], errors: string[], firstError?: import('@ngrs/napi').NapiDiagnostic }}
+ */
+export function formatDiagnostics(diagnostics, rootDir = process.cwd()) {
+  const warnings = [];
+  const errors = [];
+  let firstError;
+
+  for (const diag of diagnostics || []) {
+    const codePrefix =
+      diag.code < 0 ? `NG${Math.abs(diag.code)}` : diag.code > 0 ? `TS${diag.code}` : 'NGRS';
+    let location = '';
+    if (diag.file) {
+      const rel = path.isAbsolute(diag.file) ? path.relative(rootDir, diag.file) : diag.file;
+      const displayFile = rel.startsWith('..') ? diag.file : rel;
+      if (diag.line && diag.column) {
+        location = `${toPosixPath(displayFile)}:${diag.line}:${diag.column} - `;
+      } else {
+        location = `${toPosixPath(displayFile)} - `;
+      }
+    }
+    const formatted = `${location}${diag.category} ${codePrefix}: ${diag.message}`;
+    if (diag.category === 'error') {
+      errors.push(formatted);
+      if (!firstError) {
+        firstError = diag;
+      }
+    } else {
+      warnings.push(formatted);
+    }
+  }
+
+  return { warnings, errors, firstError };
+}
+
+/**
+ * Creates a native Rolldown plugin for Vite 8+ `optimizeDeps.rolldownOptions.plugins` that runs
+ * the native Rust Angular Ivy Linker (`@ngrs/napi` `needsLinking` + `linkFile`) on partially
+ * compiled Angular packages inside `node_modules`.
+ *
+ * @param {import('./index.js').AngularLinkerOptions} [options]
+ */
+export function createRolldownLinkerPlugin(options = {}) {
+  const sourceMapping = options.sourceMapping ?? false;
+  const linkerJitMode = options.linkerJitMode ?? false;
+  const unknownDeclarationVersionHandling =
+    options.unknownDeclarationVersionHandling ?? 'ignore';
+
+  return {
+    name: 'ngrs:rolldown-ivy-linker',
+    transform(code, id) {
+      if (!id || id.startsWith('\0')) {
+        return null;
+      }
+      const cleanId = stripQueryAndHash(id);
+      const normalizedPath = toPosixPath(cleanId);
+      if (!normalizedPath.includes('/node_modules/') || !JS_MODULE_RE.test(normalizedPath)) {
+        return null;
+      }
+      if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
+        return null;
+      }
+      const linked = linkFile(cleanId, code, {
+        sourceMapping,
+        linkerJitMode,
+        unknownDeclarationVersionHandling,
+      });
+      if (!linked.linked) {
+        return null;
+      }
+      let map = null;
+      if (sourceMapping && linked.sourceMap) {
+        try {
+          map = JSON.parse(linked.sourceMap);
+        } catch {
+          map = null;
+        }
+      }
+      return {
+        code: linked.code,
+        map,
+      };
+    },
+  };
+}
+
+/**
+ * Creates a legacy esbuild plugin for Vite 6/7 `optimizeDeps.esbuildOptions.plugins` fallback that
+ * runs the native Rust Angular Ivy Linker (`@ngrs/napi` `needsLinking` + `linkFile`) on partially
+ * compiled Angular packages inside `node_modules`.
+ *
+ * @param {import('./index.js').AngularLinkerOptions} [options]
+ */
+export function createEsbuildLinkerPlugin(options = {}) {
+  const sourceMapping = options.sourceMapping ?? false;
+  const linkerJitMode = options.linkerJitMode ?? false;
+  const unknownDeclarationVersionHandling =
+    options.unknownDeclarationVersionHandling ?? 'ignore';
+
+  return {
+    name: 'ngrs-esbuild-ivy-linker',
+    setup(build) {
+      build.onLoad({ filter: /\.[cm]?js$/ }, async (args) => {
+        const normalizedPath = toPosixPath(args.path);
+        if (!normalizedPath.includes('/node_modules/')) {
+          return undefined;
+        }
+        let source;
+        try {
+          source = await readFile(args.path, 'utf8');
+        } catch {
+          return undefined;
+        }
+        if (!needsLinking(args.path, source) && !source.includes('\\u0275')) {
+          return undefined;
+        }
+        const linked = linkFile(args.path, source, {
+          sourceMapping,
+          linkerJitMode,
+          unknownDeclarationVersionHandling,
+        });
+        if (!linked.linked) {
+          return undefined;
+        }
+        let contents = linked.code;
+        if (sourceMapping && linked.sourceMap) {
+          const b64 = Buffer.from(linked.sourceMap, 'utf8').toString('base64');
+          contents += `\n//# sourceMappingURL=data:application/json;base64,${b64}\n`;
+        }
+        return {
+          contents,
+          loader: 'js',
+        };
+      });
+    },
+  };
+}
+
+/**
+ * Plugin 1: `ngrs:angular-compiler`
+ *
+ * Stateful incremental Angular TypeScript + Ivy template/style compiler backed by
+ * `NapiProjectCompiler` (`@ngrs/napi`).
+ *
+ * @param {import('./index.js').AngularVitePluginOptions} [options]
+ * @returns {import('vite').Plugin}
+ */
+export function angularCompilerPlugin(options = {}) {
+  let resolvedConfig;
+  let workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : process.cwd();
+  let tsconfigPath = '';
+  let compiler = null;
+  let enableHmr = true;
+  let enableSourceMap = true;
+  let includePaths = [];
+  let normalizedReplacements = [];
+
+  /** @type {Map<string, Set<string>>} partialPath -> Set<componentScssPath> */
+  const partialToComponentStyles = new Map();
+  /** @type {Map<string, Set<string>>} componentScssPath -> Set<partialPath> */
+  const componentStyleToPartials = new Map();
+  /** @type {Map<string, string>} componentStylePath -> compiled CSS text */
+  const compiledComponentStyleCss = new Map();
+  /** @type {Map<string, string>} encodedHmrId -> active HMR update ESM module */
+  const activeHmrUpdates = new Map();
+  /** @type {Map<string, string>} normalizedAbsFilePath -> last compiled disk contents */
+  const fileContentSnapshots = new Map();
+
+  function readDiskTextSafe(absPath) {
+    try {
+      return fs.readFileSync(absPath, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  function recordSnapshot(absPath) {
+    const norm = toPosixPath(path.resolve(workspaceRoot, absPath));
+    const text = readDiskTextSafe(norm);
+    if (text !== null) {
+      fileContentSnapshots.set(norm, text);
+    }
+  }
+
+  function collectChangedDepsOnDisk(tsAbsPath) {
+    if (!compiler) {
+      return { changedTs: false, changedResources: [] };
+    }
+    const normTs = toPosixPath(path.resolve(workspaceRoot, tsAbsPath));
+    let changedTs = false;
+    if (fileContentSnapshots.has(normTs)) {
+      const curTs = readDiskTextSafe(normTs);
+      if (curTs !== null && curTs !== fileContentSnapshots.get(normTs)) {
+        changedTs = true;
+      }
+    }
+
+    const changedResources = [];
+    const deps = compiler.getResourceDependencies(tsAbsPath) || [];
+    for (const dep of deps) {
+      const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
+      const curDep = readDiskTextSafe(normDep);
+      if (
+        curDep !== null &&
+        fileContentSnapshots.has(normDep) &&
+        curDep !== fileContentSnapshots.get(normDep)
+      ) {
+        changedResources.push(normDep);
+        continue;
+      }
+      const partials = componentStyleToPartials.get(normDep);
+      if (partials) {
+        for (const p of partials) {
+          const curP = readDiskTextSafe(p);
+          if (curP !== null && fileContentSnapshots.has(p) && curP !== fileContentSnapshots.get(p)) {
+            changedResources.push(normDep);
+            break;
+          }
+        }
+      }
+    }
+    return { changedTs, changedResources };
+  }
+
+  async function syncOnDiskChangesForTs(tsAbsPath, server) {
+    const { changedTs, changedResources } = collectChangedDepsOnDisk(tsAbsPath);
+    if (!changedTs && changedResources.length === 0) {
+      return false;
+    }
+
+    const scssTargets = changedResources.filter((r) => SASS_FILE_RE.test(r));
+    if (scssTargets.length > 0) {
+      const overrides = await preprocessComponentStyles(scssTargets);
+      if (overrides.length > 0) {
+        compiler.setResourceOverrides(overrides);
+      }
+    }
+
+    const rebuildTargets = [...(changedTs ? [tsAbsPath] : []), ...changedResources];
+    const rebuildResult = compiler.rebuild(rebuildTargets);
+    surfaceDiagnostics(rebuildResult.diagnostics, null, server);
+
+    recordSnapshot(tsAbsPath);
+    for (const r of changedResources) {
+      recordSnapshot(r);
+      const partials = componentStyleToPartials.get(r);
+      if (partials) {
+        for (const p of partials) {
+          recordSnapshot(p);
+        }
+      }
+    }
+
+    for (const hmrId of compiler.getHmrIdsForFile(tsAbsPath)) {
+      const updateCode = compiler.getHmrUpdateModule(hmrId);
+      if (updateCode) {
+        activeHmrUpdates.set(hmrId, updateCode);
+      }
+    }
+
+    if (server) {
+      invalidateOwnerModules(server, [tsAbsPath]);
+    }
+    return true;
+  }
+
+  function resolveIncludePaths(rootDir) {
+    const rawPaths = options.stylePreprocessorOptions?.includePaths || [];
+    return rawPaths.map((p) => path.resolve(rootDir, p));
+  }
+
+  function resolveFileReplacements(rootDir) {
+    return (options.fileReplacements || []).map((entry) => ({
+      replace: path.resolve(rootDir, entry.replace),
+      with: path.resolve(rootDir, entry.with),
+    }));
+  }
+
+  async function preprocessComponentStyles(stylePaths) {
+    const scssPaths = stylePaths.filter((p) => SASS_FILE_RE.test(p));
+    if (scssPaths.length === 0) {
+      return [];
+    }
+
+    const overrides = [];
+    for (const rawStylePath of scssPaths) {
+      const absStylePath = path.resolve(workspaceRoot, rawStylePath);
+      if (!fs.existsSync(absStylePath)) {
+        continue;
+      }
+      const normStylePath = toPosixPath(absStylePath);
+
+      // Clear previous partial reverse-edges for this component stylesheet
+      const prevPartials = componentStyleToPartials.get(normStylePath);
+      if (prevPartials) {
+        for (const p of prevPartials) {
+          partialToComponentStyles.get(p)?.delete(normStylePath);
+        }
+      }
+
+      const { css, loadedFiles } = await compileSassResource(
+        absStylePath,
+        includePaths,
+        options.stylePreprocessorOptions?.sass,
+        workspaceRoot,
+      );
+
+      const nextPartials = new Set();
+      for (const loaded of loadedFiles) {
+        if (loaded !== normStylePath) {
+          nextPartials.add(loaded);
+          recordSnapshot(loaded);
+          let dependents = partialToComponentStyles.get(loaded);
+          if (!dependents) {
+            dependents = new Set();
+            partialToComponentStyles.set(loaded, dependents);
+          }
+          dependents.add(normStylePath);
+        }
+      }
+      componentStyleToPartials.set(normStylePath, nextPartials);
+      compiledComponentStyleCss.set(normStylePath, css);
+      recordSnapshot(normStylePath);
+      overrides.push({ path: absStylePath, content: css });
+    }
+
+    return overrides;
+  }
+
+  function collectComponentStylesForBudgets() {
+    if (typeof options.onComponentStylesCollected !== 'function' || !compiler) {
+      return;
+    }
+    const collected = [];
+    for (const resPath of compiler.getAllResources()) {
+      if (!/\.(?:css|scss|sass|less)$/i.test(resPath)) {
+        continue;
+      }
+      const norm = toPosixPath(path.resolve(workspaceRoot, resPath));
+      let cssText = compiledComponentStyleCss.get(norm);
+      if (cssText === undefined) {
+        try {
+          cssText = fs.readFileSync(norm, 'utf8');
+        } catch {
+          cssText = '';
+        }
+      }
+      collected.push({
+        file: norm,
+        css: cssText,
+        size: Buffer.byteLength(cssText, 'utf8'),
+      });
+    }
+    options.onComponentStylesCollected(collected);
+  }
+
+  function surfaceDiagnostics(diagnostics, pluginContext, viteServer) {
+    options.onDiagnostics?.(diagnostics);
+    const { warnings, errors, firstError } = formatDiagnostics(diagnostics, workspaceRoot);
+    const logger = resolvedConfig?.logger ?? console;
+
+    for (const warn of warnings) {
+      logger.warn(warn);
+    }
+
+    if (errors.length > 0) {
+      const combined = errors.join('\n');
+      if (resolvedConfig?.command === 'build' && !options.ignoreDiagnostics && pluginContext) {
+        pluginContext.error({
+          message: combined,
+          id: firstError?.file,
+          loc:
+            firstError?.file && firstError?.line
+              ? {
+                  file: firstError.file,
+                  line: firstError.line,
+                  column: firstError.column ?? 1,
+                }
+              : undefined,
+        });
+      } else {
+        logger.error(combined);
+        if (viteServer?.ws) {
+          viteServer.ws.send({
+            type: 'error',
+            err: {
+              message: combined,
+              stack: '',
+              id: firstError?.file,
+              loc:
+                firstError?.file && firstError?.line
+                  ? {
+                      file: firstError.file,
+                      line: firstError.line,
+                      column: firstError.column ?? 1,
+                    }
+                  : undefined,
+              plugin: 'ngrs:angular-compiler',
+            },
+          });
+        }
+      }
+    }
+  }
+
+  function invalidateOwnerModules(server, ownerFiles) {
+    const invalidated = [];
+    const seen = new Set();
+
+    // Invalidate across both Vite's top-level moduleGraph and Vite 8 per-environment moduleGraphs
+    const graphs = [];
+    if (server?.moduleGraph) {
+      graphs.push(server.moduleGraph);
+    }
+    if (server?.environments && typeof server.environments === 'object') {
+      for (const env of Object.values(server.environments)) {
+        if (env?.moduleGraph && !graphs.includes(env.moduleGraph)) {
+          graphs.push(env.moduleGraph);
+        }
+      }
+    }
+
+    for (const owner of ownerFiles) {
+      const candidates = [owner, toPosixPath(owner)];
+      try {
+        candidates.push(toPosixPath(fs.realpathSync(owner)));
+      } catch {
+        // Ignore missing realpath
+      }
+      for (const graph of graphs) {
+        for (const cand of candidates) {
+          const mods = graph.getModulesByFile(cand);
+          if (!mods) continue;
+          for (const mod of mods) {
+            if (!seen.has(mod)) {
+              seen.add(mod);
+              graph.invalidateModule(mod);
+              if (graph === server.moduleGraph) {
+                invalidated.push(mod);
+              }
+            }
+          }
+        }
+      }
+    }
+    return invalidated;
+  }
+
+  function resolveRequestToProjectTsFile(rawUrl) {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    let pathname = decodeURIComponent(parsed.pathname);
+    const base = resolvedConfig?.base || '/';
+    if (base !== '/' && pathname.startsWith(base)) {
+      pathname = '/' + pathname.slice(base.length).replace(/^\/+/, '');
+    }
+    if (pathname.startsWith('/@fs/')) {
+      const fsPath = pathname.slice('/@fs'.length);
+      return fs.existsSync(fsPath) ? fsPath : fsPath.replace(/^\/([A-Za-z]:\/)/, '$1');
+    }
+    if (!pathname.startsWith('/') || pathname.startsWith('/@') || pathname.includes('/node_modules/')) {
+      return null;
+    }
+    return path.resolve(workspaceRoot, pathname.slice(1));
+  }
+
+  return {
+    name: 'ngrs:angular-compiler',
+    enforce: 'pre',
+
+    config(userConfig, env) {
+      const rootDir = path.resolve(
+        options.workspaceRoot || userConfig.root || process.cwd(),
+      );
+      const resolvedIncPaths = resolveIncludePaths(rootDir);
+      const resolvedReplacements = resolveFileReplacements(rootDir);
+
+      /** @type {import('vite').UserConfig} */
+      const patch = {};
+
+      if (resolvedReplacements.length > 0) {
+        patch.resolve = {
+          alias: resolvedReplacements.map((r) => ({
+            find: r.replace,
+            replacement: r.with,
+          })),
+        };
+      }
+
+      if (resolvedIncPaths.length > 0) {
+        patch.css = {
+          preprocessorOptions: {
+            scss: {
+              loadPaths: resolvedIncPaths,
+            },
+            sass: {
+              loadPaths: resolvedIncPaths,
+            },
+          },
+        };
+      }
+
+      if (env.command === 'serve') {
+        const allowDirs = new Set([rootDir, process.cwd()]);
+        for (const d of [...allowDirs]) {
+          try {
+            allowDirs.add(fs.realpathSync(d));
+          } catch {
+            // Ignore missing realpath
+          }
+        }
+        patch.server = {
+          fs: {
+            allow: [...allowDirs],
+          },
+        };
+      }
+
+      return patch;
+    },
+
+    configResolved(config) {
+      resolvedConfig = config;
+      workspaceRoot = path.resolve(options.workspaceRoot || config.root || process.cwd());
+      tsconfigPath = resolveDefaultTsconfig(workspaceRoot, options.tsconfig);
+      includePaths = resolveIncludePaths(workspaceRoot);
+      normalizedReplacements = resolveFileReplacements(workspaceRoot);
+      enableHmr =
+        options.hmr ?? (config.command === 'serve' && config.server?.hmr !== false);
+      enableSourceMap =
+        options.sourceMap ??
+        (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
+    },
+
+    configureServer(server) {
+      // Pre-transform middleware: serves `/@ng/component` HMR updates and ensures immediate
+      // incremental rebuild + cache invalidation if a component's `.html`/`.scss`/`.css`/`.ts`
+      // was just modified on disk before OS file-watcher events fire.
+      server.middlewares.use(async (req, res, next) => {
+        if (!req.url || res.writableEnded) {
+          next();
+          return;
+        }
+        const parsed = new URL(req.url, 'http://localhost');
+        if (parsed.pathname.endsWith(ANGULAR_HMR_COMPONENT_PATH)) {
+          const compId = parsed.searchParams.get('c');
+          if (!compId) {
+            res.statusCode = 400;
+            res.end();
+            return;
+          }
+          const encoded = encodeURIComponent(compId);
+          const code =
+            activeHmrUpdates.get(encoded) ??
+            activeHmrUpdates.get(compId) ??
+            'export default null;\n';
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.end(code);
+          return;
+        }
+
+        if (compiler && (req.method === 'GET' || req.method === 'HEAD')) {
+          const candidateTs = resolveRequestToProjectTsFile(req.url);
+          if (
+            candidateTs &&
+            TS_FILE_RE.test(candidateTs) &&
+            !DTS_FILE_RE.test(candidateTs) &&
+            fs.existsSync(candidateTs)
+          ) {
+            try {
+              await syncOnDiskChangesForTs(candidateTs, server);
+            } catch (err) {
+              next(err);
+              return;
+            }
+          }
+        }
+
+        next();
+      });
+    },
+
+    async buildStart() {
+      activeHmrUpdates.clear();
+      partialToComponentStyles.clear();
+      componentStyleToPartials.clear();
+      compiledComponentStyleCss.clear();
+      fileContentSnapshots.clear();
+
+      compiler = NapiProjectCompiler.open(tsconfigPath, {
+        fileReplacements: normalizedReplacements,
+        hmr: enableHmr,
+        sourceMap: enableSourceMap,
+        compilationMode: options.compilationMode ?? 'full',
+      });
+
+      const allResources = compiler.getAllResources();
+      for (const res of allResources) {
+        recordSnapshot(res);
+      }
+      const sassOverrides = await preprocessComponentStyles(allResources);
+      if (sassOverrides.length > 0) {
+        compiler.setResourceOverrides(sassOverrides);
+        compiler.rebuild(sassOverrides.map((o) => o.path));
+      }
+
+      collectComponentStylesForBudgets();
+      surfaceDiagnostics(compiler.getDiagnostics(), this, null);
+    },
+
+    async transform(_code, id) {
+      if (!compiler || id.startsWith('\0')) {
+        return null;
+      }
+      const query = getQueryString(id);
+      if (query && VITE_SPECIAL_QUERY_RE.test(query)) {
+        return null;
+      }
+      const cleanId = stripQueryAndHash(id);
+      const posixId = toPosixPath(cleanId);
+      if (
+        posixId.includes('/node_modules/') ||
+        DTS_FILE_RE.test(posixId) ||
+        !TS_FILE_RE.test(posixId)
+      ) {
+        return null;
+      }
+
+      if (resolvedConfig?.command === 'serve') {
+        await syncOnDiskChangesForTs(cleanId, null);
+      }
+
+      const emittedJs = compiler.getEmittedJs(cleanId);
+      if (emittedJs === null || emittedJs === undefined) {
+        return null;
+      }
+
+      recordSnapshot(cleanId);
+      const resourceDeps = compiler.getResourceDependencies(cleanId);
+      for (const dep of resourceDeps) {
+        recordSnapshot(dep);
+        this.addWatchFile(dep);
+        const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
+        const partials = componentStyleToPartials.get(normDep);
+        if (partials) {
+          for (const partialPath of partials) {
+            recordSnapshot(partialPath);
+            this.addWatchFile(partialPath);
+          }
+        }
+      }
+
+      if (enableSourceMap) {
+        return extractInlineSourceMap(emittedJs);
+      }
+      return { code: emittedJs, map: null };
+    },
+
+    async handleHotUpdate(ctx) {
+      if (!compiler) {
+        return undefined;
+      }
+      const cleanFile = stripQueryAndHash(ctx.file);
+      const normFile = toPosixPath(path.resolve(cleanFile));
+      if (normFile.includes('/node_modules/') || DTS_FILE_RE.test(normFile)) {
+        return undefined;
+      }
+
+      const isTsChange = TS_FILE_RE.test(normFile);
+      const isResourceChange = RESOURCE_FILE_RE.test(normFile);
+      const isTsconfigChange =
+        normFile.endsWith('/tsconfig.json') || /tsconfig.*\.json$/i.test(path.basename(normFile));
+
+      if (!isTsChange && !isResourceChange && !isTsconfigChange) {
+        return undefined;
+      }
+
+      // 1. Handle external component resource (.html / .css / .scss / .sass + SCSS partials)
+      if (isResourceChange && !isTsChange) {
+        const directOwners = compiler.getAffectedComponentsForResource(cleanFile);
+        const affectedStylePaths = new Set();
+
+        if (SASS_FILE_RE.test(normFile)) {
+          if (directOwners.length > 0) {
+            affectedStylePaths.add(normFile);
+          }
+          const dependentStyles = partialToComponentStyles.get(normFile);
+          if (dependentStyles) {
+            for (const depStyle of dependentStyles) {
+              affectedStylePaths.add(depStyle);
+            }
+          }
+        }
+
+        const rebuildTargets =
+          affectedStylePaths.size > 0 ? [...affectedStylePaths] : directOwners.length > 0 ? [cleanFile] : [];
+
+        if (rebuildTargets.length === 0) {
+          // Global stylesheet or unrelated static HTML file — let Vite handle natively
+          return undefined;
+        }
+
+        if (affectedStylePaths.size > 0) {
+          try {
+            const overrides = await preprocessComponentStyles([...affectedStylePaths]);
+            if (overrides.length > 0) {
+              compiler.setResourceOverrides(overrides);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            resolvedConfig?.logger?.error(msg);
+            ctx.server.ws.send({
+              type: 'error',
+              err: { message: msg, stack: '', id: cleanFile, plugin: 'ngrs:angular-compiler' },
+            });
+            return [];
+          }
+        }
+
+        const rebuildResult = compiler.rebuild(rebuildTargets);
+        for (const target of rebuildTargets) {
+          recordSnapshot(target);
+        }
+        recordSnapshot(cleanFile);
+        surfaceDiagnostics(rebuildResult.diagnostics, null, ctx.server);
+
+        const allOwners = new Set(directOwners);
+        for (const target of rebuildTargets) {
+          for (const owner of compiler.getAffectedComponentsForResource(target)) {
+            allOwners.add(owner);
+          }
+        }
+        const ownerList = [...allOwners];
+        const invalidatedOwnerMods = invalidateOwnerModules(ctx.server, ownerList);
+
+        // Preserve any non-component Vite CSS modules (in case a file is both global & component CSS)
+        const passthroughCssMods = (ctx.modules || []).filter(
+          (m) => m.file && toPosixPath(m.file) === normFile,
+        );
+
+        if (enableHmr && rebuildResult.exitCode === 0) {
+          let sentLiveHmr = false;
+          const timestamp = Date.now();
+          for (const owner of ownerList) {
+            const hmrIds = compiler.getHmrIdsForFile(owner);
+            for (const hmrId of hmrIds) {
+              const updateCode = compiler.getHmrUpdateModule(hmrId);
+              if (updateCode) {
+                activeHmrUpdates.set(hmrId, updateCode);
+                ctx.server.ws.send({
+                  type: 'custom',
+                  event: 'angular:component-update',
+                  data: { id: hmrId, timestamp },
+                });
+                sentLiveHmr = true;
+              }
+            }
+          }
+          if (sentLiveHmr) {
+            return passthroughCssMods;
+          }
+        }
+
+        if (invalidatedOwnerMods.length > 0) {
+          return [...invalidatedOwnerMods, ...passthroughCssMods];
+        }
+        ctx.server.ws.send({ type: 'full-reload', path: '*' });
+        return [];
+      }
+
+      // 2. Handle .ts / fileReplacements / tsconfig.json changes
+      compiler.rebuild([cleanFile]);
+      recordSnapshot(cleanFile);
+
+      // Check if newly added/edited component introduced new .scss resources
+      const postResources = compiler.getAllResources();
+      const uncompiledScss = postResources.filter((r) => {
+        if (!SASS_FILE_RE.test(r)) return false;
+        const norm = toPosixPath(path.resolve(workspaceRoot, r));
+        return !compiledComponentStyleCss.has(norm);
+      });
+      if (uncompiledScss.length > 0) {
+        const extraOverrides = await preprocessComponentStyles(uncompiledScss);
+        if (extraOverrides.length > 0) {
+          compiler.setResourceOverrides(extraOverrides);
+          compiler.rebuild(extraOverrides.map((o) => o.path));
+        }
+      }
+
+      surfaceDiagnostics(compiler.getDiagnostics(), null, ctx.server);
+
+      // Refresh HMR cache for modified .ts components if applicable and invalidate Vite moduleGraph
+      const changedTsPaths = [cleanFile];
+      for (const rep of normalizedReplacements) {
+        if (toPosixPath(rep.with) === normFile) {
+          changedTsPaths.push(rep.replace);
+        }
+      }
+      for (const tsPath of changedTsPaths) {
+        for (const hmrId of compiler.getHmrIdsForFile(tsPath)) {
+          const updateCode = compiler.getHmrUpdateModule(hmrId);
+          if (updateCode) {
+            activeHmrUpdates.set(hmrId, updateCode);
+          }
+        }
+      }
+
+      const invalidated = invalidateOwnerModules(ctx.server, changedTsPaths);
+      if (invalidated.length > 0) {
+        return invalidated;
+      }
+      return ctx.modules;
+    },
+  };
+}
+
+/**
+ * Plugin 2: `ngrs:ivy-linker`
+ *
+ * 100% native Rust Angular Ivy Linker (`@ngrs/napi` `needsLinking` + `linkFile` — zero `@babel/core`)
+ * running both during Vite dependency pre-bundling (`optimizeDeps.rolldownOptions.plugins` on Vite 8
+ * Rolldown, with `optimizeDeps.esbuildOptions.plugins` fallback on Vite 6/7) and on any un-prebundled
+ * `node_modules` `.js`/`.mjs` modules during `vite serve` and `vite build`.
+ *
+ * @param {import('./index.js').AngularVitePluginOptions} [options]
+ * @returns {import('vite').Plugin}
+ */
+export function angularLinkerPlugin(options = {}) {
+  let resolvedConfig;
+  let sourceMapping = true;
+  const linkerJitMode = options.jit ?? false;
+  const unknownDeclarationVersionHandling =
+    options.unknownDeclarationVersionHandling ?? 'error';
+
+  return {
+    name: 'ngrs:ivy-linker',
+    enforce: 'pre',
+
+    config(userConfig, env) {
+      const prebundleSourceMap =
+        options.sourceMap ??
+        (env.command === 'serve' ? false : Boolean(userConfig.build?.sourcemap));
+      const useRolldown = options.useRolldown ?? isRolldownVite;
+
+      if (useRolldown) {
+        const rolldownLinker = createRolldownLinkerPlugin({
+          sourceMapping: prebundleSourceMap,
+          linkerJitMode,
+          unknownDeclarationVersionHandling: 'ignore',
+        });
+        const existingPlugins = userConfig.optimizeDeps?.rolldownOptions?.plugins;
+        const normalizedExisting = Array.isArray(existingPlugins)
+          ? existingPlugins
+          : existingPlugins
+            ? [existingPlugins]
+            : [];
+        return {
+          optimizeDeps: {
+            rolldownOptions: {
+              plugins: [...normalizedExisting, rolldownLinker],
+            },
+          },
+        };
+      }
+
+      const esbuildLinker = createEsbuildLinkerPlugin({
+        sourceMapping: prebundleSourceMap,
+        linkerJitMode,
+        unknownDeclarationVersionHandling: 'ignore',
+      });
+      const existingPlugins = userConfig.optimizeDeps?.esbuildOptions?.plugins || [];
+      return {
+        optimizeDeps: {
+          esbuildOptions: {
+            plugins: [...existingPlugins, esbuildLinker],
+          },
+        },
+      };
+    },
+
+    configResolved(config) {
+      resolvedConfig = config;
+      sourceMapping =
+        options.sourceMap ??
+        (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
+    },
+
+    transform(code, id) {
+      if (id.startsWith('\0')) {
+        return null;
+      }
+      const cleanId = stripQueryAndHash(id);
+      const posixId = toPosixPath(cleanId);
+      if (!posixId.includes('/node_modules/') || !JS_MODULE_RE.test(posixId)) {
+        return null;
+      }
+      if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
+        return null;
+      }
+
+      const result = linkFile(cleanId, code, {
+        sourceMapping,
+        linkerJitMode,
+        unknownDeclarationVersionHandling,
+      });
+
+      if (result.diagnostics?.length) {
+        const { warnings, errors } = formatDiagnostics(
+          result.diagnostics,
+          resolvedConfig?.root ?? process.cwd(),
+        );
+        const logger = resolvedConfig?.logger ?? console;
+        for (const warn of warnings) {
+          logger.warn(warn);
+        }
+        if (errors.length > 0) {
+          const msg = errors.join('\n');
+          if (resolvedConfig?.command === 'build') {
+            this.error(msg);
+          } else {
+            logger.error(msg);
+          }
+        }
+      }
+
+      if (!result.linked) {
+        return null;
+      }
+
+      let map = null;
+      if (sourceMapping && result.sourceMap) {
+        try {
+          map = JSON.parse(result.sourceMap);
+        } catch {
+          map = null;
+        }
+      }
+
+      return {
+        code: result.code,
+        map,
+      };
+    },
+  };
+}
+
+/**
+ * Returns the `@ngrs/vite` Vite plugin array (`[ngrs:angular-compiler, ngrs:ivy-linker]`).
+ *
+ * @param {import('./index.js').AngularVitePluginOptions} [options]
+ * @returns {import('vite').Plugin[]}
+ */
+export function angular(options = {}) {
+  return [angularCompilerPlugin(options), angularLinkerPlugin(options)];
+}
+
+export default angular;

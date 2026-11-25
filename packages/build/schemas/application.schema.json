@@ -1,0 +1,315 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "ngrs Application Builder Schema",
+  "description": "Application and Browser builder target options (1:1 compatible with @angular/build:application and @angular-devkit/build-angular:browser).",
+  "type": "object",
+  "properties": {
+    "browser": {
+      "type": "string",
+      "description": "The full path for the browser entry point to the application, relative to the current workspace."
+    },
+    "main": {
+      "type": "string",
+      "description": "Legacy browser entry point alias for 'browser', relative to the current workspace."
+    },
+    "server": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "boolean" }
+      ],
+      "description": "The full path for the server entry point to the application, relative to the current workspace."
+    },
+    "polyfills": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        { "type": "string" }
+      ],
+      "description": "Polyfills to include in the build (array of specifiers/files or legacy single file path)."
+    },
+    "tsConfig": {
+      "type": "string",
+      "description": "The full path for the TypeScript configuration file, relative to the current workspace."
+    },
+    "outputPath": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "base": { "type": "string" },
+            "browser": { "type": "string", "default": "browser" },
+            "server": { "type": "string", "default": "server" },
+            "media": { "type": "string", "default": "media" }
+          },
+          "required": ["base"],
+          "additionalProperties": false
+        },
+        { "type": "string" }
+      ],
+      "description": "Specify the output path relative to workspace root."
+    },
+    "index": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "properties": {
+            "input": { "type": "string" },
+            "output": { "type": "string", "default": "index.html" },
+            "preloadInitial": { "type": "boolean" }
+          },
+          "required": ["input"]
+        },
+        { "type": "boolean" }
+      ],
+      "description": "Configures the generation of the application's HTML index."
+    },
+    "assets": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "glob": { "type": "string" },
+              "input": { "type": "string" },
+              "output": { "type": "string", "default": "" },
+              "ignore": { "type": "array", "items": { "type": "string" } },
+              "followSymlinks": { "type": "boolean", "default": false }
+            },
+            "required": ["glob", "input"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "styles": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "input": { "type": "string" },
+              "bundleName": { "type": "string" },
+              "inject": { "type": "boolean", "default": true }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "scripts": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "input": { "type": "string" },
+              "bundleName": { "type": "string" },
+              "inject": { "type": "boolean", "default": true }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "inlineStyleLanguage": {
+      "type": "string",
+      "default": "css",
+      "enum": ["css", "less", "sass", "scss"]
+    },
+    "stylePreprocessorOptions": {
+      "type": "object",
+      "properties": {
+        "includePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "sass": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "fileReplacements": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "properties": {
+          "replace": { "type": "string" },
+          "with": { "type": "string" },
+          "replaceWith": { "type": "string" }
+        },
+        "required": ["replace"]
+      }
+    },
+    "aot": { "type": "boolean", "default": true },
+    "optimization": {
+      "default": true,
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "scripts": { "type": "boolean", "default": true },
+            "styles": {
+              "oneOf": [
+                { "type": "boolean" },
+                {
+                  "type": "object",
+                  "properties": {
+                    "minify": { "type": "boolean", "default": true },
+                    "inlineCritical": { "type": "boolean", "default": true },
+                    "removeSpecialComments": { "type": "boolean", "default": true }
+                  }
+                }
+              ]
+            },
+            "fonts": {
+              "oneOf": [
+                { "type": "boolean" },
+                {
+                  "type": "object",
+                  "properties": {
+                    "inline": { "type": "boolean", "default": true }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "sourceMap": {
+      "default": false,
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "scripts": { "type": "boolean", "default": true },
+            "styles": { "type": "boolean", "default": true },
+            "hidden": { "type": "boolean", "default": false },
+            "vendor": { "type": "boolean", "default": false },
+            "sourcesContent": { "type": "boolean", "default": true }
+          }
+        }
+      ]
+    },
+    "outputHashing": {
+      "type": "string",
+      "default": "none",
+      "enum": ["none", "all", "media", "bundles"]
+    },
+    "budgets": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["all", "allScript", "any", "anyScript", "anyComponentStyle", "bundle", "initial"]
+          },
+          "name": { "type": "string" },
+          "baseline": { "type": "string" },
+          "maximumWarning": { "type": "string" },
+          "maximumError": { "type": "string" },
+          "minimumWarning": { "type": "string" },
+          "minimumError": { "type": "string" },
+          "warning": { "type": "string" },
+          "error": { "type": "string" }
+        },
+        "required": ["type"]
+      }
+    },
+    "baseHref": { "type": "string" },
+    "deployUrl": { "type": "string" },
+    "define": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "externalDependencies": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "conditions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "loader": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["text", "binary", "file", "dataurl", "base64", "empty"]
+      }
+    },
+    "deleteOutputPath": { "type": "boolean", "default": true },
+    "preserveSymlinks": { "type": "boolean" },
+    "extractLicenses": { "type": "boolean", "default": true },
+    "namedChunks": { "type": "boolean", "default": false },
+    "subresourceIntegrity": { "type": "boolean", "default": false },
+    "crossOrigin": {
+      "type": "string",
+      "default": "none",
+      "enum": ["none", "anonymous", "use-credentials"]
+    },
+    "allowedCommonJsDependencies": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "statsJson": { "type": "boolean", "default": false },
+    "watch": { "type": "boolean", "default": false },
+    "poll": { "type": "number" },
+    "verbose": { "type": "boolean", "default": false },
+    "progress": { "type": "boolean", "default": true },
+    "clearScreen": { "type": "boolean", "default": false },
+    "serviceWorker": {
+      "oneOf": [{ "type": "boolean" }, { "type": "string" }],
+      "default": false
+    },
+    "ssr": {
+      "oneOf": [{ "type": "boolean" }, { "type": "object" }],
+      "default": false
+    },
+    "prerender": {
+      "oneOf": [{ "type": "boolean" }, { "type": "object" }]
+    },
+    "appShell": { "type": "boolean" },
+    "outputMode": { "type": "string", "enum": ["static", "server"] },
+    "localize": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "array", "items": { "type": "string" } }
+      ]
+    },
+    "i18nMissingTranslation": {
+      "type": "string",
+      "enum": ["warning", "error", "ignore"],
+      "default": "warning"
+    },
+    "i18nDuplicateTranslation": {
+      "type": "string",
+      "enum": ["warning", "error", "ignore"],
+      "default": "warning"
+    },
+    "security": { "type": "object" },
+    "webWorkerTsConfig": { "type": "string" }
+  },
+  "additionalProperties": true,
+  "required": ["tsConfig"]
+}

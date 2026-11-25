@@ -3,5 +3,6 @@ Cargo.lock
 *.node
 node_modules/
 dist/
+.angular/
 .DS_Store
 _submodules/

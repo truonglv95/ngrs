@@ -1,0 +1,51 @@
+export {
+  BuilderSymbol,
+  BuilderVersionSymbol,
+  createBuilder,
+  createConsoleLogger,
+  createWorkspaceBuilderContext,
+} from './architect-compat.mjs';
+export {
+  BYTES_IN_KILOBYTE,
+  calculateBytes,
+  checkBudgets,
+  formatSize,
+} from './budgets.mjs';
+export { transformIndexHtmlContent } from './index-html.mjs';
+export {
+  loadProxyConfiguration,
+  makeUrlRegExpFromGlob,
+  normalizeProxyConfiguration,
+} from './proxy.mjs';
+export {
+  findWorkspaceFile,
+  isSubDirectory,
+  loadWorkspace,
+  normalizeApplicationOptions,
+  normalizeAssetPatterns,
+  normalizeDevServerOptions,
+  normalizeGlobalEntries,
+  normalizeOptimization,
+  normalizeSourceMaps,
+  parseTargetString,
+  resolveAssets,
+  resolveProjectName,
+  resolveTargetOptions,
+  toPosixPath,
+} from './workspace.mjs';
+export {
+  applicationBuilder,
+  buildApplication,
+  executeApplicationBuild,
+} from './builders/application/index.mjs';
+export {
+  devServerBuilder,
+  executeDevServer,
+  executeDevServerBuilder,
+  serveApplication,
+  startDevServer,
+} from './builders/dev-server/index.mjs';
+export {
+  executeExtractI18nBuilder,
+  extractI18nBuilder,
+} from './builders/extract-i18n/index.mjs';

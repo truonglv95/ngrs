@@ -1,0 +1,737 @@
+import fs from 'node:fs';
+import { lstat, readdir, readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { parse as parseJsonc, printParseErrorCode } from 'jsonc-parser';
+import picomatch from 'picomatch';
+
+const WORKSPACE_FILENAMES = ['angular.json', 'workspace.json'];
+const DEFAULT_ASSET_IGNORE_FILES = new Set(['.gitkeep', '.DS_Store', 'Thumbs.db']);
+
+export function isSubDirectory(parentDir, candidatePath) {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedCandidate = path.resolve(resolvedParent, candidatePath);
+  const rel = path.relative(resolvedParent, resolvedCandidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function toPosixPath(p) {
+  return p.replace(/\\/g, '/');
+}
+
+/**
+ * Walks up from `startDir` to locate `angular.json` or `workspace.json`.
+ *
+ * @param {string} [startDir]
+ * @returns {string | null}
+ */
+export function findWorkspaceFile(startDir = process.cwd()) {
+  let current = path.resolve(startDir);
+  while (true) {
+    for (const name of WORKSPACE_FILENAMES) {
+      const candidate = path.join(current, name);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Reads and parses `angular.json` / `workspace.json` (supporting JSONC comments and trailing commas).
+ *
+ * @param {string} [startDirOrFile]
+ */
+export async function loadWorkspace(startDirOrFile = process.cwd()) {
+  let workspaceFile = null;
+  const resolvedArg = path.resolve(startDirOrFile);
+  if (fs.existsSync(resolvedArg) && fs.statSync(resolvedArg).isFile()) {
+    workspaceFile = resolvedArg;
+  } else {
+    workspaceFile = findWorkspaceFile(resolvedArg);
+  }
+
+  if (!workspaceFile) {
+    throw new Error(
+      `Could not find an Angular workspace file ('angular.json' or 'workspace.json') starting from "${resolvedArg}".`,
+    );
+  }
+
+  const raw = await readFile(workspaceFile, 'utf8');
+  const errors = [];
+  const workspace = parseJsonc(raw, errors, { allowTrailingComma: true });
+  if (errors.length > 0) {
+    const first = errors[0];
+    throw new Error(
+      `Failed to parse workspace file "${workspaceFile}": ${printParseErrorCode(first.error)} at offset ${first.offset}.`,
+    );
+  }
+
+  return {
+    workspaceFile,
+    workspaceRoot: path.dirname(workspaceFile),
+    workspace,
+  };
+}
+
+/**
+ * Resolves the target project name from an explicit CLI argument, `defaultProject`, or the first
+ * application project in `projects`.
+ */
+export function resolveProjectName(workspace, requestedProject) {
+  const projects = workspace?.projects || {};
+  const names = Object.keys(projects);
+  if (names.length === 0) {
+    throw new Error('No projects are defined in angular.json.');
+  }
+
+  if (requestedProject) {
+    if (!projects[requestedProject]) {
+      throw new Error(
+        `Project "${requestedProject}" does not exist in angular.json. Available projects: ${names.join(', ')}.`,
+      );
+    }
+    return requestedProject;
+  }
+
+  if (workspace.defaultProject && projects[workspace.defaultProject]) {
+    return workspace.defaultProject;
+  }
+
+  const firstApp = names.find((name) => {
+    const p = projects[name];
+    return (
+      p?.projectType === 'application' ||
+      Boolean((p?.architect || p?.targets)?.build)
+    );
+  });
+
+  return firstApp || names[0];
+}
+
+/**
+ * Parses an Angular target string (`project:target[:configuration]`, supporting abbreviated forms
+ * like `::development` or `:build:production,fr`).
+ */
+export function parseTargetString(
+  specifier,
+  defaultProject = '',
+  defaultTarget = 'build',
+) {
+  const parts = specifier.split(':');
+  if (parts.length < 2 || parts.length > 3) {
+    throw new Error(`Invalid Angular target specifier: "${specifier}".`);
+  }
+  const project = parts[0] || defaultProject;
+  const target = parts[1] || defaultTarget;
+  const configuration = parts.length === 3 && parts[2] !== '' ? parts[2] : undefined;
+  return {
+    project,
+    target,
+    ...(configuration !== undefined ? { configuration } : {}),
+  };
+}
+
+/**
+ * Merges `architect[target].options` with one or more comma-separated `configurations[name]`
+ * entries, falling back to `defaultConfiguration` or `fallbackConfiguration` (`'production'` for
+ * `build`, `'development'` for `serve`).
+ */
+export function resolveTargetOptions(
+  workspace,
+  targetSpec,
+  fallbackConfiguration = undefined,
+) {
+  const project = workspace?.projects?.[targetSpec.project];
+  if (!project) {
+    throw new Error(`Project "${targetSpec.project}" not found in workspace.`);
+  }
+
+  const targets = project.architect || project.targets || {};
+  const targetDef = targets[targetSpec.target];
+  if (!targetDef) {
+    throw new Error(
+      `Target "${targetSpec.target}" is not configured for project "${targetSpec.project}".`,
+    );
+  }
+
+  const baseOptions = structuredClone(targetDef.options || {});
+  const configurations = targetDef.configurations || {};
+
+  let configNames = [];
+  if (targetSpec.configuration) {
+    configNames = targetSpec.configuration
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  } else if (targetDef.defaultConfiguration) {
+    configNames = targetDef.defaultConfiguration
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  } else if (fallbackConfiguration && configurations[fallbackConfiguration]) {
+    configNames = [fallbackConfiguration];
+  }
+
+  let merged = baseOptions;
+  for (const configName of configNames) {
+    const configObj = configurations[configName];
+    if (!configObj) {
+      throw new Error(
+        `Configuration "${configName}" is not defined on target "${targetSpec.project}:${targetSpec.target}".`,
+      );
+    }
+    merged = {
+      ...merged,
+      ...structuredClone(configObj),
+    };
+  }
+
+  return merged;
+}
+
+/**
+ * 1:1 port of `@angular/build` `normalizeOptimization`.
+ */
+export function normalizeOptimization(optimization = true) {
+  if (typeof optimization === 'object' && optimization !== null) {
+    const styleOpt = Boolean(optimization.styles ?? true);
+    return {
+      scripts: Boolean(optimization.scripts ?? true),
+      styles:
+        typeof optimization.styles === 'object' && optimization.styles !== null
+          ? {
+              minify: Boolean(optimization.styles.minify ?? true),
+              inlineCritical: Boolean(optimization.styles.inlineCritical ?? true),
+              removeSpecialComments: Boolean(optimization.styles.removeSpecialComments ?? true),
+            }
+          : {
+              minify: styleOpt,
+              inlineCritical: styleOpt,
+              removeSpecialComments: styleOpt,
+            },
+      fonts:
+        typeof optimization.fonts === 'object' && optimization.fonts !== null
+          ? { inline: Boolean(optimization.fonts.inline ?? true) }
+          : { inline: Boolean(optimization.fonts ?? true) },
+    };
+  }
+
+  const flag = Boolean(optimization);
+  return {
+    scripts: flag,
+    styles: {
+      minify: flag,
+      inlineCritical: flag,
+      removeSpecialComments: flag,
+    },
+    fonts: {
+      inline: flag,
+    },
+  };
+}
+
+/**
+ * 1:1 port of `@angular/build` `normalizeSourceMaps`.
+ */
+export function normalizeSourceMaps(sourceMap = false) {
+  if (typeof sourceMap === 'object' && sourceMap !== null) {
+    return {
+      scripts: Boolean(sourceMap.scripts ?? true),
+      styles: Boolean(sourceMap.styles ?? true),
+      hidden: Boolean(sourceMap.hidden ?? false),
+      vendor: Boolean(sourceMap.vendor ?? false),
+      sourcesContent: Boolean(sourceMap.sourcesContent ?? true),
+    };
+  }
+  const flag = Boolean(sourceMap);
+  return {
+    scripts: flag,
+    styles: flag,
+    hidden: false,
+    vendor: false,
+    sourcesContent: flag,
+  };
+}
+
+/**
+ * 1:1 port of `@angular/build` `normalizeGlobalEntries` (`styles` and `scripts`).
+ */
+export function normalizeGlobalEntries(rawEntries, defaultName) {
+  if (!rawEntries?.length) {
+    return [];
+  }
+
+  const bundles = new Map();
+  for (const rawEntry of rawEntries) {
+    const entry = typeof rawEntry === 'string' ? { input: rawEntry } : rawEntry;
+    const { bundleName, input, inject = true } = entry;
+    const name =
+      bundleName || (inject ? defaultName : path.basename(input, path.extname(input)));
+
+    const existing = bundles.get(name);
+    if (!existing) {
+      bundles.set(name, { name, files: [input], initial: Boolean(inject) });
+      continue;
+    }
+
+    if (existing.initial !== Boolean(inject)) {
+      throw new Error(
+        `The "${name}" bundle is mixing injected and non-injected entries. Verify that the project options are correct.`,
+      );
+    }
+    existing.files.push(input);
+  }
+
+  return [...bundles.values()];
+}
+
+/**
+ * 1:1 port of `@angular/build` `normalizeAssetPatterns` supporting both string shorthand
+ * (e.g. `"public"`, `"src/assets"`, `"src/favicon.ico"`) and `{ glob, input, output, ignore }`.
+ */
+export function normalizeAssetPatterns(
+  assetPatterns,
+  workspaceRoot,
+  projectRoot,
+  projectSourceRoot,
+) {
+  if (!assetPatterns?.length) {
+    return [];
+  }
+
+  const resolvedWorkspaceRoot = path.resolve(workspaceRoot);
+  const resolvedProjectRoot = path.resolve(resolvedWorkspaceRoot, projectRoot || '');
+  const resolvedSourceRoot = projectSourceRoot
+    ? path.resolve(resolvedWorkspaceRoot, projectSourceRoot)
+    : path.join(resolvedProjectRoot, 'src');
+
+  return assetPatterns.map((assetPattern) => {
+    let normalized;
+    if (typeof assetPattern === 'string') {
+      const assetPath = path.normalize(assetPattern);
+      const resolvedAssetPath = path.resolve(resolvedWorkspaceRoot, assetPath);
+
+      let root;
+      if (isSubDirectory(resolvedSourceRoot, resolvedAssetPath)) {
+        root = resolvedSourceRoot;
+      } else if (isSubDirectory(resolvedProjectRoot, resolvedAssetPath)) {
+        root = resolvedProjectRoot;
+      } else if (isSubDirectory(resolvedWorkspaceRoot, resolvedAssetPath)) {
+        root = resolvedWorkspaceRoot;
+      } else {
+        throw new Error(`The ${assetPattern} asset path must be within the workspace root.`);
+      }
+
+      let isDirectory = true;
+      try {
+        isDirectory =
+          fs.statSync(resolvedAssetPath, { throwIfNoEntry: false })?.isDirectory() ?? true;
+      } catch {
+        isDirectory = true;
+      }
+
+      const globPattern = isDirectory ? '**/*' : path.basename(assetPath);
+      const input = isDirectory ? assetPath : path.dirname(assetPath);
+      const isProjectPublicDir =
+        isDirectory && path.resolve(resolvedProjectRoot, 'public') === resolvedAssetPath;
+      const output = isProjectPublicDir
+        ? ''
+        : path.relative(root, path.resolve(resolvedWorkspaceRoot, input));
+
+      normalized = { glob: globPattern, input, output };
+    } else {
+      if (!isSubDirectory(resolvedWorkspaceRoot, assetPattern.input)) {
+        throw new Error(
+          `The ${assetPattern.input} asset path must be within the workspace root.`,
+        );
+      }
+      const cleanOut = (assetPattern.output ?? '').replace(/^\/+/, '');
+      normalized = {
+        ...assetPattern,
+        output: cleanOut === '.' ? '' : path.normalize(cleanOut === '' ? '' : cleanOut),
+      };
+    }
+
+    if (normalized.output === '..' || normalized.output.startsWith(`..${path.sep}`)) {
+      throw new Error('An asset cannot be written to a location outside of the output path.');
+    }
+    if (normalized.output === '.') {
+      normalized.output = '';
+    }
+    return normalized;
+  });
+}
+
+async function walkDirectoryFiles(rootDir, followSymlinks = false) {
+  const results = [];
+
+  async function visit(currentAbs, relPrefix) {
+    let dirEntries;
+    try {
+      dirEntries = await readdir(currentAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const dirent of dirEntries) {
+      if (DEFAULT_ASSET_IGNORE_FILES.has(dirent.name)) {
+        continue;
+      }
+      const fullPath = path.join(currentAbs, dirent.name);
+      const relPosix = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+
+      if (dirent.isDirectory()) {
+        await visit(fullPath, relPosix);
+      } else if (dirent.isFile()) {
+        results.push({ fullPath, relPosix });
+      } else if (dirent.isSymbolicLink() && followSymlinks) {
+        try {
+          const st = await stat(fullPath);
+          if (st.isDirectory()) {
+            await visit(fullPath, relPosix);
+          } else if (st.isFile()) {
+            results.push({ fullPath, relPosix });
+          }
+        } catch {
+          // Ignore broken symlink
+        }
+      }
+    }
+  }
+
+  await visit(rootDir, '');
+  return results;
+}
+
+/**
+ * Resolves normalized asset patterns on disk into `{ source, destination }[]` pairs.
+ */
+export async function resolveAssets(entries, workspaceRoot) {
+  if (!entries?.length) {
+    return [];
+  }
+
+  const out = [];
+  for (const entry of entries) {
+    if (!entry.glob || entry.glob.endsWith('/')) {
+      continue;
+    }
+    const cwd = path.resolve(workspaceRoot, entry.input);
+    if (!fs.existsSync(cwd)) {
+      continue;
+    }
+
+    const st = await (entry.followSymlinks ? stat(cwd) : lstat(cwd)).catch(() => null);
+    if (!st) {
+      continue;
+    }
+    if (st.isFile()) {
+      const base = path.basename(cwd);
+      if (!DEFAULT_ASSET_IGNORE_FILES.has(base)) {
+        out.push({
+          source: cwd,
+          destination: toPosixPath(path.join(entry.output || '', base)),
+        });
+      }
+      continue;
+    }
+
+    const matchGlob = picomatch(toPosixPath(entry.glob), { dot: true });
+    const ignoreMatchers = (entry.ignore || []).flatMap((ig) => {
+      const norm = toPosixPath(ig).replace(/\/+$/, '');
+      return [
+        picomatch(norm, { dot: true }),
+        picomatch(`${norm}/**`, { dot: true }),
+      ];
+    });
+
+    const candidates = await walkDirectoryFiles(cwd, Boolean(entry.followSymlinks));
+    for (const { fullPath, relPosix } of candidates) {
+      if (!matchGlob(relPosix)) {
+        continue;
+      }
+      if (ignoreMatchers.some((fn) => fn(relPosix))) {
+        continue;
+      }
+      const destRel = entry.flatten ? path.basename(relPosix) : relPosix;
+      const destination = toPosixPath(path.posix.join(toPosixPath(entry.output || ''), destRel));
+      if (destination === '..' || destination.startsWith('../')) {
+        throw new Error('An asset cannot be written to a location outside of the output path.');
+      }
+      out.push({
+        source: fullPath,
+        destination: destination.replace(/^\/+/, ''),
+      });
+    }
+  }
+
+  return out;
+}
+
+function normalizeExternals(externalDependencies) {
+  if (!externalDependencies?.length) {
+    return [];
+  }
+  return [
+    ...new Set(
+      externalDependencies.map((dep) =>
+        dep.endsWith('/*') && !/^\.{0,2}\//.test(dep) ? dep.slice(0, -2) : dep,
+      ),
+    ),
+  ];
+}
+
+/**
+ * Normalizes both modern `@angular/build:application` options (`browser`, `server`, `polyfills`
+ * array, `outputPath` string/object) and legacy `@angular-devkit/build-angular:browser` /
+ * `browser-esbuild` options (`main`, `polyfills` string, `outputPath` string) into a single
+ * canonical configuration object.
+ */
+export function normalizeApplicationOptions(
+  rawOptions,
+  projectMetadata,
+  workspaceRoot,
+  projectName,
+) {
+  const resolvedWorkspaceRoot = path.resolve(workspaceRoot);
+  const relProjectRoot = projectMetadata?.root ?? '';
+  const projectRoot = path.resolve(resolvedWorkspaceRoot, relProjectRoot);
+  const relSourceRoot =
+    projectMetadata?.sourceRoot ?? path.posix.join(toPosixPath(relProjectRoot), 'src');
+  const projectSourceRoot = path.resolve(resolvedWorkspaceRoot, relSourceRoot);
+
+  // Support both modern `browser` and legacy `main`
+  const entryRel = rawOptions.browser ?? rawOptions.main;
+  if (entryRel === '') {
+    throw new Error('`browser` / `main` option cannot be an empty string.');
+  }
+  const browserEntry = entryRel
+    ? path.resolve(resolvedWorkspaceRoot, entryRel)
+    : path.join(projectSourceRoot, 'main.ts');
+
+  const serverEntry =
+    typeof rawOptions.server === 'string' && rawOptions.server.trim() !== ''
+      ? path.resolve(resolvedWorkspaceRoot, rawOptions.server)
+      : undefined;
+
+  if (!rawOptions.tsConfig) {
+    throw new Error(
+      `Missing required "tsConfig" option in build configuration for project "${projectName}".`,
+    );
+  }
+  const tsconfigPath = path.resolve(resolvedWorkspaceRoot, rawOptions.tsConfig);
+
+  // Polyfills: array (`["zone.js"]`) or legacy string (`"src/polyfills.ts"`)
+  let polyfills = [];
+  if (Array.isArray(rawOptions.polyfills)) {
+    polyfills = [...rawOptions.polyfills];
+  } else if (typeof rawOptions.polyfills === 'string' && rawOptions.polyfills.trim() !== '') {
+    polyfills = [rawOptions.polyfills.trim()];
+  }
+
+  // Output path: string (`"dist/my-app"`) or `{ base, browser, server, media }`
+  const rawOutputPath =
+    rawOptions.outputPath ?? path.join('dist', projectName);
+  const outputBase = path.resolve(
+    resolvedWorkspaceRoot,
+    typeof rawOutputPath === 'string' ? rawOutputPath : rawOutputPath.base,
+  );
+  const browserSubdir =
+    typeof rawOutputPath === 'object' && rawOutputPath !== null
+      ? (rawOutputPath.browser ?? 'browser')
+      : 'browser';
+  const serverSubdir =
+    typeof rawOutputPath === 'object' && rawOutputPath !== null
+      ? (rawOutputPath.server ?? 'server')
+      : 'server';
+  const mediaSubdir =
+    typeof rawOutputPath === 'object' && rawOutputPath !== null
+      ? (rawOutputPath.media ?? 'media')
+      : 'media';
+
+  const outputOptions = {
+    base: outputBase,
+    browser: browserSubdir,
+    server: serverSubdir,
+    media: mediaSubdir,
+    browserDir: browserSubdir ? path.join(outputBase, browserSubdir) : outputBase,
+    serverDir: serverSubdir ? path.join(outputBase, serverSubdir) : outputBase,
+    clean: rawOptions.deleteOutputPath ?? true,
+  };
+
+  // Index HTML options
+  let indexHtmlOptions = null;
+  if (rawOptions.index !== false) {
+    if (typeof rawOptions.index === 'string') {
+      indexHtmlOptions = {
+        input: path.resolve(resolvedWorkspaceRoot, rawOptions.index),
+        output: path.basename(rawOptions.index),
+        preloadInitial: !rawOptions.serviceWorker,
+      };
+    } else if (typeof rawOptions.index === 'object' && rawOptions.index !== null) {
+      indexHtmlOptions = {
+        input: path.resolve(resolvedWorkspaceRoot, rawOptions.index.input),
+        output: rawOptions.index.output || 'index.html',
+        preloadInitial: rawOptions.index.preloadInitial ?? !rawOptions.serviceWorker,
+      };
+    } else {
+      indexHtmlOptions = {
+        input: path.join(projectSourceRoot, 'index.html'),
+        output: 'index.html',
+        preloadInitial: !rawOptions.serviceWorker,
+      };
+    }
+  }
+
+  // File replacements (`{ replace, with }` and legacy `{ replace, replaceWith }`)
+  const fileReplacements = [];
+  for (const rep of rawOptions.fileReplacements || []) {
+    const targetWith = rep.with ?? rep.replaceWith;
+    if (!rep.replace || !targetWith) {
+      continue;
+    }
+    const absReplace = path.resolve(resolvedWorkspaceRoot, rep.replace);
+    const absWith = path.resolve(resolvedWorkspaceRoot, targetWith);
+    if (!fs.existsSync(absWith)) {
+      throw new Error(`The ${absWith} path in file replacements does not exist.`);
+    }
+    fileReplacements.push({
+      replace: absReplace,
+      with: absWith,
+    });
+  }
+
+  const optimization = normalizeOptimization(rawOptions.optimization ?? true);
+  const sourceMap = normalizeSourceMaps(rawOptions.sourceMap ?? false);
+  const globalStyles = normalizeGlobalEntries(rawOptions.styles, 'styles');
+  const globalScripts = normalizeGlobalEntries(rawOptions.scripts, 'scripts');
+  const assets = normalizeAssetPatterns(
+    rawOptions.assets || [],
+    resolvedWorkspaceRoot,
+    projectRoot,
+    projectSourceRoot,
+  );
+
+  const includePaths = (rawOptions.stylePreprocessorOptions?.includePaths || []).map((p) =>
+    path.resolve(resolvedWorkspaceRoot, p),
+  );
+
+  const outputHashing = rawOptions.outputHashing ?? 'none';
+
+  return {
+    projectName,
+    workspaceRoot: resolvedWorkspaceRoot,
+    projectRoot,
+    projectSourceRoot,
+    tsconfigPath,
+    browserEntry,
+    serverEntry,
+    polyfills,
+    outputOptions,
+    outputHashing,
+    indexHtmlOptions,
+    assets,
+    globalStyles,
+    globalScripts,
+    inlineStyleLanguage: rawOptions.inlineStyleLanguage ?? 'css',
+    stylePreprocessorOptions: {
+      includePaths,
+      sass: rawOptions.stylePreprocessorOptions?.sass,
+    },
+    fileReplacements,
+    optimization,
+    sourceMap,
+    aot: rawOptions.aot ?? true,
+    baseHref: rawOptions.baseHref,
+    deployUrl: rawOptions.deployUrl,
+    define: rawOptions.define ? { ...rawOptions.define } : undefined,
+    externalDependencies: normalizeExternals(rawOptions.externalDependencies),
+    conditions: rawOptions.conditions,
+    budgets: Array.isArray(rawOptions.budgets) ? rawOptions.budgets : [],
+    namedChunks: Boolean(rawOptions.namedChunks ?? false),
+    subresourceIntegrity: Boolean(rawOptions.subresourceIntegrity ?? false),
+    crossOrigin: rawOptions.crossOrigin ?? 'none',
+    preserveSymlinks:
+      rawOptions.preserveSymlinks ?? process.execArgv.includes('--preserve-symlinks'),
+    extractLicenses: Boolean(rawOptions.extractLicenses ?? true),
+    statsJson: Boolean(rawOptions.statsJson ?? false),
+    watch: Boolean(rawOptions.watch ?? false),
+    poll: rawOptions.poll,
+    verbose: Boolean(rawOptions.verbose ?? false),
+    progress: Boolean(rawOptions.progress ?? true),
+    clearScreen: Boolean(rawOptions.clearScreen ?? false),
+    ssr: rawOptions.ssr ?? false,
+  };
+}
+
+/**
+ * Normalizes `serve` (`dev-server`) options and resolves its linked `buildTarget` /
+ * `browserTarget` (defaulting to `<project>:build:development`).
+ */
+export function normalizeDevServerOptions(
+  rawServeOptions,
+  workspace,
+  projectName,
+  workspaceRoot,
+) {
+  const resolvedWorkspaceRoot = path.resolve(workspaceRoot);
+  const projectMetadata = workspace?.projects?.[projectName] || {};
+  const projectRoot = path.resolve(resolvedWorkspaceRoot, projectMetadata.root ?? '');
+
+  // Support both modern `buildTarget` and legacy `browserTarget`
+  const explicitTargetSpecifier =
+    rawServeOptions.buildTarget || rawServeOptions.browserTarget;
+  const parsedBuildTarget = explicitTargetSpecifier
+    ? parseTargetString(explicitTargetSpecifier, projectName, 'build')
+    : { project: projectName, target: 'build' };
+
+  // Prefer `development` configuration when no explicit configuration was specified and
+  // `development` exists on the build target, matching Angular CLI dev-server conventions.
+  const buildTargetOptions = resolveTargetOptions(workspace, parsedBuildTarget, 'development');
+
+  let port = rawServeOptions.port ?? 4200;
+  if (process.env.PORT !== undefined && process.env.PORT !== '') {
+    const envPort = Number(process.env.PORT);
+    if (!Number.isNaN(envPort)) {
+      port = envPort;
+    }
+  }
+
+  const liveReload = rawServeOptions.liveReload ?? true;
+  const hmr = rawServeOptions.hmr ?? Boolean(liveReload);
+
+  return {
+    projectName,
+    workspaceRoot: resolvedWorkspaceRoot,
+    projectRoot,
+    buildTarget: parsedBuildTarget,
+    buildTargetOptions,
+    port,
+    strictPort: port !== 0,
+    host: rawServeOptions.host ?? 'localhost',
+    open: Boolean(rawServeOptions.open ?? false),
+    ssl: Boolean(rawServeOptions.ssl ?? false),
+    sslKey: rawServeOptions.sslKey
+      ? path.resolve(resolvedWorkspaceRoot, rawServeOptions.sslKey)
+      : undefined,
+    sslCert: rawServeOptions.sslCert
+      ? path.resolve(resolvedWorkspaceRoot, rawServeOptions.sslCert)
+      : undefined,
+    proxyConfig: rawServeOptions.proxyConfig,
+    hmr: Boolean(hmr),
+    liveReload: Boolean(liveReload),
+    headers: rawServeOptions.headers ? { ...rawServeOptions.headers } : undefined,
+    allowedHosts: rawServeOptions.allowedHosts ?? [],
+    servePath: rawServeOptions.servePath,
+    define: rawServeOptions.define ? { ...rawServeOptions.define } : undefined,
+    prebundle: rawServeOptions.prebundle ?? true,
+    watch: rawServeOptions.watch ?? true,
+    poll: rawServeOptions.poll,
+    verbose: Boolean(rawServeOptions.verbose ?? false),
+  };
+}

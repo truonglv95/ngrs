@@ -1,0 +1,487 @@
+#!/usr/bin/env node
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  buildApplication,
+  createConsoleLogger,
+  createWorkspaceBuilderContext,
+  executeExtractI18nBuilder,
+  loadWorkspace,
+  normalizeApplicationOptions,
+  normalizeDevServerOptions,
+  resolveProjectName,
+  resolveTargetOptions,
+  startDevServer,
+} from '../src/index.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgJson = JSON.parse(
+  fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'),
+);
+
+const HELP_TEXT = `\
+ngrs-build v${pkgJson.version} — Rust-native Angular Application Builder & Vite Dev-Server
+
+USAGE:
+  ngrs build [project] [options]
+  ngrs serve [project] [options]
+  ngrs-build build [project] [options]
+  ngrs-build serve [project] [options]
+  ngrs-build extract-i18n [project] [options]
+
+BUILD OPTIONS:
+  -c, --configuration <name>         Angular workspace configuration(s) (default: "production")
+      --output-path <dir>            Override output directory path
+      --base-href <url>              Base URL for the application being built
+      --deploy-url <url>             URL where files will be deployed
+      --source-map / --no-source-map Emit script & style source maps
+      --optimization / --no-optimization
+                                     Enable/disable bundle minification & optimizations
+      --output-hashing <mode>        Output filename hashing: none | all | media | bundles
+      --aot / --no-aot               Build using Ahead-of-Time compilation (default: true)
+      --delete-output-path / --no-delete-output-path
+                                     Delete output path before building (default: true)
+      --named-chunks                 Use file name for lazy loaded chunks
+      --subresource-integrity        Enable Subresource Integrity (SRI) hashes in index.html
+      --stats-json                   Write bundle stats.json to output directory
+  -w, --watch                        Rebuild when files change
+      --poll <ms>                    Enable polling file watcher with interval in milliseconds
+      --verbose                      Enable verbose build logging
+
+SERVE OPTIONS:
+  -c, --configuration <name>         Angular serve/build configuration (default: "development")
+      --build-target <target>        Build target in "project:target[:configuration]" format
+      --browser-target <target>      Legacy alias for --build-target
+  -p, --port <port>                  Port to listen on (default: 4200, or $PORT)
+      --host <host>                  Host to listen on (default: "localhost")
+  -o, --open                         Open the application URL in default browser
+      --ssl                          Serve using HTTPS
+      --ssl-key <path>               SSL private key path
+      --ssl-cert <path>              SSL certificate path
+      --proxy-config <path>          Proxy configuration file (.json, .js, .mjs, .cjs)
+      --hmr / --no-hmr               Enable/disable Angular Hot Module Replacement (default: true)
+      --live-reload / --no-live-reload
+                                     Enable/disable live page reload on change (default: true)
+      --serve-path <path>            URL pathname where the application will be served
+      --allowed-hosts <hosts>        Comma-separated allowed hosts (or "true" for all)
+      --poll <ms>                    Enable polling file watcher with interval in milliseconds
+      --verbose                      Enable verbose server logging
+
+GENERAL OPTIONS:
+  -h, --help                         Show this help message
+  -v, -V, --version                  Show version number
+`;
+
+function splitFlag(arg) {
+  if (!arg.startsWith('--')) return null;
+  const eq = arg.indexOf('=');
+  if (eq === -1) return { flag: arg, value: undefined };
+  return { flag: arg.slice(0, eq), value: arg.slice(eq + 1) };
+}
+
+function parseBooleanInline(val, defaultIfOmitted = true) {
+  if (val === undefined) return defaultIfOmitted;
+  const lower = val.trim().toLowerCase();
+  if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  return true;
+}
+
+function parseCliArgs(argv) {
+  let command = null;
+  let project = undefined;
+  let configuration = undefined;
+  let help = false;
+  let version = false;
+  const overrides = {};
+
+  let i = 0;
+  if (argv[0] && !argv[0].startsWith('-')) {
+    if (
+      argv[0] === 'build' ||
+      argv[0] === 'b' ||
+      argv[0] === 'serve' ||
+      argv[0] === 's' ||
+      argv[0] === 'dev' ||
+      argv[0] === 'extract-i18n' ||
+      argv[0] === 'xi18n'
+    ) {
+      command =
+        argv[0] === 'b'
+          ? 'build'
+          : argv[0] === 's' || argv[0] === 'dev'
+            ? 'serve'
+            : argv[0] === 'xi18n'
+              ? 'extract-i18n'
+              : argv[0];
+      i = 1;
+    }
+  }
+
+  const takeValue = (inlineVal) => {
+    if (inlineVal !== undefined) return inlineVal;
+    if (i + 1 >= argv.length) {
+      throw new Error(`Missing value for option "${argv[i]}".`);
+    }
+    i += 1;
+    return argv[i];
+  };
+
+  while (i < argv.length) {
+    const raw = argv[i];
+    if (raw === '-h' || raw === '--help') {
+      help = true;
+      i += 1;
+      continue;
+    }
+    if (raw === '-v' || raw === '-V' || raw === '--version') {
+      version = true;
+      i += 1;
+      continue;
+    }
+    if (raw === '-c') {
+      configuration = takeValue(undefined);
+      i += 1;
+      continue;
+    }
+    if (raw === '-w') {
+      overrides.watch = true;
+      i += 1;
+      continue;
+    }
+    if (raw === '-o') {
+      overrides.open = true;
+      i += 1;
+      continue;
+    }
+    if (raw === '-p' && command === 'serve') {
+      overrides.port = Number(takeValue(undefined));
+      i += 1;
+      continue;
+    }
+
+    const long = splitFlag(raw);
+    if (long) {
+      switch (long.flag) {
+        case '--configuration':
+          configuration = takeValue(long.value);
+          break;
+        case '--prod':
+          configuration = 'production';
+          break;
+        case '--output-path':
+        case '--outputPath':
+          overrides.outputPath = takeValue(long.value);
+          break;
+        case '--base-href':
+        case '--baseHref':
+          overrides.baseHref = takeValue(long.value);
+          break;
+        case '--deploy-url':
+        case '--deployUrl':
+          overrides.deployUrl = takeValue(long.value);
+          break;
+        case '--source-map':
+        case '--sourceMap':
+          overrides.sourceMap = parseBooleanInline(long.value, true);
+          break;
+        case '--no-source-map':
+          overrides.sourceMap = false;
+          break;
+        case '--optimization':
+          overrides.optimization = parseBooleanInline(long.value, true);
+          break;
+        case '--no-optimization':
+          overrides.optimization = false;
+          break;
+        case '--output-hashing':
+        case '--outputHashing':
+          overrides.outputHashing = takeValue(long.value);
+          break;
+        case '--aot':
+          overrides.aot = parseBooleanInline(long.value, true);
+          break;
+        case '--no-aot':
+          overrides.aot = false;
+          break;
+        case '--delete-output-path':
+        case '--deleteOutputPath':
+          overrides.deleteOutputPath = parseBooleanInline(long.value, true);
+          break;
+        case '--no-delete-output-path':
+          overrides.deleteOutputPath = false;
+          break;
+        case '--named-chunks':
+        case '--namedChunks':
+          overrides.namedChunks = parseBooleanInline(long.value, true);
+          break;
+        case '--subresource-integrity':
+        case '--subresourceIntegrity':
+          overrides.subresourceIntegrity = parseBooleanInline(long.value, true);
+          break;
+        case '--stats-json':
+        case '--statsJson':
+          overrides.statsJson = parseBooleanInline(long.value, true);
+          break;
+        case '--watch':
+          overrides.watch = parseBooleanInline(long.value, true);
+          break;
+        case '--no-watch':
+          overrides.watch = false;
+          break;
+        case '--poll':
+          overrides.poll = Number(takeValue(long.value));
+          break;
+        case '--verbose':
+          overrides.verbose = parseBooleanInline(long.value, true);
+          break;
+        case '--port':
+          overrides.port = Number(takeValue(long.value));
+          break;
+        case '--host':
+          overrides.host = takeValue(long.value);
+          break;
+        case '--open':
+          overrides.open = parseBooleanInline(long.value, true);
+          break;
+        case '--ssl':
+          overrides.ssl = parseBooleanInline(long.value, true);
+          break;
+        case '--no-ssl':
+          overrides.ssl = false;
+          break;
+        case '--ssl-key':
+        case '--sslKey':
+          overrides.sslKey = takeValue(long.value);
+          break;
+        case '--ssl-cert':
+        case '--sslCert':
+          overrides.sslCert = takeValue(long.value);
+          break;
+        case '--proxy-config':
+        case '--proxyConfig':
+          overrides.proxyConfig = takeValue(long.value);
+          break;
+        case '--hmr':
+          overrides.hmr = parseBooleanInline(long.value, true);
+          break;
+        case '--no-hmr':
+          overrides.hmr = false;
+          break;
+        case '--live-reload':
+        case '--liveReload':
+          overrides.liveReload = parseBooleanInline(long.value, true);
+          break;
+        case '--no-live-reload':
+          overrides.liveReload = false;
+          break;
+        case '--serve-path':
+        case '--servePath':
+          overrides.servePath = takeValue(long.value);
+          break;
+        case '--build-target':
+        case '--buildTarget':
+          overrides.buildTarget = takeValue(long.value);
+          break;
+        case '--browser-target':
+        case '--browserTarget':
+          overrides.browserTarget = takeValue(long.value);
+          break;
+        case '--allowed-hosts':
+        case '--allowedHosts': {
+          const val = takeValue(long.value);
+          overrides.allowedHosts =
+            val === 'true'
+              ? true
+              : val
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+          break;
+        }
+        case '--format':
+          overrides.format = takeValue(long.value);
+          break;
+        case '--out-file':
+        case '--outFile':
+          overrides.outFile = takeValue(long.value);
+          break;
+        default:
+          throw new Error(`Unknown CLI option "${raw}". Run with --help for usage.`);
+      }
+      i += 1;
+      continue;
+    }
+
+    if (!raw.startsWith('-') && project === undefined) {
+      project = raw;
+      i += 1;
+      continue;
+    }
+
+    throw new Error(`Unexpected argument "${raw}". Run with --help for usage.`);
+  }
+
+  return {
+    command: command || 'build',
+    project,
+    configuration,
+    help,
+    version,
+    overrides,
+  };
+}
+
+async function main() {
+  const parsed = parseCliArgs(process.argv.slice(2));
+
+  if (parsed.help) {
+    process.stdout.write(HELP_TEXT);
+    return 0;
+  }
+  if (parsed.version) {
+    process.stdout.write(`${pkgJson.version}\n`);
+    return 0;
+  }
+
+  const loaded = await loadWorkspace(process.cwd());
+  const projectName = resolveProjectName(loaded.workspace, parsed.project);
+  const logger = createConsoleLogger(Boolean(parsed.overrides.verbose));
+
+  if (parsed.command === 'build') {
+    const targetSpec = {
+      project: projectName,
+      target: 'build',
+      ...(parsed.configuration ? { configuration: parsed.configuration } : {}),
+    };
+    const resolvedBuildOpts = {
+      ...resolveTargetOptions(loaded.workspace, targetSpec, 'production'),
+      ...parsed.overrides,
+    };
+
+    const context = createWorkspaceBuilderContext({
+      workspaceRoot: loaded.workspaceRoot,
+      workspace: loaded.workspace,
+      target: targetSpec,
+      builderName: '@ngrs/build:application',
+      logger,
+    });
+
+    let lastSuccess = true;
+    for await (const output of buildApplication(resolvedBuildOpts, context)) {
+      lastSuccess = Boolean(output?.success);
+      if (!resolvedBuildOpts.watch) {
+        break;
+      }
+    }
+    await context.runTeardowns();
+    return lastSuccess ? 0 : 1;
+  }
+
+  if (parsed.command === 'serve') {
+    const projectObj = loaded.workspace.projects[projectName] || {};
+    const targets = projectObj.architect || projectObj.targets || {};
+
+    let rawServeOpts = {};
+    if (targets.serve) {
+      const serveTargetSpec = {
+        project: projectName,
+        target: 'serve',
+        ...(parsed.configuration ? { configuration: parsed.configuration } : {}),
+      };
+      // If `-c <cfg>` was passed and exists on `serve.configurations`, use it; otherwise if it
+      // only exists on `build.configurations`, forward it via `buildTarget`!
+      const serveConfigs = targets.serve.configurations || {};
+      if (parsed.configuration && !serveConfigs[parsed.configuration]) {
+        rawServeOpts = {
+          ...resolveTargetOptions(
+            loaded.workspace,
+            { project: projectName, target: 'serve' },
+            'development',
+          ),
+          buildTarget: `${projectName}:build:${parsed.configuration}`,
+        };
+      } else {
+        rawServeOpts = resolveTargetOptions(
+          loaded.workspace,
+          serveTargetSpec,
+          'development',
+        );
+      }
+    } else if (parsed.configuration) {
+      rawServeOpts = {
+        buildTarget: `${projectName}:build:${parsed.configuration}`,
+      };
+    }
+
+    const mergedServeOpts = {
+      ...rawServeOpts,
+      ...parsed.overrides,
+    };
+
+    const normalizedServe = normalizeDevServerOptions(
+      mergedServeOpts,
+      loaded.workspace,
+      projectName,
+      loaded.workspaceRoot,
+    );
+
+    const devBuildRaw = {
+      optimization: false,
+      sourceMap: true,
+      outputHashing: 'none',
+      ...normalizedServe.buildTargetOptions,
+    };
+    const targetProjectMeta =
+      loaded.workspace.projects[normalizedServe.buildTarget.project] || projectObj;
+    const normalizedApp = normalizeApplicationOptions(
+      devBuildRaw,
+      targetProjectMeta,
+      loaded.workspaceRoot,
+      normalizedServe.buildTarget.project,
+    );
+
+    const started = await startDevServer(normalizedServe, normalizedApp, logger);
+
+    const shutdown = async () => {
+      await started.server.close();
+      process.exit(0);
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+
+    await new Promise((resolve) => {
+      started.server.httpServer?.once('close', resolve);
+    });
+    return 0;
+  }
+
+  if (parsed.command === 'extract-i18n') {
+    const context = createWorkspaceBuilderContext({
+      workspaceRoot: loaded.workspaceRoot,
+      workspace: loaded.workspace,
+      target: {
+        project: projectName,
+        target: 'extract-i18n',
+        ...(parsed.configuration ? { configuration: parsed.configuration } : {}),
+      },
+      builderName: '@ngrs/build:extract-i18n',
+      logger,
+    });
+    const out = await executeExtractI18nBuilder(parsed.overrides, context);
+    return out.success ? 0 : 1;
+  }
+
+  throw new Error(`Unsupported command "${parsed.command}".`);
+}
+
+main().then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err) => {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  },
+);

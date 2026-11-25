@@ -1,0 +1,41 @@
+{
+  "description": "Pinned upstream Angular repository commits mirrored 1:1 by ngrs. Use ./scripts/upstream-sync.sh to inspect upstream commits/diffs and update.",
+  "repositories": {
+    "angular": {
+      "localPath": "_submodules/angular",
+      "remote": "https://github.com/angular/angular.git",
+      "branch": "main",
+      "commit": "3492295b9a75878e4221e7588df2dd5635402df9",
+      "commitDate": "2026-11-23 12:31:12 +0100",
+      "commitSubject": "fix(compiler-cli): handle typeof when analyzing imports in preprocessor",
+      "trackedPaths": [
+        "packages/compiler",
+        "packages/compiler-cli"
+      ],
+      "mappedTargets": [
+        "crates/ngrs_compiler",
+        "crates/ngrs_ngtsc",
+        "bins/ngrs",
+        "napi"
+      ]
+    },
+    "angular-cli": {
+      "localPath": "_submodules/angular-cli",
+      "remote": "https://github.com/angular/angular-cli.git",
+      "branch": "main",
+      "commit": "8535d7ad4f42422e88a9b1de504d1443ddfeaa37",
+      "commitDate": "2026-11-24 13:20:47 +0100",
+      "commitSubject": "build: update cross-repo angular dependencies",
+      "trackedPaths": [
+        "packages/angular/build",
+        "packages/angular/cli"
+      ],
+      "mappedTargets": [
+        "packages/vite",
+        "packages/build",
+        "bins/ngrs",
+        "napi"
+      ]
+    }
+  }
+}

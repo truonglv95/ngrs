@@ -1,0 +1,101 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "ngrs Dev Server Target Schema",
+  "description": "Dev Server target options (1:1 compatible with @angular/build:dev-server and @angular-devkit/build-angular:dev-server).",
+  "type": "object",
+  "properties": {
+    "buildTarget": {
+      "type": "string",
+      "description": "A build builder target to serve in the format of 'project:target[:configuration]'."
+    },
+    "browserTarget": {
+      "type": "string",
+      "description": "Legacy alias for 'buildTarget' in 'project:target[:configuration]' format."
+    },
+    "port": {
+      "type": "number",
+      "default": 4200
+    },
+    "host": {
+      "type": "string",
+      "default": "localhost"
+    },
+    "proxyConfig": {
+      "type": "string"
+    },
+    "ssl": {
+      "type": "boolean",
+      "default": false
+    },
+    "sslKey": {
+      "type": "string"
+    },
+    "sslCert": {
+      "type": "string"
+    },
+    "allowedHosts": {
+      "default": [],
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        { "type": "boolean" }
+      ]
+    },
+    "define": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "headers": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "open": {
+      "type": "boolean",
+      "default": false
+    },
+    "verbose": {
+      "type": "boolean"
+    },
+    "liveReload": {
+      "type": "boolean",
+      "default": true
+    },
+    "servePath": {
+      "type": "string"
+    },
+    "hmr": {
+      "type": "boolean"
+    },
+    "watch": {
+      "type": "boolean",
+      "default": true
+    },
+    "poll": {
+      "type": "number"
+    },
+    "inspect": {
+      "default": false,
+      "oneOf": [{ "type": "string" }, { "type": "boolean" }]
+    },
+    "prebundle": {
+      "default": true,
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "exclude": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          },
+          "required": ["exclude"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": true
+}

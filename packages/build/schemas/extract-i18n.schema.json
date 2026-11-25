@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "ngrs Extract i18n Target Schema",
+  "description": "Extract i18n target options compatible with @angular/build:extract-i18n.",
+  "type": "object",
+  "properties": {
+    "buildTarget": {
+      "type": "string"
+    },
+    "browserTarget": {
+      "type": "string"
+    },
+    "format": {
+      "type": "string",
+      "default": "xlf",
+      "enum": ["xmb", "xlf", "xlif", "xliff", "xlf2", "xliff2"]
+    },
+    "progress": {
+      "type": "boolean",
+      "default": true
+    },
+    "outputPath": {
+      "type": "string"
+    },
+    "outFile": {
+      "type": "string"
+    },
+    "i18nDuplicateTranslation": {
+      "type": "string",
+      "enum": ["error", "warning", "ignore"],
+      "default": "warning"
+    }
+  },
+  "additionalProperties": true
+}
