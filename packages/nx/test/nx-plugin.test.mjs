@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadWorkspace, resolveProjectName } from '@ngrs/build';
+import { angularTesting } from '@ngrs/vite/testing';
 import {
   applicationExecutor,
   createNodesV2,
@@ -82,7 +83,22 @@ async function createNxMonorepoFixture(dir) {
     MINIMAL_ANGULAR_CORE_MJS,
   );
 
-  // Pure Nx monorepo: `nx.json` + `apps/shop/project.json` + `libs/ui-kit/project.json` (NO angular.json!)
+  // Pure Nx monorepo: `package.json` + `nx.json` + `apps/shop/project.json` + `libs/ui-kit/project.json` (NO angular.json!)
+  await writeFile(
+    path.join(dir, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'acme-monorepo',
+        private: true,
+        devDependencies: {
+          jsdom: '^28.0.0',
+          vitest: '^4.0.8',
+        },
+      },
+      null,
+      2,
+    ) + '\n',
+  );
   await writeFile(
     path.join(dir, 'nx.json'),
     `{
@@ -265,7 +281,16 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
 
   // 1. Migrate Nx monorepo via `@ngrs/nx` generator (`migrateNxWorkspaceOnDisk` & Nx Devkit `initGenerator(tree, opts)`)
   const { updates } = await migrateNxWorkspaceOnDisk(dir);
-  assert.ok(updates.length >= 5);
+  assert.ok(updates.length >= 6);
+
+  const migratedPkgJson = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
+  assert.equal('jsdom' in (migratedPkgJson.devDependencies || {}), false);
+  assert.equal(migratedPkgJson.devDependencies['happy-dom'], '^20.0.0');
+
+  // Verify `angularTesting()` hardcodes `happy-dom` exclusively
+  const testingPlugins = angularTesting({ workspaceRoot: dir });
+  const setupCfg = testingPlugins[0].config({});
+  assert.equal(setupCfg.test.environment, 'happy-dom');
 
   const migratedNxJsonText = await readFile(path.join(dir, 'nx.json'), 'utf8');
   assert.match(migratedNxJsonText, /\/\/ Nx Monorepo configuration comment/);

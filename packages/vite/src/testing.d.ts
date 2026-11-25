@@ -29,9 +29,9 @@ export interface AngularTestingPluginOptions extends AngularVitePluginOptions {
    */
   teardown?: boolean;
   /**
-   * Vitest DOM environment (`'jsdom' | 'happy-dom' | 'node'`). Auto-detected by default.
+   * Vitest test environment (`'happy-dom' | 'node'`). Defaults to `'happy-dom'`.
    */
-  environment?: string;
+  environment?: 'happy-dom' | 'node' | (string & {});
   /**
    * Isolate each test file in its own environment (`false` by default to match `@angular/build:unit-test`).
    */

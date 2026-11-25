@@ -303,6 +303,9 @@ function parseCliArgs(argv) {
         case '--no-headless':
           overrides.headless = false;
           break;
+        case '--environment':
+          overrides.environment = takeValue(long.value);
+          break;
         case '--port':
           overrides.port = Number(takeValue(long.value));
           break;

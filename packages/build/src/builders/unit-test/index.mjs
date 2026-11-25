@@ -196,9 +196,22 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       : await import('vitest/node');
   } catch (err) {
     logger.error(
-      `The 'vitest' package was not found in "${workspaceRoot}". Please install 'vitest' and 'jsdom' (or 'happy-dom') to run unit tests.`,
+      `The 'vitest' package was not found in "${workspaceRoot}". Please install 'vitest' and 'happy-dom' to run unit tests.`,
     );
     yield { success: false, error: err instanceof Error ? err.message : String(err) };
+    return;
+  }
+
+  const targetEnv = options.environment || 'happy-dom';
+  if (
+    targetEnv === 'happy-dom' &&
+    !options.browsers?.length &&
+    !resolveFromDirs('happy-dom', searchDirs)
+  ) {
+    logger.error(
+      `The 'happy-dom' package was not found in "${workspaceRoot}". Please install 'happy-dom' (e.g. 'npm i -D happy-dom' or 'ng add @ngrs/build') to run unit tests.`,
+    );
+    yield { success: false, error: `Missing 'happy-dom' dependency.` };
     return;
   }
 
@@ -258,6 +271,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     inlineStyleLanguage: baseBuildOpts.inlineStyleLanguage ?? 'css',
     stylePreprocessorOptions: baseBuildOpts.stylePreprocessorOptions,
     fileReplacements,
+    environment: targetEnv,
     isolate: options.isolate,
     teardown: !options.debug,
     include: relativeDiscovered,

@@ -840,7 +840,7 @@ export function angularCompilerPlugin(options = {}) {
           server: {
             deps: {
               inline: [
-                /^(?!vitest(?:\/|$)|@vitest\/|jsdom(?:\/|$)|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
+                /^(?!vitest(?:\/|$)|@vitest\/|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
               ],
             },
           },

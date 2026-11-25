@@ -38,6 +38,7 @@
     "@ngrs/build": "0.1.0",
     "@ngrs/napi": "0.1.0",
     "@ngrs/vite": "0.1.0",
+    "happy-dom": "^20.0.0",
     "jsonc-parser": "^3.3.1",
     "picomatch": "^4.0.2"
   },

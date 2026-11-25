@@ -6,6 +6,11 @@
   "properties": {
     "tsConfig": { "type": "string" },
     "buildTarget": { "type": "string" },
+    "environment": {
+      "type": "string",
+      "enum": ["happy-dom", "node"],
+      "default": "happy-dom"
+    },
     "include": { "type": "array", "items": { "type": "string" } },
     "exclude": { "type": "array", "items": { "type": "string" } },
     "filter": { "type": "string" },

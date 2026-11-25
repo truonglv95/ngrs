@@ -24,16 +24,6 @@ function tryResolveFromDirs(specifier, dirs) {
   return null;
 }
 
-function detectDomEnvironment(searchDirs) {
-  if (tryResolveFromDirs('jsdom', searchDirs)) {
-    return 'jsdom';
-  }
-  if (tryResolveFromDirs('happy-dom', searchDirs)) {
-    return 'happy-dom';
-  }
-  return 'jsdom';
-}
-
 function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
   if (explicitTsconfig) {
     return path.resolve(workspaceRoot, explicitTsconfig);
@@ -174,9 +164,9 @@ if (!globalThis[ANGULAR_TESTBED_SETUP]) {
 
 /**
  * First-class Vitest plugin for Angular (`@ngrs/vite/testing`).
- * Configures Angular `TestBed` (`BrowserTestingModule` + zoneless / `zone.js/testing`), compiles
- * `*.spec.ts` + components/templates/SCSS via native Rust `NapiProjectCompiler`, and links all
- * Partial-Ivy `node_modules` packages via native Rust Ivy Linker.
+ * Configures Angular `TestBed` (`BrowserTestingModule` + `happy-dom` + zoneless / `zone.js/testing`),
+ * compiles `*.spec.ts` + components/templates/SCSS via native Rust `NapiProjectCompiler`, and links
+ * all Partial-Ivy `node_modules` packages via native Rust Ivy Linker.
  *
  * @param {import('./testing.js').AngularTestingPluginOptions} [options]
  * @returns {import('vite').Plugin[]}
@@ -239,8 +229,11 @@ export function angularTesting(options = {}) {
         test: {
           globals: existingTest.globals ?? true,
           isolate: existingTest.isolate ?? options.isolate ?? false,
-          environment:
-            existingTest.environment ?? options.environment ?? detectDomEnvironment(searchDirs),
+          environment: existingTest.environment ?? options.environment ?? 'happy-dom',
+          fsModuleCache: existingTest.fsModuleCache ?? true,
+          fsModuleCachePath:
+            existingTest.fsModuleCachePath ??
+            path.join(workspaceRoot, '.angular', 'cache', 'ngrs-vitest', 'module-cache'),
           sequence: {
             ...(existingTest.sequence || {}),
             setupFiles: 'list',
@@ -251,7 +244,7 @@ export function angularTesting(options = {}) {
           server: {
             deps: {
               inline: [
-                /^(?!vitest(?:\/|$)|@vitest\/|jsdom(?:\/|$)|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
+                /^(?!vitest(?:\/|$)|@vitest\/|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
               ],
             },
           },

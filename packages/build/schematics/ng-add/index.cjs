@@ -3,6 +3,8 @@
 const { applyEdits, modify, parse, printParseErrorCode } = require('jsonc-parser');
 
 const WORKSPACE_CANDIDATES = ['/angular.json', '/workspace.json'];
+const PACKAGE_JSON_CANDIDATES = ['/package.json', 'package.json'];
+const HAPPY_DOM_VERSION = '^20.0.0';
 
 const BUILDER_MIGRATIONS = Object.freeze({
   '@angular/build:application': '@ngrs/build:application',
@@ -106,6 +108,63 @@ function migrateWorkspaceJsoncText(rawText, options = {}) {
 }
 
 /**
+ * Updates `package.json` to standardize unit test DOM environment on `happy-dom` (adding
+ * `"happy-dom"` to `devDependencies` if absent and removing legacy `"jsdom"` / `"@types/jsdom"`).
+ *
+ * @param {string} rawPkgText
+ * @returns {{ updatedText: string, changed: boolean, addedHappyDom: boolean, removedJsdom: boolean }}
+ */
+function migratePackageJsonForHappyDom(rawPkgText) {
+  const parseErrors = [];
+  const pkg = parse(rawPkgText, parseErrors, { allowTrailingComma: true });
+  if (parseErrors.length > 0 || !pkg || typeof pkg !== 'object') {
+    return {
+      updatedText: rawPkgText,
+      changed: false,
+      addedHappyDom: false,
+      removedJsdom: false,
+    };
+  }
+
+  let updatedText = rawPkgText;
+  let removedJsdom = false;
+  let addedHappyDom = false;
+
+  for (const section of ['devDependencies', 'dependencies']) {
+    if (pkg[section] && typeof pkg[section] === 'object') {
+      for (const legacyPkg of ['jsdom', '@types/jsdom']) {
+        if (legacyPkg in pkg[section]) {
+          const edits = modify(updatedText, [section, legacyPkg], undefined, {
+            formattingOptions: { tabSize: 2, insertSpaces: true },
+          });
+          updatedText = applyEdits(updatedText, edits);
+          removedJsdom = true;
+        }
+      }
+    }
+  }
+
+  const hasHappyDom =
+    (pkg.devDependencies && 'happy-dom' in pkg.devDependencies) ||
+    (pkg.dependencies && 'happy-dom' in pkg.dependencies);
+
+  if (!hasHappyDom) {
+    const edits = modify(updatedText, ['devDependencies', 'happy-dom'], HAPPY_DOM_VERSION, {
+      formattingOptions: { tabSize: 2, insertSpaces: true },
+    });
+    updatedText = applyEdits(updatedText, edits);
+    addedHappyDom = true;
+  }
+
+  return {
+    updatedText,
+    changed: updatedText !== rawPkgText,
+    addedHappyDom,
+    removedJsdom,
+  };
+}
+
+/**
  * Official Angular CLI `ng add @ngrs/build` Schematic Rule factory.
  *
  * @param {{ project?: string }} [options]
@@ -142,6 +201,23 @@ function ngAdd(options = {}) {
       );
     }
 
+    const pkgPath = PACKAGE_JSON_CANDIDATES.find((candidate) => tree.exists(candidate));
+    if (pkgPath) {
+      const pkgBuf = tree.read(pkgPath);
+      if (pkgBuf) {
+        const pkgRes = migratePackageJsonForHappyDom(pkgBuf.toString('utf8'));
+        if (pkgRes.changed) {
+          tree.overwrite(pkgPath, pkgRes.updatedText);
+          if (pkgRes.removedJsdom) {
+            context?.logger?.info?.('Removed legacy jsdom dependency from package.json');
+          }
+          if (pkgRes.addedHappyDom) {
+            context?.logger?.info?.(`Added happy-dom (${HAPPY_DOM_VERSION}) to devDependencies`);
+          }
+        }
+      }
+    }
+
     return tree;
   };
 }
@@ -150,4 +226,6 @@ module.exports = ngAdd;
 module.exports.default = ngAdd;
 module.exports.ngAdd = ngAdd;
 module.exports.BUILDER_MIGRATIONS = BUILDER_MIGRATIONS;
+module.exports.HAPPY_DOM_VERSION = HAPPY_DOM_VERSION;
 module.exports.migrateWorkspaceJsoncText = migrateWorkspaceJsoncText;
+module.exports.migratePackageJsonForHappyDom = migratePackageJsonForHappyDom;

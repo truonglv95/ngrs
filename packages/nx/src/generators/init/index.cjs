@@ -274,8 +274,62 @@ function collectProjectJsonPathsInTree(tree) {
   return found.sort();
 }
 
+const HAPPY_DOM_VERSION = '^20.0.0';
+
+function migratePackageJsonForHappyDom(rawPkgText) {
+  const pkg = parse(rawPkgText, [], { allowTrailingComma: true });
+  if (!pkg || typeof pkg !== 'object') {
+    return { updatedText: rawPkgText, changed: false, updates: [] };
+  }
+
+  let updatedText = rawPkgText;
+  const updates = [];
+
+  for (const section of ['devDependencies', 'dependencies']) {
+    if (pkg[section] && typeof pkg[section] === 'object') {
+      for (const legacyPkg of ['jsdom', '@types/jsdom']) {
+        if (legacyPkg in pkg[section]) {
+          const edits = modify(updatedText, [section, legacyPkg], undefined, {
+            formattingOptions: { tabSize: 2, insertSpaces: true },
+          });
+          updatedText = applyEdits(updatedText, edits);
+          updates.push({ packageJson: 'remove', dependency: legacyPkg });
+        }
+      }
+    }
+  }
+
+  const hasHappyDom =
+    (pkg.devDependencies && 'happy-dom' in pkg.devDependencies) ||
+    (pkg.dependencies && 'happy-dom' in pkg.dependencies);
+
+  if (!hasHappyDom) {
+    const edits = modify(updatedText, ['devDependencies', 'happy-dom'], HAPPY_DOM_VERSION, {
+      formattingOptions: { tabSize: 2, insertSpaces: true },
+    });
+    updatedText = applyEdits(updatedText, edits);
+    updates.push({ packageJson: 'add', dependency: 'happy-dom', version: HAPPY_DOM_VERSION });
+  }
+
+  return {
+    updatedText,
+    changed: updatedText !== rawPkgText,
+    updates,
+  };
+}
+
 function executeInitOnTree(tree, options = {}, logger) {
   const allUpdates = [];
+
+  // 0. Update root `package.json` (`happy-dom` in devDependencies, prune legacy `jsdom`)
+  const pkgFile = readTreeFile(tree, 'package.json');
+  if (pkgFile) {
+    const pkgRes = migratePackageJsonForHappyDom(pkgFile.text);
+    if (pkgRes.changed) {
+      writeTreeFile(tree, pkgFile.key, pkgRes.updatedText);
+      allUpdates.push(...pkgRes.updates);
+    }
+  }
 
   // 1. Update `nx.json`
   const nxFile = readTreeFile(tree, 'nx.json');

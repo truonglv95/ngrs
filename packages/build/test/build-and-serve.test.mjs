@@ -949,7 +949,22 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
 `;
 
   // 1. Test `ngAdd({ project: 'app-one' })` against an Angular Schematics-compatible virtual Tree
-  const virtualFiles = new Map([['/angular.json', Buffer.from(jsoncWithComments, 'utf8')]]);
+  const initialPkgJson = JSON.stringify(
+    {
+      name: 'demo-ws',
+      devDependencies: {
+        jsdom: '^28.0.0',
+        '@types/jsdom': '^21.0.0',
+        vitest: '^4.0.8',
+      },
+    },
+    null,
+    2,
+  );
+  const virtualFiles = new Map([
+    ['/angular.json', Buffer.from(jsoncWithComments, 'utf8')],
+    ['/package.json', Buffer.from(initialPkgJson, 'utf8')],
+  ]);
   const logs = [];
   const tree = {
     exists: (p) => virtualFiles.has(p),
@@ -959,6 +974,11 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
   };
   const rule = ngAdd({ project: 'app-one' });
   rule(tree, { logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) } });
+
+  const updatedPkg = JSON.parse(virtualFiles.get('/package.json').toString('utf8'));
+  assert.equal('jsdom' in (updatedPkg.devDependencies || {}), false, 'jsdom must be removed');
+  assert.equal('@types/jsdom' in (updatedPkg.devDependencies || {}), false);
+  assert.equal(updatedPkg.devDependencies['happy-dom'], '^20.0.0');
 
   const afterSingleProject = virtualFiles.get('/angular.json').toString('utf8');
   assert.match(afterSingleProject, /\/\/ Top-level workspace comment preserved/);

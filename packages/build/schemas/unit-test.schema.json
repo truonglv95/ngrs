@@ -21,6 +21,12 @@
       "oneOf": [{ "type": "boolean" }, { "type": "string" }],
       "default": false
     },
+    "environment": {
+      "type": "string",
+      "enum": ["happy-dom", "node"],
+      "default": "happy-dom",
+      "description": "Vitest execution environment (defaults to 'happy-dom')."
+    },
     "polyfills": {
       "type": "array",
       "items": { "type": "string" }
