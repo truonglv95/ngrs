@@ -39,6 +39,7 @@ USAGE:
   ngrs init [PROJECT] [--dry-run]
   ngrs build [PROJECT] [-c|--configuration <NAME>] [BUILD_OPTIONS]
   ngrs serve [PROJECT] [-c|--configuration <NAME>] [SERVE_OPTIONS]
+  ngrs test [PROJECT] [TEST_OPTIONS]
   ngrs compile [PROJECT] [OPTIONS]
   ngrs watch [PROJECT] [OPTIONS]
   ngrs xi18n [PROJECT] [XI18N_OPTIONS]
@@ -48,6 +49,7 @@ SUBCOMMANDS:
   init      Configure angular.json targets to use @ngrs/build (same as `ng add @ngrs/build`)
   build     Build an Angular application from angular.json via @ngrs/build & Vite
   serve     Start the Vite development server for an angular.json project with HMR
+  test      Run Angular unit tests with Vitest & @ngrs/vite
   compile   Compile an Angular TypeScript project (default when no subcommand is given)
   watch     Compile an Angular project and watch for file changes
   xi18n     Extract i18n messages from Angular templates into xlf, xlf2, or xmb
@@ -569,7 +571,7 @@ pub fn main_diagnostics_for_test_with_reuse_program(
 /// - Standard `ngc` flags directly: `ngrs [-p <path>] [-w] [--noEmit] [--outDir <dir>] ...`
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
-        Some("build" | "serve" | "init") => delegate_ngrs_build(args, stderr),
+        Some("build" | "serve" | "test" | "init") => delegate_ngrs_build(args, stderr),
         Some("link") => main_link(&args[1..], stdout, stderr),
         Some("-h" | "--help" | "help") => {
             let _ = stdout.write_all(HELP_TEXT.as_bytes());
@@ -789,7 +791,10 @@ fn build_ngrs_build_command(args: &[String], stderr: &mut dyn Write) -> Option<s
 /// directly without an intermediate wrapper process. Falls back to child-process execution on
 /// non-Unix platforms.
 pub fn try_exec_ngrs_build(args: &[String], stderr: &mut dyn Write) -> Option<i32> {
-    if !matches!(args.first().map(String::as_str), Some("build" | "serve" | "init")) {
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("build" | "serve" | "test" | "init")
+    ) {
         return None;
     }
     let Some(mut cmd) = build_ngrs_build_command(args, stderr) else {

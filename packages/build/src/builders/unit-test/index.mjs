@@ -1,0 +1,332 @@
+import fs from 'node:fs';
+import { readdir } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { angularTesting } from '@ngrs/vite/testing';
+import picomatch from 'picomatch';
+import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
+import {
+  loadWorkspace,
+  parseTargetString,
+  resolveProjectName,
+  resolveTargetOptions,
+  toPosixPath,
+} from '../../workspace.mjs';
+
+const IGNORE_TEST_SCAN_DIRS = new Set([
+  'node_modules',
+  'dist',
+  '.angular',
+  '.nx',
+  '.git',
+  'coverage',
+  'out-tsc',
+]);
+
+function resolveFromDirs(specifier, dirs) {
+  for (const dir of dirs) {
+    try {
+      const req = createRequire(path.join(dir, 'package.json'));
+      return req.resolve(specifier);
+    } catch {
+      // Try next directory
+    }
+  }
+  return null;
+}
+
+async function discoverSpecFiles(searchRoot, workspaceRoot, includePatterns, excludePatterns) {
+  const results = [];
+  const normIncludes = (includePatterns?.length ? includePatterns : ['**/*.spec.ts']).map((p) =>
+    toPosixPath(p),
+  );
+  const normExcludes = (excludePatterns || []).map((p) => toPosixPath(p));
+
+  const includeMatchers = normIncludes.map((pat) => picomatch(pat, { dot: false }));
+  const excludeMatchers = normExcludes.map((pat) => picomatch(pat, { dot: true }));
+
+  async function walk(absDir) {
+    let entries;
+    try {
+      entries = await readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (IGNORE_TEST_SCAN_DIRS.has(entry.name)) continue;
+        await walk(path.join(absDir, entry.name));
+      } else if (entry.isFile()) {
+        const full = path.join(absDir, entry.name);
+        const relFromSearch = toPosixPath(path.relative(searchRoot, full));
+        const relFromWs = toPosixPath(path.relative(workspaceRoot, full));
+        const matched = includeMatchers.some((m) => m(relFromSearch) || m(relFromWs));
+        if (!matched) continue;
+        const excluded = excludeMatchers.some((m) => m(relFromSearch) || m(relFromWs));
+        if (!excluded) {
+          results.push(full);
+        }
+      }
+    }
+  }
+
+  await walk(searchRoot);
+  return results.sort();
+}
+
+function findExternalVitestConfig(dirs) {
+  const candidates = [
+    'vitest.config.ts',
+    'vitest.config.mts',
+    'vitest.config.mjs',
+    'vitest.config.js',
+  ];
+  for (const dir of dirs) {
+    for (const file of candidates) {
+      const full = path.join(dir, file);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return full;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Architect-compatible `@ngrs/build:unit-test` async generator powered by Vitest + `@ngrs/vite/testing`.
+ * 1:1 drop-in replacement for `@angular/build:unit-test` (`ng test` / `ngrs test`).
+ */
+export async function* executeUnitTestBuilder(options = {}, context = {}) {
+  const workspaceRoot = path.resolve(
+    context?.workspaceRoot || options?.workspaceRoot || process.cwd(),
+  );
+  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose));
+
+  let projectName = context?.target?.project || options?.project;
+  let projectMetadata = {};
+  let loadedWorkspace = null;
+
+  if (context?.getProjectMetadata && projectName) {
+    try {
+      projectMetadata = await context.getProjectMetadata(projectName);
+    } catch {
+      projectMetadata = {};
+    }
+  }
+  if (!projectMetadata || Object.keys(projectMetadata).length === 0) {
+    try {
+      const loaded = await loadWorkspace(workspaceRoot);
+      loadedWorkspace = loaded.workspace;
+      projectName = resolveProjectName(loaded.workspace, projectName);
+      projectMetadata = loaded.workspace.projects[projectName] || {};
+    } catch {
+      projectName = projectName || 'app';
+    }
+  }
+
+  const relProjectRoot = projectMetadata?.root ?? '';
+  const projectRoot = path.resolve(workspaceRoot, relProjectRoot);
+  const relSourceRoot =
+    projectMetadata?.sourceRoot ??
+    (fs.existsSync(path.join(projectRoot, 'src'))
+      ? path.posix.join(toPosixPath(relProjectRoot), 'src')
+      : toPosixPath(relProjectRoot));
+  const projectSourceRoot = path.resolve(workspaceRoot, relSourceRoot);
+
+  // Merge inherited options from `buildTarget` (`::development` by default)
+  const buildTargetSpec = parseTargetString(
+    options.buildTarget || '::development',
+    projectName || 'app',
+    'build',
+  );
+  let baseBuildOpts = {};
+  if (context?.getTargetOptions) {
+    try {
+      baseBuildOpts = (await context.getTargetOptions(buildTargetSpec)) || {};
+    } catch {
+      baseBuildOpts = {};
+    }
+  } else if (loadedWorkspace) {
+    try {
+      baseBuildOpts =
+        resolveTargetOptions(loadedWorkspace, buildTargetSpec, 'development') || {};
+    } catch {
+      baseBuildOpts = {};
+    }
+  }
+
+  const searchDirs = [projectRoot, workspaceRoot, process.cwd()];
+  const includePatterns = options.include ?? ['**/*.spec.ts'];
+  const excludePatterns = options.exclude ?? [];
+
+  const scanRoot = fs.existsSync(projectSourceRoot) ? projectSourceRoot : projectRoot;
+  const discoveredTestFiles = await discoverSpecFiles(
+    scanRoot,
+    workspaceRoot,
+    includePatterns,
+    excludePatterns,
+  );
+
+  if (options.listTests) {
+    logger.info('Discovered test files:');
+    for (const file of discoveredTestFiles) {
+      logger.info(`  ${path.relative(workspaceRoot, file)}`);
+    }
+    yield { success: true, testFiles: discoveredTestFiles };
+    return;
+  }
+
+  if (discoveredTestFiles.length === 0) {
+    logger.error(
+      'No tests found matching the following patterns:\n' +
+        `- Included: ${includePatterns.join(', ')}\n` +
+        (excludePatterns.length ? `- Excluded: ${excludePatterns.join(', ')}\n` : ''),
+    );
+    yield { success: false };
+    return;
+  }
+
+  // Resolve `vitest/node` from project / workspace `node_modules`
+  const vitestNodeEntry = resolveFromDirs('vitest/node', searchDirs);
+  let vitestNode;
+  try {
+    vitestNode = vitestNodeEntry
+      ? await import(pathToFileURL(vitestNodeEntry).href)
+      : await import('vitest/node');
+  } catch (err) {
+    logger.error(
+      `The 'vitest' package was not found in "${workspaceRoot}". Please install 'vitest' and 'jsdom' (or 'happy-dom') to run unit tests.`,
+    );
+    yield { success: false, error: err instanceof Error ? err.message : String(err) };
+    return;
+  }
+
+  // Resolve tsconfig (`options.tsConfig` -> `<projectRoot>/tsconfig.spec.json` -> `baseBuildOpts.tsConfig`)
+  let explicitTsconfig = options.tsConfig;
+  if (!explicitTsconfig) {
+    const candProjectSpec = path.join(projectRoot, 'tsconfig.spec.json');
+    const candWsSpec = path.join(workspaceRoot, 'tsconfig.spec.json');
+    if (fs.existsSync(candProjectSpec)) {
+      explicitTsconfig = candProjectSpec;
+    } else if (fs.existsSync(candWsSpec)) {
+      explicitTsconfig = candWsSpec;
+    } else if (typeof baseBuildOpts.tsConfig === 'string') {
+      explicitTsconfig = undefined; // Let `angularTesting` synthesize a spec config extending tsconfig
+    }
+  }
+
+  const rawPolyfills =
+    options.polyfills ??
+    (Array.isArray(baseBuildOpts.polyfills)
+      ? baseBuildOpts.polyfills
+      : typeof baseBuildOpts.polyfills === 'string'
+        ? [baseBuildOpts.polyfills]
+        : []);
+
+  const isInteractiveTty = Boolean(
+    process.stdout.isTTY && process.stdin.isTTY && !process.env.CI,
+  );
+  const watch = Boolean(options.watch ?? (options.ui ? true : isInteractiveTty && context?.isCliInteractive === true));
+
+  let externalConfigPath = false;
+  if (typeof options.runnerConfig === 'string' && options.runnerConfig.length > 0) {
+    externalConfigPath = path.resolve(workspaceRoot, options.runnerConfig);
+  } else if (options.runnerConfig === true) {
+    externalConfigPath = findExternalVitestConfig([projectRoot, workspaceRoot]);
+  }
+
+  const relativeDiscovered = discoveredTestFiles.map((f) =>
+    toPosixPath(path.relative(projectRoot, f)),
+  );
+
+  const rawReplacements = baseBuildOpts.fileReplacements || [];
+  const fileReplacements = rawReplacements
+    .map((r) => ({
+      replace: r.replace,
+      with: r.with ?? r.replaceWith,
+    }))
+    .filter((r) => r.replace && r.with);
+
+  const testingPlugins = angularTesting({
+    workspaceRoot,
+    projectRoot: path.relative(workspaceRoot, projectRoot) || '.',
+    tsconfig: explicitTsconfig,
+    polyfills: rawPolyfills,
+    providersFile: options.providersFile,
+    setupFiles: options.setupFiles,
+    inlineStyleLanguage: baseBuildOpts.inlineStyleLanguage ?? 'css',
+    stylePreprocessorOptions: baseBuildOpts.stylePreprocessorOptions,
+    fileReplacements,
+    isolate: options.isolate,
+    teardown: !options.debug,
+    include: relativeDiscovered,
+    exclude: excludePatterns,
+  });
+
+  const cliOptions = {
+    config: externalConfigPath,
+    root: projectRoot,
+    watch,
+    passWithNoTests: false,
+    ...(options.filter !== undefined ? { testNamePattern: options.filter } : {}),
+    ...(options.outputFile !== undefined ? { outputFile: options.outputFile } : {}),
+    ...(options.reporters ? { reporters: options.reporters } : {}),
+    ...(typeof options.ui === 'boolean' ? { ui: options.ui } : {}),
+    ...(options.coverage
+      ? {
+          coverage: {
+            enabled: true,
+            ...(options.coverageReporters ? { reporter: options.coverageReporters } : {}),
+            ...(options.coverageInclude ? { include: options.coverageInclude } : {}),
+            ...(options.coverageExclude ? { exclude: options.coverageExclude } : {}),
+            ...(options.coverageThresholds ? { thresholds: options.coverageThresholds } : {}),
+          },
+        }
+      : {}),
+  };
+
+  const viteServerOverrides = {
+    cacheDir: path.join(workspaceRoot, '.angular', 'cache', 'ngrs-vitest', projectName || 'app'),
+    plugins: testingPlugins,
+  };
+
+  process.exitCode = 0;
+  const vitest = await vitestNode.startVitest('test', [], cliOptions, viteServerOverrides);
+  if (!vitest) {
+    yield { success: false };
+    return;
+  }
+
+  context?.addTeardown?.(async () => {
+    await vitest.close();
+  });
+
+  try {
+    const testModules = vitest.state.getTestModules();
+    let success =
+      testModules.length > 0 && testModules.every((testModule) => testModule.ok());
+    if (success && process.exitCode === 1) {
+      success = false;
+      process.exitCode = 0;
+    }
+
+    if (!watch) {
+      await vitest.close();
+      yield { success };
+      return;
+    }
+
+    yield { success };
+    await new Promise((resolve) => {
+      vitest.onClose(resolve);
+    });
+  } finally {
+    if (!watch) {
+      await vitest.close().catch(() => {});
+    }
+  }
+}
+
+export const unitTestBuilder = createBuilder(executeUnitTestBuilder);
+export default unitTestBuilder;

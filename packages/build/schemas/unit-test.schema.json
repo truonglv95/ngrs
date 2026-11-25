@@ -1,0 +1,112 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "ngrs Unit Test Builder Schema",
+  "description": "Unit test target options (1:1 compatible with @angular/build:unit-test powered by Vitest & @ngrs/vite).",
+  "type": "object",
+  "properties": {
+    "tsConfig": {
+      "type": "string",
+      "description": "The name of the TypeScript configuration file (defaults to tsconfig.spec.json if present)."
+    },
+    "buildTarget": {
+      "type": "string",
+      "description": "A build builder target to inherit options from in 'project:target[:configuration]' format (defaults to '::development')."
+    },
+    "runner": {
+      "type": "string",
+      "default": "vitest",
+      "enum": ["vitest", "karma"]
+    },
+    "runnerConfig": {
+      "oneOf": [{ "type": "boolean" }, { "type": "string" }],
+      "default": false
+    },
+    "polyfills": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "include": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": ["**/*.spec.ts"]
+    },
+    "exclude": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "filter": {
+      "type": "string",
+      "description": "Filter executed tests by test name regex pattern."
+    },
+    "watch": {
+      "type": "boolean"
+    },
+    "coverage": {
+      "type": "boolean",
+      "default": false
+    },
+    "coverageReporters": {
+      "type": "array",
+      "items": {
+        "oneOf": [{ "type": "string" }, { "type": "array" }]
+      }
+    },
+    "coverageInclude": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "coverageExclude": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "coverageThresholds": {
+      "type": "object"
+    },
+    "reporters": {
+      "type": "array",
+      "items": {
+        "oneOf": [{ "type": "string" }, { "type": "array" }]
+      }
+    },
+    "outputFile": {
+      "type": "string"
+    },
+    "browsers": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "headless": {
+      "type": "boolean",
+      "default": true
+    },
+    "browserViewport": {
+      "type": "string"
+    },
+    "ui": {
+      "type": "boolean"
+    },
+    "isolate": {
+      "type": "boolean"
+    },
+    "providersFile": {
+      "type": "string"
+    },
+    "setupFiles": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "listTests": {
+      "type": "boolean",
+      "default": false
+    },
+    "progress": {
+      "type": "boolean",
+      "default": true
+    },
+    "debug": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": true
+}

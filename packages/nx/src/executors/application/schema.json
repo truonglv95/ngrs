@@ -1,0 +1,32 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/nx Application Executor Schema",
+  "description": "Build an Angular application in an Nx workspace using @ngrs/build & Vite 8 Rolldown.",
+  "type": "object",
+  "properties": {
+    "browser": { "type": "string" },
+    "main": { "type": "string" },
+    "tsConfig": { "type": "string" },
+    "outputPath": {
+      "oneOf": [{ "type": "string" }, { "type": "object" }]
+    },
+    "index": {
+      "oneOf": [{ "type": "string" }, { "type": "object" }, { "type": "boolean" }]
+    },
+    "polyfills": {
+      "oneOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "string" }]
+    },
+    "assets": { "type": "array" },
+    "styles": { "type": "array" },
+    "scripts": { "type": "array" },
+    "fileReplacements": { "type": "array" },
+    "optimization": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
+    "sourceMap": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
+    "outputHashing": { "type": "string" },
+    "budgets": { "type": "array" },
+    "watch": { "type": "boolean" },
+    "verbose": { "type": "boolean" },
+    "progress": { "type": "boolean" }
+  },
+  "additionalProperties": true
+}

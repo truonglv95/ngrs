@@ -8,6 +8,7 @@ import {
   createConsoleLogger,
   createWorkspaceBuilderContext,
   executeExtractI18nBuilder,
+  executeUnitTestBuilder,
   initWorkspaceWithNgrsBuild,
   loadWorkspace,
   normalizeApplicationOptions,
@@ -30,9 +31,11 @@ USAGE:
   ngrs init [project] [--dry-run]
   ngrs build [project] [options]
   ngrs serve [project] [options]
+  ngrs test [project] [options]
   ngrs-build init [project] [--dry-run]
   ngrs-build build [project] [options]
   ngrs-build serve [project] [options]
+  ngrs-build test [project] [options]
   ngrs-build extract-i18n [project] [options]
 
 BUILD OPTIONS:
@@ -110,6 +113,8 @@ function parseCliArgs(argv) {
       argv[0] === 'dev' ||
       argv[0] === 'extract-i18n' ||
       argv[0] === 'xi18n' ||
+      argv[0] === 'test' ||
+      argv[0] === 't' ||
       argv[0] === 'init'
     ) {
       command =
@@ -117,9 +122,11 @@ function parseCliArgs(argv) {
           ? 'build'
           : argv[0] === 's' || argv[0] === 'dev'
             ? 'serve'
-            : argv[0] === 'xi18n'
-              ? 'extract-i18n'
-              : argv[0];
+            : argv[0] === 't'
+              ? 'test'
+              : argv[0] === 'xi18n'
+                ? 'extract-i18n'
+                : argv[0];
       i = 1;
     }
   }
@@ -260,6 +267,41 @@ function parseCliArgs(argv) {
           break;
         case '--dry-run':
           overrides.dryRun = parseBooleanInline(long.value, true);
+          break;
+        case '--coverage':
+        case '--code-coverage':
+          overrides.coverage = parseBooleanInline(long.value, true);
+          break;
+        case '--no-coverage':
+          overrides.coverage = false;
+          break;
+        case '--filter':
+          overrides.filter = takeValue(long.value);
+          break;
+        case '--include': {
+          const val = takeValue(long.value);
+          overrides.include = [...(overrides.include || []), val];
+          break;
+        }
+        case '--exclude': {
+          const val = takeValue(long.value);
+          overrides.exclude = [...(overrides.exclude || []), val];
+          break;
+        }
+        case '--reporters': {
+          const val = takeValue(long.value);
+          overrides.reporters = val.split(',').map((s) => s.trim()).filter(Boolean);
+          break;
+        }
+        case '--list-tests':
+        case '--listTests':
+          overrides.listTests = parseBooleanInline(long.value, true);
+          break;
+        case '--headless':
+          overrides.headless = parseBooleanInline(long.value, true);
+          break;
+        case '--no-headless':
+          overrides.headless = false;
           break;
         case '--port':
           overrides.port = Number(takeValue(long.value));
@@ -491,6 +533,42 @@ async function main() {
       started.server.httpServer?.once('close', resolve);
     });
     return 0;
+  }
+
+  if (parsed.command === 'test') {
+    const targetSpec = {
+      project: projectName,
+      target: 'test',
+      ...(parsed.configuration ? { configuration: parsed.configuration } : {}),
+    };
+    let resolvedTestOpts = {};
+    try {
+      resolvedTestOpts = resolveTargetOptions(loaded.workspace, targetSpec);
+    } catch {
+      resolvedTestOpts = {};
+    }
+    const mergedTestOpts = {
+      ...resolvedTestOpts,
+      ...parsed.overrides,
+    };
+
+    const context = createWorkspaceBuilderContext({
+      workspaceRoot: loaded.workspaceRoot,
+      workspace: loaded.workspace,
+      target: targetSpec,
+      builderName: '@ngrs/build:unit-test',
+      logger,
+    });
+
+    let lastSuccess = true;
+    for await (const output of executeUnitTestBuilder(mergedTestOpts, context)) {
+      lastSuccess = Boolean(output?.success);
+      if (!mergedTestOpts.watch) {
+        break;
+      }
+    }
+    await context.runTeardowns();
+    return lastSuccess ? 0 : 1;
   }
 
   if (parsed.command === 'extract-i18n') {

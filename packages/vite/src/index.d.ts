@@ -99,6 +99,10 @@ export interface AngularVitePluginOptions {
    * Override `supportJitMode` during production builds.
    */
   supportJitMode?: boolean;
+  /**
+   * Enable Vitest / Angular TestBed compilation mode (`tsconfig.spec.json` + `supportTestBed: true`).
+   */
+  test?: boolean;
 }
 
 export declare const isRolldownVite: boolean;

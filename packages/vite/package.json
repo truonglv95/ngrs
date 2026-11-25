@@ -12,6 +12,11 @@
       "import": "./src/index.mjs",
       "require": "./src/index.cjs"
     },
+    "./testing": {
+      "types": "./src/testing.d.ts",
+      "import": "./src/testing.mjs",
+      "require": "./src/testing.cjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [

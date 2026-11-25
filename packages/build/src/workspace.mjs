@@ -5,6 +5,18 @@ import { parse as parseJsonc, printParseErrorCode } from 'jsonc-parser';
 import picomatch from 'picomatch';
 
 const WORKSPACE_FILENAMES = ['angular.json', 'workspace.json'];
+const NX_WORKSPACE_FILENAME = 'nx.json';
+const NX_SCAN_IGNORE_DIRS = new Set([
+  'node_modules',
+  'dist',
+  '.nx',
+  '.angular',
+  '.git',
+  'target',
+  'coverage',
+  'out-tsc',
+  '_submodules',
+]);
 const DEFAULT_ASSET_IGNORE_FILES = new Set(['.gitkeep', '.DS_Store', 'Thumbs.db']);
 
 export function isSubDirectory(parentDir, candidatePath) {
@@ -19,13 +31,14 @@ export function toPosixPath(p) {
 }
 
 /**
- * Walks up from `startDir` to locate `angular.json` or `workspace.json`.
+ * Walks up from `startDir` to locate `angular.json`, `workspace.json`, or `nx.json`.
  *
  * @param {string} [startDir]
  * @returns {string | null}
  */
 export function findWorkspaceFile(startDir = process.cwd()) {
   let current = path.resolve(startDir);
+  let foundNxJson = null;
   while (true) {
     for (const name of WORKSPACE_FILENAMES) {
       const candidate = path.join(current, name);
@@ -33,16 +46,49 @@ export function findWorkspaceFile(startDir = process.cwd()) {
         return candidate;
       }
     }
+    if (!foundNxJson) {
+      const nxCandidate = path.join(current, NX_WORKSPACE_FILENAME);
+      if (fs.existsSync(nxCandidate) && fs.statSync(nxCandidate).isFile()) {
+        foundNxJson = nxCandidate;
+      }
+    }
     const parent = path.dirname(current);
     if (parent === current) {
-      return null;
+      return foundNxJson;
     }
     current = parent;
   }
 }
 
+async function discoverNxProjectJsonFiles(workspaceRoot) {
+  const found = [];
+
+  async function scanDir(absDir) {
+    let entries;
+    try {
+      entries = await readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (NX_SCAN_IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.')) {
+          continue;
+        }
+        await scanDir(path.join(absDir, entry.name));
+      } else if (entry.isFile() && entry.name === 'project.json') {
+        found.push(path.join(absDir, entry.name));
+      }
+    }
+  }
+
+  await scanDir(workspaceRoot);
+  return found.sort();
+}
+
 /**
- * Reads and parses `angular.json` / `workspace.json` (supporting JSONC comments and trailing commas).
+ * Reads and parses `angular.json` / `workspace.json` OR an Nx `nx.json` + `project.json`
+ * monorepo workspace (supporting JSONC comments and trailing commas).
  *
  * @param {string} [startDirOrFile]
  */
@@ -57,13 +103,14 @@ export async function loadWorkspace(startDirOrFile = process.cwd()) {
 
   if (!workspaceFile) {
     throw new Error(
-      `Could not find an Angular workspace file ('angular.json' or 'workspace.json') starting from "${resolvedArg}".`,
+      `Could not find an Angular or Nx workspace file ('angular.json', 'workspace.json', or 'nx.json') starting from "${resolvedArg}".`,
     );
   }
 
+  const workspaceRoot = path.dirname(workspaceFile);
   const raw = await readFile(workspaceFile, 'utf8');
   const errors = [];
-  const workspace = parseJsonc(raw, errors, { allowTrailingComma: true });
+  const parsedRoot = parseJsonc(raw, errors, { allowTrailingComma: true }) || {};
   if (errors.length > 0) {
     const first = errors[0];
     throw new Error(
@@ -71,9 +118,71 @@ export async function loadWorkspace(startDirOrFile = process.cwd()) {
     );
   }
 
+  const isNxRootFile = path.basename(workspaceFile) === NX_WORKSPACE_FILENAME;
+  const workspace = isNxRootFile
+    ? {
+        version: 2,
+        defaultProject: parsedRoot.defaultProject,
+        projects: {},
+        nxJson: parsedRoot,
+      }
+    : parsedRoot;
+
+  workspace.projects ??= {};
+
+  // Discover standalone Nx `project.json` files when running in an Nx or hybrid workspace
+  if (isNxRootFile || fs.existsSync(path.join(workspaceRoot, NX_WORKSPACE_FILENAME))) {
+    const projectJsonFiles = await discoverNxProjectJsonFiles(workspaceRoot);
+    for (const projFile of projectJsonFiles) {
+      const projRaw = await readFile(projFile, 'utf8');
+      const projErrs = [];
+      const projCfg = parseJsonc(projRaw, projErrs, { allowTrailingComma: true });
+      if (projErrs.length > 0 || !projCfg || typeof projCfg !== 'object') {
+        continue;
+      }
+      const relRoot = toPosixPath(path.relative(workspaceRoot, path.dirname(projFile)));
+      let inferredName = projCfg.name;
+      if (!inferredName) {
+        if (!relRoot || relRoot === '.') {
+          try {
+            const rootPkg = JSON.parse(
+              await readFile(path.join(workspaceRoot, 'package.json'), 'utf8'),
+            );
+            inferredName = rootPkg.name;
+          } catch {
+            inferredName = path.basename(workspaceRoot);
+          }
+        } else {
+          inferredName = path.basename(relRoot);
+        }
+      }
+      if (!workspace.projects[inferredName] || typeof workspace.projects[inferredName] === 'string') {
+        workspace.projects[inferredName] = {
+          ...projCfg,
+          root: projCfg.root ?? relRoot,
+        };
+      }
+    }
+  }
+
+  // Expand string project pointers (`"my-app": "apps/my-app"`) used in some Nx `workspace.json` files
+  for (const [projName, projVal] of Object.entries(workspace.projects)) {
+    if (typeof projVal === 'string') {
+      const candidateProjJson = path.join(workspaceRoot, projVal, 'project.json');
+      if (fs.existsSync(candidateProjJson)) {
+        const projRaw = await readFile(candidateProjJson, 'utf8');
+        const projCfg = parseJsonc(projRaw, [], { allowTrailingComma: true }) || {};
+        workspace.projects[projName] = {
+          ...projCfg,
+          root: projCfg.root ?? toPosixPath(projVal),
+        };
+      }
+    }
+  }
+
   return {
     workspaceFile,
-    workspaceRoot: path.dirname(workspaceFile),
+    workspaceRoot,
     workspace,
   };
 }

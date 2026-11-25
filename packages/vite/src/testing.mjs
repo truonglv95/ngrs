@@ -1,0 +1,302 @@
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { angular } from './index.mjs';
+
+export const VIRTUAL_INIT_COMPILER_FILE = '__ngrs_init_compiler__.mjs';
+export const VIRTUAL_INIT_TESTBED_FILE = '__ngrs_init_testbed__.mjs';
+const RESOLVED_INIT_COMPILER_ID = '\0ngrs:vitest-init-compiler.mjs';
+const RESOLVED_INIT_TESTBED_ID = '\0ngrs:vitest-init-testbed.mjs';
+
+function toPosixPath(p) {
+  return p.replace(/\\/g, '/');
+}
+
+function tryResolveFromDirs(specifier, dirs) {
+  for (const dir of dirs) {
+    try {
+      const req = createRequire(path.join(dir, 'package.json'));
+      return toPosixPath(req.resolve(specifier));
+    } catch {
+      // Try next directory
+    }
+  }
+  return null;
+}
+
+function detectDomEnvironment(searchDirs) {
+  if (tryResolveFromDirs('jsdom', searchDirs)) {
+    return 'jsdom';
+  }
+  if (tryResolveFromDirs('happy-dom', searchDirs)) {
+    return 'happy-dom';
+  }
+  return 'jsdom';
+}
+
+function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
+  if (explicitTsconfig) {
+    return path.resolve(workspaceRoot, explicitTsconfig);
+  }
+  const projectSpec = path.resolve(rootDir, 'tsconfig.spec.json');
+  if (fs.existsSync(projectSpec)) {
+    return projectSpec;
+  }
+  const wsSpec = path.resolve(workspaceRoot, 'tsconfig.spec.json');
+  if (fs.existsSync(wsSpec)) {
+    return wsSpec;
+  }
+
+  // Synthesize a spec tsconfig in `.angular/cache/ngrs-vitest/` if only `tsconfig.app.json` /
+  // `tsconfig.json` exists so `*.spec.ts` & `*.test.ts` are always part of the Rust program!
+  const baseCandidates = [
+    path.resolve(rootDir, 'tsconfig.json'),
+    path.resolve(rootDir, 'tsconfig.app.json'),
+    path.resolve(workspaceRoot, 'tsconfig.base.json'),
+    path.resolve(workspaceRoot, 'tsconfig.json'),
+  ];
+  const baseTsconfig = baseCandidates.find((p) => fs.existsSync(p));
+  if (!baseTsconfig) {
+    return path.resolve(rootDir, 'tsconfig.json');
+  }
+
+  const cacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-vitest');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const generatedPath = path.join(
+    cacheDir,
+    `tsconfig.spec.${path.basename(rootDir) || 'root'}.json`,
+  );
+  const relExtends = toPosixPath(path.relative(cacheDir, baseTsconfig));
+  const relRoot = toPosixPath(path.relative(cacheDir, rootDir)) || '.';
+  const generatedJson = {
+    extends: relExtends.startsWith('.') ? relExtends : `./${relExtends}`,
+    compilerOptions: {
+      outDir: './out-tsc/spec',
+    },
+    files: [],
+    include: [
+      `${relRoot}/**/*.d.ts`,
+      `${relRoot}/**/*.spec.ts`,
+      `${relRoot}/**/*.test.ts`,
+    ],
+  };
+  fs.writeFileSync(generatedPath, JSON.stringify(generatedJson, null, 2) + '\n', 'utf8');
+  return generatedPath;
+}
+
+function createInitCompilerCode(polyfills, searchDirs) {
+  const lines = [];
+  for (const spec of polyfills) {
+    const localCandidate = path.resolve(searchDirs[0], spec);
+    if (fs.existsSync(localCandidate) && fs.statSync(localCandidate).isFile()) {
+      lines.push(`import ${JSON.stringify(toPosixPath(localCandidate))};`);
+    } else {
+      const resolved = tryResolveFromDirs(spec, searchDirs) || spec;
+      lines.push(`import ${JSON.stringify(resolved)};`);
+    }
+  }
+  lines.push(`import '@angular/compiler';`);
+  return lines.join('\n') + '\n';
+}
+
+function createInitTestBedCode({ providersFile, teardown = true, hasLocalize = false }) {
+  const providersStmt = providersFile
+    ? `import providers from ${JSON.stringify(toPosixPath(providersFile))};`
+    : `const providers = [];`;
+
+  return `\
+${hasLocalize ? "import '@angular/localize/init';\n" : ''}\
+import * as i0 from '@angular/core';
+import { getTestBed, ɵgetCleanupHook as getCleanupHook, TestComponentRenderer } from '@angular/core/testing';
+import { BrowserTestingModule, platformBrowserTesting } from '@angular/platform-browser/testing';
+import { ɵgetDOM } from '@angular/common';
+import { afterEach, beforeEach } from 'vitest';
+${providersStmt}
+
+beforeEach(getCleanupHook(false));
+afterEach(getCleanupHook(true));
+
+class DynamicDOMTestComponentRenderer extends TestComponentRenderer {
+  insertRootElement(rootElId, tagName = 'div') {
+    this.removeAllRootElements();
+    const dom = ɵgetDOM();
+    const doc = dom.getDefaultDocument();
+    if (doc && doc.body) {
+      const rootElement = doc.createElement(tagName);
+      rootElement.setAttribute('id', rootElId);
+      doc.body.appendChild(rootElement);
+    }
+  }
+
+  removeAllRootElements() {
+    const dom = ɵgetDOM();
+    const doc = dom.getDefaultDocument();
+    if (doc && typeof doc.querySelectorAll === 'function') {
+      const oldRoots = doc.querySelectorAll('[id^=root]');
+      for (let i = 0; i < oldRoots.length; i++) {
+        dom.remove(oldRoots[i]);
+      }
+    }
+  }
+}
+
+const ANGULAR_TESTBED_SETUP = Symbol.for('@angular/cli/testbed-setup');
+if (!globalThis[ANGULAR_TESTBED_SETUP]) {
+  globalThis[ANGULAR_TESTBED_SETUP] = true;
+
+  class NgrsTestProvidersModule {}
+  NgrsTestProvidersModule.ɵfac = function NgrsTestProvidersModule_Factory(t) {
+    return new (t || NgrsTestProvidersModule)();
+  };
+  NgrsTestProvidersModule.ɵmod = i0.ɵɵdefineNgModule({ type: NgrsTestProvidersModule });
+  NgrsTestProvidersModule.ɵinj = i0.ɵɵdefineInjector({
+    providers: [
+      ...(typeof Zone !== 'undefined' && typeof i0.provideZoneChangeDetection === 'function'
+        ? [i0.provideZoneChangeDetection()]
+        : []),
+      ...(Array.isArray(providers) ? providers : []),
+      { provide: TestComponentRenderer, useClass: DynamicDOMTestComponentRenderer },
+    ],
+  });
+
+  getTestBed().initTestEnvironment(
+    [BrowserTestingModule, NgrsTestProvidersModule],
+    platformBrowserTesting(),
+    {
+      errorOnUnknownElements: true,
+      errorOnUnknownProperties: true,
+      ${teardown === false ? 'teardown: { destroyAfterEach: false },' : ''}
+    },
+  );
+}
+`;
+}
+
+/**
+ * First-class Vitest plugin for Angular (`@ngrs/vite/testing`).
+ * Configures Angular `TestBed` (`BrowserTestingModule` + zoneless / `zone.js/testing`), compiles
+ * `*.spec.ts` + components/templates/SCSS via native Rust `NapiProjectCompiler`, and links all
+ * Partial-Ivy `node_modules` packages via native Rust Ivy Linker.
+ *
+ * @param {import('./testing.js').AngularTestingPluginOptions} [options]
+ * @returns {import('vite').Plugin[]}
+ */
+export function angularTesting(options = {}) {
+  const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
+  const projectRoot = path.resolve(workspaceRoot, options.projectRoot || '.');
+  const searchDirs = [projectRoot, workspaceRoot, process.cwd()];
+
+  let rawPolyfills = Array.isArray(options.polyfills) ? [...options.polyfills] : [];
+  if (rawPolyfills.includes('zone.js') && !rawPolyfills.includes('zone.js/testing')) {
+    rawPolyfills.push('zone.js/testing');
+  }
+
+  const hasLocalize = Boolean(tryResolveFromDirs('@angular/localize/init', searchDirs));
+  const resolvedProvidersFile = options.providersFile
+    ? path.resolve(workspaceRoot, options.providersFile)
+    : undefined;
+  const resolvedTsconfig = ensureSpecTsconfig(projectRoot, workspaceRoot, options.tsconfig);
+
+  const initCompilerCode = createInitCompilerCode(rawPolyfills, searchDirs);
+  const initTestBedCode = createInitTestBedCode({
+    providersFile: resolvedProvidersFile,
+    teardown: options.teardown ?? true,
+    hasLocalize,
+  });
+
+  /** @type {import('vite').Plugin} */
+  const setupPlugin = {
+    name: 'ngrs:vitest-setup',
+    enforce: 'pre',
+
+    config(userConfig) {
+      const existingTest = userConfig?.test || {};
+      const userSetupRaw = existingTest.setupFiles;
+      const userSetupList = Array.isArray(userSetupRaw)
+        ? userSetupRaw
+        : typeof userSetupRaw === 'string'
+          ? [userSetupRaw]
+          : [];
+      const extraSetup = (options.setupFiles || []).map((f) =>
+        toPosixPath(path.resolve(workspaceRoot, f)),
+      );
+
+      const mergedSetup =
+        options.initTestBed === false
+          ? [...extraSetup, ...userSetupList]
+          : [
+              VIRTUAL_INIT_COMPILER_FILE,
+              VIRTUAL_INIT_TESTBED_FILE,
+              ...extraSetup,
+              ...userSetupList,
+            ];
+
+      return {
+        resolve: {
+          mainFields: ['es2020', 'module', 'main'],
+          conditions: ['es2015', 'es2020', 'module'],
+        },
+        test: {
+          globals: existingTest.globals ?? true,
+          isolate: existingTest.isolate ?? options.isolate ?? false,
+          environment:
+            existingTest.environment ?? options.environment ?? detectDomEnvironment(searchDirs),
+          sequence: {
+            ...(existingTest.sequence || {}),
+            setupFiles: 'list',
+          },
+          setupFiles: mergedSetup,
+          ...(options.include ? { include: options.include } : {}),
+          ...(options.exclude ? { exclude: options.exclude } : {}),
+          server: {
+            deps: {
+              inline: [
+                /^(?!vitest(?:\/|$)|@vitest\/|jsdom(?:\/|$)|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
+              ],
+            },
+          },
+        },
+      };
+    },
+
+    resolveId(id) {
+      const clean = toPosixPath(id.split('?')[0]);
+      if (
+        clean === VIRTUAL_INIT_COMPILER_FILE ||
+        clean.endsWith(`/${VIRTUAL_INIT_COMPILER_FILE}`)
+      ) {
+        return RESOLVED_INIT_COMPILER_ID;
+      }
+      if (clean === VIRTUAL_INIT_TESTBED_FILE || clean.endsWith(`/${VIRTUAL_INIT_TESTBED_FILE}`)) {
+        return RESOLVED_INIT_TESTBED_ID;
+      }
+      return null;
+    },
+
+    load(id) {
+      if (id === RESOLVED_INIT_COMPILER_ID) {
+        return initCompilerCode;
+      }
+      if (id === RESOLVED_INIT_TESTBED_ID) {
+        return initTestBedCode;
+      }
+      return null;
+    },
+  };
+
+  return [
+    setupPlugin,
+    ...angular({
+      ...options,
+      tsconfig: resolvedTsconfig,
+      workspaceRoot,
+      test: true,
+      hmr: false,
+      deferTypecheck: false,
+      supportTestBed: true,
+      supportJitMode: true,
+    }),
+  ];
+}
+
+export default angularTesting;

@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/nx Library Package Executor Schema",
+  "description": "Build a publishable/buildable Nx Angular library in Angular Package Format (APF).",
+  "type": "object",
+  "properties": {
+    "project": { "type": "string" },
+    "tsConfig": { "type": "string" },
+    "outputPath": { "type": "string" },
+    "compilationMode": {
+      "type": "string",
+      "enum": ["partial", "full"],
+      "default": "partial"
+    },
+    "deleteOutputPath": { "type": "boolean", "default": true },
+    "sourceMap": { "type": "boolean", "default": true }
+  },
+  "additionalProperties": true
+}

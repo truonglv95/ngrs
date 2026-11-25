@@ -1,0 +1,31 @@
+{
+  "name": "@ngrs/nx",
+  "version": "0.1.0",
+  "generators": {
+    "init": {
+      "factory": "./src/generators/init/index.cjs",
+      "schema": "./src/generators/init/schema.json",
+      "description": "Initialize @ngrs/nx in an Nx monorepo and migrate Angular project.json / nx.json targets.",
+      "hidden": false,
+      "aliases": ["ng-add", "install"]
+    },
+    "ng-add": {
+      "factory": "./src/generators/init/index.cjs",
+      "schema": "./src/generators/init/schema.json",
+      "description": "Add @ngrs/nx to an Nx workspace (`nx add @ngrs/nx`).",
+      "hidden": true
+    }
+  },
+  "schematics": {
+    "init": {
+      "factory": "./src/generators/init/index.cjs",
+      "schema": "./src/generators/init/schema.json",
+      "description": "Initialize @ngrs/nx in an Nx monorepo."
+    },
+    "ng-add": {
+      "factory": "./src/generators/init/index.cjs",
+      "schema": "./src/generators/init/schema.json",
+      "description": "Add @ngrs/nx to an Nx workspace."
+    }
+  }
+}

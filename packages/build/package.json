@@ -36,6 +36,10 @@
       "import": "./src/builders/extract-i18n/index.mjs",
       "require": "./src/builders/extract-i18n/index.cjs"
     },
+    "./builders/unit-test": {
+      "import": "./src/builders/unit-test/index.mjs",
+      "require": "./src/builders/unit-test/index.cjs"
+    },
     "./schematics/*": "./schematics/*",
     "./package.json": "./package.json"
   },

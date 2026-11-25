@@ -1,0 +1,76 @@
+{
+  "executors": {
+    "application": {
+      "implementation": "./src/executors/application/index.cjs",
+      "schema": "./src/executors/application/schema.json",
+      "description": "Build an Angular application in an Nx workspace using @ngrs/build & Vite Rolldown."
+    },
+    "browser-esbuild": {
+      "implementation": "./src/executors/application/index.cjs",
+      "schema": "./src/executors/application/schema.json",
+      "description": "Build an Angular browser application (esbuild-compatible) in an Nx workspace."
+    },
+    "browser": {
+      "implementation": "./src/executors/application/index.cjs",
+      "schema": "./src/executors/application/schema.json",
+      "description": "Build an Angular browser application (legacy browser executor compatible) in an Nx workspace."
+    },
+    "dev-server": {
+      "implementation": "./src/executors/dev-server/index.cjs",
+      "schema": "./src/executors/dev-server/schema.json",
+      "description": "Start the Vite 8 HMR development server for an Nx Angular application."
+    },
+    "unit-test": {
+      "implementation": "./src/executors/unit-test/index.cjs",
+      "schema": "./src/executors/unit-test/schema.json",
+      "description": "Run Vitest unit tests for an Nx Angular application or library."
+    },
+    "extract-i18n": {
+      "implementation": "./src/executors/extract-i18n/index.cjs",
+      "schema": "./src/executors/extract-i18n/schema.json",
+      "description": "Extract Angular i18n messages in an Nx workspace."
+    },
+    "package": {
+      "implementation": "./src/executors/package/index.cjs",
+      "schema": "./src/executors/package/schema.json",
+      "description": "Build a publishable/buildable Nx Angular library with native Rust Ivy partial/full compilation."
+    }
+  },
+  "builders": {
+    "application": {
+      "implementation": "./src/executors/application/index.cjs",
+      "schema": "./src/executors/application/schema.json",
+      "description": "Build an Angular application in an Nx workspace."
+    },
+    "browser-esbuild": {
+      "implementation": "./src/executors/application/index.cjs",
+      "schema": "./src/executors/application/schema.json",
+      "description": "Build an Angular browser application in an Nx workspace."
+    },
+    "browser": {
+      "implementation": "./src/executors/application/index.cjs",
+      "schema": "./src/executors/application/schema.json",
+      "description": "Build an Angular browser application in an Nx workspace."
+    },
+    "dev-server": {
+      "implementation": "./src/executors/dev-server/index.cjs",
+      "schema": "./src/executors/dev-server/schema.json",
+      "description": "Serve an Angular application in an Nx workspace."
+    },
+    "unit-test": {
+      "implementation": "./src/executors/unit-test/index.cjs",
+      "schema": "./src/executors/unit-test/schema.json",
+      "description": "Run Vitest unit tests in an Nx workspace."
+    },
+    "extract-i18n": {
+      "implementation": "./src/executors/extract-i18n/index.cjs",
+      "schema": "./src/executors/extract-i18n/schema.json",
+      "description": "Extract i18n messages in an Nx workspace."
+    },
+    "package": {
+      "implementation": "./src/executors/package/index.cjs",
+      "schema": "./src/executors/package/schema.json",
+      "description": "Build an Angular library in an Nx workspace."
+    }
+  }
+}

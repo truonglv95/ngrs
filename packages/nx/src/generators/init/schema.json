@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "$id": "NgrsNxInitGenerator",
+  "title": "@ngrs/nx Init Generator Schema",
+  "type": "object",
+  "description": "Initializes @ngrs/nx in an Nx monorepo and migrates Angular project.json / nx.json / angular.json targets.",
+  "properties": {
+    "project": {
+      "type": "string",
+      "description": "Optional specific Nx project name to migrate. Defaults to all Angular projects in the workspace."
+    },
+    "addPlugin": {
+      "type": "boolean",
+      "default": true,
+      "description": "Register '@ngrs/nx/plugin' in nx.json plugins array for automatic cache outputs inference."
+    }
+  },
+  "additionalProperties": true
+}

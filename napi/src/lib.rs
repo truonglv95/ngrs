@@ -2290,6 +2290,147 @@ impl PathManipulation for ProjectOverlayFileSystem {
     }
 }
 
+fn strip_jsonc_for_tsconfig(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b',' {
+            let mut look = i + 1;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < bytes.len() && (bytes[look] == b'}' || bytes[look] == b']') {
+                i += 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_legacy_tsconfig_json(file_path: &str, raw: String) -> String {
+    let lower = Path::new(file_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !std::path::Path::new(&lower)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        || !lower.contains("tsconfig")
+        || (!raw.contains("\"baseUrl\"") && !raw.contains("\"paths\""))
+    {
+        return raw;
+    }
+
+    let cleaned = strip_jsonc_for_tsconfig(&raw);
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return raw;
+    };
+    let Some(compiler_opts) = root
+        .get_mut("compilerOptions")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return raw;
+    };
+
+    let mut changed = false;
+    let base_url_opt = compiler_opts
+        .remove("baseUrl")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    if base_url_opt.is_some() {
+        changed = true;
+    }
+
+    let base_prefix = match base_url_opt.as_deref().map(str::trim) {
+        None | Some("" | "." | "./") => String::new(),
+        Some(other) => {
+            let norm = other.replace('\\', "/");
+            let trimmed = norm.trim_end_matches('/');
+            if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/') {
+                trimmed.to_owned()
+            } else {
+                format!("./{trimmed}")
+            }
+        }
+    };
+
+    if let Some(paths_obj) = compiler_opts
+        .get_mut("paths")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for arr_val in paths_obj.values_mut() {
+            let Some(arr) = arr_val.as_array_mut() else {
+                continue;
+            };
+            for item in arr.iter_mut() {
+                let Some(s) = item.as_str() else {
+                    continue;
+                };
+                let norm = s.replace('\\', "/");
+                if norm.starts_with("./") || norm.starts_with("../") || norm.starts_with('/') {
+                    continue;
+                }
+                let rewritten = if base_prefix.is_empty() {
+                    format!("./{}", norm.trim_start_matches('/'))
+                } else {
+                    format!("{}/{}", base_prefix, norm.trim_start_matches('/'))
+                };
+                *item = serde_json::Value::String(rewritten);
+                changed = true;
+            }
+        }
+    }
+
+    if changed && let Ok(serialized) = serde_json::to_string(&root) {
+        return serialized;
+    }
+    raw
+}
+
 impl ReadonlyFileSystem for ProjectOverlayFileSystem {
     fn is_case_sensitive(&self) -> bool {
         self.os_fs.is_case_sensitive()
@@ -2326,7 +2467,8 @@ impl ReadonlyFileSystem for ProjectOverlayFileSystem {
                 message: e.to_string(),
             });
         }
-        self.os_fs.read_file(target)
+        let raw = self.os_fs.read_file(target)?;
+        Ok(normalize_legacy_tsconfig_json(target.as_str(), raw))
     }
 
     fn read_file_buffer(&self, path: &AbsoluteFsPath) -> FsResult<Vec<u8>> {
@@ -2340,6 +2482,11 @@ impl ReadonlyFileSystem for ProjectOverlayFileSystem {
         };
         if let Some(bytes) = override_bytes {
             return Ok(bytes);
+        }
+        let raw_bytes = self.os_fs.read_file_buffer(target)?;
+        if let Ok(raw_str) = String::from_utf8(raw_bytes) {
+            let norm = normalize_legacy_tsconfig_json(target.as_str(), raw_str);
+            return Ok(norm.into_bytes());
         }
         self.os_fs.read_file_buffer(target)
     }

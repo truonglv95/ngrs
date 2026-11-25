@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/nx Dev-Server Executor Schema",
+  "description": "Start the Vite 8 HMR development server for an Nx Angular application.",
+  "type": "object",
+  "properties": {
+    "buildTarget": { "type": "string" },
+    "browserTarget": { "type": "string" },
+    "port": { "type": "number", "default": 4200 },
+    "host": { "type": "string", "default": "localhost" },
+    "proxyConfig": { "type": "string" },
+    "ssl": { "type": "boolean", "default": false },
+    "open": { "type": "boolean", "default": false },
+    "hmr": { "type": "boolean", "default": true },
+    "liveReload": { "type": "boolean", "default": true },
+    "watch": { "type": "boolean", "default": true }
+  },
+  "additionalProperties": true
+}

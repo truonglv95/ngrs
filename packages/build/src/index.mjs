@@ -60,6 +60,10 @@ export {
   extractI18nBuilder,
 } from './builders/extract-i18n/index.mjs';
 export {
+  executeUnitTestBuilder,
+  unitTestBuilder,
+} from './builders/unit-test/index.mjs';
+export {
   BUILDER_MIGRATIONS,
   initWorkspaceWithNgrsBuild,
   migrateWorkspaceJsoncText,

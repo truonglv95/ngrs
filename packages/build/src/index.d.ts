@@ -127,6 +127,11 @@ export declare function executeExtractI18nBuilder(
 export declare const applicationBuilder: any;
 export declare const devServerBuilder: any;
 export declare const extractI18nBuilder: any;
+export declare const unitTestBuilder: any;
+export declare function executeUnitTestBuilder(
+  options?: Record<string, any>,
+  context?: any,
+): AsyncGenerator<BuilderOutput>;
 
 export declare const BUILDER_MIGRATIONS: Readonly<Record<string, string>>;
 export declare function migrateWorkspaceJsoncText(

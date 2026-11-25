@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/nx Unit-Test Executor Schema",
+  "description": "Run Vitest unit tests for an Nx Angular application or library.",
+  "type": "object",
+  "properties": {
+    "tsConfig": { "type": "string" },
+    "buildTarget": { "type": "string" },
+    "include": { "type": "array", "items": { "type": "string" } },
+    "exclude": { "type": "array", "items": { "type": "string" } },
+    "filter": { "type": "string" },
+    "watch": { "type": "boolean" },
+    "coverage": { "type": "boolean", "default": false },
+    "reporters": { "type": "array" },
+    "providersFile": { "type": "string" },
+    "setupFiles": { "type": "array", "items": { "type": "string" } },
+    "polyfills": { "type": "array", "items": { "type": "string" } },
+    "listTests": { "type": "boolean", "default": false }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,64 @@
+{
+  "name": "@ngrs/nx",
+  "version": "0.1.0",
+  "description": "First-class Nx Monorepo plugin, executors, and generators for @ngrs (Angular build, Vite dev-server, Vitest unit-test, and APF library compilation)",
+  "type": "module",
+  "executors": "./executors.json",
+  "builders": "./executors.json",
+  "generators": "./generators.json",
+  "schematics": "./generators.json",
+  "ng-add": {
+    "save": "devDependencies"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs"
+    },
+    "./plugin": {
+      "import": "./src/plugin.mjs",
+      "require": "./src/plugin.cjs"
+    },
+    "./executors/*": "./src/executors/*",
+    "./generators/*": "./src/generators/*",
+    "./executors.json": "./executors.json",
+    "./generators.json": "./generators.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "executors.json",
+    "generators.json",
+    "src"
+  ],
+  "dependencies": {
+    "@ngrs/build": "0.1.0",
+    "@ngrs/napi": "0.1.0",
+    "@ngrs/vite": "0.1.0",
+    "jsonc-parser": "^3.3.1",
+    "picomatch": "^4.0.2"
+  },
+  "peerDependencies": {
+    "@nx/devkit": ">=17.0.0",
+    "nx": ">=17.0.0",
+    "vitest": ">=2.0.0 || ^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@nx/devkit": {
+      "optional": true
+    },
+    "nx": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "license": "MIT"
+}

@@ -53,15 +53,150 @@ function toPosixPath(p) {
   return p.replace(/\\/g, '/');
 }
 
-function resolveDefaultTsconfig(rootDir, explicitTsconfig) {
+function resolveDefaultTsconfig(rootDir, explicitTsconfig, isTestMode = false) {
   if (explicitTsconfig) {
     return path.resolve(rootDir, explicitTsconfig);
+  }
+  if (isTestMode) {
+    const specTsconfig = path.resolve(rootDir, 'tsconfig.spec.json');
+    if (fs.existsSync(specTsconfig)) {
+      return specTsconfig;
+    }
   }
   const appTsconfig = path.resolve(rootDir, 'tsconfig.app.json');
   if (fs.existsSync(appTsconfig)) {
     return appTsconfig;
   }
   return path.resolve(rootDir, 'tsconfig.json');
+}
+
+function stripJsoncSimple(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/,(\s*[}\]])/g, '$1');
+}
+
+function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
+  const absFile = path.resolve(tsconfigFile);
+  if (visited.has(absFile) || !fs.existsSync(absFile)) {
+    return [];
+  }
+  visited.add(absFile);
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stripJsoncSimple(fs.readFileSync(absFile, 'utf8')));
+  } catch {
+    return [];
+  }
+
+  const configDir = path.dirname(absFile);
+  let inherited = [];
+  if (parsed?.extends) {
+    const extList = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
+    for (const ext of extList) {
+      if (typeof ext !== 'string') continue;
+      const extCand = ext.endsWith('.json')
+        ? path.resolve(configDir, ext)
+        : path.resolve(configDir, `${ext}.json`);
+      inherited = [...inherited, ...loadTsconfigPathMappings(extCand, visited)];
+    }
+  }
+
+  const opts = parsed?.compilerOptions || {};
+  const rawPaths = opts.paths;
+  if (!rawPaths || typeof rawPaths !== 'object') {
+    return inherited;
+  }
+
+  const baseDir = opts.baseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
+  const own = [];
+  for (const [pattern, targets] of Object.entries(rawPaths)) {
+    if (!Array.isArray(targets) || targets.length === 0) continue;
+    const starIdx = pattern.indexOf('*');
+    own.push({
+      pattern,
+      hasWildcard: starIdx !== -1,
+      prefix: starIdx === -1 ? pattern : pattern.slice(0, starIdx),
+      suffix: starIdx === -1 ? '' : pattern.slice(starIdx + 1),
+      targets: targets
+        .filter((t) => typeof t === 'string')
+        .map((t) => path.resolve(baseDir, t)),
+    });
+  }
+
+  return [...own, ...inherited];
+}
+
+function resolveCandidateModuleTarget(absCandidate) {
+  const fileExts = ['', '.ts', '.tsx', '.mts', '.mjs', '.js'];
+  for (const ext of fileExts) {
+    const withExt = ext ? `${absCandidate}${ext}` : absCandidate;
+    if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
+      return toPosixPath(withExt);
+    }
+  }
+
+  if (fs.existsSync(absCandidate) && fs.statSync(absCandidate).isDirectory()) {
+    const pkgJsonPath = path.join(absCandidate, 'package.json');
+    if (fs.existsSync(pkgJsonPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+        const entryRel =
+          pkg?.exports?.['.']?.es2022 ||
+          pkg?.exports?.['.']?.esm2022 ||
+          pkg?.exports?.['.']?.import ||
+          pkg?.exports?.['.']?.default ||
+          pkg?.fesm2022 ||
+          pkg?.es2022 ||
+          pkg?.module ||
+          pkg?.main;
+        if (typeof entryRel === 'string') {
+          const resolvedPkgEntry = path.resolve(absCandidate, entryRel);
+          if (fs.existsSync(resolvedPkgEntry)) {
+            return toPosixPath(resolvedPkgEntry);
+          }
+        }
+      } catch {
+        // Fall through to index lookup
+      }
+    }
+    for (const idx of ['index.ts', 'index.mts', 'index.mjs', 'index.js', 'src/index.ts']) {
+      const candIdx = path.join(absCandidate, idx);
+      if (fs.existsSync(candIdx) && fs.statSync(candIdx).isFile()) {
+        return toPosixPath(candIdx);
+      }
+    }
+  }
+  return null;
+}
+
+function resolveViaTsconfigPaths(source, mappings) {
+  for (const entry of mappings) {
+    if (!entry.hasWildcard) {
+      if (source !== entry.pattern) continue;
+      for (const targetAbs of entry.targets) {
+        const hit = resolveCandidateModuleTarget(targetAbs);
+        if (hit) return hit;
+      }
+    } else if (
+      source.startsWith(entry.prefix) &&
+      source.endsWith(entry.suffix) &&
+      source.length >= entry.prefix.length + entry.suffix.length
+    ) {
+      const matchedWildcard = source.slice(
+        entry.prefix.length,
+        source.length - entry.suffix.length,
+      );
+      for (const targetPattern of entry.targets) {
+        const substituted = targetPattern.replace('*', matchedWildcard);
+        const hit = resolveCandidateModuleTarget(substituted);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
 }
 
 function extractInlineSourceMap(jsCode) {
@@ -170,6 +305,11 @@ export function formatDiagnostics(diagnostics, rootDir = process.cwd()) {
   let firstError;
 
   for (const diag of diagnostics || []) {
+    // Ignore TypeScript 6 config deprecation diagnostics (`baseUrl` TS5101 / TS5107) on standard
+    // Angular & Nx `tsconfig.base.json` files authored for TypeScript 5.x.
+    if (diag.code === 5101 || diag.code === 5107) {
+      continue;
+    }
     const codePrefix =
       diag.code < 0 ? `NG${Math.abs(diag.code)}` : diag.code > 0 ? `TS${diag.code}` : 'NGRS';
     let location = '';
@@ -217,7 +357,7 @@ export function createRolldownLinkerPlugin(options = {}) {
       }
       const cleanId = stripQueryAndHash(id);
       const normalizedPath = toPosixPath(cleanId);
-      if (!normalizedPath.includes('/node_modules/') || !JS_MODULE_RE.test(normalizedPath)) {
+      if (!JS_MODULE_RE.test(normalizedPath)) {
         return null;
       }
       if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
@@ -317,6 +457,7 @@ export function angularCompilerPlugin(options = {}) {
   let enableSourceMap = true;
   let includePaths = [];
   let normalizedReplacements = [];
+  let tsconfigPathMappings = [];
 
   /** @type {Map<string, Set<string>>} partialPath -> Set<componentScssPath> */
   const partialToComponentStyles = new Map();
@@ -691,20 +832,40 @@ export function angularCompilerPlugin(options = {}) {
         };
       }
 
+      const isVitest = Boolean(
+        options.test || process.env.VITEST || env.mode === 'test' || userConfig?.test,
+      );
+      if (isVitest) {
+        patch.test = {
+          server: {
+            deps: {
+              inline: [
+                /^(?!vitest(?:\/|$)|@vitest\/|jsdom(?:\/|$)|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
+              ],
+            },
+          },
+        };
+      }
+
       return patch;
     },
 
     configResolved(config) {
       resolvedConfig = config;
       workspaceRoot = path.resolve(options.workspaceRoot || config.root || process.cwd());
-      tsconfigPath = resolveDefaultTsconfig(workspaceRoot, options.tsconfig);
+      const isTestMode = Boolean(
+        options.test || process.env.VITEST || config.mode === 'test' || config.test,
+      );
+      tsconfigPath = resolveDefaultTsconfig(workspaceRoot, options.tsconfig, isTestMode);
+      tsconfigPathMappings = loadTsconfigPathMappings(tsconfigPath);
       includePaths = resolveIncludePaths(workspaceRoot);
       normalizedReplacements = resolveFileReplacements(workspaceRoot);
-      enableHmr =
-        options.hmr ?? (config.command === 'serve' && config.server?.hmr !== false);
+      enableHmr = isTestMode
+        ? false
+        : (options.hmr ?? (config.command === 'serve' && config.server?.hmr !== false));
       enableSourceMap =
         options.sourceMap ??
-        (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
+        (config.command === 'serve' || isTestMode ? true : Boolean(config.build?.sourcemap));
     },
 
     configureServer(server) {
@@ -767,10 +928,14 @@ export function angularCompilerPlugin(options = {}) {
       pendingDeferredTypecheck = false;
 
       const oneShot = isOneShotBuild();
+      const isTestMode = Boolean(
+        options.test || process.env.VITEST || resolvedConfig?.mode === 'test' || resolvedConfig?.test,
+      );
       const modeName = options.compilationMode ?? 'full';
-      const isProdOptimized = oneShot && resolvedConfig?.define?.ngDevMode === 'false';
+      const isProdOptimized = oneShot && !isTestMode && resolvedConfig?.define?.ngDevMode === 'false';
       const useDeferredTypecheck =
         oneShot &&
+        !isTestMode &&
         modeName !== 'experimental-local' &&
         (options.deferTypecheck ?? true) &&
         typeof NapiProjectCompiler.prototype.finishDeferredTypecheckAsync === 'function';
@@ -784,12 +949,17 @@ export function angularCompilerPlugin(options = {}) {
         deferTypecheck: useDeferredTypecheck,
         inlineStyleLanguage: options.inlineStyleLanguage,
         styleIncludePaths: includePaths,
-        ...(isProdOptimized
+        ...(isTestMode
           ? {
-              supportTestBed: options.supportTestBed ?? false,
-              supportJitMode: options.supportJitMode ?? Boolean(options.jit),
+              supportTestBed: options.supportTestBed ?? true,
+              supportJitMode: options.supportJitMode ?? true,
             }
-          : {}),
+          : isProdOptimized
+            ? {
+                supportTestBed: options.supportTestBed ?? false,
+                supportJitMode: options.supportJitMode ?? Boolean(options.jit),
+              }
+            : {}),
       });
 
       const allResources = compiler.getAllResources();
@@ -827,6 +997,19 @@ export function angularCompilerPlugin(options = {}) {
         pendingDeferredTypecheck = false;
         await compiler.finishDeferredTypecheckAsync().catch(() => {});
       }
+    },
+
+    resolveId(source) {
+      if (
+        !tsconfigPathMappings.length ||
+        !source ||
+        source.startsWith('.') ||
+        source.startsWith('/') ||
+        source.startsWith('\0')
+      ) {
+        return null;
+      }
+      return resolveViaTsconfigPaths(source, tsconfigPathMappings);
     },
 
     load: {
@@ -1188,7 +1371,7 @@ export function angularLinkerPlugin(options = {}) {
 
     transform: {
       filter: {
-        id: /\/node_modules\/.*\.[cm]?js(?:$|\?)/,
+        id: /\.[cm]?js(?:$|\?)/,
       },
       async handler(code, id) {
         if (id.startsWith('\0')) {
@@ -1196,9 +1379,10 @@ export function angularLinkerPlugin(options = {}) {
         }
         const cleanId = stripQueryAndHash(id);
         const posixId = toPosixPath(cleanId);
-        if (!posixId.includes('/node_modules/') || !JS_MODULE_RE.test(posixId)) {
+        if (!JS_MODULE_RE.test(posixId)) {
           return null;
         }
+        const isNodeModules = posixId.includes('/node_modules/');
 
         const optimizeForBundling =
           options.optimizeForBundling ??
@@ -1208,6 +1392,7 @@ export function angularLinkerPlugin(options = {}) {
             !linkerJitMode);
 
         const canOptimizeWithoutLinking =
+          isNodeModules &&
           optimizeForBundling &&
           (posixId.includes('/node_modules/@angular/') ||
             code.includes('setClassMetadata') ||

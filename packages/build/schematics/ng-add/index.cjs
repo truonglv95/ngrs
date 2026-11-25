@@ -13,6 +13,7 @@ const BUILDER_MIGRATIONS = Object.freeze({
   '@angular-devkit/build-angular:dev-server': '@ngrs/build:dev-server',
   '@angular/build:extract-i18n': '@ngrs/build:extract-i18n',
   '@angular-devkit/build-angular:extract-i18n': '@ngrs/build:extract-i18n',
+  '@angular/build:unit-test': '@ngrs/build:unit-test',
 });
 
 /**

@@ -969,8 +969,8 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
     parsedSingle.projects['app-one'].architect['extract-i18n'].builder,
     '@ngrs/build:extract-i18n',
   );
-  // `test` target stays untouched
-  assert.equal(parsedSingle.projects['app-one'].architect.test.builder, '@angular/build:unit-test');
+  // `test` target is ALSO migrated to `@ngrs/build:unit-test`!
+  assert.equal(parsedSingle.projects['app-one'].architect.test.builder, '@ngrs/build:unit-test');
   // `legacy-two` was not targeted yet
   assert.equal(
     parsedSingle.projects['legacy-two'].architect.build.builder,
@@ -998,5 +998,5 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
   // Idempotent re-run
   const res2 = await initWorkspaceWithNgrsBuild({ workspaceRoot: dir });
   assert.equal(res2.changed, false);
-  assert.equal(res2.alreadyConfiguredCount, 5);
+  assert.equal(res2.alreadyConfiguredCount, 6);
 });
