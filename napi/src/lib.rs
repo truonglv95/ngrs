@@ -206,6 +206,8 @@ pub struct NapiProjectOptions {
     pub defer_typecheck: Option<bool>,
     pub support_test_bed: Option<bool>,
     pub support_jit_mode: Option<bool>,
+    pub inline_style_language: Option<String>,
+    pub style_include_paths: Option<Vec<String>>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -1744,12 +1746,20 @@ impl NapiProjectCompiler {
                 config.ng_options.clone(),
             )
         } else {
+            let inline_sass_transform = build_inline_sass_transform(
+                self.project_options.inline_style_language.as_deref(),
+                self.project_options
+                    .style_include_paths
+                    .as_deref()
+                    .unwrap_or(&[]),
+                &self.base_path,
+            );
             let mut host = NgCompilerHost::wrap_with_resources(
                 Arc::clone(&self.fs_dyn),
                 config.root_names.iter().cloned(),
                 &config.ng_options,
                 modified_resources,
-                None,
+                inline_sass_transform,
             );
 
             let extracted_prior = if let Some(mut prev_comp) = prev_live_compiler {
@@ -2536,13 +2546,58 @@ fn load_project_configuration(
     } else {
         Tristate::False
     };
-    // Ensure in-memory JS emission is never suppressed by `"noEmit": true` in Vite tsconfigs.
+    // Ensure in-memory JS emission is never suppressed by `"noEmit": true` or remapped by
+    // `"outDir": "./out-tsc/app"` in Angular CLI Vite/bundler tsconfigs.
     config.ts_options.no_emit = Tristate::False;
+    config.ts_options.out_dir.clear();
     if config.ng_options.compilation_mode == CompilationMode::Local {
         config.ts_options.no_emit_on_error = Tristate::False;
     }
     config.ng_options.ts_options = P::new(config.ts_options.clone());
     config
+}
+
+fn build_inline_sass_transform(
+    inline_style_language: Option<&str>,
+    include_paths: &[String],
+    base_path: &AbsoluteFsPath,
+) -> Option<Arc<ngrs_ngtsc::core::ResourceTransformFn>> {
+    let lang = inline_style_language?.trim().to_ascii_lowercase();
+    let syntax = match lang.as_str() {
+        "scss" => grass_compiler::InputSyntax::Scss,
+        "sass" => grass_compiler::InputSyntax::Sass,
+        _ => return None,
+    };
+    let extra_paths: Vec<std::path::PathBuf> = include_paths
+        .iter()
+        .map(std::path::PathBuf::from)
+        .chain(std::iter::once(std::path::PathBuf::from(
+            base_path.as_str(),
+        )))
+        .collect();
+
+    Some(Arc::new(
+        move |data: &str, ctx: &ngrs_ngtsc::resource::ResourceHostContext| {
+            if ctx.resource_type != ngrs_ngtsc::resource::ComponentResourceType::Style
+                || ctx.resource_file.is_some()
+            {
+                return Ok(None);
+            }
+            let mut opts = grass_compiler::Options::default()
+                .input_syntax(syntax)
+                .logger(&grass_compiler::NullLogger);
+            if let Some(parent) = Path::new(&ctx.containing_file).parent() {
+                opts = opts.load_path(parent);
+            }
+            for p in &extra_paths {
+                opts = opts.load_path(p);
+            }
+            match grass_compiler::from_string(data.to_owned(), &opts) {
+                Ok(css) => Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css))),
+                Err(err) => Err(err.to_string()),
+            }
+        },
+    ))
 }
 
 fn tsconfig_has_explicit_files(project_file: &AbsoluteFsPath, fs: &dyn FileSystem) -> bool {
@@ -4125,5 +4180,62 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             .get_emitted_js(app_ts.as_str().to_owned())
             .expect("recovered app JS");
         assert!(recovered_js.contains("Recovered "));
+    }
+
+    #[test]
+    fn napi_project_compiler_handles_angular21_outdir_without_rootdir_and_inline_scss() {
+        let proj = TempProjectGuard::new("ng21_inline_scss");
+        proj.write(
+            "src/styles/_tokens.scss",
+            "$card-bg: #1e293b;\n@mixin rounded { border-radius: 12px; }\n",
+        );
+        let card_ts = proj.write(
+            "src/app/card.component.ts",
+            r"
+            import { Component } from '@angular/core';
+
+            @Component({
+                selector: 'app-card',
+                template: '<div class=card>Ready</div>',
+                styles: `@use '../styles/tokens' as t; .card { @include t.rounded; background: t.$card-bg; }`,
+            })
+            export class CardComponent {}
+            ",
+        );
+        let tsconfig = proj.write(
+            "tsconfig.app.json",
+            r#"{
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "preserve",
+                    "experimentalDecorators": true,
+                    "strict": true,
+                    "noLib": true,
+                    "outDir": "./out-tsc/app"
+                },
+                "include": ["src/**/*.ts"]
+            }"#,
+        );
+
+        let mut compiler = NapiProjectCompiler::open(
+            tsconfig.as_str().to_owned(),
+            Some(NapiProjectOptions {
+                inline_style_language: Some("scss".to_owned()),
+                ..NapiProjectOptions::default()
+            }),
+        )
+        .expect("NapiProjectCompiler::open should succeed");
+
+        let diags = compiler.get_diagnostics();
+        assert!(
+            diags.is_empty(),
+            "expected zero TS5011 or Angular diagnostics, got: {diags:#?}"
+        );
+        let card_js = compiler
+            .get_emitted_js(card_ts.as_str().to_owned())
+            .expect("expected emitted JS for card.component.ts");
+        assert!(card_js.contains("border-radius: 12px"));
+        assert!(card_js.contains("#1e293b"));
+        assert!(card_js.contains(".card[_ngcontent-%COMP%]"));
     }
 }

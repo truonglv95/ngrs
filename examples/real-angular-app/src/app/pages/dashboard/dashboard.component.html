@@ -1,0 +1,130 @@
+<section class="dashboard-view" data-testid="dashboard-view">
+  <header class="hero-banner">
+    <div>
+      <span class="env-pill" [appBadgeGlow]="env.production ? 'emerald' : 'indigo'">
+        {{ env.environmentLabel }} • {{ env.apiVersion }}
+      </span>
+      <h1 class="hero-title" data-testid="hero-title">ngrs Angular 21 Build &amp; HMR Showcase</h1>
+      <p class="hero-subtitle">
+        Compiled natively by <strong>{{ env.compilerBackend }}</strong> with zoneless signals,
+        lazy router chunks, and SCSS preprocessing.
+      </p>
+    </div>
+    <a class="cta-link" routerLink="/tasks">Open Tasks ({{ metrics.remainingTaskCount() }} open) →</a>
+  </header>
+
+  <div class="metrics-grid" data-testid="metrics-grid">
+    <app-metric-card
+      metricId="pipeline-latency"
+      label="Total Pipeline Time"
+      [value]="metrics.totalPipelineMs() + ' ms'"
+      badge="Native Rust"
+      tone="emerald"
+      hint="Combined AOT + Ivy linker + Rolldown stages"
+      (inspect)="onCardInspect($event)"
+    />
+    <app-metric-card
+      metricId="healthy-stages"
+      label="Healthy Stages"
+      [value]="metrics.healthyTargetCount() + ' / ' + metrics.targets().length"
+      badge="Verified"
+      tone="indigo"
+      hint="Zero diagnostic errors in strictTemplates mode"
+      (inspect)="onCardInspect($event)"
+    />
+    <app-metric-card
+      metricId="task-progress"
+      label="Showcase Checklist"
+      [value]="metrics.completionPercent() + '%'"
+      [badge]="metrics.completedTaskCount() + ' done'"
+      tone="amber"
+      [hint]="'Focused card: ' + lastInspectedCard()"
+      (inspect)="onCardInspect($event)"
+    />
+  </div>
+
+  <section class="stages-panel">
+    <div class="panel-toolbar">
+      <h2>Compiler &amp; Bundler Subsystems</h2>
+      <div class="filter-pills">
+        <button
+          type="button"
+          [class.active]="statusFilter() === 'all'"
+          (click)="setFilter('all')"
+        >
+          All ({{ metrics.targets().length }})
+        </button>
+        <button
+          type="button"
+          [class.active]="statusFilter() === 'healthy'"
+          (click)="setFilter('healthy')"
+        >
+          Healthy
+        </button>
+        <button
+          type="button"
+          [class.active]="statusFilter() === 'building'"
+          (click)="setFilter('building')"
+        >
+          Building
+        </button>
+        <button
+          type="button"
+          [class.active]="statusFilter() === 'warning'"
+          (click)="setFilter('warning')"
+        >
+          Review
+        </button>
+      </div>
+    </div>
+
+    <div class="stage-list" data-testid="stage-list">
+      @for (stage of filteredTargets(); track stage.id) {
+        <div
+          class="stage-row"
+          [class.selected]="metrics.selectedTargetId() === stage.id"
+          (click)="metrics.selectTarget(stage.id)"
+        >
+          <div class="stage-info">
+            <strong>{{ stage.name }}</strong>
+            <span class="stage-engine">{{ stage.engine }}</span>
+          </div>
+
+          <div class="stage-stats">
+            <span>{{ stage.durationMs }} ms</span>
+            <span>{{ stage.bundleKb }} kB</span>
+            <span class="status-badge" [appBadgeGlow]="toneForStatus(stage.status)">
+              @switch (stage.status) {
+                @case ('healthy') {
+                  <span>✓ {{ stage.status | statusLabel }}</span>
+                }
+                @case ('building') {
+                  <span>⚡ {{ stage.status | statusLabel }}</span>
+                }
+                @default {
+                  <span>! {{ stage.status | statusLabel }}</span>
+                }
+              }
+            </span>
+          </div>
+        </div>
+      } @empty {
+        <p class="empty-state">No subsystems match the current filter.</p>
+      }
+    </div>
+  </section>
+
+  @defer (on immediate) {
+    <aside class="defer-telemetry" data-testid="deferred-telemetry">
+      <h3>Deferred Stage Inspector</h3>
+      @if (metrics.selectedTarget(); as active) {
+        <p>
+          Inspecting <strong>{{ active.name }}</strong> ({{ active.engine }}) —
+          status: <em>{{ active.status | statusLabel: true }}</em>.
+        </p>
+      }
+    </aside>
+  } @placeholder {
+    <div class="defer-placeholder">Preparing telemetry inspector…</div>
+  }
+</section>

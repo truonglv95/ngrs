@@ -1731,7 +1731,11 @@ impl NgCompiler {
         }
         // 1. Analyze all non-.d.ts project files (`detect` -> `analyze` -> `symbol` -> `register`)
         for &sf in &project_files {
-            pipeline.l4_mut().trait_compiler.analyze_sync(sf);
+            if can_preprocess_resources {
+                pipeline.l4_mut().trait_compiler.analyze_async(sf);
+            } else {
+                pipeline.l4_mut().trait_compiler.analyze_sync(sf);
+            }
         }
 
         // 1b. Register every analyzed primary SemanticSymbol into `SemanticDepGraphUpdater`
@@ -3302,7 +3306,7 @@ impl NgCompiler {
                 }
                 for d in self.program.get_program_diagnostics() {
                     let diag = NgDiagnostic::from_ts_diagnostic(d);
-                    if !diag.flatten_message().contains("target=ES5") {
+                    if !diag.flatten_message().contains("target=ES5") && diag.code != 5011 {
                         global_out.push(diag);
                     }
                 }
@@ -3417,7 +3421,7 @@ impl NgCompiler {
         }
         for d in self.program.get_program_diagnostics() {
             let diag = NgDiagnostic::from_ts_diagnostic(d);
-            if diag.flatten_message().contains("target=ES5") {
+            if diag.flatten_message().contains("target=ES5") || diag.code == 5011 {
                 continue;
             }
             out.push(diag);

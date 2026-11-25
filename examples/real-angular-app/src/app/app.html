@@ -1,0 +1,30 @@
+<div class="app-shell">
+  <header class="topbar">
+    <a class="brand" routerLink="/">
+      <span class="brand-logo">⚡</span>
+      <span class="brand-name">{{ title() }}</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary Navigation">
+      <a
+        routerLink="/"
+        routerLinkActive="active-link"
+        [routerLinkActiveOptions]="{ exact: true }"
+      >
+        Dashboard
+      </a>
+      <a routerLink="/tasks" routerLinkActive="active-link">
+        Tasks
+        <span class="nav-counter">{{ metrics.remainingTaskCount() }}</span>
+      </a>
+    </nav>
+
+    <div class="env-indicator" data-testid="env-indicator">
+      {{ env.environmentLabel }}
+    </div>
+  </header>
+
+  <main class="main-container">
+    <router-outlet />
+  </main>
+</div>

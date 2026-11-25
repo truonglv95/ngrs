@@ -755,14 +755,14 @@ fn resolve_ngrs_build_launcher() -> Option<NgrsBuildLauncher> {
     find_binary_on_path("ngrs-build").map(NgrsBuildLauncher::PathBinary)
 }
 
-fn delegate_ngrs_build(args: &[String], stderr: &mut dyn Write) -> i32 {
+fn build_ngrs_build_command(args: &[String], stderr: &mut dyn Write) -> Option<std::process::Command> {
     let Some(launcher) = resolve_ngrs_build_launcher() else {
         let sub = args.first().map_or("build", String::as_str);
         let _ = writeln!(
             stderr,
             "error: Could not locate '@ngrs/build' CLI ('packages/build/bin/ngrs-build.mjs' or 'ngrs-build' on PATH) to run 'ngrs {sub}'."
         );
-        return 1;
+        return None;
     };
 
     let mut cmd = match launcher {
@@ -779,6 +779,41 @@ fn delegate_ngrs_build(args: &[String], stderr: &mut dyn Write) -> i32 {
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
+    Some(cmd)
+}
+
+/// Replaces the current process image on Unix (`execvp`) when invoked as `ngrs build` or
+/// `ngrs serve` from the standalone `bins/ngrs` binary so `SIGTERM`/`SIGINT` reach `ngrs-build`
+/// directly without an intermediate wrapper process. Falls back to child-process execution on
+/// non-Unix platforms.
+pub fn try_exec_ngrs_build(args: &[String], stderr: &mut dyn Write) -> Option<i32> {
+    if !matches!(args.first().map(String::as_str), Some("build" | "serve")) {
+        return None;
+    }
+    let Some(mut cmd) = build_ngrs_build_command(args, stderr) else {
+        return Some(1);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        let _ = writeln!(
+            stderr,
+            "error: Failed to exec '@ngrs/build' process: {err}"
+        );
+        Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+        Some(delegate_ngrs_build(args, stderr))
+    }
+}
+
+fn delegate_ngrs_build(args: &[String], stderr: &mut dyn Write) -> i32 {
+    let Some(mut cmd) = build_ngrs_build_command(args, stderr) else {
+        return 1;
+    };
 
     match cmd.status() {
         Ok(status) => {

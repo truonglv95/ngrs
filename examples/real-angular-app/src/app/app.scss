@@ -1,0 +1,79 @@
+@use '../styles/tokens' as tokens;
+
+:host {
+  display: block;
+  min-height: 100vh;
+}
+
+.app-shell {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 1.25rem 1.5rem 3rem;
+}
+
+.topbar {
+  @include tokens.glass-card(0.85rem 1.25rem);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+
+.brand-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgba(99, 102, 241, 0.22);
+}
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+
+  a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.45rem 0.85rem;
+    border-radius: 8px;
+    color: tokens.$text-secondary;
+    font-weight: 500;
+
+    &.active-link {
+      background: rgba(99, 102, 241, 0.2);
+      color: tokens.$text-primary;
+    }
+  }
+}
+
+.nav-counter {
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+}
+
+.env-indicator {
+  @include tokens.pill-badge;
+  background: rgba(148, 163, 184, 0.14);
+  color: tokens.$text-secondary;
+}
+
+.main-container {
+  display: block;
+}

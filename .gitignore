@@ -2,6 +2,10 @@
 Cargo.lock
 *.node
 **/node_modules/
+examples/*/node_modules/
+examples/*/.angular/
+examples/*/dist/
+examples/*/package-lock.json
 benchmarks/.tmp/
 benchmarks/package-lock.json
 dist/

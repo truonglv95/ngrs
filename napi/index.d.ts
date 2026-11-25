@@ -88,6 +88,8 @@ export interface NapiProjectOptions {
   deferTypecheck?: boolean;
   supportTestBed?: boolean;
   supportJitMode?: boolean;
+  inlineStyleLanguage?: string;
+  styleIncludePaths?: Array<string>;
 }
 
 export interface NapiExtractI18nOptions {

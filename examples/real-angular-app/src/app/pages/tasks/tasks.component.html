@@ -1,0 +1,77 @@
+<section class="tasks-view" data-testid="tasks-view">
+  <header class="tasks-header">
+    <div>
+      <span class="summary-pill" [appBadgeGlow]="'indigo'">
+        Lazy Route • FormsModule + model() Signals
+      </span>
+      <h1>Engineering Tasks Board</h1>
+      <p>
+        {{ metrics.completedTaskCount() }} completed, {{ metrics.remainingTaskCount() }} remaining
+        ({{ metrics.completionPercent() }}% total progress)
+      </p>
+    </div>
+  </header>
+
+  <form class="add-task-form" (ngSubmit)="submitNewTask()">
+    <input
+      type="text"
+      name="newTaskTitle"
+      placeholder="Add a new Angular 21 verification task…"
+      [(ngModel)]="newTaskTitle"
+    />
+    <select name="newTaskArea" [(ngModel)]="newTaskArea">
+      <option value="compiler">compiler</option>
+      <option value="bundler">bundler</option>
+      <option value="hmr">hmr</option>
+      <option value="router">router</option>
+    </select>
+    <button type="submit">Add Task</button>
+  </form>
+
+  <div class="filter-bar">
+    <input
+      type="search"
+      name="searchQuery"
+      placeholder="Filter tasks by keyword or subsystem…"
+      [ngModel]="searchQuery"
+      (ngModelChange)="onSearchChange($event)"
+    />
+
+    <div class="mode-buttons">
+      <button
+        type="button"
+        [class.active]="filterMode() === 'all'"
+        (click)="filterMode.set('all')"
+      >
+        All ({{ metrics.tasks().length }})
+      </button>
+      <button
+        type="button"
+        [class.active]="filterMode() === 'active'"
+        (click)="filterMode.set('active')"
+      >
+        Active ({{ metrics.remainingTaskCount() }})
+      </button>
+      <button
+        type="button"
+        [class.active]="filterMode() === 'completed'"
+        (click)="filterMode.set('completed')"
+      >
+        Completed ({{ metrics.completedTaskCount() }})
+      </button>
+    </div>
+  </div>
+
+  <div class="task-list" data-testid="task-list">
+    @for (item of visibleTasks(); track item.id) {
+      <app-task-item
+        [task]="item"
+        [completed]="item.completed"
+        (completedChange)="metrics.setTaskCompleted(item.id, $event)"
+        (remove)="metrics.removeTask($event)"
+      />
+    } @empty {
+      <p class="empty-msg">No tasks match the active filter criteria.</p>
+    }
+  </div>
+</section>

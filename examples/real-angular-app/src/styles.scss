@@ -1,0 +1,40 @@
+@use './styles/tokens' as tokens;
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background: radial-gradient(circle at top right, #1e1b4b 0%, tokens.$bg-canvas 55%);
+  color: tokens.$text-primary;
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  line-height: 1.5;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+.badge-glow-active {
+  box-shadow: 0 0 0 1px var(--glow-accent, #{tokens.$accent-indigo}),
+    0 0 14px -3px var(--glow-accent, #{tokens.$accent-indigo});
+}

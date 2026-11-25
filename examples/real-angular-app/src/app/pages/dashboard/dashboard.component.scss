@@ -1,0 +1,161 @@
+@use '../../../styles/tokens' as tokens;
+
+:host {
+  display: block;
+}
+
+.dashboard-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.hero-banner {
+  @include tokens.glass-card(1.5rem);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+}
+
+.env-pill {
+  @include tokens.pill-badge;
+  background: rgba(16, 185, 129, 0.14);
+  color: #d1fae5;
+  margin-bottom: 0.65rem;
+}
+
+.hero-title {
+  margin: 0.25rem 0 0.5rem;
+  font-size: 1.85rem;
+  letter-spacing: -0.025em;
+}
+
+.hero-subtitle {
+  margin: 0;
+  color: tokens.$text-secondary;
+  max-width: 64ch;
+}
+
+.cta-link {
+  padding: 0.65rem 1.1rem;
+  border-radius: tokens.$radius-md;
+  background: tokens.$accent-indigo;
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 0.9rem;
+
+  &:hover {
+    filter: brightness(1.08);
+  }
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 1rem;
+}
+
+.stages-panel {
+  @include tokens.glass-card(1.35rem);
+}
+
+.panel-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+
+  h2 {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+}
+
+.filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+
+  button {
+    padding: 0.35rem 0.75rem;
+    border-radius: 999px;
+    border: 1px solid tokens.$border-subtle;
+    background: rgba(15, 23, 42, 0.55);
+    color: tokens.$text-secondary;
+    cursor: pointer;
+
+    &.active {
+      background: rgba(99, 102, 241, 0.22);
+      border-color: tokens.$accent-indigo;
+      color: tokens.$text-primary;
+    }
+  }
+}
+
+.stage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.stage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border-radius: tokens.$radius-md;
+  background: rgba(15, 23, 42, 0.5);
+  border: 1px solid transparent;
+  cursor: pointer;
+
+  &:hover,
+  &.selected {
+    border-color: rgba(99, 102, 241, 0.45);
+    background: rgba(30, 41, 59, 0.65);
+  }
+}
+
+.stage-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.stage-engine {
+  font-size: 0.8rem;
+  color: tokens.$text-secondary;
+}
+
+.stage-stats {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  font-size: 0.85rem;
+}
+
+.status-badge {
+  @include tokens.pill-badge;
+  background: rgba(15, 23, 42, 0.75);
+}
+
+.defer-telemetry {
+  @include tokens.glass-card(1.1rem);
+  border-left: 3px solid tokens.$accent-emerald;
+
+  h3 {
+    margin: 0 0 0.35rem;
+    font-size: 0.95rem;
+  }
+
+  p {
+    margin: 0;
+    color: tokens.$text-secondary;
+    font-size: 0.88rem;
+  }
+}

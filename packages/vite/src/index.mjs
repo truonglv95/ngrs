@@ -777,6 +777,8 @@ export function angularCompilerPlugin(options = {}) {
         compilationMode: modeName,
         emitDts: options.emitDts ?? false,
         deferTypecheck: useDeferredTypecheck,
+        inlineStyleLanguage: options.inlineStyleLanguage,
+        styleIncludePaths: includePaths,
         ...(isProdOptimized
           ? {
               supportTestBed: options.supportTestBed ?? false,
