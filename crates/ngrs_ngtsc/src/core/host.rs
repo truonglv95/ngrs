@@ -47,6 +47,7 @@ pub struct NgCompilerHost {
     modified_resource_files: Option<FxHashSet<String>>,
     transform_resource: Option<Arc<ResourceTransformFn>>,
     prior_shim_texts: IndexMap<AbsoluteFsPath, String>,
+    prior_shim_program: Option<&'static Program>,
 }
 
 impl NgCompilerHost {
@@ -141,6 +142,7 @@ impl NgCompilerHost {
             modified_resource_files,
             transform_resource,
             prior_shim_texts: IndexMap::new(),
+            prior_shim_program: None,
         }
     }
 
@@ -148,6 +150,12 @@ impl NgCompilerHost {
     /// TCB shims remain available in-memory when creating the next `Program`.
     pub fn set_prior_shim_texts(&mut self, shims: IndexMap<AbsoluteFsPath, String>) {
         self.prior_shim_texts = shims;
+    }
+
+    /// Seeds the previous type-check `Program` so unchanged `.ngtypecheck.ts` `SourceFile` ASTs
+    /// can be reused directly without re-parsing.
+    pub fn set_prior_shim_program(&mut self, program: &'static Program) {
+        self.prior_shim_program = Some(program);
     }
 
     /// Builder variant of [`Self::set_prior_shim_texts`].
@@ -288,6 +296,7 @@ impl NgCompilerHost {
             inner: self.effective_tsrs_host(),
             overlay_fs,
             shims: active_shims,
+            prior_shim_program: self.prior_shim_program,
         });
         (files, wrapped_host)
     }
@@ -317,10 +326,39 @@ impl NgCompilerHost {
         &self,
         ts_options: P<CompilerOptions>,
     ) -> &'static Program {
+        self.create_or_reuse_single_threaded_program(ts_options, None, None)
+    }
+
+    /// Creates a single-threaded `tsrs_compiler::Program`, attempting `Program::reuse_program`
+    /// first when `old_program` and `single_changed_file` are supplied and structurally compatible.
+    pub fn create_or_reuse_single_threaded_program(
+        &self,
+        ts_options: P<CompilerOptions>,
+        old_program: Option<&'static Program>,
+        single_changed_file: Option<&str>,
+    ) -> &'static Program {
         let mut cloned_opts = (*ts_options).clone();
         cloned_opts.single_threaded = Tristate::True;
         let opts = P::new(cloned_opts);
         let (program_files, host) = self.prepare_program_inputs_and_host();
+
+        if let (Some(old_prog), Some(changed_file)) = (old_program, single_changed_file)
+            && old_prog.single_threaded()
+            && program_files == old_prog.command_line().file_names()
+        {
+            let cwd = self.delegate.get_current_directory();
+            let cs = self.delegate.use_case_sensitive_file_names();
+            let norm = tspath::get_normalized_absolute_path(changed_file, &cwd);
+            let changed_path = tspath::to_path(&norm, &cwd, cs);
+            if old_prog.files_by_path().contains_key(&changed_path) {
+                let (reused_prog, _, reused) =
+                    old_prog.reuse_program(&changed_path, Arc::clone(&host), None, None);
+                if reused && let Some(prog) = reused_prog {
+                    return prog;
+                }
+            }
+        }
+
         let cmd = P::new(new_parsed_command_line(
             opts,
             program_files,
@@ -527,6 +565,7 @@ struct PriorShimOverlayHost {
     inner: Arc<dyn CompilerHost>,
     overlay_fs: Arc<dyn FS>,
     shims: FxHashMap<Path, (String, String, AbsoluteFsPath)>,
+    prior_shim_program: Option<&'static Program>,
 }
 
 impl CompilerHost for PriorShimOverlayHost {
@@ -548,6 +587,15 @@ impl CompilerHost for PriorShimOverlayHost {
 
     fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
         if let Some((_, text, orig_abs)) = self.shims.get(&opts.path) {
+            if let Some(prev_prog) = self.prior_shim_program
+                && let Some(prev_sf) = prev_prog
+                    .get_source_file_by_path(&opts.path)
+                    .map(|sf| sf.canonical_source_file().unwrap_or(sf))
+                && prev_sf.canonical_source_file().is_none()
+                && prev_sf.text() == text
+            {
+                return Some(prev_sf);
+            }
             let sf = parse_source_file(opts, text, ScriptKind::TS);
             set_sf_extension_data(
                 sf,

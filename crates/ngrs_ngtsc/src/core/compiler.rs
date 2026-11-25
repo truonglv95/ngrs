@@ -1258,6 +1258,7 @@ pub struct NgCompiler {
     incremental: Box<IncrementalCompilation<ClassRecord, FileTypeCheckingData>>,
     adapter: Box<dyn NgCompilerAdapter>,
     ts_diagnostics_cache: FxHashMap<String, Vec<NgDiagnostic>>,
+    ng_file_diagnostics_cache: FxHashMap<String, Vec<NgDiagnostic>>,
     global_ts_diagnostics_cached: Option<Vec<NgDiagnostic>>,
 }
 
@@ -1345,6 +1346,7 @@ impl NgCompiler {
             incremental,
             adapter,
             ts_diagnostics_cache: FxHashMap::default(),
+            ng_file_diagnostics_cache: FxHashMap::default(),
             global_ts_diagnostics_cached: None,
         }
     }
@@ -1473,8 +1475,13 @@ impl NgCompiler {
             }
         }
 
+        let mut affected_ts_files = IndexSet::new();
         if let Some(pipeline) = &mut self.pipeline {
             for clazz in classes_to_update {
+                if let Some(sf) = get_source_file_of_node(clazz) {
+                    self.ng_file_diagnostics_cache.remove(sf.file_name());
+                    affected_ts_files.insert(source_file_to_abs_path(&sf));
+                }
                 pipeline.l4_mut().trait_compiler.update_resources(clazz);
                 if let Some(cls_decl) = ClassDeclaration::try_from_node(clazz) {
                     pipeline
@@ -1482,6 +1489,143 @@ impl NgCompiler {
                         .template_type_checker
                         .invalidate_class(&cls_decl);
                 }
+            }
+        }
+
+        if !affected_ts_files.is_empty() {
+            self.incremental
+                .record_resource_only_invalidation(&affected_ts_files);
+        }
+    }
+
+    /// Extracts cached per-file TypeScript and Angular template diagnostics so an incremental
+    /// successor [`NgCompiler`] can reuse diagnostics for transitively unaffected files.
+    pub fn take_diagnostic_caches(
+        &mut self,
+    ) -> (
+        FxHashMap<String, Vec<NgDiagnostic>>,
+        FxHashMap<String, Vec<NgDiagnostic>>,
+    ) {
+        (
+            std::mem::take(&mut self.ts_diagnostics_cache),
+            std::mem::take(&mut self.ng_file_diagnostics_cache),
+        )
+    }
+
+    /// Seeds per-file TypeScript and Angular diagnostic caches for files that are neither
+    /// physically/logically changed, nor transitively importing any changed/deleted `.ts` file,
+    /// nor semantically invalidated for Angular template type-checking.
+    pub fn seed_incremental_diagnostic_caches(
+        &mut self,
+        old_program: &Program,
+        mut prev_ts_cache: FxHashMap<String, Vec<NgDiagnostic>>,
+        mut prev_ng_cache: FxHashMap<String, Vec<NgDiagnostic>>,
+    ) {
+        if prev_ts_cache.is_empty() && prev_ng_cache.is_empty() {
+            return;
+        }
+        self.ensure_analyzed();
+        if self.incremental.is_fresh() {
+            return;
+        }
+
+        let (phys_changed, deleted) = self.incremental.physically_changed_and_deleted_ts_files();
+        let logically_changed = self.incremental.logically_changed_ts_files();
+        let needs_tc = self.incremental.semantic_needs_type_check_emit();
+        let needs_emit = self.incremental.semantic_needs_emit();
+
+        // Conservatively bail out if any changed or deleted file contains ambient `declare global`
+        // or `declare module` augmentations that could affect non-importing files globally.
+        let has_ambient_augmentation = |text: &str| {
+            text.contains("declare global") || text.contains("declare module")
+        };
+        for p in phys_changed.iter().chain(deleted.iter()) {
+            if let Some(old_sf) = old_program.get_source_file(p.as_str())
+                && has_ambient_augmentation(old_sf.text())
+            {
+                return;
+            }
+            if let Some(new_sf) = self.program.get_source_file(p.as_str())
+                && has_ambient_augmentation(new_sf.text())
+            {
+                return;
+            }
+        }
+
+        // Build reverse module import adjacency (`target_abs -> importers`) across both `old_program`
+        // and `self.program` (including value imports, `import type`, `export ... from`, and dynamic `import()`).
+        let mut reverse_imports: FxHashMap<AbsoluteFsPath, Vec<AbsoluteFsPath>> =
+            FxHashMap::default();
+        for prog in [old_program, self.program] {
+            for &sf in prog.get_source_files() {
+                if sf.is_declaration_file()
+                    || is_dts_path(sf.file_name())
+                    || prog.is_source_file_from_external_library(sf)
+                    || prog.is_source_file_default_library(sf.path())
+                    || sf.file_name().ends_with(".ngtypecheck.ts")
+                {
+                    continue;
+                }
+                let importer_abs = source_file_to_abs_path(&sf);
+                for &spec in sf.imports() {
+                    if let Some(resolved) =
+                        prog.get_resolved_module_from_module_specifier(sf, spec)
+                        && resolved.is_resolved()
+                        && let Some(target_sf) = prog.get_source_file(resolved.resolved_file_name)
+                        && !target_sf.is_declaration_file()
+                    {
+                        let target_abs = source_file_to_abs_path(&target_sf);
+                        reverse_imports
+                            .entry(target_abs)
+                            .or_default()
+                            .push(importer_abs.clone());
+                    }
+                }
+            }
+        }
+
+        let mut transitively_affected_ts: FxHashSet<AbsoluteFsPath> = FxHashSet::default();
+        let mut queue: std::collections::VecDeque<AbsoluteFsPath> =
+            std::collections::VecDeque::new();
+        for seed in phys_changed
+            .into_iter()
+            .chain(deleted)
+            .chain(logically_changed)
+        {
+            if transitively_affected_ts.insert(seed.clone()) {
+                queue.push_back(seed);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(importers) = reverse_imports.get(&cur) {
+                for imp in importers {
+                    if transitively_affected_ts.insert(imp.clone()) {
+                        queue.push_back(imp.clone());
+                    }
+                }
+            }
+        }
+
+        for sf in self.diagnostic_source_files() {
+            let sf_abs = source_file_to_abs_path(&sf);
+            if transitively_affected_ts.contains(&sf_abs) {
+                continue;
+            }
+            let key = sf.file_name();
+            if let Some(cached_ts) = prev_ts_cache.remove(key) {
+                self.ts_diagnostics_cache.insert(key.to_owned(), cached_ts);
+            }
+            if !needs_tc.contains(&sf_abs)
+                && !needs_emit.contains(&sf_abs)
+                && IncrementalBuild::<ClassRecord, FileTypeCheckingData>::prior_type_checking_results_for(
+                    &*self.incremental,
+                    sf,
+                )
+                .is_some()
+                && let Some(cached_ng) = prev_ng_cache.remove(key)
+            {
+                self.ng_file_diagnostics_cache
+                    .insert(key.to_owned(), cached_ng);
             }
         }
     }
@@ -1732,6 +1876,13 @@ impl NgCompiler {
             }
             if effective_mode != CompilationMode::Local {
                 for sf in &checked_files {
+                    let sf_key = sf.file_name();
+                    if let Some(cached_ng) = self.ng_file_diagnostics_cache.get(sf_key) {
+                        all.extend(cached_ng.iter().cloned());
+                        continue;
+                    }
+
+                    let mut per_file_ng = Vec::new();
                     if let Some(val_diags) = pipeline
                         .l4()
                         .source_file_validator
@@ -1739,7 +1890,7 @@ impl NgCompiler {
                     {
                         for mut diag in val_diags {
                             enrich_diagnostic_guide(&mut diag);
-                            all.push(diag);
+                            per_file_ng.push(diag);
                         }
                     }
 
@@ -1747,7 +1898,7 @@ impl NgCompiler {
                     for tpl_diag in ttc.get_diagnostics_for_file(*sf, OptimizeFor::WholeProgram) {
                         let mut diag = tpl_diag.into_ng_diagnostic();
                         enrich_diagnostic_guide(&mut diag);
-                        all.push(diag);
+                        per_file_ng.push(diag);
                     }
 
                     if run_extended {
@@ -1764,9 +1915,13 @@ impl NgCompiler {
                         );
                         for mut diag in ext_diags {
                             enrich_diagnostic_guide(&mut diag);
-                            all.push(diag);
+                            per_file_ng.push(diag);
                         }
                     }
+
+                    all.extend(per_file_ng.iter().cloned());
+                    self.ng_file_diagnostics_cache
+                        .insert(sf_key.to_owned(), per_file_ng);
                 }
             }
         }

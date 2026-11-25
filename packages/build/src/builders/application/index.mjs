@@ -234,7 +234,13 @@ export async function executeApplicationBuild(
   };
 
   const defineMap = {
-    ...(appOptions.optimization.scripts ? { ngDevMode: 'false' } : {}),
+    ...(appOptions.optimization.scripts
+      ? {
+          ngDevMode: 'false',
+          ngI18nClosureMode: 'false',
+          ...(appOptions.aot !== false ? { ngJitMode: 'false' } : {}),
+        }
+      : {}),
     ...(appOptions.define || {}),
   };
 

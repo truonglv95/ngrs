@@ -77,6 +77,7 @@ pub struct ComponentAnalysisData {
         Option<IndexMap<String, Vec<R3DeferPerComponentDependency>>>,
     pub schemas: Option<Vec<SchemaMetadata>>,
     pub decorator: Option<P<Node>>,
+    pub decorator_fields: IndexMap<String, P<Node>>,
     pub host_directives: Option<Vec<HostDirectiveMeta>>,
     pub raw_host_directives: Option<P<Node>>,
     pub host_binding_nodes: HostBindingNodes,

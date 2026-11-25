@@ -1,7 +1,9 @@
 /target
 Cargo.lock
 *.node
-node_modules/
+**/node_modules/
+benchmarks/.tmp/
+benchmarks/package-lock.json
 dist/
 .angular/
 .DS_Store

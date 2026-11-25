@@ -507,7 +507,7 @@ pub fn ensure_original_segment_links(mappings: &mut [Mapping]) {
         if indices.len() >= 2 {
             for pos in (0..indices.len() - 1).rev() {
                 let next_seg = mappings[indices[pos + 1]].original_segment.clone();
-                mappings[indices[pos]].original_segment.next = Some(Box::new(next_seg));
+                mappings[indices[pos]].original_segment.next = Some(Arc::new(next_seg));
             }
         }
     }

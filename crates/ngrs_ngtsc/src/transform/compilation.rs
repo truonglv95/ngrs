@@ -734,7 +734,22 @@ impl<'a> TraitCompiler<'a> {
                 analysis,
                 tr.resolution.as_ref(),
             ) {
+                let resolve_res = self.handlers[handler_idx].resolve_erased(
+                    &cls_decl,
+                    &updated_analysis,
+                    tr.symbol.as_ref(),
+                );
                 tr.analysis = Some(updated_analysis);
+                match resolve_res {
+                    Ok(res) => {
+                        tr.resolution = res.data;
+                        tr.resolve_diagnostics = res.diagnostics;
+                    }
+                    Err(err) => {
+                        tr.resolution = None;
+                        tr.resolve_diagnostics = Some(vec![err.to_diagnostic()]);
+                    }
+                }
             }
         }
     }

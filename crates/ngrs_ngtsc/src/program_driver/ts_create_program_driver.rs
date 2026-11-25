@@ -251,6 +251,9 @@ impl FS for OverlayVfs {
 struct UpdatedProgramHost {
     inner: Arc<dyn CompilerHost>,
     original_program: &'static Program,
+    old_program: &'static Program,
+    all_overlay_paths: FxHashSet<Path>,
+    changed_overlay_paths: FxHashSet<Path>,
     shim_suffixes: Vec<String>,
     shim_tagger: Mutex<ShimReferenceTagger>,
 }
@@ -259,12 +262,18 @@ impl UpdatedProgramHost {
     fn new(
         inner: Arc<dyn CompilerHost>,
         original_program: &'static Program,
+        old_program: &'static Program,
+        all_overlay_paths: FxHashSet<Path>,
+        changed_overlay_paths: FxHashSet<Path>,
         shim_extension_prefixes: &[String],
         shim_suffixes: Vec<String>,
     ) -> Self {
         Self {
             inner,
             original_program,
+            old_program,
+            all_overlay_paths,
+            changed_overlay_paths,
             shim_suffixes,
             shim_tagger: Mutex::new(ShimReferenceTagger::new(shim_extension_prefixes)),
         }
@@ -335,6 +344,58 @@ impl CompilerHost for UpdatedProgramHost {
             .original_program
             .get_source_file_by_path(&opts.path)
             .map(|sf| sf.canonical_source_file().unwrap_or(sf));
+
+        // Reuse already-parsed `SourceFile`s:
+        // 1. All `.d.ts` / `bundled:///` files from `original_program` (never shim-tagged).
+        // 2. Unchanged non-overlay user `.ts` files from `old_program` once `old_program` is
+        //    distinct from `original_program` (preserving untagged `referenced_files` on
+        //    `original_program` while `new_prog` is tagged for `getReuseTsProgram()`).
+        // 3. Unchanged `.ngtypecheck.ts` / inline overlay files from `old_program`.
+        if !self.all_overlay_paths.contains(&opts.path) {
+            if let Some(orig) = delegate_sf
+                && orig.canonical_source_file().is_none()
+                && (orig.is_declaration_file() || opts.file_name.starts_with("bundled:///"))
+            {
+                return Some(orig);
+            }
+            if !std::ptr::eq(self.old_program, self.original_program)
+                && let Some(old_user_sf) = self
+                    .old_program
+                    .get_source_file_by_path(&opts.path)
+                    .map(|sf| sf.canonical_source_file().unwrap_or(sf))
+                && old_user_sf.canonical_source_file().is_none()
+                && delegate_sf.is_some_and(|orig| old_user_sf.text() == orig.text())
+            {
+                if let Some(orig) = delegate_sf {
+                    copy_file_shim_data(orig, old_user_sf);
+                }
+                if self.should_tag_source_file(old_user_sf, delegate_sf) {
+                    self.shim_tagger
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .tag(old_user_sf);
+                }
+                return Some(old_user_sf);
+            }
+        } else if !self.changed_overlay_paths.contains(&opts.path)
+            && let Some(old_shim) = self
+                .old_program
+                .get_source_file_by_path(&opts.path)
+                .map(|sf| sf.canonical_source_file().unwrap_or(sf))
+            && old_shim.canonical_source_file().is_none()
+        {
+            if let Some(orig) = delegate_sf {
+                copy_file_shim_data(orig, old_shim);
+            }
+            if self.should_tag_source_file(old_shim, delegate_sf) {
+                self.shim_tagger
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .tag(old_shim);
+            }
+            return Some(old_shim);
+        }
+
         let sf = self.inner.get_source_file(opts)?;
         if let Some(orig) = delegate_sf {
             copy_file_shim_data(orig, sf);
@@ -574,6 +635,8 @@ impl ProgramDriver for TsCreateProgramDriver {
         let current_dir = self.original_host.get_current_directory();
         let mut single_changed_path: Option<Path> = None;
         let is_single_update = contents.len() == 1;
+        let mut changed_overlay_paths: FxHashSet<Path> =
+            FxHashSet::with_capacity_and_hasher(contents.len(), rustc_hash::FxBuildHasher);
 
         for (abs_path, update) in contents {
             let normalized_name =
@@ -582,6 +645,7 @@ impl ProgramDriver for TsCreateProgramDriver {
             if is_single_update {
                 single_changed_path = Some(path.clone());
             }
+            changed_overlay_paths.insert(path.clone());
 
             // Resolve `original_file` from `original_program` when `original_text` was supplied
             // without an explicit `P<SourceFile>` handle.
@@ -606,9 +670,14 @@ impl ProgramDriver for TsCreateProgramDriver {
 
         let mut overlay_map =
             FxHashMap::with_capacity_and_hasher(self.overlays.len(), rustc_hash::FxBuildHasher);
+        let mut all_overlay_paths =
+            FxHashSet::with_capacity_and_hasher(self.overlays.len(), rustc_hash::FxBuildHasher);
         for entry in self.overlays.values() {
             overlay_map.insert(entry.path.clone(), entry.clone());
+            all_overlay_paths.insert(entry.path.clone());
         }
+
+        let old_program = self.program;
 
         let overlay_vfs: Arc<dyn FS> = Arc::new(OverlayVfs::new(
             self.original_program,
@@ -626,12 +695,14 @@ impl ProgramDriver for TsCreateProgramDriver {
         let tagging_host = Arc::new(UpdatedProgramHost::new(
             base_updated_host,
             self.original_program,
+            old_program,
+            all_overlay_paths,
+            changed_overlay_paths,
             &self.shim_extension_prefixes,
             self.shim_suffixes.clone(),
         ));
         let updated_host: Arc<dyn CompilerHost> = Arc::clone(&tagging_host) as Arc<dyn CompilerHost>;
 
-        let old_program = self.program;
         retag_all_ts_files(old_program);
 
         let should_be_single_threaded =

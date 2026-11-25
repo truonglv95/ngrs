@@ -2,6 +2,8 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/sourcemaps/src/segment_marker.ts`.
 
+use std::sync::Arc;
+
 /// A marker indicating the start of a segment in a mapping, optionally linked to the next
 /// segment marker in the same original source file.
 ///
@@ -11,7 +13,19 @@ pub struct SegmentMarker {
     pub line: usize,
     pub column: usize,
     pub position: usize,
-    pub next: Option<Box<SegmentMarker>>,
+    pub next: Option<Arc<SegmentMarker>>,
+}
+
+impl Drop for SegmentMarker {
+    fn drop(&mut self) {
+        let mut cursor = self.next.take();
+        while let Some(arc) = cursor {
+            match Arc::try_unwrap(arc) {
+                Ok(mut inner) => cursor = inner.next.take(),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 impl SegmentMarker {
@@ -31,7 +45,7 @@ impl SegmentMarker {
             line,
             column,
             position,
-            next: Some(Box::new(next)),
+            next: Some(Arc::new(next)),
         }
     }
 

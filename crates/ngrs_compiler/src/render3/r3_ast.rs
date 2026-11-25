@@ -2,6 +2,11 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/render3/r3_ast.ts`
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
 use indexmap::IndexMap;
 
 use crate::core::SecurityContext;
@@ -12,6 +17,175 @@ use crate::i18n::i18n_ast::I18nMeta;
 use crate::ml_parser::ast as html;
 use crate::template_parser::binding_parser::BindingParser;
 use crate::util::ParseSourceSpan;
+
+macro_rules! arc_ast_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident ($inner:ident) {
+            $(pub $field:ident : $fty:ty,)*
+        }
+    ) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $inner {
+            $(pub $field : $fty,)*
+        }
+
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub struct $name(Arc<$inner>);
+
+        impl $name {
+            #[inline]
+            fn from_inner(inner: $inner) -> Self {
+                Self(Arc::new(inner))
+            }
+        }
+
+        impl Deref for $name {
+            type Target = $inner;
+
+            #[inline]
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl DerefMut for $name {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                Arc::make_mut(&mut self.0)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&*self.0, f)
+            }
+        }
+
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+            }
+        }
+    };
+    (
+        @eq_hash
+        $(#[$meta:meta])*
+        pub struct $name:ident ($inner:ident) {
+            $(pub $field:ident : $fty:ty,)*
+        }
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub struct $inner {
+            $(pub $field : $fty,)*
+        }
+
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub struct $name(Arc<$inner>);
+
+        impl $name {
+            #[inline]
+            fn from_inner(inner: $inner) -> Self {
+                Self(Arc::new(inner))
+            }
+        }
+
+        impl Deref for $name {
+            type Target = $inner;
+
+            #[inline]
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl DerefMut for $name {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                Arc::make_mut(&mut self.0)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&*self.0, f)
+            }
+        }
+
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl Hash for $name {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                (*self.0).hash(state);
+            }
+        }
+    };
+    (
+        @eq
+        $(#[$meta:meta])*
+        pub struct $name:ident ($inner:ident) {
+            $(pub $field:ident : $fty:ty,)*
+        }
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $inner {
+            $(pub $field : $fty,)*
+        }
+
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub struct $name(Arc<$inner>);
+
+        impl $name {
+            #[inline]
+            fn from_inner(inner: $inner) -> Self {
+                Self(Arc::new(inner))
+            }
+        }
+
+        impl Deref for $name {
+            type Target = $inner;
+
+            #[inline]
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl DerefMut for $name {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                Arc::make_mut(&mut self.0)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&*self.0, f)
+            }
+        }
+
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+            }
+        }
+
+        impl Eq for $name {}
+    };
+}
 
 /// Visitor interface used by control-flow, defer, content, and boundary block transformers
 /// to transform child HTML AST nodes into Render3 [`Node`]s.
@@ -24,7 +198,6 @@ pub trait HtmlToR3Visitor {
 }
 
 /// Render3 template AST node.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
     Comment(Comment),
@@ -136,20 +309,22 @@ impl Node {
     }
 }
 
-/// R3 `Node`-like wrapper for a raw `html.Comment` node, collected when `collect_comment_nodes`
-/// is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Comment {
-    pub value: String,
-    pub source_span: ParseSourceSpan,
+arc_ast_struct! {
+    @eq
+    /// R3 `Node`-like wrapper for a raw `html.Comment` node, collected when `collect_comment_nodes`
+    /// is enabled.
+    pub struct Comment(CommentInner) {
+        pub value: String,
+        pub source_span: ParseSourceSpan,
+    }
 }
 
 impl Comment {
     pub fn new(value: impl Into<String>, source_span: ParseSourceSpan) -> Self {
-        Self {
+        Self::from_inner(CommentInner {
             value: value.into(),
             source_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, _visitor: &mut V) -> V::Result {
@@ -157,19 +332,21 @@ impl Comment {
     }
 }
 
-/// Static text node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Text {
-    pub value: String,
-    pub source_span: ParseSourceSpan,
+arc_ast_struct! {
+    @eq
+    /// Static text node.
+    pub struct Text(TextInner) {
+        pub value: String,
+        pub source_span: ParseSourceSpan,
+    }
 }
 
 impl Text {
     pub fn new(value: impl Into<String>, source_span: ParseSourceSpan) -> Self {
-        Self {
+        Self::from_inner(TextInner {
             value: value.into(),
             source_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -177,21 +354,22 @@ impl Text {
     }
 }
 
-/// Interpolated text node (`{{ expr }}`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoundText {
-    pub value: ASTWithSource,
-    pub source_span: ParseSourceSpan,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// Interpolated text node (`{{ expr }}`).
+    pub struct BoundText(BoundTextInner) {
+        pub value: ASTWithSource,
+        pub source_span: ParseSourceSpan,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl BoundText {
     pub fn new(value: ASTWithSource, source_span: ParseSourceSpan, i18n: Option<I18nMeta>) -> Self {
-        Self {
+        Self::from_inner(BoundTextInner {
             value,
             source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -199,15 +377,17 @@ impl BoundText {
     }
 }
 
-/// Static text attribute on an element, `<ng-template>`, or `<ng-content>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextAttribute {
-    pub name: String,
-    pub value: String,
-    pub source_span: ParseSourceSpan,
-    pub key_span: Option<ParseSourceSpan>,
-    pub value_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    @eq
+    /// Static text attribute on an element, `<ng-template>`, or `<ng-content>`.
+    pub struct TextAttribute(TextAttributeInner) {
+        pub name: String,
+        pub value: String,
+        pub source_span: ParseSourceSpan,
+        pub key_span: Option<ParseSourceSpan>,
+        pub value_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl TextAttribute {
@@ -219,14 +399,14 @@ impl TextAttribute {
         value_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(TextAttributeInner {
             name: name.into(),
             value: value.into(),
             source_span,
             key_span,
             value_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -234,18 +414,19 @@ impl TextAttribute {
     }
 }
 
-/// Bound property/attribute/class/style/animation input (`[prop]="expr"`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoundAttribute {
-    pub name: String,
-    pub r#type: BindingType,
-    pub security_context: SecurityContext,
-    pub value: ASTWithSource,
-    pub unit: Option<String>,
-    pub source_span: ParseSourceSpan,
-    pub key_span: ParseSourceSpan,
-    pub value_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// Bound property/attribute/class/style/animation input (`[prop]="expr"`).
+    pub struct BoundAttribute(BoundAttributeInner) {
+        pub name: String,
+        pub r#type: BindingType,
+        pub security_context: SecurityContext,
+        pub value: ASTWithSource,
+        pub unit: Option<String>,
+        pub source_span: ParseSourceSpan,
+        pub key_span: ParseSourceSpan,
+        pub value_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl BoundAttribute {
@@ -260,7 +441,7 @@ impl BoundAttribute {
         value_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(BoundAttributeInner {
             name: name.into(),
             r#type,
             security_context,
@@ -270,7 +451,7 @@ impl BoundAttribute {
             key_span,
             value_span,
             i18n,
-        }
+        })
     }
 
     pub fn from_bound_element_property(
@@ -283,7 +464,7 @@ impl BoundAttribute {
                 prop.name, prop.source_span
             )
         });
-        Self {
+        Self::from_inner(BoundAttributeInner {
             name: prop.name,
             r#type: prop.binding_type,
             security_context: prop.security_context,
@@ -293,7 +474,7 @@ impl BoundAttribute {
             key_span,
             value_span: prop.value_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -301,17 +482,18 @@ impl BoundAttribute {
     }
 }
 
-/// Bound event listener (`(click)="handler()"`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoundEvent {
-    pub name: String,
-    pub r#type: ParsedEventType,
-    pub handler: ASTWithSource,
-    pub target: Option<String>,
-    pub phase: Option<String>,
-    pub source_span: ParseSourceSpan,
-    pub handler_span: ParseSourceSpan,
-    pub key_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// Bound event listener (`(click)="handler()"`).
+    pub struct BoundEvent(BoundEventInner) {
+        pub name: String,
+        pub r#type: ParsedEventType,
+        pub handler: ASTWithSource,
+        pub target: Option<String>,
+        pub phase: Option<String>,
+        pub source_span: ParseSourceSpan,
+        pub handler_span: ParseSourceSpan,
+        pub key_span: ParseSourceSpan,
+    }
 }
 
 impl BoundEvent {
@@ -325,7 +507,7 @@ impl BoundEvent {
         handler_span: ParseSourceSpan,
         key_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(BoundEventInner {
             name: name.into(),
             r#type,
             handler,
@@ -334,7 +516,7 @@ impl BoundEvent {
             source_span,
             handler_span,
             key_span,
-        }
+        })
     }
 
     pub fn from_parsed_event(event: ParsedEvent) -> Self {
@@ -348,7 +530,7 @@ impl BoundEvent {
         } else {
             None
         };
-        Self {
+        Self::from_inner(BoundEventInner {
             name: event.name,
             r#type: event.event_type,
             handler: event.handler,
@@ -357,7 +539,7 @@ impl BoundEvent {
             source_span: event.source_span,
             handler_span: event.handler_span,
             key_span: event.key_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -365,21 +547,22 @@ impl BoundEvent {
     }
 }
 
-/// DOM or component element node in a template.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Element {
-    pub name: String,
-    pub attributes: Vec<TextAttribute>,
-    pub inputs: Vec<BoundAttribute>,
-    pub outputs: Vec<BoundEvent>,
-    pub children: Vec<Node>,
-    pub references: Vec<Reference>,
-    pub is_self_closing: bool,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub is_void: bool,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// DOM or component element node in a template.
+    pub struct Element(ElementInner) {
+        pub name: String,
+        pub attributes: Vec<TextAttribute>,
+        pub inputs: Vec<BoundAttribute>,
+        pub outputs: Vec<BoundEvent>,
+        pub children: Vec<Node>,
+        pub references: Vec<Reference>,
+        pub is_self_closing: bool,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub is_void: bool,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl Element {
@@ -397,7 +580,7 @@ impl Element {
         is_void: bool,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(ElementInner {
             name: name.into(),
             attributes,
             inputs,
@@ -410,7 +593,7 @@ impl Element {
             end_source_span,
             is_void,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -418,15 +601,16 @@ impl Element {
     }
 }
 
-/// `when` deferred trigger (`BoundDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoundDeferredTrigger {
-    pub value: ASTWithSource,
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    /// `when` deferred trigger (`BoundDeferredTrigger`).
+    pub struct BoundDeferredTrigger(BoundDeferredTriggerInner) {
+        pub value: ASTWithSource,
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl BoundDeferredTrigger {
@@ -437,25 +621,27 @@ impl BoundDeferredTrigger {
         when_source_span: ParseSourceSpan,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(BoundDeferredTriggerInner {
             value,
             name_span: None,
             source_span,
             prefetch_span,
             when_or_on_source_span: Some(when_source_span),
             hydrate_span,
-        }
+        })
     }
 }
 
-/// `hydrate never` deferred trigger (`NeverDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NeverDeferredTrigger {
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    @eq
+    /// `hydrate never` deferred trigger (`NeverDeferredTrigger`).
+    pub struct NeverDeferredTrigger(NeverDeferredTriggerInner) {
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl NeverDeferredTrigger {
@@ -466,25 +652,26 @@ impl NeverDeferredTrigger {
         when_or_on_source_span: Option<ParseSourceSpan>,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(NeverDeferredTriggerInner {
             name_span,
             source_span,
             prefetch_span,
             when_or_on_source_span,
             hydrate_span,
-        }
+        })
     }
 }
 
-/// `on idle` deferred trigger (`IdleDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct IdleDeferredTrigger {
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
-    pub timeout: Option<f64>,
+arc_ast_struct! {
+    /// `on idle` deferred trigger (`IdleDeferredTrigger`).
+    pub struct IdleDeferredTrigger(IdleDeferredTriggerInner) {
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+        pub timeout: Option<f64>,
+    }
 }
 
 impl IdleDeferredTrigger {
@@ -496,25 +683,27 @@ impl IdleDeferredTrigger {
         hydrate_span: Option<ParseSourceSpan>,
         timeout: Option<f64>,
     ) -> Self {
-        Self {
+        Self::from_inner(IdleDeferredTriggerInner {
             name_span: Some(name_span),
             source_span,
             prefetch_span,
             when_or_on_source_span: on_source_span,
             hydrate_span,
             timeout,
-        }
+        })
     }
 }
 
-/// `on immediate` deferred trigger (`ImmediateDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImmediateDeferredTrigger {
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    @eq
+    /// `on immediate` deferred trigger (`ImmediateDeferredTrigger`).
+    pub struct ImmediateDeferredTrigger(ImmediateDeferredTriggerInner) {
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl ImmediateDeferredTrigger {
@@ -525,25 +714,27 @@ impl ImmediateDeferredTrigger {
         on_source_span: Option<ParseSourceSpan>,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(ImmediateDeferredTriggerInner {
             name_span,
             source_span,
             prefetch_span,
             when_or_on_source_span: on_source_span,
             hydrate_span,
-        }
+        })
     }
 }
 
-/// `on hover` deferred trigger (`HoverDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoverDeferredTrigger {
-    pub reference: Option<String>,
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    @eq
+    /// `on hover` deferred trigger (`HoverDeferredTrigger`).
+    pub struct HoverDeferredTrigger(HoverDeferredTriggerInner) {
+        pub reference: Option<String>,
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl HoverDeferredTrigger {
@@ -555,26 +746,27 @@ impl HoverDeferredTrigger {
         on_source_span: Option<ParseSourceSpan>,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(HoverDeferredTriggerInner {
             reference,
             name_span: Some(name_span),
             source_span,
             prefetch_span,
             when_or_on_source_span: on_source_span,
             hydrate_span,
-        }
+        })
     }
 }
 
-/// `on timer(...)` deferred trigger (`TimerDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct TimerDeferredTrigger {
-    pub delay: f64,
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    /// `on timer(...)` deferred trigger (`TimerDeferredTrigger`).
+    pub struct TimerDeferredTrigger(TimerDeferredTriggerInner) {
+        pub delay: f64,
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl TimerDeferredTrigger {
@@ -586,26 +778,28 @@ impl TimerDeferredTrigger {
         on_source_span: Option<ParseSourceSpan>,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(TimerDeferredTriggerInner {
             delay,
             name_span: Some(name_span),
             source_span,
             prefetch_span,
             when_or_on_source_span: on_source_span,
             hydrate_span,
-        }
+        })
     }
 }
 
-/// `on interaction` deferred trigger (`InteractionDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InteractionDeferredTrigger {
-    pub reference: Option<String>,
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    @eq
+    /// `on interaction` deferred trigger (`InteractionDeferredTrigger`).
+    pub struct InteractionDeferredTrigger(InteractionDeferredTriggerInner) {
+        pub reference: Option<String>,
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl InteractionDeferredTrigger {
@@ -617,27 +811,28 @@ impl InteractionDeferredTrigger {
         on_source_span: Option<ParseSourceSpan>,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(InteractionDeferredTriggerInner {
             reference,
             name_span: Some(name_span),
             source_span,
             prefetch_span,
             when_or_on_source_span: on_source_span,
             hydrate_span,
-        }
+        })
     }
 }
 
-/// `on viewport` deferred trigger (`ViewportDeferredTrigger`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ViewportDeferredTrigger {
-    pub reference: Option<String>,
-    pub options: Option<LiteralMap>,
-    pub name_span: Option<ParseSourceSpan>,
-    pub source_span: ParseSourceSpan,
-    pub prefetch_span: Option<ParseSourceSpan>,
-    pub when_or_on_source_span: Option<ParseSourceSpan>,
-    pub hydrate_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    /// `on viewport` deferred trigger (`ViewportDeferredTrigger`).
+    pub struct ViewportDeferredTrigger(ViewportDeferredTriggerInner) {
+        pub reference: Option<String>,
+        pub options: Option<LiteralMap>,
+        pub name_span: Option<ParseSourceSpan>,
+        pub source_span: ParseSourceSpan,
+        pub prefetch_span: Option<ParseSourceSpan>,
+        pub when_or_on_source_span: Option<ParseSourceSpan>,
+        pub hydrate_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl ViewportDeferredTrigger {
@@ -650,7 +845,7 @@ impl ViewportDeferredTrigger {
         on_source_span: Option<ParseSourceSpan>,
         hydrate_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(ViewportDeferredTriggerInner {
             reference,
             options,
             name_span: Some(name_span),
@@ -658,7 +853,7 @@ impl ViewportDeferredTrigger {
             prefetch_span,
             when_or_on_source_span: on_source_span,
             hydrate_span,
-        }
+        })
     }
 }
 
@@ -877,16 +1072,17 @@ impl DeferredBlockTriggers {
     }
 }
 
-/// `@placeholder` block connected to a [`DeferredBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeferredBlockPlaceholder {
-    pub children: Vec<Node>,
-    pub minimum_time: Option<f64>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@placeholder` block connected to a [`DeferredBlock`].
+    pub struct DeferredBlockPlaceholder(DeferredBlockPlaceholderInner) {
+        pub children: Vec<Node>,
+        pub minimum_time: Option<f64>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl DeferredBlockPlaceholder {
@@ -899,7 +1095,7 @@ impl DeferredBlockPlaceholder {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(DeferredBlockPlaceholderInner {
             children,
             minimum_time,
             name_span,
@@ -907,7 +1103,7 @@ impl DeferredBlockPlaceholder {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -915,17 +1111,18 @@ impl DeferredBlockPlaceholder {
     }
 }
 
-/// `@loading` block connected to a [`DeferredBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeferredBlockLoading {
-    pub children: Vec<Node>,
-    pub after_time: Option<f64>,
-    pub minimum_time: Option<f64>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@loading` block connected to a [`DeferredBlock`].
+    pub struct DeferredBlockLoading(DeferredBlockLoadingInner) {
+        pub children: Vec<Node>,
+        pub after_time: Option<f64>,
+        pub minimum_time: Option<f64>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl DeferredBlockLoading {
@@ -939,7 +1136,7 @@ impl DeferredBlockLoading {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(DeferredBlockLoadingInner {
             children,
             after_time,
             minimum_time,
@@ -948,7 +1145,7 @@ impl DeferredBlockLoading {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -956,15 +1153,16 @@ impl DeferredBlockLoading {
     }
 }
 
-/// `@error` block connected to a [`DeferredBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeferredBlockError {
-    pub children: Vec<Node>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@error` block connected to a [`DeferredBlock`].
+    pub struct DeferredBlockError(DeferredBlockErrorInner) {
+        pub children: Vec<Node>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl DeferredBlockError {
@@ -976,14 +1174,14 @@ impl DeferredBlockError {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(DeferredBlockErrorInner {
             children,
             name_span,
             source_span,
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -991,17 +1189,18 @@ impl DeferredBlockError {
     }
 }
 
-/// `@content` block node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContentBlock {
-    pub name: String,
-    pub variables: Vec<Variable>,
-    pub children: Vec<Node>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@content` block node.
+    pub struct ContentBlock(ContentBlockInner) {
+        pub name: String,
+        pub variables: Vec<Variable>,
+        pub children: Vec<Node>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl ContentBlock {
@@ -1015,7 +1214,7 @@ impl ContentBlock {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(ContentBlockInner {
             name: name.into(),
             variables,
             children,
@@ -1024,7 +1223,7 @@ impl ContentBlock {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1032,17 +1231,18 @@ impl ContentBlock {
     }
 }
 
-/// `@boundary` block node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoundaryBlock {
-    pub children: Vec<Node>,
-    pub error_blocks: Vec<BoundaryErrorBlock>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub main_block_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@boundary` block node.
+    pub struct BoundaryBlock(BoundaryBlockInner) {
+        pub children: Vec<Node>,
+        pub error_blocks: Vec<BoundaryErrorBlock>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub main_block_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl BoundaryBlock {
@@ -1056,7 +1256,7 @@ impl BoundaryBlock {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(BoundaryBlockInner {
             children,
             error_blocks,
             name_span,
@@ -1065,7 +1265,7 @@ impl BoundaryBlock {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1073,17 +1273,18 @@ impl BoundaryBlock {
     }
 }
 
-/// `@error` block connected to a [`BoundaryBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoundaryErrorBlock {
-    pub children: Vec<Node>,
-    pub context_variables: Vec<Variable>,
-    pub expression: Option<AST>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@error` block connected to a [`BoundaryBlock`].
+    pub struct BoundaryErrorBlock(BoundaryErrorBlockInner) {
+        pub children: Vec<Node>,
+        pub context_variables: Vec<Variable>,
+        pub expression: Option<AST>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl BoundaryErrorBlock {
@@ -1097,7 +1298,7 @@ impl BoundaryErrorBlock {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(BoundaryErrorBlockInner {
             children,
             context_variables,
             expression,
@@ -1106,7 +1307,7 @@ impl BoundaryErrorBlock {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1114,23 +1315,24 @@ impl BoundaryErrorBlock {
     }
 }
 
-/// `@defer` block node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeferredBlock {
-    pub children: Vec<Node>,
-    pub triggers: DeferredBlockTriggers,
-    pub prefetch_triggers: DeferredBlockTriggers,
-    pub hydrate_triggers: DeferredBlockTriggers,
-    pub placeholder: Option<DeferredBlockPlaceholder>,
-    pub loading: Option<DeferredBlockLoading>,
-    pub error: Option<DeferredBlockError>,
-    pub name_span: ParseSourceSpan,
-    pub source_span: ParseSourceSpan,
-    pub main_block_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub defined_name: Option<String>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@defer` block node.
+    pub struct DeferredBlock(DeferredBlockInner) {
+        pub children: Vec<Node>,
+        pub triggers: DeferredBlockTriggers,
+        pub prefetch_triggers: DeferredBlockTriggers,
+        pub hydrate_triggers: DeferredBlockTriggers,
+        pub placeholder: Option<DeferredBlockPlaceholder>,
+        pub loading: Option<DeferredBlockLoading>,
+        pub error: Option<DeferredBlockError>,
+        pub name_span: ParseSourceSpan,
+        pub source_span: ParseSourceSpan,
+        pub main_block_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub defined_name: Option<String>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl DeferredBlock {
@@ -1150,7 +1352,7 @@ impl DeferredBlock {
         defined_name: Option<String>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(DeferredBlockInner {
             children,
             triggers,
             prefetch_triggers,
@@ -1165,7 +1367,7 @@ impl DeferredBlock {
             end_source_span,
             defined_name,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1215,17 +1417,18 @@ impl DeferredBlock {
     }
 }
 
-/// `@switch` block node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SwitchBlock {
-    pub expression: ASTWithSource,
-    pub groups: Vec<SwitchBlockCaseGroup>,
-    pub unknown_blocks: Vec<UnknownBlock>,
-    pub exhaustive_check: Option<SwitchExhaustiveCheck>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// `@switch` block node.
+    pub struct SwitchBlock(SwitchBlockInner) {
+        pub expression: ASTWithSource,
+        pub groups: Vec<SwitchBlockCaseGroup>,
+        pub unknown_blocks: Vec<UnknownBlock>,
+        pub exhaustive_check: Option<SwitchExhaustiveCheck>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+    }
 }
 
 impl SwitchBlock {
@@ -1239,7 +1442,7 @@ impl SwitchBlock {
         end_source_span: Option<ParseSourceSpan>,
         name_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(SwitchBlockInner {
             expression,
             groups,
             unknown_blocks,
@@ -1248,7 +1451,7 @@ impl SwitchBlock {
             start_source_span,
             end_source_span,
             name_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1256,14 +1459,15 @@ impl SwitchBlock {
     }
 }
 
-/// `@case` or `@default` clause inside a [`SwitchBlockCaseGroup`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct SwitchBlockCase {
-    pub expression: Option<ASTWithSource>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// `@case` or `@default` clause inside a [`SwitchBlockCaseGroup`].
+    pub struct SwitchBlockCase(SwitchBlockCaseInner) {
+        pub expression: Option<ASTWithSource>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+    }
 }
 
 impl SwitchBlockCase {
@@ -1274,13 +1478,13 @@ impl SwitchBlockCase {
         end_source_span: Option<ParseSourceSpan>,
         name_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(SwitchBlockCaseInner {
             expression,
             source_span,
             start_source_span,
             end_source_span,
             name_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1288,16 +1492,17 @@ impl SwitchBlockCase {
     }
 }
 
-/// Group of one or more fallthrough [`SwitchBlockCase`]s sharing a body.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SwitchBlockCaseGroup {
-    pub cases: Vec<SwitchBlockCase>,
-    pub children: Vec<Node>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// Group of one or more fallthrough [`SwitchBlockCase`]s sharing a body.
+    pub struct SwitchBlockCaseGroup(SwitchBlockCaseGroupInner) {
+        pub cases: Vec<SwitchBlockCase>,
+        pub children: Vec<Node>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl SwitchBlockCaseGroup {
@@ -1310,7 +1515,7 @@ impl SwitchBlockCaseGroup {
         name_span: ParseSourceSpan,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(SwitchBlockCaseGroupInner {
             cases,
             children,
             source_span,
@@ -1318,7 +1523,7 @@ impl SwitchBlockCaseGroup {
             end_source_span,
             name_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1326,14 +1531,15 @@ impl SwitchBlockCaseGroup {
     }
 }
 
-/// `@default never` exhaustive check inside a [`SwitchBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct SwitchExhaustiveCheck {
-    pub expression: Option<ASTWithSource>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// `@default never` exhaustive check inside a [`SwitchBlock`].
+    pub struct SwitchExhaustiveCheck(SwitchExhaustiveCheckInner) {
+        pub expression: Option<ASTWithSource>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+    }
 }
 
 impl SwitchExhaustiveCheck {
@@ -1344,13 +1550,13 @@ impl SwitchExhaustiveCheck {
         end_source_span: Option<ParseSourceSpan>,
         name_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(SwitchExhaustiveCheckInner {
             expression,
             source_span,
             start_source_span,
             end_source_span,
             name_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1358,22 +1564,23 @@ impl SwitchExhaustiveCheck {
     }
 }
 
-/// `@for` loop block node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForLoopBlock {
-    pub item: Variable,
-    pub expression: ASTWithSource,
-    pub track_by: Option<ASTWithSource>,
-    pub track_keyword_span: Option<ParseSourceSpan>,
-    pub context_variables: Vec<Variable>,
-    pub children: Vec<Node>,
-    pub empty: Option<ForLoopBlockEmpty>,
-    pub source_span: ParseSourceSpan,
-    pub main_block_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@for` loop block node.
+    pub struct ForLoopBlock(ForLoopBlockInner) {
+        pub item: Variable,
+        pub expression: ASTWithSource,
+        pub track_by: Option<ASTWithSource>,
+        pub track_keyword_span: Option<ParseSourceSpan>,
+        pub context_variables: Vec<Variable>,
+        pub children: Vec<Node>,
+        pub empty: Option<ForLoopBlockEmpty>,
+        pub source_span: ParseSourceSpan,
+        pub main_block_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl ForLoopBlock {
@@ -1392,7 +1599,7 @@ impl ForLoopBlock {
         name_span: ParseSourceSpan,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(ForLoopBlockInner {
             item,
             expression,
             track_by,
@@ -1406,7 +1613,7 @@ impl ForLoopBlock {
             end_source_span,
             name_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1414,15 +1621,16 @@ impl ForLoopBlock {
     }
 }
 
-/// `@empty` block connected to a [`ForLoopBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForLoopBlockEmpty {
-    pub children: Vec<Node>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `@empty` block connected to a [`ForLoopBlock`].
+    pub struct ForLoopBlockEmpty(ForLoopBlockEmptyInner) {
+        pub children: Vec<Node>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl ForLoopBlockEmpty {
@@ -1434,14 +1642,14 @@ impl ForLoopBlockEmpty {
         name_span: ParseSourceSpan,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(ForLoopBlockEmptyInner {
             children,
             source_span,
             start_source_span,
             end_source_span,
             name_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1449,14 +1657,15 @@ impl ForLoopBlockEmpty {
     }
 }
 
-/// `@if` block node containing one or more [`IfBlockBranch`]es.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IfBlock {
-    pub branches: Vec<IfBlockBranch>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// `@if` block node containing one or more [`IfBlockBranch`]es.
+    pub struct IfBlock(IfBlockInner) {
+        pub branches: Vec<IfBlockBranch>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+    }
 }
 
 impl IfBlock {
@@ -1467,13 +1676,13 @@ impl IfBlock {
         end_source_span: Option<ParseSourceSpan>,
         name_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(IfBlockInner {
             branches,
             source_span,
             start_source_span,
             end_source_span,
             name_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1481,17 +1690,18 @@ impl IfBlock {
     }
 }
 
-/// Single branch (`@if`, `@else if`, or `@else`) of an [`IfBlock`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct IfBlockBranch {
-    pub expression: Option<ASTWithSource>,
-    pub children: Vec<Node>,
-    pub expression_alias: Option<Variable>,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub name_span: ParseSourceSpan,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// Single branch (`@if`, `@else if`, or `@else`) of an [`IfBlock`].
+    pub struct IfBlockBranch(IfBlockBranchInner) {
+        pub expression: Option<ASTWithSource>,
+        pub children: Vec<Node>,
+        pub expression_alias: Option<Variable>,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub name_span: ParseSourceSpan,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl IfBlockBranch {
@@ -1505,7 +1715,7 @@ impl IfBlockBranch {
         name_span: ParseSourceSpan,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(IfBlockBranchInner {
             expression,
             children,
             expression_alias,
@@ -1514,7 +1724,7 @@ impl IfBlockBranch {
             end_source_span,
             name_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1522,12 +1732,14 @@ impl IfBlockBranch {
     }
 }
 
-/// Unrecognized `@block` node preserved for diagnostics and IDE completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnknownBlock {
-    pub name: String,
-    pub source_span: ParseSourceSpan,
-    pub name_span: ParseSourceSpan,
+arc_ast_struct! {
+    @eq
+    /// Unrecognized `@block` node preserved for diagnostics and IDE completion.
+    pub struct UnknownBlock(UnknownBlockInner) {
+        pub name: String,
+        pub source_span: ParseSourceSpan,
+        pub name_span: ParseSourceSpan,
+    }
 }
 
 impl UnknownBlock {
@@ -1536,11 +1748,11 @@ impl UnknownBlock {
         source_span: ParseSourceSpan,
         name_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(UnknownBlockInner {
             name: name.into(),
             source_span,
             name_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1548,14 +1760,15 @@ impl UnknownBlock {
     }
 }
 
-/// `@let name = expr;` declaration node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LetDeclaration {
-    pub name: String,
-    pub value: ASTWithSource,
-    pub source_span: ParseSourceSpan,
-    pub name_span: ParseSourceSpan,
-    pub value_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// `@let name = expr;` declaration node.
+    pub struct LetDeclaration(LetDeclarationInner) {
+        pub name: String,
+        pub value: ASTWithSource,
+        pub source_span: ParseSourceSpan,
+        pub name_span: ParseSourceSpan,
+        pub value_span: ParseSourceSpan,
+    }
 }
 
 impl LetDeclaration {
@@ -1566,13 +1779,13 @@ impl LetDeclaration {
         name_span: ParseSourceSpan,
         value_span: ParseSourceSpan,
     ) -> Self {
-        Self {
+        Self::from_inner(LetDeclarationInner {
             name: name.into(),
             value,
             source_span,
             name_span,
             value_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1581,7 +1794,6 @@ impl LetDeclaration {
 }
 
 /// Entry in [`Template::template_attrs`] (`BoundAttribute | TextAttribute` in TypeScript).
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplateAttr {
     Text(TextAttribute),
@@ -1611,22 +1823,23 @@ impl TemplateAttr {
     }
 }
 
-/// `<ng-template>` or inline structural-directive wrapper template node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Template {
-    pub tag_name: Option<String>,
-    pub attributes: Vec<TextAttribute>,
-    pub inputs: Vec<BoundAttribute>,
-    pub outputs: Vec<BoundEvent>,
-    pub template_attrs: Vec<TemplateAttr>,
-    pub children: Vec<Node>,
-    pub references: Vec<Reference>,
-    pub variables: Vec<Variable>,
-    pub is_self_closing: bool,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `<ng-template>` or inline structural-directive wrapper template node.
+    pub struct Template(TemplateInner) {
+        pub tag_name: Option<String>,
+        pub attributes: Vec<TextAttribute>,
+        pub inputs: Vec<BoundAttribute>,
+        pub outputs: Vec<BoundEvent>,
+        pub template_attrs: Vec<TemplateAttr>,
+        pub children: Vec<Node>,
+        pub references: Vec<Reference>,
+        pub variables: Vec<Variable>,
+        pub is_self_closing: bool,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl Template {
@@ -1645,7 +1858,7 @@ impl Template {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(TemplateInner {
             tag_name,
             attributes,
             inputs,
@@ -1659,7 +1872,7 @@ impl Template {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1667,18 +1880,19 @@ impl Template {
     }
 }
 
-/// `<ng-content>` projection node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Content {
-    pub name: String,
-    pub selector: String,
-    pub attributes: Vec<TextAttribute>,
-    pub children: Vec<Node>,
-    pub is_self_closing: bool,
-    pub source_span: ParseSourceSpan,
-    pub start_source_span: ParseSourceSpan,
-    pub end_source_span: Option<ParseSourceSpan>,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// `<ng-content>` projection node.
+    pub struct Content(ContentInner) {
+        pub name: String,
+        pub selector: String,
+        pub attributes: Vec<TextAttribute>,
+        pub children: Vec<Node>,
+        pub is_self_closing: bool,
+        pub source_span: ParseSourceSpan,
+        pub start_source_span: ParseSourceSpan,
+        pub end_source_span: Option<ParseSourceSpan>,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl Content {
@@ -1692,7 +1906,7 @@ impl Content {
         end_source_span: Option<ParseSourceSpan>,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(ContentInner {
             name: "ng-content".to_string(),
             selector: selector.into(),
             attributes,
@@ -1702,7 +1916,7 @@ impl Content {
             start_source_span,
             end_source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1710,14 +1924,16 @@ impl Content {
     }
 }
 
-/// Template variable (`let-item` or microsyntax/control-flow variable).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Variable {
-    pub name: String,
-    pub value: String,
-    pub source_span: ParseSourceSpan,
-    pub key_span: ParseSourceSpan,
-    pub value_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    @eq_hash
+    /// Template variable (`let-item` or microsyntax/control-flow variable).
+    pub struct Variable(VariableInner) {
+        pub name: String,
+        pub value: String,
+        pub source_span: ParseSourceSpan,
+        pub key_span: ParseSourceSpan,
+        pub value_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl Variable {
@@ -1728,13 +1944,13 @@ impl Variable {
         key_span: ParseSourceSpan,
         value_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(VariableInner {
             name: name.into(),
             value: value.into(),
             source_span,
             key_span,
             value_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1742,14 +1958,16 @@ impl Variable {
     }
 }
 
-/// Local template reference (`#ref` or `ref-foo`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Reference {
-    pub name: String,
-    pub value: String,
-    pub source_span: ParseSourceSpan,
-    pub key_span: ParseSourceSpan,
-    pub value_span: Option<ParseSourceSpan>,
+arc_ast_struct! {
+    @eq_hash
+    /// Local template reference (`#ref` or `ref-foo`).
+    pub struct Reference(ReferenceInner) {
+        pub name: String,
+        pub value: String,
+        pub source_span: ParseSourceSpan,
+        pub key_span: ParseSourceSpan,
+        pub value_span: Option<ParseSourceSpan>,
+    }
 }
 
 impl Reference {
@@ -1760,13 +1978,13 @@ impl Reference {
         key_span: ParseSourceSpan,
         value_span: Option<ParseSourceSpan>,
     ) -> Self {
-        Self {
+        Self::from_inner(ReferenceInner {
             name: name.into(),
             value: value.into(),
             source_span,
             key_span,
             value_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1775,7 +1993,6 @@ impl Reference {
 }
 
 /// Value stored in [`Icu::placeholders`] (`Text | BoundText` in TypeScript).
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum IcuPlaceholderValue {
     Text(Text),
@@ -1791,13 +2008,14 @@ impl IcuPlaceholderValue {
     }
 }
 
-/// ICU message expansion node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Icu {
-    pub vars: IndexMap<String, BoundText>,
-    pub placeholders: IndexMap<String, IcuPlaceholderValue>,
-    pub source_span: ParseSourceSpan,
-    pub i18n: Option<I18nMeta>,
+arc_ast_struct! {
+    /// ICU message expansion node.
+    pub struct Icu(IcuInner) {
+        pub vars: IndexMap<String, BoundText>,
+        pub placeholders: IndexMap<String, IcuPlaceholderValue>,
+        pub source_span: ParseSourceSpan,
+        pub i18n: Option<I18nMeta>,
+    }
 }
 
 impl Icu {
@@ -1807,12 +2025,12 @@ impl Icu {
         source_span: ParseSourceSpan,
         i18n: Option<I18nMeta>,
     ) -> Self {
-        Self {
+        Self::from_inner(IcuInner {
             vars,
             placeholders,
             source_span,
             i18n,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, visitor: &mut V) -> V::Result {
@@ -1820,13 +2038,14 @@ impl Icu {
     }
 }
 
-/// AST node representing the host element of a directive (used for type checking).
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostElement {
-    pub tag_names: Vec<String>,
-    pub bindings: Vec<BoundAttribute>,
-    pub listeners: Vec<BoundEvent>,
-    pub source_span: ParseSourceSpan,
+arc_ast_struct! {
+    /// AST node representing the host element of a directive (used for type checking).
+    pub struct HostElement(HostElementInner) {
+        pub tag_names: Vec<String>,
+        pub bindings: Vec<BoundAttribute>,
+        pub listeners: Vec<BoundEvent>,
+        pub source_span: ParseSourceSpan,
+    }
 }
 
 impl HostElement {
@@ -1840,12 +2059,12 @@ impl HostElement {
             !tag_names.is_empty(),
             "HostElement must have at least one tag name."
         );
-        Self {
+        Self::from_inner(HostElementInner {
             tag_names,
             bindings,
             listeners,
             source_span,
-        }
+        })
     }
 
     pub fn visit<V: Visitor + ?Sized>(&self, _visitor: &mut V) -> V::Result {
@@ -2115,5 +2334,44 @@ pub fn walk_deferred_block<V: RecursiveVisitor + ?Sized>(
     }
     if let Some(e) = &deferred.error {
         visitor.visit_deferred_block_error(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::{ParseLocation, ParseSourceFile};
+
+    #[test]
+    fn node_is_compact_and_clones_share_subtrees_via_arc() {
+        assert!(
+            std::mem::size_of::<Node>() <= 24,
+            "expected compact Arc-backed Node (<= 24 bytes), got {} bytes",
+            std::mem::size_of::<Node>()
+        );
+
+        let file = Arc::new(ParseSourceFile::new("<div>hello</div>", "comp.html"));
+        let start = ParseLocation::new(Arc::clone(&file), 0, 0, 0);
+        let end = ParseLocation::new(file, 16, 0, 16);
+        let span = ParseSourceSpan::new(start, end);
+
+        let child = Node::Text(Text::new("hello", span.clone()));
+        let el = Element::new(
+            "div",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![child],
+            Vec::new(),
+            false,
+            span.clone(),
+            span,
+            None,
+            false,
+            None,
+        );
+        let cloned = el.clone();
+        assert!(Arc::ptr_eq(&el.0, &cloned.0));
+        assert_eq!(el, cloned);
     }
 }

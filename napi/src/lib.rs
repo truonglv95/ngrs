@@ -38,8 +38,9 @@ use ngrs_compiler::{
     make_binding_parser, parse_template,
 };
 use ngrs_ngtsc::core::{
-    CompilationTicket, DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgCompilerHost, NgCompilerOptions,
-    NgEmitResult, NgIncrementalState, fresh_compilation_ticket, incremental_from_state_ticket,
+    DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgCompilerHost, NgCompilerOptions, NgEmitResult,
+    NgIncrementalState, fresh_compilation_ticket, incremental_from_state_ticket,
+    resource_change_ticket,
 };
 use ngrs_ngtsc::diagnostics::{
     ErrorCode, NgDiagnostic, NgDiagnosticCategory, ng_error_code,
@@ -874,10 +875,12 @@ pub struct NapiProjectCompiler {
     fs_dyn: Arc<dyn FileSystem>,
     cached_config: ParsedConfiguration,
     has_explicit_files_list: bool,
+    live_compiler: Option<NgCompiler>,
     prior_program: Option<&'static Program>,
     prior_state: Option<NgIncrementalState>,
     file_versions: IndexMap<AbsoluteFsPath, String>,
     source_file_cache: Arc<Mutex<FxHashMap<String, P<SourceFile>>>>,
+    canon_cache: Mutex<FxHashMap<String, String>>,
     cached_js: HashMap<String, String>,
     emitted_by_output_path: IndexMap<String, NapiEmittedFile>,
     source_to_output_path: HashMap<String, String>,
@@ -943,10 +946,12 @@ impl NapiProjectCompiler {
             fs_dyn,
             cached_config,
             has_explicit_files_list,
+            live_compiler: None,
             prior_program: None,
             prior_state: None,
             file_versions: IndexMap::new(),
             source_file_cache: Arc::new(Mutex::new(FxHashMap::default())),
+            canon_cache: Mutex::new(FxHashMap::default()),
             cached_js: HashMap::new(),
             emitted_by_output_path: IndexMap::new(),
             source_to_output_path: HashMap::new(),
@@ -957,7 +962,7 @@ impl NapiProjectCompiler {
             file_to_hmr_ids: HashMap::new(),
         };
 
-        let _ = instance.execute_compilation(None, false);
+        let _ = instance.execute_compilation(None, false, &[], false);
         Ok(instance)
     }
 
@@ -1081,6 +1086,7 @@ impl NapiProjectCompiler {
         set_file_system(Arc::clone(&self.fs_dyn));
 
         let mut modified_resources: FxHashSet<String> = FxHashSet::default();
+        let mut changed_ts_files: Vec<String> = Vec::new();
         let mut any_ts_or_config_change = false;
         let mut needs_config_reload = false;
         let mut reset_incremental = false;
@@ -1092,6 +1098,7 @@ impl NapiProjectCompiler {
             let existing_roots = self.cached_config.root_names.clone();
             for root in &existing_roots {
                 if self.refresh_ts_file_if_changed(root) {
+                    push_unique_string(&mut changed_ts_files, root.clone());
                     any_ts_or_config_change = true;
                 }
             }
@@ -1139,6 +1146,7 @@ impl NapiProjectCompiler {
                 }
                 for rep_path in replaced_targets {
                     self.invalidate_ts_path(&rep_path);
+                    push_unique_string(&mut changed_ts_files, rep_path);
                     any_ts_or_config_change = true;
                 }
 
@@ -1147,6 +1155,7 @@ impl NapiProjectCompiler {
                     for k in &keys {
                         self.invalidate_ts_path(k);
                     }
+                    push_unique_string(&mut changed_ts_files, primary.clone());
                     let abs_primary = AbsoluteFsPath::new_unchecked(primary.clone());
                     let exists_now = self.fs_dyn.exists(&abs_primary);
                     let was_known_root = keys.iter().any(|k| known_roots.contains(k));
@@ -1191,10 +1200,12 @@ impl NapiProjectCompiler {
         }
 
         if reset_incremental {
+            self.live_compiler = None;
             self.prior_program = None;
             self.prior_state = None;
             self.file_versions.clear();
             self.source_file_cache.lock().unwrap().clear();
+            self.canon_cache.lock().unwrap().clear();
         }
 
         if needs_config_reload {
@@ -1209,11 +1220,15 @@ impl NapiProjectCompiler {
 
         let only_resources_changed = !any_ts_or_config_change
             && !modified_resources.is_empty()
-            && self.prior_program.is_some()
-            && self.prior_state.is_some();
+            && self.live_compiler.is_some();
         let mod_opt = (!modified_resources.is_empty()).then_some(modified_resources);
 
-        self.execute_compilation(mod_opt, only_resources_changed)
+        self.execute_compilation(
+            mod_opt,
+            only_resources_changed,
+            &changed_ts_files,
+            needs_config_reload,
+        )
     }
 
     fn lookup_keys_for_path(&self, raw_path: &str) -> Vec<String> {
@@ -1222,7 +1237,7 @@ impl NapiProjectCompiler {
             return Vec::new();
         }
 
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(2);
         let resolved = if self.os_fs.is_rooted(stripped) {
             self.os_fs.resolve(&[stripped])
         } else {
@@ -1240,10 +1255,19 @@ impl NapiProjectCompiler {
         };
 
         let resolved_norm = normalize_forward_slashes(resolved.as_str());
-        push_unique_string(&mut out, resolved_norm);
+        let canonical_norm = if let Some(cached) = self.canon_cache.lock().unwrap().get(&resolved_norm).cloned() {
+            cached
+        } else {
+            let canonical = canonicalize_with_existing_ancestor(&resolved, &self.os_fs);
+            let norm = normalize_forward_slashes(canonical.as_str());
+            self.canon_cache
+                .lock()
+                .unwrap()
+                .insert(resolved_norm.clone(), norm.clone());
+            norm
+        };
 
-        let canonical = canonicalize_with_existing_ancestor(&resolved, &self.os_fs);
-        let canonical_norm = normalize_forward_slashes(canonical.as_str());
+        push_unique_string(&mut out, resolved_norm);
         push_unique_string(&mut out, canonical_norm);
 
         out
@@ -1331,6 +1355,8 @@ impl NapiProjectCompiler {
         &mut self,
         modified_resources: Option<FxHashSet<String>>,
         only_resources_changed: bool,
+        changed_ts_files: &[String],
+        needs_config_reload: bool,
     ) -> NapiRebuildResult {
         let config = self.cached_config.clone();
         if !config.errors.is_empty() && config.root_names.is_empty() {
@@ -1350,34 +1376,56 @@ impl NapiProjectCompiler {
             .as_ref()
             .map(|set| set.iter().map(|s| path_str_to_abs_path(s)).collect());
 
-        let mut host = NgCompilerHost::wrap_with_resources(
-            Arc::clone(&self.fs_dyn),
-            config.root_names.iter().cloned(),
-            &config.ng_options,
-            modified_resources,
-            None,
-        );
+        let prev_live_compiler = self.live_compiler.take();
+        let fallback_prior = self.prior_program.take().zip(self.prior_state.take());
+        let is_incremental_build = prev_live_compiler.is_some() || fallback_prior.is_some();
 
-        let prior_pair = self.prior_program.take().zip(self.prior_state.take());
+        let mut compiler = if only_resources_changed
+            && modified_abs_set.as_ref().is_some_and(|m| !m.is_empty())
+            && let Some(prev_compiler) = prev_live_compiler
+        {
+            NgCompiler::from_ticket(
+                resource_change_ticket(prev_compiler, modified_abs_set.unwrap_or_default()),
+                config.ng_options.clone(),
+            )
+        } else {
+            let mut host = NgCompilerHost::wrap_with_resources(
+                Arc::clone(&self.fs_dyn),
+                config.root_names.iter().cloned(),
+                &config.ng_options,
+                modified_resources,
+                None,
+            );
 
-        let ticket = match prior_pair {
-            Some((old_program, old_state))
-                if only_resources_changed
-                    && modified_abs_set.as_ref().is_some_and(|m| !m.is_empty()) =>
+            let extracted_prior = if let Some(mut prev_comp) = prev_live_compiler {
+                let old_prog = prev_comp.program();
+                let old_tc_prog = prev_comp.get_current_program();
+                let old_state = prev_comp.incremental_state();
+                let (ts_diags, ng_diags) = prev_comp.take_diagnostic_caches();
+                drop(prev_comp);
+                Some((old_prog, Some(old_tc_prog), old_state, ts_diags, ng_diags))
+            } else {
+                fallback_prior.map(|(old_prog, old_state)| {
+                    (
+                        old_prog,
+                        None,
+                        old_state,
+                        FxHashMap::default(),
+                        FxHashMap::default(),
+                    )
+                })
+            };
+
+            if let Some((old_program, old_tc_program, old_state, prev_ts_diags, prev_ng_diags)) =
+                extracted_prior
             {
-                let adapter = host.create_adapter(old_program, &config.ng_options);
-                CompilationTicket::ResourceChange {
-                    program: old_program,
-                    old_state,
-                    adapter: Box::new(adapter),
-                    modified_resource_files: modified_abs_set.unwrap_or_default(),
-                }
-            }
-            Some((old_program, old_state)) => {
                 if let Some(shims) = old_state.prior_type_check_shim_texts()
                     && !shims.is_empty()
                 {
                     host.set_prior_shim_texts(shims.clone());
+                }
+                if let Some(tc_prog) = old_tc_program {
+                    host.set_prior_shim_program(tc_prog);
                 }
                 let caching_host = Arc::new(ProjectSourceFileCacheHost {
                     inner: host.effective_tsrs_host(),
@@ -1387,20 +1435,35 @@ impl NapiProjectCompiler {
                 });
                 host = host.with_custom_tsrs_host(caching_host);
 
+                let single_changed = (!needs_config_reload && changed_ts_files.len() == 1)
+                    .then(|| changed_ts_files[0].as_str());
+
                 // MANDATORY TSRS SAFETY RULE: Always enforce single-threaded program creation!
-                let new_program = host.create_single_threaded_program(config.ng_options.ts_options);
+                let new_program = host.create_or_reuse_single_threaded_program(
+                    config.ng_options.ts_options,
+                    Some(old_program),
+                    single_changed,
+                );
                 self.sync_program_file_versions(new_program);
                 let adapter = host.create_adapter(new_program, &config.ng_options);
-                incremental_from_state_ticket(
+                let ticket = incremental_from_state_ticket(
                     old_program,
                     old_state,
                     new_program,
                     Box::new(adapter),
                     Some(self.file_versions.clone()),
                     modified_abs_set,
-                )
-            }
-            None => {
+                );
+                let mut next_compiler = NgCompiler::from_ticket(ticket, config.ng_options.clone());
+                if !needs_config_reload {
+                    next_compiler.seed_incremental_diagnostic_caches(
+                        old_program,
+                        prev_ts_diags,
+                        prev_ng_diags,
+                    );
+                }
+                next_compiler
+            } else {
                 let caching_host = Arc::new(ProjectSourceFileCacheHost {
                     inner: host.effective_tsrs_host(),
                     cache: Arc::clone(&self.source_file_cache),
@@ -1413,20 +1476,21 @@ impl NapiProjectCompiler {
                 let program = host.create_single_threaded_program(config.ng_options.ts_options);
                 self.sync_program_file_versions(program);
                 let adapter = host.create_adapter(program, &config.ng_options);
-                fresh_compilation_ticket(
+                let ticket = fresh_compilation_ticket(
                     program,
                     Box::new(adapter),
                     Some(self.file_versions.clone()),
-                )
+                );
+                NgCompiler::from_ticket(ticket, config.ng_options.clone())
             }
         };
-
-        let mut compiler = NgCompiler::from_ticket(ticket, config.ng_options.clone());
 
         let mut raw_diags = config.errors.clone();
         raw_diags.extend(compiler.get_diagnostics());
 
-        self.refresh_resource_dependency_caches(&mut compiler);
+        if !only_resources_changed {
+            self.refresh_resource_dependency_caches(&mut compiler);
+        }
 
         let has_blocking_error = config.ng_options.compilation_mode != CompilationMode::Local
             && raw_diags
@@ -1438,10 +1502,12 @@ impl NapiProjectCompiler {
         } else {
             let emit_result = compiler.emit();
             raw_diags.extend(emit_result.diagnostics.iter().cloned());
-            let outputs =
+            let (outputs, reemitted_sf_names) =
                 self.update_emitted_caches(compiler.program(), &config.ts_options, &emit_result);
             if config.ng_options.enable_hmr {
-                self.refresh_hmr_update_caches(&mut compiler);
+                let hmr_filter =
+                    (is_incremental_build && !needs_config_reload).then_some(&reemitted_sf_names);
+                self.refresh_hmr_update_caches(&mut compiler, hmr_filter);
             }
             outputs
         };
@@ -1455,6 +1521,7 @@ impl NapiProjectCompiler {
 
         self.prior_program = Some(compiler.program());
         self.prior_state = Some(compiler.incremental_state());
+        self.live_compiler = Some(compiler);
 
         NapiRebuildResult {
             emitted_files: emitted_this_build,
@@ -1501,7 +1568,17 @@ impl NapiProjectCompiler {
         self.resource_to_owners = new_res_to_owners;
     }
 
-    fn refresh_hmr_update_caches(&mut self, compiler: &mut NgCompiler) {
+    fn refresh_hmr_update_caches(
+        &mut self,
+        compiler: &mut NgCompiler,
+        filter_sf_names: Option<&FxHashSet<String>>,
+    ) {
+        if let Some(filter) = filter_sf_names
+            && filter.is_empty()
+        {
+            return;
+        }
+
         let program = compiler.program();
         let mut sf_classes: Vec<(String, Vec<(String, ClassDeclaration)>)> = Vec::new();
 
@@ -1514,25 +1591,44 @@ impl NapiProjectCompiler {
             {
                 continue;
             }
+            if let Some(filter) = filter_sf_names
+                && !filter.contains(sf.file_name())
+            {
+                continue;
+            }
             let mut classes_in_sf = Vec::new();
             for &stmt in sf.statements.nodes() {
                 if let Some(class_decl) = ClassDeclaration::try_from_node(stmt) {
                     classes_in_sf.push((class_decl.name.clone(), class_decl));
                 }
             }
-            if !classes_in_sf.is_empty() {
+            if !classes_in_sf.is_empty() || filter_sf_names.is_some() {
                 sf_classes.push((sf.file_name().to_owned(), classes_in_sf));
             }
         }
 
-        let mut new_updates = HashMap::new();
-        let mut new_file_ids: HashMap<String, Vec<String>> = HashMap::new();
+        if filter_sf_names.is_none() {
+            self.hmr_updates.clear();
+            self.file_to_hmr_ids.clear();
+        }
 
         for (sf_name, classes) in sf_classes {
-            let emitted_js = self
-                .lookup_keys_for_path(&sf_name)
-                .into_iter()
-                .find_map(|k| self.cached_js.get(&k).cloned())
+            let sf_keys = self.lookup_keys_for_path(&sf_name);
+            if filter_sf_names.is_some() {
+                for key in &sf_keys {
+                    if let Some(old_ids) = self.file_to_hmr_ids.remove(key) {
+                        for old_id in old_ids {
+                            let decoded = percent_decode_str(&old_id);
+                            self.hmr_updates.remove(&old_id);
+                            self.hmr_updates.remove(&decoded);
+                        }
+                    }
+                }
+            }
+
+            let emitted_js = sf_keys
+                .iter()
+                .find_map(|k| self.cached_js.get(k).cloned())
                 .unwrap_or_default();
 
             let mut ids_for_sf = Vec::new();
@@ -1542,21 +1638,18 @@ impl NapiProjectCompiler {
                 };
                 if let Some(encoded_id) = extract_hmr_id_from_emitted_js(&emitted_js, &class_name) {
                     let decoded_id = percent_decode_str(&encoded_id);
-                    new_updates.insert(encoded_id.clone(), update_js.clone());
-                    new_updates.insert(decoded_id, update_js);
+                    self.hmr_updates.insert(encoded_id.clone(), update_js.clone());
+                    self.hmr_updates.insert(decoded_id, update_js);
                     push_unique_string(&mut ids_for_sf, encoded_id);
                 }
             }
 
             if !ids_for_sf.is_empty() {
-                for key in self.lookup_keys_for_path(&sf_name) {
-                    new_file_ids.insert(key, ids_for_sf.clone());
+                for key in sf_keys {
+                    self.file_to_hmr_ids.insert(key, ids_for_sf.clone());
                 }
             }
         }
-
-        self.hmr_updates = new_updates;
-        self.file_to_hmr_ids = new_file_ids;
     }
 
     fn update_emitted_caches(
@@ -1564,12 +1657,13 @@ impl NapiProjectCompiler {
         program: &Program,
         ts_options: &CompilerOptions,
         emit_result: &NgEmitResult,
-    ) -> Vec<NapiEmittedFile> {
+    ) -> (Vec<NapiEmittedFile>, FxHashSet<String>) {
         let attach_inline_sourcemap =
             ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
         let mut active_output_paths: HashSet<String> = HashSet::new();
         let mut current_source_to_output: HashMap<String, String> = HashMap::new();
         let mut build_outputs: IndexMap<String, NapiEmittedFile> = IndexMap::new();
+        let mut reemitted_sf_names: FxHashSet<String> = FxHashSet::default();
 
         for &sf in program.get_source_files() {
             if sf.is_declaration_file()
@@ -1587,6 +1681,7 @@ impl NapiProjectCompiler {
             current_source_to_output.insert(sf_name.to_owned(), js_out_path.clone());
 
             if let Some(raw_js) = emit_result.get(&js_out_path) {
+                reemitted_sf_names.insert(sf_name.to_owned());
                 let final_js = if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
                     append_inline_source_map(raw_js, &js_out_path, sf_name, sf.text())
                 } else {
@@ -1656,7 +1751,7 @@ impl NapiProjectCompiler {
             }
         }
 
-        build_outputs.into_values().collect()
+        (build_outputs.into_values().collect(), reemitted_sf_names)
     }
 }
 

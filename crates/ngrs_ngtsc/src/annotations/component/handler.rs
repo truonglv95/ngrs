@@ -1064,6 +1064,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 explicitly_deferred_types_by_block,
                 schemas,
                 decorator: Some(decorator.node),
+                decorator_fields: component,
                 host_directives: dir_data.host_directives,
                 raw_host_directives: dir_data.raw_host_directives,
                 host_binding_nodes,
@@ -1489,6 +1490,41 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         }
         styles.extend(analysis.template.styles().iter().cloned());
         analysis.meta.styles = styles.into_iter().filter(|s| !s.trim().is_empty()).collect();
+
+        if self.options.include_class_metadata {
+            let undecorated_extractor = get_directive_undecorated_metadata_extractor(
+                self.reflector.as_reflection_host(),
+                self.import_tracker,
+            );
+            let undecorated_err: RefCell<Option<FatalDiagnosticError>> = RefCell::new(None);
+            let updated_cm = extract_class_metadata(
+                node,
+                self.reflector,
+                self.options.is_core,
+                self.options.annotate_for_closure_compiler,
+                |dec| {
+                    transform_decorator_resources(
+                        dec,
+                        &analysis.decorator_fields,
+                        &analysis.meta.styles,
+                        &analysis.template,
+                    )
+                },
+                |member| match undecorated_extractor(member) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if undecorated_err.borrow().is_none() {
+                            *undecorated_err.borrow_mut() = Some(e);
+                        }
+                        None
+                    }
+                },
+            )?;
+            if let Some(err) = undecorated_err.into_inner() {
+                return Err(err);
+            }
+            analysis.class_metadata = updated_cm;
+        }
 
         Ok(())
     }

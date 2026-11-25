@@ -466,4 +466,32 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn ensure_original_segment_links_scales_linearly_on_large_fesm_sourcemaps() {
+        let orig_sf = SourceFile::new(
+            absolute_from("/node_modules/@angular/forms/fesm2022/forms.ts"),
+            "export class FormControl {}\n",
+            None,
+            vec![],
+        );
+        let count = 50_000usize;
+        let mut mappings: Vec<Mapping> = (0..count)
+            .map(|i| Mapping {
+                generated_segment: SegmentMarker::new(0, i * 2, i * 2),
+                original_source: Arc::clone(&orig_sf),
+                original_segment: SegmentMarker::new(0, i, i),
+                name: None,
+            })
+            .collect();
+
+        ensure_original_segment_links(&mut mappings);
+        assert_eq!(mappings[0].original_segment.next.as_deref(), Some(&mappings[1].original_segment));
+        assert_eq!(
+            mappings[count - 2].original_segment.next.as_deref(),
+            Some(&mappings[count - 1].original_segment)
+        );
+        assert!(mappings[count - 1].original_segment.next.is_none());
+        drop(mappings);
+    }
 }

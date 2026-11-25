@@ -25,6 +25,8 @@ use crate::program_driver::to_original_source_file;
 struct IncrementalStep<AnalysisT, FileTypeCheckDataT> {
     prior_state: Arc<AnalyzedIncrementalState<AnalysisT, FileTypeCheckDataT>>,
     logically_changed_ts_files: IndexSet<AbsoluteFsPath>,
+    physically_changed_ts_files: IndexSet<AbsoluteFsPath>,
+    deleted_ts_files: IndexSet<AbsoluteFsPath>,
 }
 
 #[derive(Debug)]
@@ -160,11 +162,10 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
                         continue;
                     };
 
-                    if let (Some(old_v), Some(new_v)) =
-                        (old_ver_map.get(&sf_path), new_ver_map.get(&sf_path))
-                        && old_v == new_v
-                    {
-                        continue;
+                    match (old_ver_map.get(&sf_path), new_ver_map.get(&sf_path)) {
+                        (Some(old_v), Some(new_v)) if old_v == new_v => continue,
+                        (None, None) if sf.is_declaration_file() => continue,
+                        _ => {}
                     }
                 }
 
@@ -195,6 +196,7 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
                 logically_changed_ts_files.insert(sf_path.clone());
             }
 
+            let step_physical = physically_changed_ts_files.clone();
             let state = IncrementalState::Delta(DeltaIncrementalState {
                 last_analyzed_state: Arc::clone(&prior_analysis),
                 physically_changed_ts_files,
@@ -208,6 +210,8 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
                 Some(IncrementalStep {
                     prior_state: prior_analysis,
                     logically_changed_ts_files,
+                    physically_changed_ts_files: step_physical,
+                    deleted_ts_files,
                 }),
             )
         })
@@ -270,6 +274,76 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
         self.step
             .as_ref()
             .map_or_else(IndexSet::new, |s| s.logically_changed_ts_files.clone())
+    }
+
+    /// Returns whether this compilation is a fresh build (`step.is_none()`).
+    #[inline]
+    pub fn is_fresh(&self) -> bool {
+        self.step.is_none()
+    }
+
+    /// Returns physically changed and deleted `.ts` files computed during reconciliation.
+    pub fn physically_changed_and_deleted_ts_files(
+        &self,
+    ) -> (IndexSet<AbsoluteFsPath>, IndexSet<AbsoluteFsPath>) {
+        self.step.as_ref().map_or_else(
+            || (IndexSet::new(), IndexSet::new()),
+            |s| {
+                (
+                    s.physically_changed_ts_files.clone(),
+                    s.deleted_ts_files.clone(),
+                )
+            },
+        )
+    }
+
+    /// Transitions an already-analyzed [`IncrementalCompilation`] in place for a resource-only
+    /// (`CompilationTicket::IncrementalResource`) rebuild, preserving `emitted` for all unaffected
+    /// `.ts` files so [`Self::safe_to_skip_emit`] skips every unaffected file.
+    pub fn record_resource_only_invalidation(
+        &mut self,
+        affected_ts_files: &IndexSet<AbsoluteFsPath>,
+    ) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let IncrementalState::Analyzed(ref mut arc_state) = guard.state else {
+            return;
+        };
+        let mut updated_emitted = arc_state.emitted.clone();
+        for p in affected_ts_files {
+            updated_emitted.shift_remove(p);
+        }
+        Arc::make_mut(arc_state).emitted = updated_emitted;
+        let snapshot = Arc::clone(arc_state);
+
+        let mut merged_emit = affected_ts_files.clone();
+        let mut merged_tc = affected_ts_files.clone();
+        if let Phase::TypeCheckAndEmit {
+            needs_emit,
+            needs_type_check_emit,
+        } = &guard.phase
+        {
+            for p in needs_emit {
+                merged_emit.insert(p.clone());
+            }
+            for p in needs_type_check_emit {
+                merged_tc.insert(p.clone());
+            }
+        }
+        guard.phase = Phase::TypeCheckAndEmit {
+            needs_emit: merged_emit,
+            needs_type_check_emit: merged_tc,
+        };
+        drop(guard);
+
+        self.step = Some(IncrementalStep {
+            prior_state: snapshot,
+            logically_changed_ts_files: affected_ts_files.clone(),
+            physically_changed_ts_files: IndexSet::new(),
+            deleted_ts_files: IndexSet::new(),
+        });
     }
 
     /// Finalizes the semantic dependency graph and transitions this compilation from `Analysis`

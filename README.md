@@ -16,6 +16,25 @@
 
 ---
 
+## Performance Benchmarks (Apple M2, 16 GiB RAM — Angular `21.2.26`)
+
+Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](file:///Users/truong/Documents/product/ngrs/benchmarks/run-benchmarks.mjs), raw data in [`benchmarks/results.json`](file:///Users/truong/Documents/product/ngrs/benchmarks/results.json)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `tsrs`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
+
+| Benchmark Workload | `ngrs` (Rust) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
+| :--- | ---: | ---: | ---: | ---: |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **187.26 ms** | 1,115.73 ms | **`5.96x`** | **70.7 MiB** vs 426.8 MiB (**`6.04x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **881.30 ms** | 2,490.59 ms | **`2.83x`** | **202.5 MiB** vs 590.3 MiB (**`2.92x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **2,852.99 ms** | 5,949.07 ms | **`2.09x`** | **584.1 MiB** vs 884.0 MiB (**`1.51x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.23 ms** | 321.80 ms | **`8.20x`** | **123.8 MiB** vs 394.6 MiB (**`3.19x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`)** | **142.09 ms** | 376.00 ms | **`2.65x`** | **123.8 MiB** vs 394.6 MiB (**`3.19x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **11.57 ms** | 414.86 ms | **`35.86x`** | **332.9 MiB** vs 650.5 MiB (**`1.95x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **85.23 ms** | 414.79 ms | **`4.87x`** | **332.9 MiB** vs 650.5 MiB (**`1.95x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **1,048.42 ms** | 3,124.42 ms | **`2.98x`** | **501.4 MiB** vs 1,534.6 MiB (**`3.06x` lower**) |
+
+See [`benchmarks/README.md`](file:///Users/truong/Documents/product/ngrs/benchmarks/README.md) for instructions to reproduce all suites locally.
+
+---
+
 ## Workspace Architecture
 
 ```text

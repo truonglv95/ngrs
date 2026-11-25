@@ -219,6 +219,10 @@ mod tests {
                 None,
                 &NOOP_PERF_RECORDER,
             );
+            assert!(
+                !second.is_fresh(),
+                "expected incremental build (not fresh bailout) when unversioned .d.ts/lib files are unchanged"
+            );
             second.record_successful_analysis(&empty_records);
             assert!(!second.safe_to_skip_emit(foo_sf));
         });
