@@ -1,9 +1,12 @@
-//! Command-line argument parsing and entrypoints (`main_ngc`, `main_xi18n`, `run_cli`).
+//! Command-line argument parsing and entrypoints (`main_ngc`, `main_xi18n`, `main_link`,
+//! `run_cli`).
 //!
 //! 1:1 port of `@angular/compiler-cli/src/main.ts` extended with explicit `ngrs` subcommands
-//! (`ngrs compile`, `ngrs watch`, `ngrs xi18n`) alongside drop-in `ngc` flag compatibility!
+//! (`ngrs compile`, `ngrs watch`, `ngrs xi18n`, `ngrs link`) alongside drop-in `ngc` flag
+//! compatibility!
 
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tsrs_core::{CompilerOptions, Tristate};
@@ -12,7 +15,12 @@ use tsrs_tsoptions::parse_command_line;
 use crate::core::{NgCompilerHost, NgCompilerOptions, NgCustomTransformers};
 use crate::diagnostics::{NgDiagnostic, NgDiagnosticCategory};
 use crate::extract_i18n::main_xi18n;
-use crate::file_system::{FileSystem, NgtscCompilerHost};
+use crate::file_system::{AbsoluteFsPath, FileSystem, NgtscCompilerHost, ReadonlyFileSystem};
+use crate::linker::{
+    LinkerPluginOptions, UnknownDeclarationVersionHandling, link_file as link_ivy_file,
+    needs_linking,
+};
+use crate::logging::{Logger, MockLogger};
 use crate::perform_compile::{
     EmitFlags, ParsedConfiguration, PerformCompilationOptions, PriorCompilationState,
     active_file_system, exit_code_from_result, format_diagnostics_with_base_path, infer_base_path,
@@ -31,11 +39,13 @@ USAGE:
   ngrs compile [PROJECT] [OPTIONS]
   ngrs watch [PROJECT] [OPTIONS]
   ngrs xi18n [PROJECT] [XI18N_OPTIONS]
+  ngrs link <INPUT_FILE_OR_DIR> [-o <OUTPUT_FILE_OR_DIR>] [--source-map]
 
 SUBCOMMANDS:
   compile   Compile an Angular TypeScript project (default when no subcommand is given)
   watch     Compile an Angular project and watch for file changes
   xi18n     Extract i18n messages from Angular templates into xlf, xlf2, or xmb
+  link      Link partially compiled Angular Ivy JS/MJS declarations (ɵɵngDeclare* -> ɵɵdefine*)
 
 OPTIONS (ngc-compatible):
   -p, --project <PATH>                 Compile the project given the path to its configuration file, or to a folder with a 'tsconfig.json'
@@ -51,6 +61,8 @@ OPTIONS (ngc-compatible):
       --locale <LOCALE>                Locale of the application / extracted bundle
       --missingTranslation <STRATEGY>  How to handle missing translations (error | warning | ignore)
       --outFile <FILE>                 Output bundle file name (for xi18n)
+  -o, --output <PATH>                  Output file or directory (for `ngrs link`; defaults to in-place)
+      --source-map                     Emit Source Map v3 (.map) files (for `ngrs link` and `ngrs compile`)
   -h, --help                           Print help information
   -v, -V, --version                    Print version information
 ";
@@ -539,12 +551,13 @@ pub fn main_diagnostics_for_test_with_reuse_program(
     (code, res.diagnostics)
 }
 
-///Unified `bins/ngrs` CLI dispatcher supporting BOTH:
+/// Unified `bins/ngrs` CLI dispatcher supporting BOTH:
 /// - Explicit subcommands: `ngrs compile [project] ...`, `ngrs watch [project] ...`,
-///   `ngrs xi18n [project] ...`
+///   `ngrs xi18n [project] ...`, `ngrs link <input-file-or-dir> [-o <output-file-or-dir>] [--source-map]`
 /// - Standard `ngc` flags directly: `ngrs [-p <path>] [-w] [--noEmit] [--outDir <dir>] ...`
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
+        Some("link") => main_link(&args[1..], stdout, stderr),
         Some("-h" | "--help" | "help") => {
             let _ = stdout.write_all(HELP_TEXT.as_bytes());
             0
@@ -636,6 +649,356 @@ fn take_flag_value(
     let next = args.get(*index + 1)?;
     *index += 1;
     Some(next.clone())
+}
+
+// ============================================================================
+// `ngrs link` Subcommand Implementation
+// ============================================================================
+
+/// Executes `ngrs link <input-file-or-dir> [-o <output-file-or-dir>] [--source-map]`.
+pub fn main_link(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let mut input_arg: Option<String> = None;
+    let mut output_arg: Option<String> = None;
+    let mut emit_source_map = false;
+    let mut linker_jit_mode = false;
+    let mut version_handling: Option<UnknownDeclarationVersionHandling> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        match raw {
+            "-h" | "--help" => {
+                let _ = stdout.write_all(HELP_TEXT.as_bytes());
+                return 0;
+            }
+            "-o" => {
+                let Some(next) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "error: Missing value for '-o' in 'ngrs link'.");
+                    return 1;
+                };
+                output_arg = Some(next.clone());
+                i += 2;
+                continue;
+            }
+            "--source-map" | "--sourceMap" | "--source-map=true" | "--sourceMap=true" => {
+                emit_source_map = true;
+                i += 1;
+                continue;
+            }
+            "--no-source-map" | "--source-map=false" | "--sourceMap=false" => {
+                emit_source_map = false;
+                i += 1;
+                continue;
+            }
+            "--jit" | "--linker-jit-mode" | "--linkerJitMode" => {
+                linker_jit_mode = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some((flag, inline_val)) = split_long_flag(raw) {
+            match flag {
+                "--output" | "--out" | "--outDir" | "--out-dir" => {
+                    let Some(val) = take_flag_value(inline_val, args, &mut i) else {
+                        let _ = writeln!(stderr, "error: Missing value for '{flag}' in 'ngrs link'.");
+                        return 1;
+                    };
+                    output_arg = Some(val);
+                    i += 1;
+                    continue;
+                }
+                "--unknown-declaration-version-handling"
+                | "--unknownDeclarationVersionHandling" => {
+                    let Some(val) = take_flag_value(inline_val, args, &mut i) else {
+                        let _ = writeln!(stderr, "error: Missing value for '{flag}' in 'ngrs link'.");
+                        return 1;
+                    };
+                    match val.trim().to_ascii_lowercase().as_str() {
+                        "ignore" => version_handling = Some(UnknownDeclarationVersionHandling::Ignore),
+                        "warn" => version_handling = Some(UnknownDeclarationVersionHandling::Warn),
+                        "error" => version_handling = Some(UnknownDeclarationVersionHandling::Error),
+                        other => {
+                            let _ = writeln!(
+                                stderr,
+                                "error: Invalid value '{other}' for '{flag}'. Expected 'ignore', 'warn', or 'error'."
+                            );
+                            return 1;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    let _ = writeln!(stderr, "error: Unknown option '{raw}' for 'ngrs link'.");
+                    return 1;
+                }
+            }
+        }
+
+        if raw.starts_with('-') {
+            let _ = writeln!(stderr, "error: Unknown option '{raw}' for 'ngrs link'.");
+            return 1;
+        }
+
+        if input_arg.is_none() {
+            input_arg = Some(args[i].clone());
+            i += 1;
+        } else {
+            let _ = writeln!(
+                stderr,
+                "error: Unexpected extra positional argument '{raw}' for 'ngrs link'."
+            );
+            return 1;
+        }
+    }
+
+    let Some(input_raw) = input_arg else {
+        let _ = writeln!(
+            stderr,
+            "error: Missing required <input-file-or-dir> argument for 'ngrs link'."
+        );
+        return 1;
+    };
+
+    let fs = active_file_system();
+    let input_abs = fs.resolve(&[input_raw.as_str()]);
+    let Ok(input_stat) = fs.stat(&input_abs) else {
+        let _ = writeln!(
+            stderr,
+            "error: Input path '{}' does not exist.",
+            input_abs.as_str()
+        );
+        return 1;
+    };
+
+    let logger = Arc::new(MockLogger::new());
+    let readonly_fs: Arc<dyn ReadonlyFileSystem> = Arc::clone(&fs) as Arc<dyn ReadonlyFileSystem>;
+    let mut plugin_opts =
+        LinkerPluginOptions::new(readonly_fs, Arc::clone(&logger) as Arc<dyn Logger>);
+    plugin_opts.source_mapping = Some(emit_source_map);
+    plugin_opts.linker_jit_mode = Some(linker_jit_mode);
+    plugin_opts.unknown_declaration_version_handling = version_handling;
+
+    let status = if input_stat.is_directory() {
+        let out_dir = output_arg
+            .as_deref()
+            .map_or_else(|| input_abs.clone(), |o| fs.resolve(&[o]));
+        link_directory_tree(&*fs, &input_abs, &out_dir, emit_source_map, &plugin_opts, stderr)
+    } else {
+        let out_file = match output_arg.as_deref() {
+            None => input_abs.clone(),
+            Some(out_raw) => {
+                let candidate = fs.resolve(&[out_raw]);
+                if fs.exists(&candidate) && fs.stat(&candidate).is_ok_and(|s| s.is_directory()) {
+                    let parent = fs.dirname_str(input_abs.as_str());
+                    let base = fs.relative_str(&parent, input_abs.as_str());
+                    fs.resolve(&[candidate.as_str(), base.as_str()])
+                } else {
+                    candidate
+                }
+            }
+        };
+        link_one_file(&*fs, &input_abs, &out_file, emit_source_map, &plugin_opts, stderr)
+            .map(|_| ())
+    };
+
+    flush_mock_logger_warnings(&logger, stderr);
+
+    match status {
+        Ok(()) => 0,
+        Err(()) => 1,
+    }
+}
+
+fn flush_mock_logger_warnings(logger: &MockLogger, stderr: &mut dyn Write) {
+    let logs = logger.logs();
+    for warn_parts in logs.warn {
+        let _ = writeln!(stderr, "warning: {}", warn_parts.join(" "));
+    }
+    for err_parts in logs.error {
+        let _ = writeln!(stderr, "error: {}", err_parts.join(" "));
+    }
+}
+
+fn is_linkable_js_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+    })
+}
+
+fn collect_files_recursively(
+    fs: &dyn FileSystem,
+    dir: &AbsoluteFsPath,
+    out: &mut Vec<AbsoluteFsPath>,
+) -> Result<(), String> {
+    let mut entries = fs.readdir(dir).map_err(|e| e.to_string())?;
+    entries.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for seg in entries {
+        let child = fs.resolve(&[dir.as_str(), seg.as_str()]);
+        let stat = fs.stat(&child).map_err(|e| e.to_string())?;
+        if stat.is_directory() {
+            collect_files_recursively(fs, &child, out)?;
+        } else if stat.is_file() {
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
+fn link_directory_tree(
+    fs: &dyn FileSystem,
+    in_dir: &AbsoluteFsPath,
+    out_dir: &AbsoluteFsPath,
+    emit_source_map: bool,
+    plugin_opts: &LinkerPluginOptions,
+    stderr: &mut dyn Write,
+) -> Result<(), ()> {
+    let mut files = Vec::new();
+    if let Err(e) = collect_files_recursively(fs, in_dir, &mut files) {
+        let _ = writeln!(
+            stderr,
+            "error: Failed to read directory '{}': {e}",
+            in_dir.as_str()
+        );
+        return Err(());
+    }
+
+    let in_place = in_dir.as_str() == out_dir.as_str();
+    let mut written_maps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut non_js_files: Vec<(AbsoluteFsPath, AbsoluteFsPath)> = Vec::new();
+
+    for src_file in files {
+        let rel = fs.relative_str(in_dir.as_str(), src_file.as_str());
+        let dst_file = fs.resolve(&[out_dir.as_str(), rel.as_str()]);
+        if is_linkable_js_file(src_file.as_str()) {
+            let wrote_map =
+                link_one_file(fs, &src_file, &dst_file, emit_source_map, plugin_opts, stderr)?;
+            if let Some(map_path) = wrote_map {
+                written_maps.insert(map_path);
+            }
+        } else if !in_place {
+            non_js_files.push((src_file, dst_file));
+        }
+    }
+
+    for (src_file, dst_file) in non_js_files {
+        if written_maps.contains(dst_file.as_str()) {
+            continue;
+        }
+        let parent = AbsoluteFsPath::new_unchecked(fs.dirname_str(dst_file.as_str()));
+        if let Err(e) = fs.ensure_dir(&parent).and_then(|()| fs.copy_file(&src_file, &dst_file)) {
+            let _ = writeln!(
+                stderr,
+                "error: Failed to copy '{}' to '{}': {e}",
+                src_file.as_str(),
+                dst_file.as_str()
+            );
+            return Err(());
+        }
+    }
+
+    Ok(())
+}
+
+/// Links a single file from `src_path` to `dst_path`, returning `Ok(Some(map_path))` when a `.map`
+/// file was written alongside `dst_path`.
+fn link_one_file(
+    fs: &dyn FileSystem,
+    src_path: &AbsoluteFsPath,
+    dst_path: &AbsoluteFsPath,
+    emit_source_map: bool,
+    plugin_opts: &LinkerPluginOptions,
+    stderr: &mut dyn Write,
+) -> Result<Option<String>, ()> {
+    let source = match fs.read_file(src_path) {
+        Ok(text) => text,
+        Err(e) => {
+            let _ = writeln!(
+                stderr,
+                "error: Failed to read '{}': {e}",
+                src_path.as_str()
+            );
+            return Err(());
+        }
+    };
+
+    let in_place = src_path.as_str() == dst_path.as_str();
+    if !needs_linking(src_path.as_str(), &source) && !source.contains("\\u0275") {
+        if !in_place {
+            write_output_text(fs, dst_path, &source, stderr)?;
+        }
+        return Ok(None);
+    }
+
+    let linked = match link_ivy_file(src_path.as_str(), &source, plugin_opts) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = writeln!(stderr, "{err}");
+            return Err(());
+        }
+    };
+
+    if !linked.has_linked_declarations {
+        if !in_place {
+            write_output_text(fs, dst_path, &source, stderr)?;
+        }
+        return Ok(None);
+    }
+
+    let mut final_code = linked.code;
+    let mut written_map_path = None;
+
+    if emit_source_map && let Some(mut map) = linked.map {
+        let dst_dir = fs.dirname_str(dst_path.as_str());
+        let dst_basename = fs.relative_str(&dst_dir, dst_path.as_str()).into_string();
+        map.file = Some(dst_basename.clone());
+        let map_filename = format!("{dst_basename}.map");
+        let map_abs = fs.resolve(&[dst_dir.as_str(), map_filename.as_str()]);
+
+        if !final_code.contains("sourceMappingURL=") {
+            if !final_code.ends_with('\n') {
+                final_code.push('\n');
+            }
+            final_code.push_str("//# sourceMappingURL=");
+            final_code.push_str(&map_filename);
+            final_code.push('\n');
+        }
+
+        write_output_text(fs, &map_abs, &map.to_json(), stderr)?;
+        written_map_path = Some(map_abs.into_string());
+    }
+
+    write_output_text(fs, dst_path, &final_code, stderr)?;
+    Ok(written_map_path)
+}
+
+fn write_output_text(
+    fs: &dyn FileSystem,
+    dst_path: &AbsoluteFsPath,
+    content: &str,
+    stderr: &mut dyn Write,
+) -> Result<(), ()> {
+    let parent = AbsoluteFsPath::new_unchecked(fs.dirname_str(dst_path.as_str()));
+    if let Err(e) = fs
+        .ensure_dir(&parent)
+        .and_then(|()| fs.write_file(dst_path, content.as_bytes(), false))
+    {
+        let _ = writeln!(
+            stderr,
+            "error: Failed to write '{}': {e}",
+            dst_path.as_str()
+        );
+        return Err(());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -787,6 +1150,111 @@ mod tests {
             assert_eq!(code, 1);
             let err_text = String::from_utf8_lossy(&stderr);
             assert!(err_text.contains("NG2012"), "stderr:\n{err_text}");
+        });
+    }
+
+    #[test]
+    fn cli_link_subcommand_links_files_and_directories_with_optional_source_maps() {
+        let fs = setup_cli_fs();
+        fs.write_file(
+            &fs.resolve(&["/workspace/tsconfig.partial.json"]),
+            br#"{
+                "extends": "./tsconfig.json",
+                "compilerOptions": {
+                    "outDir": "./dist-partial",
+                    "declaration": true,
+                    "sourceMap": true
+                },
+                "angularCompilerOptions": {
+                    "compilationMode": "partial"
+                }
+            }"#,
+            false,
+        )
+        .unwrap();
+
+        with_file_system(Arc::clone(&fs), || {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            // 1. Emit partial Ivy library to `/workspace/dist-partial`
+            let code_partial = run_cli(
+                &[
+                    "-p".to_owned(),
+                    "/workspace/tsconfig.partial.json".to_owned(),
+                ],
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(
+                code_partial,
+                0,
+                "stderr: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let partial_js = fs
+                .read_file(&fs.resolve(&["/workspace/dist-partial/card.component.js"]))
+                .unwrap();
+            assert!(partial_js.contains("ɵɵngDeclareComponent"));
+
+            // 2. Link directory into `-o /workspace/dist-linked --source-map`
+            let code_link_dir = run_cli(
+                &[
+                    "link".to_owned(),
+                    "/workspace/dist-partial".to_owned(),
+                    "-o".to_owned(),
+                    "/workspace/dist-linked".to_owned(),
+                    "--source-map".to_owned(),
+                ],
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(
+                code_link_dir,
+                0,
+                "stderr: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let linked_js = fs
+                .read_file(&fs.resolve(&["/workspace/dist-linked/card.component.js"]))
+                .unwrap();
+            assert!(linked_js.contains("ɵɵdefineComponent"));
+            assert!(!linked_js.contains("ɵɵngDeclareComponent"));
+            assert!(linked_js.contains("//# sourceMappingURL=card.component.js.map"));
+            assert!(fs.exists(&fs.resolve(&["/workspace/dist-linked/card.component.js.map"])));
+            assert!(fs.exists(&fs.resolve(&["/workspace/dist-linked/card.component.d.ts"])));
+
+            // 3. Link single file in-place without `--source-map`
+            let code_link_inplace = run_cli(
+                &[
+                    "link".to_owned(),
+                    "/workspace/dist-partial/card.component.js".to_owned(),
+                ],
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code_link_inplace, 0);
+            let inplace_js = fs
+                .read_file(&fs.resolve(&["/workspace/dist-partial/card.component.js"]))
+                .unwrap();
+            assert!(inplace_js.contains("ɵɵdefineComponent"));
+            assert!(!inplace_js.contains("ɵɵngDeclareComponent"));
+
+            // 4. Error handling on missing input argument / nonexistent path
+            stderr.clear();
+            assert_eq!(run_cli(&["link".to_owned()], &mut stdout, &mut stderr), 1);
+            assert!(String::from_utf8_lossy(&stderr).contains("Missing required"));
+
+            stderr.clear();
+            assert_eq!(
+                run_cli(
+                    &["link".to_owned(), "/workspace/does-not-exist.js".to_owned()],
+                    &mut stdout,
+                    &mut stderr,
+                ),
+                1
+            );
+            assert!(String::from_utf8_lossy(&stderr).contains("does not exist"));
         });
     }
 }

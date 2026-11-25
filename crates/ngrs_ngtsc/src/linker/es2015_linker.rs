@@ -1,0 +1,1132 @@
+//! High-level ES2015 / ESM / TypeScript file-level linker pipeline (`link_file`,
+//! `LinkerPluginOptions`, `LinkFileResult`, `Es2015LinkerPlugin`, `create_es2015_linker_plugin`,
+//! `default_linker_plugin`).
+//!
+//! 1:1 port of:
+//! - `@angular/compiler-cli/linker/babel/src/es2015_linker_plugin.ts`
+//! - `@angular/compiler-cli/linker/babel/src/babel_plugin.ts`
+//! - `@angular/compiler-cli/linker/babel/src/linker_plugin_options.ts`
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use indexmap::IndexSet;
+use rustc_hash::FxHashMap;
+use tsrs_ast::{
+    Kind, Node, NodeFactory, SourceFile, SourceFileParseOptions, TokenFlags, is_call_expression,
+    is_element_access_expression, is_function_declaration, is_function_expression, is_identifier,
+    is_import_declaration, is_named_imports, is_property_access_expression, is_spread_element,
+    is_string_literal,
+};
+use tsrs_core::tspath::ComparePathsOptions;
+use tsrs_core::{P, ScriptKind, ScriptTarget};
+use tsrs_parser::parse_source_file;
+use tsrs_printer::{
+    EmitContext, PrintHandlers, PrinterOptions, SourceMapSource, new_emit_context, new_printer,
+    new_text_writer,
+};
+use tsrs_sourcemap::new_generator;
+
+use super::ast::TypeScriptAstHost;
+use super::fatal_linker_error::{FatalLinkerError, LinkerError};
+use super::file_linker::declaration_scope::{
+    ConstantScopePath, SourceType, TsrsDeclarationScope, is_source_file_es_module,
+};
+use super::file_linker::file_linker::{ConstantStatementsEntry, FileLinker};
+use super::file_linker::linker_environment::LinkerEnvironment;
+use super::file_linker::linker_options::{
+    PartialLinkerOptions, UnknownDeclarationVersionHandling,
+};
+use super::file_linker::partial_linkers::{
+    DECLARATION_FUNCTIONS, LinkerRange, PartialLinkerSelector,
+};
+use crate::file_system::{AbsoluteFsPath, OsFileSystem, ReadonlyFileSystem};
+use crate::logging::{ConsoleLogger, LogLevel, Logger};
+use crate::sourcemaps::{MapAndPath, RawSourceMap};
+use crate::translator::typescript_ast_factory::{
+    ExternalSourceMapSource, TypeScriptAstFactory, apply_raw_template_overrides,
+};
+use crate::util::typescript::{line_and_character_of_position, node_start};
+
+/// Configuration options for the ES2015 file linker plugin (`link_file` /
+/// [`create_es2015_linker_plugin`]).
+///
+/// Mirrors `LinkerPluginOptions` in
+/// `@angular/compiler-cli/linker/babel/src/linker_plugin_options.ts`.
+#[derive(Clone)]
+pub struct LinkerPluginOptions {
+    /// File system used to resolve paths and load upstream source maps / external templates.
+    pub file_system: Arc<dyn ReadonlyFileSystem>,
+    /// Logger used to report linker warnings (such as unknown declaration version warnings).
+    pub logger: Arc<dyn Logger>,
+    /// Whether to load upstream source maps and generate an output [`RawSourceMap`] (default:
+    /// `true`).
+    pub source_mapping: Option<bool>,
+    /// Whether to emit JIT scope metadata inline on `NgModule` definitions (default: `false`).
+    pub linker_jit_mode: Option<bool>,
+    /// How to handle unsupported `minVersion` values on partial declarations (default: `Error`).
+    pub unknown_declaration_version_handling: Option<UnknownDeclarationVersionHandling>,
+    /// How to detect whether the input file is an ES module (`Unambiguous` by default).
+    pub source_type: SourceType,
+    /// Optional explicit working directory used when resolving relative `filename` inputs.
+    pub cwd: Option<String>,
+    /// Whether to emit `/** @pureOrBreakMyCode */` Closure Compiler comments instead of
+    /// `/*@__PURE__*/` (default: `false`).
+    pub annotate_for_closure_compiler: bool,
+    /// When `true` (or when `@angular/core` is already imported for `ɵɵngDeclare*` named bindings
+    /// while `ngImport` is an unbound identifier), emits `import * as <ngImport> from '@angular/core';`.
+    pub ensure_core_import: bool,
+}
+
+impl Default for LinkerPluginOptions {
+    fn default() -> Self {
+        Self::with_defaults(PartialLinkerOptions::default())
+    }
+}
+
+impl LinkerPluginOptions {
+    /// Creates [`LinkerPluginOptions`] with an explicit `file_system` and `logger`.
+    pub fn new(file_system: Arc<dyn ReadonlyFileSystem>, logger: Arc<dyn Logger>) -> Self {
+        Self {
+            file_system,
+            logger,
+            source_mapping: None,
+            linker_jit_mode: None,
+            unknown_declaration_version_handling: None,
+            source_type: SourceType::Unambiguous,
+            cwd: None,
+            annotate_for_closure_compiler: false,
+            ensure_core_import: false,
+        }
+    }
+
+    /// Creates [`LinkerPluginOptions`] backed by [`OsFileSystem`] and [`ConsoleLogger`] at
+    /// [`LogLevel::Info`], mirroring `defaultLinkerPlugin` in `babel_plugin.ts`.
+    pub fn with_defaults(options: PartialLinkerOptions) -> Self {
+        Self {
+            file_system: Arc::new(OsFileSystem::new()),
+            logger: Arc::new(ConsoleLogger::new(LogLevel::Info)),
+            source_mapping: options.source_mapping,
+            linker_jit_mode: options.linker_jit_mode,
+            unknown_declaration_version_handling: options.unknown_declaration_version_handling,
+            source_type: SourceType::Unambiguous,
+            cwd: None,
+            annotate_for_closure_compiler: false,
+            ensure_core_import: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_source_mapping(mut self, enabled: bool) -> Self {
+        self.source_mapping = Some(enabled);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_linker_jit_mode(mut self, jit_mode: bool) -> Self {
+        self.linker_jit_mode = Some(jit_mode);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_unknown_declaration_version_handling(
+        mut self,
+        handling: UnknownDeclarationVersionHandling,
+    ) -> Self {
+        self.unknown_declaration_version_handling = Some(handling);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_source_type(mut self, source_type: SourceType) -> Self {
+        self.source_type = source_type;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_ensure_core_import(mut self, ensure: bool) -> Self {
+        self.ensure_core_import = ensure;
+        self
+    }
+
+    /// Extracts [`PartialLinkerOptions`] from this plugin configuration.
+    #[inline]
+    pub const fn partial_linker_options(&self) -> PartialLinkerOptions {
+        PartialLinkerOptions {
+            source_mapping: self.source_mapping,
+            linker_jit_mode: self.linker_jit_mode,
+            unknown_declaration_version_handling: self.unknown_declaration_version_handling,
+        }
+    }
+}
+
+/// Output produced by [`link_file`] / [`Es2015LinkerPlugin::link_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkFileResult {
+    /// Transformed JavaScript/ESM/TypeScript source code.
+    pub code: String,
+    /// Generated (and upstream-flattened, when applicable) Source Map v3, when `source_mapping` is
+    /// enabled and at least one declaration was linked.
+    pub map: Option<RawSourceMap>,
+    /// `true` if at least one `ɵɵngDeclare*` partial declaration call was linked in the file.
+    pub has_linked_declarations: bool,
+}
+
+/// Reusable ES2015/ESM file-linker plugin instance.
+///
+/// Mirrors the plugin created by `createEs2015LinkerPlugin` in
+/// `@angular/compiler-cli/linker/babel/src/es2015_linker_plugin.ts`.
+#[derive(Clone)]
+pub struct Es2015LinkerPlugin {
+    options: LinkerPluginOptions,
+}
+
+impl Es2015LinkerPlugin {
+    /// Creates a new [`Es2015LinkerPlugin`] with `options`.
+    pub fn new(options: LinkerPluginOptions) -> Self {
+        Self { options }
+    }
+
+    /// Borrows the plugin options.
+    #[inline]
+    pub const fn options(&self) -> &LinkerPluginOptions {
+        &self.options
+    }
+
+    /// Links all `ɵɵngDeclare*` partial declarations in `code` for `filename`.
+    pub fn link_file(&self, filename: &str, code: &str) -> Result<LinkFileResult, LinkerError> {
+        link_file(filename, code, &self.options)
+    }
+}
+
+/// Creates an [`Es2015LinkerPlugin`] from `options`.
+///
+/// Mirrors `createEs2015LinkerPlugin` in `es2015_linker_plugin.ts`.
+pub fn create_es2015_linker_plugin(options: LinkerPluginOptions) -> Es2015LinkerPlugin {
+    Es2015LinkerPlugin::new(options)
+}
+
+/// Creates an [`Es2015LinkerPlugin`] using [`OsFileSystem`] and [`ConsoleLogger`].
+///
+/// Mirrors `defaultLinkerPlugin` in `babel_plugin.ts`.
+pub fn default_linker_plugin(options: PartialLinkerOptions) -> Es2015LinkerPlugin {
+    Es2015LinkerPlugin::new(LinkerPluginOptions::with_defaults(options))
+}
+
+/// Observer invoked for every `CallExpression` with a static callee name before checking
+/// [`FileLinker::is_partial_declaration`].
+pub type IsPartialDeclarationObserver<'a> = Box<dyn FnMut(&str) + 'a>;
+
+/// Custom override for [`FileLinker::link_partial_declaration`] used in plugin pipeline tests.
+pub type LinkPartialDeclarationOverride<'a> =
+    Box<dyn FnMut(&str, &[P<Node>], P<EmitContext>) -> Result<P<Node>, LinkerError> + 'a>;
+
+/// Factory constructing a custom partial-linker version map for [`FileLinker`].
+pub type CustomLinkerMapBuilder<'a> = Box<
+    dyn FnOnce(
+            &LinkerEnvironment,
+            &AbsoluteFsPath,
+            &str,
+        ) -> indexmap::IndexMap<String, Vec<LinkerRange<P<Node>>>>
+        + 'a,
+>;
+
+/// Additional AST pass run after partial declarations and constant pool statements are emitted.
+pub type PostLinkerAstPass<'a> = Box<dyn FnMut(P<SourceFile>, P<EmitContext>) -> P<SourceFile> + 'a>;
+
+/// Optional instrumentation and customization hooks for [`link_file_with_hooks`].
+#[derive(Default)]
+pub struct Es2015LinkerHooks<'a> {
+    /// Observer notified of each `CallExpression` callee name inspected by the plugin.
+    pub on_is_partial_declaration: Option<IsPartialDeclarationObserver<'a>>,
+    /// Optional replacement override called instead of [`FileLinker::link_partial_declaration`].
+    pub link_partial_declaration_override: Option<LinkPartialDeclarationOverride<'a>>,
+    /// Optional custom linker map builder passed to [`FileLinker::with_selector`].
+    pub custom_linker_map: Option<CustomLinkerMapBuilder<'a>>,
+    /// Additional AST passes executed after linking and constant statement insertion.
+    pub post_passes: Vec<PostLinkerAstPass<'a>>,
+}
+
+impl<'a> Es2015LinkerHooks<'a> {
+    /// Creates an empty set of [`Es2015LinkerHooks`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an observer invoked on every inspected `CallExpression` callee name.
+    #[must_use]
+    pub fn with_is_partial_declaration_observer(mut self, f: impl FnMut(&str) + 'a) -> Self {
+        self.on_is_partial_declaration = Some(Box::new(f));
+        self
+    }
+
+    /// Overrides [`FileLinker::link_partial_declaration`] with `f`.
+    #[must_use]
+    pub fn with_link_override(
+        mut self,
+        f: impl FnMut(&str, &[P<Node>], P<EmitContext>) -> Result<P<Node>, LinkerError> + 'a,
+    ) -> Self {
+        self.link_partial_declaration_override = Some(Box::new(f));
+        self
+    }
+
+    /// Supplies a custom partial-linker map builder for [`FileLinker`].
+    #[must_use]
+    pub fn with_custom_linker_map(
+        mut self,
+        f: impl FnOnce(
+            &LinkerEnvironment,
+            &AbsoluteFsPath,
+            &str,
+        ) -> indexmap::IndexMap<String, Vec<LinkerRange<P<Node>>>>
+        + 'a,
+    ) -> Self {
+        self.custom_linker_map = Some(Box::new(f));
+        self
+    }
+
+    /// Appends a post-link AST transformation pass (mirroring subsequent Babel plugins in a single
+    /// `transformSync` pipeline).
+    #[must_use]
+    pub fn with_post_pass(
+        mut self,
+        f: impl FnMut(P<SourceFile>, P<EmitContext>) -> P<SourceFile> + 'a,
+    ) -> Self {
+        self.post_passes.push(Box::new(f));
+        self
+    }
+}
+
+/// Parses `code` as JS/MJS/TS with `tsrs_parser`, visits all `CallExpression` nodes to link
+/// `ɵɵngDeclare*` partial declarations via [`FileLinker`], inserts shared `ConstantPool`
+/// statements into module/function scopes, emits any missing `@angular/core` namespace imports
+/// when required, and prints clean JS output (plus an optional [`RawSourceMap`] when
+/// `source_mapping` is enabled).
+pub fn link_file(
+    filename: &str,
+    code: &str,
+    options: &LinkerPluginOptions,
+) -> Result<LinkFileResult, LinkerError> {
+    link_file_with_hooks(filename, code, options, Es2015LinkerHooks::default())
+}
+
+/// Variant of [`link_file`] accepting [`Es2015LinkerHooks`] for observing call visitation,
+/// supplying custom partial linkers, or chaining post-linker AST passes.
+pub fn link_file_with_hooks(
+    filename: &str,
+    code: &str,
+    options: &LinkerPluginOptions,
+    mut hooks: Es2015LinkerHooks<'_>,
+) -> Result<LinkFileResult, LinkerError> {
+    if filename.trim().is_empty() {
+        return Err(LinkerError::message(
+            "No filename (nor filenameRelative) provided by Babel. This is required for the linking of partially compiled directives and components.",
+        ));
+    }
+
+    let source_url = match &options.cwd {
+        Some(cwd) => options.file_system.resolve(&[cwd.as_str(), filename]),
+        None => options.file_system.resolve(&[filename]),
+    };
+
+    let script_kind = infer_script_kind(source_url.as_str());
+    let parse_opts = SourceFileParseOptions {
+        file_name: source_url.as_str().to_owned(),
+        path: tsrs_core::tspath::Path::new(source_url.as_str()),
+        ..SourceFileParseOptions::default()
+    };
+    let sf = parse_source_file(parse_opts, code, script_kind);
+
+    let emit_context = new_emit_context();
+    let ast_factory = Rc::new(RefCell::new(TypeScriptAstFactory::with_emit_context(
+        options.annotate_for_closure_compiler,
+        emit_context,
+    )));
+    let ast_host = Rc::new(TypeScriptAstHost::with_source_text(code));
+
+    let linker_env = LinkerEnvironment::create(
+        Arc::clone(&options.file_system),
+        Arc::clone(&options.logger),
+        ast_host,
+        Rc::clone(&ast_factory),
+        options.partial_linker_options(),
+    )
+    .with_context_file(sf);
+
+    let source_mapping_enabled = linker_env.options.source_mapping;
+    let mut file_linker = if let Some(builder) = hooks.custom_linker_map.take() {
+        let custom_map = builder(&linker_env, &source_url, code);
+        let selector = PartialLinkerSelector::new(
+            custom_map,
+            Arc::clone(&linker_env.logger),
+            linker_env.options.unknown_declaration_version_handling,
+        );
+        FileLinker::with_selector(linker_env, selector)
+    } else {
+        FileLinker::new(linker_env, &source_url, code)
+    };
+
+    let file_has_named_core_declare_import = has_named_core_declare_import(sf);
+    let is_es_module = is_source_file_es_module(sf, options.source_type);
+
+    // Pre-order transformation of `CallExpression` nodes matching Babel's visitor:
+    // - When a `CallExpression` is a `ɵɵngDeclare*` partial declaration, replace it with the
+    //   linked definition expression WITHOUT visiting its inner arguments or the newly synthesized
+    //   replacement subtree.
+    // - When a `CallExpression` is NOT a partial declaration, recursively transform its children.
+    let mut missing_core_namespaces: IndexSet<String> = IndexSet::new();
+    let mut linked_count = 0usize;
+    let mut first_error: Option<LinkerError> = None;
+
+    let transformed_sf = transform_partial_calls(
+        sf,
+        emit_context,
+        options.source_type,
+        is_es_module,
+        options.ensure_core_import || file_has_named_core_declare_import,
+        &mut file_linker,
+        &mut hooks.on_is_partial_declaration,
+        &mut hooks.link_partial_declaration_override,
+        &mut missing_core_namespaces,
+        &mut linked_count,
+        &mut first_error,
+    );
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    if linked_count == 0 && hooks.post_passes.is_empty() {
+        return Ok(LinkFileResult {
+            code: code.to_owned(),
+            map: None,
+            has_linked_declarations: false,
+        });
+    }
+
+    let constant_entries = file_linker.get_constant_statements()?;
+    let mut final_sf = insert_all_constant_statements(transformed_sf, emit_context, constant_entries);
+
+    if !missing_core_namespaces.is_empty() {
+        final_sf = prepend_missing_core_namespace_imports(
+            final_sf,
+            emit_context,
+            &missing_core_namespaces,
+        );
+    }
+
+    for pass in &mut hooks.post_passes {
+        final_sf = pass(final_sf, emit_context);
+    }
+
+    let external_sources: FxHashMap<P<Node>, P<ExternalSourceMapSource>> = ast_factory
+        .borrow()
+        .external_source_ranges()
+        .iter()
+        .filter(|(_, r)| r.url != source_url.as_str())
+        .map(|(&node, r)| {
+            (
+                node,
+                P::new(ExternalSourceMapSource::new(r.url.clone(), r.content.clone())),
+            )
+        })
+        .collect();
+
+    let (printed_code, generated_map) = emit_linked_output(
+        final_sf,
+        sf,
+        &source_url,
+        emit_context,
+        source_mapping_enabled,
+        &*options.file_system,
+        file_linker.environment().source_file_loader.as_deref(),
+        external_sources,
+    );
+
+    Ok(LinkFileResult {
+        code: printed_code,
+        map: generated_map,
+        has_linked_declarations: linked_count > 0,
+    })
+}
+
+fn infer_script_kind(path: &str) -> ScriptKind {
+    let Some(ext) = std::path::Path::new(path).extension() else {
+        return ScriptKind::JS;
+    };
+    if ext.eq_ignore_ascii_case("ts")
+        || ext.eq_ignore_ascii_case("mts")
+        || ext.eq_ignore_ascii_case("cts")
+    {
+        ScriptKind::TS
+    } else if ext.eq_ignore_ascii_case("tsx") {
+        ScriptKind::TSX
+    } else if ext.eq_ignore_ascii_case("jsx") {
+        ScriptKind::JSX
+    } else {
+        ScriptKind::JS
+    }
+}
+
+fn get_callee_name(call: P<Node>) -> Option<String> {
+    let callee = call.as_call_expression().expression();
+    if is_identifier(callee) {
+        Some(callee.text().to_owned())
+    } else if is_property_access_expression(callee) {
+        let name = callee.as_property_access_expression().name();
+        is_identifier(name).then(|| name.text().to_owned())
+    } else if is_element_access_expression(callee) {
+        let arg = callee.as_element_access_expression().argument_expression();
+        is_string_literal(arg).then(|| arg.text().to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_expression_argument_slice(args: &[P<Node>]) -> bool {
+    args.iter().all(|&arg| !is_spread_element(arg))
+}
+
+fn has_named_core_declare_import(sf: P<SourceFile>) -> bool {
+    for &stmt in sf.statements().nodes() {
+        if !is_import_declaration(stmt) {
+            continue;
+        }
+        let id = stmt.as_import_declaration();
+        let spec = id.module_specifier();
+        if !is_string_literal(spec) || spec.text() != "@angular/core" {
+            continue;
+        }
+        if let Some(clause) = id.import_clause()
+            && let Some(bindings) = clause.as_import_clause().named_bindings()
+            && is_named_imports(bindings)
+        {
+            for &elem in bindings.as_named_imports().elements().nodes() {
+                let es = elem.as_import_specifier();
+                let imported = es
+                    .property_name()
+                    .map_or_else(|| es.name().text(), |p| p.text());
+                if DECLARATION_FUNCTIONS.contains(&imported) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_ng_import_identifier(arg0: P<Node>) -> Option<String> {
+    if !tsrs_ast::is_object_literal_expression(arg0) {
+        return None;
+    }
+    for &prop in arg0.as_object_literal_expression().properties().nodes() {
+        if tsrs_ast::is_property_assignment(prop) {
+            let pa = prop.as_property_assignment();
+            let key = pa.name();
+            if (is_identifier(key) || is_string_literal(key))
+                && key.text() == "ngImport"
+                && is_identifier(pa.initializer())
+            {
+                return Some(pa.initializer().text().to_owned());
+            }
+        } else if tsrs_ast::is_shorthand_property_assignment(prop) {
+            let ident = prop.as_shorthand_property_assignment().name();
+            if ident.text() == "ngImport" {
+                return Some("ngImport".to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_partial_calls<'h>(
+    sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    source_type: SourceType,
+    is_es_module: bool,
+    allow_auto_core_import: bool,
+    file_linker: &mut FileLinker<ConstantScopePath>,
+    on_is_partial: &mut Option<IsPartialDeclarationObserver<'h>>,
+    link_override: &mut Option<LinkPartialDeclarationOverride<'h>>,
+    missing_core_namespaces: &mut IndexSet<String>,
+    linked_count: &mut usize,
+    first_error: &mut Option<LinkerError>,
+) -> P<SourceFile> {
+    struct CallTransformState<'a, 'h> {
+        sf: P<SourceFile>,
+        emit_context: P<EmitContext>,
+        source_type: SourceType,
+        is_es_module: bool,
+        allow_auto_core_import: bool,
+        file_linker: &'a mut FileLinker<ConstantScopePath>,
+        on_is_partial: &'a mut Option<IsPartialDeclarationObserver<'h>>,
+        link_override: &'a mut Option<LinkPartialDeclarationOverride<'h>>,
+        missing_core_namespaces: &'a mut IndexSet<String>,
+        linked_count: &'a mut usize,
+        first_error: &'a mut Option<LinkerError>,
+    }
+
+    // SAFETY: `state_static` is strictly scoped to this synchronous visitor walk and dropped
+    // before returning from `transform_partial_calls`.
+    let state = CallTransformState {
+        sf,
+        emit_context,
+        source_type,
+        is_es_module,
+        allow_auto_core_import,
+        file_linker,
+        on_is_partial,
+        link_override,
+        missing_core_namespaces,
+        linked_count,
+        first_error,
+    };
+    let state_static: Rc<RefCell<CallTransformState<'static, 'static>>> =
+        Rc::new(RefCell::new(unsafe {
+            std::mem::transmute::<CallTransformState<'_, '_>, CallTransformState<'static, 'static>>(
+                state,
+            )
+        }));
+
+    let cb_state = Rc::clone(&state_static);
+    let visit_fn: tsrs_ast::VisitFn = Rc::new(move |ts_visitor, current| {
+        if cb_state.borrow().first_error.is_some() {
+            return Some(current);
+        }
+
+        if is_call_expression(current) {
+            let orig_call = cb_state
+                .borrow()
+                .emit_context
+                .most_original(Some(current))
+                .unwrap_or(current);
+
+            if let Some(callee_name) = get_callee_name(orig_call) {
+                let args: Vec<P<Node>> = orig_call.as_call_expression().arguments().nodes().to_vec();
+                let should_link = {
+                    let mut st = cb_state.borrow_mut();
+                    if let Some(obs) = st.on_is_partial.as_mut() {
+                        obs(&callee_name);
+                    }
+                    st.file_linker.is_partial_declaration(&callee_name)
+                        && is_expression_argument_slice(&args)
+                };
+
+                if should_link {
+                    let mut st = cb_state.borrow_mut();
+                    let emit_ctx = st.emit_context;
+                    let link_res = if let Some(override_fn) = st.link_override.as_mut() {
+                        override_fn(&callee_name, &args, emit_ctx)
+                    } else {
+                        let decl_scope = TsrsDeclarationScope::from_node(orig_call, st.source_type);
+
+                        // If `ensure_core_import` (or named `ɵɵngDeclare*` import from `@angular/core`)
+                        // is active in an ES module and `ngImport` is an unbound identifier, record it
+                        // so `import * as <ident> from '@angular/core';` is emitted and top-level
+                        // `Program` constant scope can be shared.
+                        let use_program_fallback = if st.allow_auto_core_import
+                            && st.is_es_module
+                            && args.len() == 1
+                            && let Some(ident_name) = extract_ng_import_identifier(args[0])
+                            && tsrs_ast::is_identifier(args[0].as_object_literal_expression().properties().nodes().iter().find_map(|&p| {
+                                if tsrs_ast::is_property_assignment(p) && p.as_property_assignment().name().text() == "ngImport" {
+                                    Some(p.as_property_assignment().initializer())
+                                } else {
+                                    None
+                                }
+                            }).unwrap_or(orig_call))
+                        {
+                            use super::file_linker::declaration_scope::DeclarationScope as _;
+                            let probe_ident = st
+                                .emit_context
+                                .factory
+                                .as_node_factory()
+                                .new_identifier(st.emit_context.factory.as_node_factory().alloc_text(&ident_name));
+                            if decl_scope.get_constant_scope_ref(probe_ident).is_none() {
+                                st.missing_core_namespaces.insert(ident_name);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+
+                        if use_program_fallback {
+                            let prog_scope = ProgramFallbackScope(st.sf.as_node());
+                            st.file_linker
+                                .link_partial_declaration(&callee_name, &args, &prog_scope)
+                        } else {
+                            st.file_linker
+                                .link_partial_declaration(&callee_name, &args, &decl_scope)
+                        }
+                    };
+
+                    match link_res {
+                        Ok(replacement) => {
+                            *st.linked_count += 1;
+                            // Do NOT recurse into `replacement` or `args` (skips nested
+                            // declarations inside metadata and skips newly synthesized calls).
+                            return Some(replacement);
+                        }
+                        Err(err) => {
+                            let framed = format_code_frame_error(st.sf, orig_call, err);
+                            *st.first_error = Some(framed);
+                            return Some(current);
+                        }
+                    }
+                }
+            }
+        }
+
+        ts_visitor.visit_each_child(Some(current))
+    });
+
+    let mut node_visitor = emit_context.new_node_visitor(visit_fn);
+    let visited = node_visitor
+        .visit_node(Some(sf.as_node()))
+        .expect("SourceFile visit returns a node")
+        .as_source_file_p();
+    drop(node_visitor);
+    drop(state_static);
+    visited
+}
+
+struct ProgramFallbackScope(P<Node>);
+
+impl super::file_linker::declaration_scope::DeclarationScope<ConstantScopePath, P<Node>>
+    for ProgramFallbackScope
+{
+    fn get_constant_scope_ref(&self, _expression: P<Node>) -> Option<ConstantScopePath> {
+        Some(ConstantScopePath::Program(self.0))
+    }
+}
+
+fn format_code_frame_error(
+    sf: P<SourceFile>,
+    call_node: P<Node>,
+    err: LinkerError,
+) -> LinkerError {
+    let target_node = match &err {
+        LinkerError::Fatal(fatal) => fatal.node.unwrap_or(call_node),
+        LinkerError::Error(_) => call_node,
+    };
+
+    let file_name = if sf.file_name().is_empty() {
+        "(unknown file)"
+    } else {
+        sf.file_name()
+    };
+
+    let location_suffix = if let Some(start) = node_start(target_node, Some(sf)) {
+        let (line, col) = line_and_character_of_position(&sf, start);
+        let snippet = build_line_frame(sf.text(), line, col as usize);
+        format!(" ({}:{}){}", line + 1, col + 1, snippet)
+    } else {
+        String::new()
+    };
+
+    let full_msg = format!("{file_name}: {}{location_suffix}", err.as_str());
+    match err {
+        LinkerError::Fatal(fatal) => {
+            LinkerError::Fatal(FatalLinkerError::new(fatal.node, full_msg))
+        }
+        LinkerError::Error(_) => LinkerError::Error(full_msg),
+    }
+}
+
+fn build_line_frame(source: &str, zero_based_line: usize, zero_based_col: usize) -> String {
+    let Some(line_text) = source.split('\n').nth(zero_based_line) else {
+        return String::new();
+    };
+    let clean_line = line_text.trim_end_matches('\r');
+    let line_num = zero_based_line + 1;
+    let gutter_width = line_num.to_string().len();
+    let caret_pad = " ".repeat(zero_based_col.min(clean_line.len()));
+    let blank_gutter = " ".repeat(gutter_width);
+    format!("\n> {line_num} | {clean_line}\n  {blank_gutter} | {caret_pad}^")
+}
+
+fn insert_all_constant_statements(
+    mut sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    entries: Vec<ConstantStatementsEntry<ConstantScopePath>>,
+) -> P<SourceFile> {
+    let mut program_stmts: Vec<P<Node>> = Vec::new();
+    let mut fn_stmts: FxHashMap<P<Node>, Vec<P<Node>>> = FxHashMap::default();
+
+    for entry in entries {
+        if entry.statements.is_empty() {
+            continue;
+        }
+        match entry.constant_scope {
+            ConstantScopePath::Program(_) => {
+                program_stmts.extend(entry.statements);
+            }
+            ConstantScopePath::Function(fn_node) => {
+                fn_stmts
+                    .entry(fn_node)
+                    .or_default()
+                    .extend(entry.statements);
+            }
+        }
+    }
+
+    if !fn_stmts.is_empty() {
+        sf = insert_into_functions(sf, emit_context, &fn_stmts);
+    }
+
+    if !program_stmts.is_empty() {
+        sf = insert_into_program(sf, emit_context.factory.as_node_factory(), program_stmts);
+    }
+
+    sf
+}
+
+/// Inserts `statements` at the top of `sf`, right below the first contiguous group of
+/// `ImportDeclaration` statements (matching `insertIntoProgram` in `es2015_linker_plugin.ts`).
+fn insert_into_program(
+    sf: P<SourceFile>,
+    factory: &NodeFactory,
+    statements: Vec<P<Node>>,
+) -> P<SourceFile> {
+    let existing = sf.statements().nodes();
+    let insert_before_idx = existing
+        .iter()
+        .position(|&stmt| !is_import_declaration(stmt));
+
+    let mut updated = Vec::with_capacity(existing.len() + statements.len());
+    match insert_before_idx {
+        None => {
+            // Matches Babel: `if (insertBeforeIndex === -1) program.unshiftContainer('body', statements);`
+            updated.extend(statements);
+            updated.extend_from_slice(existing);
+        }
+        Some(idx) => {
+            updated.extend_from_slice(&existing[..idx]);
+            updated.extend(statements);
+            updated.extend_from_slice(&existing[idx..]);
+        }
+    }
+
+    factory
+        .update_source_file(
+            sf.as_node(),
+            factory.new_node_list(updated),
+            sf.end_of_file_token,
+        )
+        .as_source_file_p()
+}
+
+/// Inserts shared constant statements at the start of matching `FunctionDeclaration` /
+/// `FunctionExpression` bodies.
+fn insert_into_functions(
+    sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    fn_stmts: &FxHashMap<P<Node>, Vec<P<Node>>>,
+) -> P<SourceFile> {
+    // SAFETY: `fn_stmts` does not escape this synchronous AST pass.
+    let map_static: &'static FxHashMap<P<Node>, Vec<P<Node>>> = unsafe {
+        std::mem::transmute::<
+            &FxHashMap<P<Node>, Vec<P<Node>>>,
+            &'static FxHashMap<P<Node>, Vec<P<Node>>>,
+        >(fn_stmts)
+    };
+
+    let visit_fn: tsrs_ast::VisitFn = Rc::new(move |ts_visitor, current| {
+        let visited = ts_visitor.visit_each_child(Some(current))?;
+        if !is_function_declaration(visited) && !is_function_expression(visited) {
+            return Some(visited);
+        }
+
+        let orig = emit_context.most_original(Some(visited)).unwrap_or(visited);
+        let Some(prepend) = map_static.get(&orig).or_else(|| map_static.get(&visited)) else {
+            return Some(visited);
+        };
+
+        let factory = emit_context.factory.as_node_factory();
+        if is_function_declaration(visited) {
+            let fd = visited.as_function_declaration();
+            let Some(body) = fd.body() else {
+                return Some(visited);
+            };
+            let mut combined = Vec::with_capacity(prepend.len() + body.statements().len());
+            combined.extend_from_slice(prepend);
+            combined.extend_from_slice(body.statements());
+            let new_body = factory.update_block(
+                body,
+                factory.new_node_list(combined),
+                body.as_block().multi_line(),
+            );
+            Some(factory.update_function_declaration(
+                visited,
+                visited.modifiers(),
+                fd.asterisk_token(),
+                fd.name(),
+                fd.type_parameters(),
+                fd.parameters(),
+                fd.type_(),
+                None,
+                Some(new_body),
+            ))
+        } else {
+            let fe = visited.as_function_expression();
+            let Some(body) = fe.body() else {
+                return Some(visited);
+            };
+            let mut combined = Vec::with_capacity(prepend.len() + body.statements().len());
+            combined.extend_from_slice(prepend);
+            combined.extend_from_slice(body.statements());
+            let new_body = factory.update_block(
+                body,
+                factory.new_node_list(combined),
+                body.as_block().multi_line(),
+            );
+            Some(factory.update_function_expression(
+                visited,
+                visited.modifiers(),
+                fe.asterisk_token(),
+                fe.name(),
+                fe.type_parameters(),
+                fe.parameters(),
+                fe.type_(),
+                None,
+                Some(new_body),
+            ))
+        }
+    });
+
+    let mut visitor = emit_context.new_node_visitor(visit_fn);
+    visitor
+        .visit_node(Some(sf.as_node()))
+        .expect("SourceFile visit returns a node")
+        .as_source_file_p()
+}
+
+fn prepend_missing_core_namespace_imports(
+    sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    namespaces: &IndexSet<String>,
+) -> P<SourceFile> {
+    let f = emit_context.factory.as_node_factory();
+    let mut new_imports = Vec::with_capacity(namespaces.len());
+    for ns in namespaces {
+        let ident = f.new_identifier(f.alloc_text(ns));
+        let ns_import = f.new_namespace_import(ident);
+        let clause = f.new_import_clause(Kind::Unknown, None, Some(ns_import));
+        let mod_spec = f.new_string_literal("@angular/core", TokenFlags::SingleQuote);
+        new_imports.push(f.new_import_declaration(None, Some(clause), mod_spec, None));
+    }
+
+    let existing = sf.statements().nodes();
+    let mut combined = Vec::with_capacity(new_imports.len() + existing.len());
+    combined.extend(new_imports);
+    combined.extend_from_slice(existing);
+
+    f.update_source_file(
+        sf.as_node(),
+        f.new_node_list(combined),
+        sf.end_of_file_token,
+    )
+    .as_source_file_p()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_linked_output(
+    final_sf: P<SourceFile>,
+    original_sf: P<SourceFile>,
+    source_url: &AbsoluteFsPath,
+    emit_context: P<EmitContext>,
+    source_mapping_enabled: bool,
+    fs: &dyn ReadonlyFileSystem,
+    source_file_loader: Option<&crate::sourcemaps::SourceFileLoader>,
+    external_sources: FxHashMap<P<Node>, P<ExternalSourceMapSource>>,
+) -> (String, Option<RawSourceMap>) {
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: ScriptTarget::ES2022,
+        ..PrinterOptions::default()
+    };
+
+    if !source_mapping_enabled {
+        let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
+        let raw_js = apply_raw_template_overrides(printer.emit_source_file(final_sf));
+        let (escaped_js, _) = escape_replacement_and_astral_chars_with_map(raw_js, None);
+        return (escaped_js, None);
+    }
+
+    let active_ext_stack: Rc<RefCell<Vec<Option<P<ExternalSourceMapSource>>>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    let handlers = if external_sources.is_empty() {
+        PrintHandlers::default()
+    } else {
+        let before_map = external_sources;
+        let stack_before = Rc::clone(&active_ext_stack);
+        let stack_after = Rc::clone(&active_ext_stack);
+        let stack_mapper = Rc::clone(&active_ext_stack);
+
+        PrintHandlers {
+            on_before_emit_node: Some(Box::new(move |opt_node| {
+                let pushed = opt_node.and_then(|n| before_map.get(&n).copied());
+                stack_before.borrow_mut().push(pushed);
+            })),
+            on_after_emit_node: Some(Box::new(move |_| {
+                let _ = stack_after.borrow_mut().pop();
+            })),
+            map_source_position: Some(Box::new(move |default_source: SourceMapSource, pos: u32| {
+                if let Some(ext_src) = stack_mapper
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find_map(|entry| *entry)
+                {
+                    let dyn_src: SourceMapSource = ext_src.get();
+                    return Some((dyn_src, pos));
+                }
+                Some((default_source, pos))
+            })),
+            ..PrintHandlers::default()
+        }
+    };
+
+    let source_dir = fs.dirname_str(source_url.as_str());
+    let file_basename = fs
+        .relative_str(&source_dir, source_url.as_str())
+        .into_string();
+    let mut sm_gen = new_generator(
+        &file_basename,
+        "",
+        &source_dir,
+        ComparePathsOptions {
+            use_case_sensitive_file_names: fs.is_case_sensitive(),
+            current_directory: source_dir.clone(),
+        },
+    );
+    let src_idx = sm_gen.add_source(source_url.as_str());
+    let _ = sm_gen.set_source_content(src_idx, original_sf.text());
+
+    let mut writer = new_text_writer("\n", 0);
+    let mut printer = new_printer(printer_opts, handlers, Some(emit_context));
+    printer.write(
+        final_sf.as_node(),
+        Some(final_sf),
+        &mut *writer,
+        Some(&mut sm_gen),
+    );
+
+    let raw_printed_js = apply_raw_template_overrides(writer.string());
+    let tsrs_raw = sm_gen.raw_source_map();
+    let raw_immediate_map = RawSourceMap {
+        version: tsrs_raw.version,
+        file: (!tsrs_raw.file.is_empty()).then_some(tsrs_raw.file),
+        source_root: (!tsrs_raw.source_root.is_empty()).then_some(tsrs_raw.source_root),
+        sources: tsrs_raw.sources,
+        names: tsrs_raw.names,
+        sources_content: tsrs_raw.sources_content,
+        mappings: tsrs_raw.mappings,
+    };
+    let (printed_js, Some(immediate_map)) =
+        escape_replacement_and_astral_chars_with_map(raw_printed_js, Some(raw_immediate_map))
+    else {
+        unreachable!()
+    };
+
+    // Flatten with any upstream `.js.map` / inline source maps when `SourceFileLoader` is active,
+    // mirroring `linked_compile_spec.ts` (`loader.loadSourceFile` + `renderFlattenedSourceMap`).
+    if let Some(loader) = source_file_loader
+        && let Some(loaded_sf) = loader.load_source_file(
+            source_url,
+            Some(printed_js.clone()),
+            Some(MapAndPath {
+                map: immediate_map.clone(),
+                map_path: None,
+            }),
+        )
+        && !loaded_sf.flattened_mappings.is_empty()
+    {
+        return (printed_js, Some(loaded_sf.render_flattened_source_map(fs)));
+    }
+
+    (printed_js, Some(immediate_map))
+}
+
+/// Escapes `U+FFFD` (`\uFFFD`, used in Angular i18n placeholder values) and supplementary-plane
+/// astral characters (`c > U+FFFF`, encoded as UTF-16 surrogate pairs `\uXXXX\uYYYY`) to match
+/// Angular's JS emitter (`jsescOption: { minimal: false }`) while keeping BMP identifiers like `ɵ`
+/// unescaped, updating generated column offsets on any affected source-map lines.
+fn escape_replacement_and_astral_chars_with_map(
+    js: String,
+    map: Option<RawSourceMap>,
+) -> (String, Option<RawSourceMap>) {
+    use std::fmt::Write as _;
+    if !js.chars().any(|ch| ch == '\u{FFFD}' || ch > '\u{FFFF}') {
+        return (js, map);
+    }
+    let mut out = String::with_capacity(js.len() + 32);
+    for ch in js.chars() {
+        if ch == '\u{FFFD}' {
+            out.push_str("\\uFFFD");
+        } else if ch > '\u{FFFF}' {
+            let mut buf = [0u16; 2];
+            for code_unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(out, "\\u{code_unit:04X}");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    let adjusted_map = map.map(|mut m| {
+        if let Ok(mut lines) = m.decode_mappings() {
+            for (line_idx, raw_line) in js.split('\n').enumerate() {
+                if !raw_line.chars().any(|ch| ch == '\u{FFFD}' || ch > '\u{FFFF}') {
+                    continue;
+                }
+                let Some(segs) = lines.get_mut(line_idx) else {
+                    continue;
+                };
+                let mut col_pairs: Vec<(usize, usize)> = vec![(0, 0)];
+                let mut orig_u16 = 0usize;
+                let mut new_u16 = 0usize;
+                for ch in raw_line.chars() {
+                    orig_u16 += ch.len_utf16();
+                    new_u16 += if ch == '\u{FFFD}' {
+                        6
+                    } else if ch > '\u{FFFF}' {
+                        12
+                    } else {
+                        ch.len_utf16()
+                    };
+                    col_pairs.push((orig_u16, new_u16));
+                }
+                for seg in segs {
+                    if let Ok(idx) =
+                        col_pairs.binary_search_by_key(&seg.generated_column, |&(o, _)| o)
+                    {
+                        seg.generated_column = col_pairs[idx].1;
+                    } else if let Some(&(_, last_new)) = col_pairs
+                        .iter()
+                        .rfind(|&&(o, _)| o <= seg.generated_column)
+                    {
+                        seg.generated_column = last_new;
+                    }
+                }
+            }
+            m.mappings = crate::sourcemaps::encode_vlq_mappings(&lines);
+        }
+        m
+    });
+
+    (out, adjusted_map)
+}

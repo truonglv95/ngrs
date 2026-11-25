@@ -26,6 +26,9 @@ mod declaration_only_emit_spec;
 #[path = "conformance_compliance/full_compile_spec.rs"]
 mod full_compile_spec;
 
+#[path = "conformance_compliance/partial_compile_spec.rs"]
+mod partial_compile_spec;
+
 #[path = "conformance_compliance/linked_compile_spec.rs"]
 mod linked_compile_spec;
 

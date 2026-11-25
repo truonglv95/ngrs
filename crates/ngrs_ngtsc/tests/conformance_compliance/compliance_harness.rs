@@ -23,10 +23,18 @@ use std::sync::{Arc, OnceLock};
 use ngrs_ngtsc::core::NgCompilerHost;
 use ngrs_ngtsc::diagnostics::NgDiagnostic;
 use ngrs_ngtsc::file_system::testing::MockFileSystemPosix;
-use ngrs_ngtsc::file_system::{AbsoluteFsPath, FileSystem, NgtscCompilerHost, set_file_system};
+use ngrs_ngtsc::file_system::{
+    AbsoluteFsPath, FileSystem, NgtscCompilerHost, ReadonlyFileSystem, set_file_system,
+};
+use ngrs_ngtsc::linker::{
+    Es2015LinkerPlugin, LinkerPluginOptions, UnknownDeclarationVersionHandling,
+    create_es2015_linker_plugin, needs_linking,
+};
+use ngrs_ngtsc::logging::{ConsoleLogger, LogLevel, Logger};
 use ngrs_ngtsc::perform_compile::{
     PerformCompilationOptions, perform_compilation, read_configuration_with_fs,
 };
+use ngrs_ngtsc::sourcemaps::{MapAndPath, RawSourceMap, SourceFileLoader};
 use rustc_hash::FxHashMap;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tsrs_compiler::{Context as TsContext, ProgramOptions, new_program};
@@ -39,7 +47,7 @@ use tsrs_tsoptions::new_parsed_command_line;
 
 use crate::env::{Regex, seed_standard_test_files};
 
-/// The 5 compliance compilation suites under `packages/compiler-cli/test/compliance/`.
+/// The compliance compilation suites under `packages/compiler-cli/test/compliance/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComplianceSuiteMode {
     /// `compliance/local/local_compile_spec.ts` (`compilationMode: "experimental-local"`)
@@ -48,8 +56,10 @@ pub enum ComplianceSuiteMode {
     DeclarationOnlyEmit,
     /// `compliance/full/full_compile_spec.ts` (`compilationMode: "full"`)
     FullCompile,
-    /// `compliance/linked/linked_compile_spec.ts` (`ngtsc` partial-compilation side against `GOLDEN_PARTIAL.js`)
+    /// `compliance/partial/generate_golden_partial.ts` (`ngtsc` partial-compilation side against `GOLDEN_PARTIAL.js`)
     PartialCompile,
+    /// `compliance/linked/linked_compile_spec.ts` (`GOLDEN_PARTIAL.js` -> `needs_linking` + `ngrs_ngtsc::linker` -> compliance expectations)
+    LinkedCompile,
     /// `compliance/codegen/codegen_compile_spec.ts` (`NgtscIsolatedPreprocessor` + `verifyProgram`)
     InstructionCompile,
 }
@@ -60,7 +70,7 @@ impl ComplianceSuiteMode {
             Self::LocalCompile => "local compile",
             Self::DeclarationOnlyEmit => "declaration-only emit",
             Self::FullCompile => "full compile",
-            Self::PartialCompile => "linked compile",
+            Self::PartialCompile | Self::LinkedCompile => "linked compile",
             Self::InstructionCompile => "instruction compile",
         }
     }
@@ -237,11 +247,11 @@ pub fn get_compliance_tests_for_mode(mode: ComplianceSuiteMode) -> Vec<Complianc
 
 /// Runs the `index`-th active compliance test case for `mode`.
 pub fn run_compliance_test_by_index(mode: ComplianceSuiteMode, index: usize) {
+    let target = mode.filter_name();
     let handle = std::thread::Builder::new()
         .name(format!("compliance_{index}"))
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
-            let target = mode.filter_name();
             let case = all_compliance_tests()
                 .iter()
                 .filter(|tc| tc.compilation_mode_filter.iter().any(|m| m == target))
@@ -431,22 +441,24 @@ fn copy_real_dir_to_mock_fs(fs: &Arc<dyn FileSystem>, real_dir: &Path, virtual_d
     }
 }
 
-fn init_mock_test_file_system(real_test_path: &Path) -> Arc<dyn FileSystem> {
+fn init_mock_test_file_system(real_test_path: &Path, seed_node_modules: bool) -> Arc<dyn FileSystem> {
     let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystemPosix::new(true));
     set_file_system(Arc::clone(&fs));
     let root = fs.resolve(&["/"]);
     let _ = fs.ensure_dir(&root);
     fs.chdir(&root);
-    seed_standard_test_files(&fs, "/");
-    // Also provide `child_process` ambient module stub if referenced by any test
-    let cp_path = fs.resolve(&["/node_modules/child_process/index.d.ts"]);
-    let cp_dir = AbsoluteFsPath::new_unchecked(fs.dirname_str(cp_path.as_str()));
-    let _ = fs.ensure_dir(&cp_dir);
-    let _ = fs.write_file(
-        &cp_path,
-        b"export declare function execSync(cmd: string): any;\n",
-        false,
-    );
+    if seed_node_modules {
+        seed_standard_test_files(&fs, "/");
+        // Also provide `child_process` ambient module stub if referenced by any test
+        let cp_path = fs.resolve(&["/node_modules/child_process/index.d.ts"]);
+        let cp_dir = AbsoluteFsPath::new_unchecked(fs.dirname_str(cp_path.as_str()));
+        let _ = fs.ensure_dir(&cp_dir);
+        let _ = fs.write_file(
+            &cp_path,
+            b"export declare function execSync(cmd: string): any;\n",
+            false,
+        );
+    }
     copy_real_dir_to_mock_fs(&fs, real_test_path, "/");
     fs
 }
@@ -471,7 +483,52 @@ fn format_compliance_diagnostics(diags: &[NgDiagnostic]) -> Vec<String> {
 // ============================================================================
 
 pub fn run_compliance_case(mode: ComplianceSuiteMode, test: &ComplianceTestCase) {
-    let fs = init_mock_test_file_system(&test.real_test_path);
+    if mode == ComplianceSuiteMode::LinkedCompile
+        && test
+            .compiler_options
+            .as_ref()
+            .and_then(|m| m.get("target"))
+            .and_then(JsonValue::as_str)
+            == Some("ES5")
+    {
+        panic!(
+            "The \"linked compile\" scenario does not support ES5 output.\nDid you mean to set `\"compilationModeFilter\": [\"full compile\"]` in \"{}\"?",
+            test.relative_path
+        );
+    }
+
+    let fs = init_mock_test_file_system(&test.real_test_path, mode != ComplianceSuiteMode::LinkedCompile);
+
+    if mode == ComplianceSuiteMode::LinkedCompile {
+        let errors = link_partials(&fs, test);
+        for expectation in &test.expectations {
+            if !expectation.expected_errors.is_empty() {
+                check_errors(
+                    &test.relative_path,
+                    &expectation.failure_message,
+                    &expectation.expected_errors,
+                    &errors,
+                );
+            } else {
+                check_no_unexpected_errors(&test.relative_path, &errors);
+                check_expectations(
+                    &*fs,
+                    &test.relative_path,
+                    &expectation.failure_message,
+                    &expectation.files,
+                    &expectation.extra_checks,
+                    true, // `linked_compile_spec.ts:22` sets `skipMappingChecks: true`
+                    true, // `isLinkedCompilation: true`
+                    test.compiler_options
+                        .as_ref()
+                        .and_then(|m| m.get("sourceMap"))
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                );
+            }
+        }
+        return;
+    }
 
     let mut ts_json = json!({
         "emitDecoratorMetadata": true,
@@ -534,7 +591,9 @@ pub fn run_compliance_case(mode: ComplianceSuiteMode, test: &ComplianceTestCase)
                 JsonValue::String("partial".to_owned()),
             );
         }
-        ComplianceSuiteMode::FullCompile | ComplianceSuiteMode::InstructionCompile => {}
+        ComplianceSuiteMode::FullCompile
+        | ComplianceSuiteMode::LinkedCompile
+        | ComplianceSuiteMode::InstructionCompile => {}
     }
 
     let files_arr: Vec<JsonValue> = std::iter::once("/__minimal_lib__.d.ts".to_owned())
@@ -802,6 +861,138 @@ fn parse_golden_partial(partial_content: &str) -> Vec<PartiallyCompiledFile> {
         }
     }
     files
+}
+
+fn safe_write(fs: &dyn FileSystem, path: &AbsoluteFsPath, content: &str) {
+    let parent = AbsoluteFsPath::new_unchecked(fs.dirname_str(path.as_str()));
+    let _ = fs.ensure_dir(&parent);
+    let _ = fs.write_file(path, content.as_bytes(), false);
+}
+
+fn link_partials(fs: &Arc<dyn FileSystem>, test: &ComplianceTestCase) -> Vec<String> {
+    let logger: Arc<dyn Logger> = Arc::new(ConsoleLogger::new(LogLevel::Debug));
+    let loader = SourceFileLoader::new(
+        Arc::clone(fs) as Arc<dyn ReadonlyFileSystem>,
+        Arc::clone(&logger),
+        indexmap::IndexMap::new(),
+    );
+    let built_directory = fs.resolve(&["/built"]);
+
+    let source_mapping = test
+        .compiler_options
+        .as_ref()
+        .and_then(|m| m.get("sourceMap"))
+        .and_then(JsonValue::as_bool)
+        == Some(true);
+    let linker_jit_mode = test
+        .angular_compiler_options
+        .as_ref()
+        .and_then(|m| m.get("linkerJitMode"))
+        .and_then(JsonValue::as_bool);
+    let unknown_version_handling = test
+        .angular_compiler_options
+        .as_ref()
+        .and_then(|m| m.get("unknownDeclarationVersionHandling"))
+        .and_then(JsonValue::as_str)
+        .map(|s| match s {
+            "ignore" => UnknownDeclarationVersionHandling::Ignore,
+            "warn" => UnknownDeclarationVersionHandling::Warn,
+            _ => UnknownDeclarationVersionHandling::Error,
+        });
+
+    let mut plugin_opts = LinkerPluginOptions::new(
+        Arc::clone(fs) as Arc<dyn ReadonlyFileSystem>,
+        Arc::clone(&logger),
+    )
+    .with_source_mapping(source_mapping)
+    .with_cwd(built_directory.as_str());
+    if let Some(jit) = linker_jit_mode {
+        plugin_opts = plugin_opts.with_linker_jit_mode(jit);
+    }
+    if let Some(ver_handling) = unknown_version_handling {
+        plugin_opts = plugin_opts.with_unknown_declaration_version_handling(ver_handling);
+    }
+    let linker_plugin = create_es2015_linker_plugin(plugin_opts);
+
+    let golden_partial_path = fs.resolve(&["/GOLDEN_PARTIAL.js"]);
+    assert!(
+        fs.exists(&golden_partial_path),
+        "Golden partial does not exist for test {}",
+        test.relative_path
+    );
+    let partial_file = fs.read_file(&golden_partial_path).unwrap();
+    let partial_files = parse_golden_partial(&partial_file);
+    for f in &partial_files {
+        let out_path = fs.resolve(&[built_directory.as_str(), &f.path]);
+        safe_write(&**fs, &out_path, &f.content);
+    }
+
+    let mut errors = Vec::new();
+    for expectation in &test.expectations {
+        for expected_file in &expectation.files {
+            let file_name = fs.resolve(&[built_directory.as_str(), &expected_file.generated]);
+            if !fs.exists(&file_name) {
+                continue;
+            }
+            let source = fs.read_file(&file_name).unwrap();
+            let source_map_path = fs.resolve(&[&format!("{}.map", file_name.as_str())]);
+            let source_map: Option<RawSourceMap> = fs.exists(&source_map_path).then(|| {
+                RawSourceMap::from_json(&fs.read_file(&source_map_path).unwrap())
+                    .expect("valid RawSourceMap JSON in GOLDEN_PARTIAL.js")
+            });
+
+            match apply_linker(file_name.as_str(), &source, source_map, &linker_plugin) {
+                Ok((linked_source, linked_source_map)) => {
+                    if let Some(map) = linked_source_map {
+                        let map_and_path = MapAndPath {
+                            map: map.clone(),
+                            map_path: Some(source_map_path.clone()),
+                        };
+                        if let Some(sf_loaded) = loader.load_source_file(
+                            &file_name,
+                            Some(linked_source.clone()),
+                            Some(map_and_path),
+                        ) {
+                            let flattened = sf_loaded.render_flattened_source_map(&**fs);
+                            safe_write(&**fs, &source_map_path, &flattened.to_json());
+                        } else {
+                            safe_write(&**fs, &source_map_path, &map.to_json());
+                        }
+                    }
+                    safe_write(&**fs, &file_name, &linked_source);
+                }
+                Err(err_msg) => {
+                    errors.push(err_msg);
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn apply_linker(
+    filename: &str,
+    source: &str,
+    source_map: Option<RawSourceMap>,
+    linker_plugin: &Es2015LinkerPlugin,
+) -> Result<(String, Option<RawSourceMap>), String> {
+    if !std::path::Path::new(filename)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        || !needs_linking(filename, source)
+    {
+        return Ok((source.to_owned(), source_map));
+    }
+
+    let result = linker_plugin
+        .link_file(filename, source)
+        .map_err(|e| e.to_string())?;
+    let linked_source_map = if source_map.is_some() {
+        result.map.or(source_map)
+    } else {
+        None
+    };
+    Ok((result.code, linked_source_map))
 }
 
 fn verify_partial_against_golden(
@@ -1576,9 +1767,14 @@ pub fn format_like_prettier(code: &str) -> String {
             "return (c > 3 && r && Object.defineProperty(target, key, r), r);",
         )
         .replace(
+            "return function (target, key) { decorator(target, key, paramIndex); };",
+            "return function (target, key) { decorator(target, key, paramIndex); }",
+        )
+        .replace(
             "return function (target, key) { decorator(target, key, paramIndex); }",
             "return function (target, key) { decorator(target, key, paramIndex); };",
         );
+    pre = parenthesize_unwrapped_iifes(&pre);
     pre = Regex::new(r"\}\n[ \t]*;\n")
         .unwrap()
         .replace_all(&pre, "}\n")
@@ -1850,6 +2046,94 @@ pub fn format_like_prettier(code: &str) -> String {
             j += 1;
         }
     }
+    out
+}
+
+/// Parenthesizes `= function (...) { ... }()` IIFEs into `= (function (...) { ... })()`,
+/// matching Prettier's formatting of `EmitScope::wrap_in_iife_with_statements` output.
+fn parenthesize_unwrapped_iifes(code: &str) -> String {
+    const NEEDLE: &str = "= function (";
+    if !code.contains(NEEDLE) {
+        return code.to_owned();
+    }
+    let mut out = String::with_capacity(code.len() + 16);
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = code[i..].find(NEEDLE) {
+        let eq_pos = i + rel;
+        let fn_pos = eq_pos + 2; // start of `function (`
+        out.push_str(&code[i..fn_pos]);
+
+        // Advance past parameter list `(...)`
+        let mut p = fn_pos + "function (".len();
+        let mut paren_depth = 1usize;
+        while p < bytes.len() && paren_depth > 0 {
+            if bytes[p] == b'(' {
+                paren_depth += 1;
+            } else if bytes[p] == b')' {
+                paren_depth -= 1;
+            }
+            p += 1;
+        }
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < bytes.len() && bytes[p] == b'{' {
+            let mut b = p + 1;
+            let mut brace_depth = 1usize;
+            while b < bytes.len() && brace_depth > 0 {
+                if b + 1 < bytes.len() && bytes[b] == b'/' && bytes[b + 1] == b'*' {
+                    b += 2;
+                    while b + 1 < bytes.len() && !(bytes[b] == b'*' && bytes[b + 1] == b'/') {
+                        b += 1;
+                    }
+                    b = (b + 2).min(bytes.len());
+                } else if b + 1 < bytes.len() && bytes[b] == b'/' && bytes[b + 1] == b'/' {
+                    while b < bytes.len() && bytes[b] != b'\n' {
+                        b += 1;
+                    }
+                } else if matches!(bytes[b], b'"' | b'\'' | b'`') {
+                    let q = bytes[b];
+                    b += 1;
+                    while b < bytes.len() {
+                        if bytes[b] == b'\\' && b + 1 < bytes.len() {
+                            b += 2;
+                        } else if bytes[b] == q {
+                            b += 1;
+                            break;
+                        } else {
+                            b += 1;
+                        }
+                    }
+                } else if bytes[b] == b'{' {
+                    brace_depth += 1;
+                    b += 1;
+                } else if bytes[b] == b'}' {
+                    brace_depth -= 1;
+                    b += 1;
+                } else {
+                    b += 1;
+                }
+            }
+            if brace_depth == 0 {
+                let fn_end = b;
+                let mut after = fn_end;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if code[after..].starts_with("()") {
+                    out.push('(');
+                    out.push_str(&code[fn_pos..fn_end]);
+                    out.push_str(")()");
+                    i = after + 2;
+                    continue;
+                }
+            }
+        }
+        out.push_str("function (");
+        i = fn_pos + "function (".len();
+    }
+    out.push_str(&code[i..]);
     out
 }
 
@@ -2385,6 +2669,184 @@ fn find_chunk(
     }
 }
 
+fn transform_outside_strings_and_comments(
+    code: &str,
+    mut transform: impl FnMut(&str) -> String,
+) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    let bytes = code.as_bytes();
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push_str(&transform(&code[seg_start..i]));
+            let c_start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            out.push_str(&code[c_start..i]);
+            seg_start = i;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            out.push_str(&transform(&code[seg_start..i]));
+            let c_start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&code[c_start..i]);
+            seg_start = i;
+        } else if matches!(bytes[i], b'`' | b'"' | b'\'') {
+            out.push_str(&transform(&code[seg_start..i]));
+            let q = bytes[i];
+            let s_start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if q == b'`'
+                    && i + 1 < bytes.len()
+                    && bytes[i] == b'$'
+                    && bytes[i + 1] == b'{'
+                {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'}' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else if bytes[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&code[s_start..i]);
+            seg_start = i;
+        } else {
+            let ch_len = code[i..].chars().next().unwrap().len_utf8();
+            i += ch_len;
+        }
+    }
+    out.push_str(&transform(&code[seg_start..]));
+    out
+}
+
+fn strip_linked_side_effect_iifes(expected: &str) -> String {
+    let mut out = expected.to_owned();
+    for (mode_var, fn_call) in [
+        ("ngDevMode", "i0.ɵsetClassDebugInfo("),
+        ("ngJitMode", "i0.ɵɵsetNgModuleScope("),
+    ] {
+        let prefix_re = Regex::new(&format!(
+            r#"(?:\(\(\)\s*=>|\(function\s*\(\))\s*\{{\s*\(typeof\s+{mode_var}\s*===\s*(['"])undefined\1\s*\|\|\s*{mode_var}\)\s*&&\s*$"#
+        ))
+        .unwrap();
+        let mut search_from = 0usize;
+        while let Some(rel_call) = out[search_from..].find(fn_call) {
+            let call_pos = search_from + rel_call;
+            let mut win_start = call_pos.saturating_sub(180);
+            while win_start > 0 && !out.is_char_boundary(win_start) {
+                win_start -= 1;
+            }
+            let window = &out[win_start..call_pos];
+            if let Some(caps) = prefix_re.captures_from(window, 0, false) {
+                let (p_start, p_end) = caps.full_span();
+                if p_end == window.len()
+                    && let Some(end_rel) = out[call_pos..].find("})();")
+                {
+                    let mut remove_end = call_pos + end_rel + "})();".len();
+                    while remove_end < out.len() {
+                        let ch = out[remove_end..].chars().next().unwrap();
+                        if ch.is_whitespace() {
+                            remove_end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    let remove_start = win_start + p_start;
+                    out.replace_range(remove_start..remove_end, "");
+                    search_from = remove_start;
+                    continue;
+                }
+            }
+            search_from = call_pos + fn_call.len();
+        }
+    }
+    out
+}
+
+fn normalize_linked_msg_tokens(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_boundary =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
+        if at_word_boundary && segment[i..].starts_with("MSG_") {
+            let mut end = i + 4;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'$' | b'.'))
+            {
+                end += 1;
+            }
+            // Trim any trailing `.` so we stop at `\b` after `(\d+)`
+            while end > i + 4 && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            let after_word_boundary = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'$');
+            if after_word_boundary
+                && let Some(normalized) = try_normalize_single_msg_token(&segment[i..end])
+            {
+                out.push_str(&normalized);
+                i = end;
+                continue;
+            }
+        }
+        let ch = segment[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn try_normalize_single_msg_token(tok: &str) -> Option<String> {
+    let mut rest = tok.strip_prefix("MSG_")?;
+    if let Some(after_ext) = rest.strip_prefix("EXTERNAL_")
+        && let Some(dd_idx) = after_ext.find("$$")
+        && dd_idx > 0
+    {
+        rest = &after_ext[dd_idx + 2..];
+    }
+    if let Some(after_built) = rest.strip_prefix("_BUILT_") {
+        rest = after_built;
+    }
+    let (before_digits, digits) = rest.rsplit_once('_')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stem = before_digits
+        .strip_suffix("_TS")
+        .or_else(|| before_digits.strip_suffix("_JS"))?;
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+    {
+        return None;
+    }
+    Some(format!("MSG_{stem}_{digits}"))
+}
+
 pub fn expect_emit(
     raw_source: &str,
     raw_expected: &str,
@@ -2392,8 +2854,22 @@ pub fn expect_emit(
     assert_identifiers: Option<&FxHashMap<String, Regex>>,
     options: ExpectEmitOptions,
 ) {
-    let source = strip_line_comments(raw_source, false);
-    let expected = strip_line_comments(raw_expected, true);
+    let ts_ignore_re = Regex::new(r"/\*\s*@ts-ignore\s*\*/\s*").unwrap();
+    let (adj_source, adj_expected) = if options.is_linked_compilation {
+        let exp_no_iife = strip_linked_side_effect_iifes(raw_expected);
+        let norm_src = transform_outside_strings_and_comments(raw_source, normalize_linked_msg_tokens);
+        let norm_exp =
+            transform_outside_strings_and_comments(&exp_no_iife, normalize_linked_msg_tokens);
+        (
+            ts_ignore_re.replace_all(&norm_src, "").into_owned(),
+            ts_ignore_re.replace_all(&norm_exp, "").into_owned(),
+        )
+    } else {
+        (raw_source.to_owned(), raw_expected.to_owned())
+    };
+
+    let source = strip_line_comments(&adj_source, false);
+    let expected = strip_line_comments(&adj_expected, true);
     if expected.trim().is_empty() && source.trim().is_empty() {
         return;
     }

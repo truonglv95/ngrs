@@ -7,6 +7,7 @@
 //!   and `experimental-local` modes)
 //! - Full disk-based `tsconfig.json` compilation (`compile_project_on_disk`)
 //! - Template i18n message extraction (`extract_i18n_from_template` in `xlf`, `xlf2`, and `xmb`)
+//! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -42,10 +43,12 @@ use ngrs_ngtsc::diagnostics::{
 };
 use ngrs_ngtsc::file_system::testing::MockFileSystemPosix;
 use ngrs_ngtsc::file_system::{
-    AbsoluteFsPath, FileSystem, OsFileSystem, set_file_system,
+    AbsoluteFsPath, FileSystem, OsFileSystem, ReadonlyFileSystem, set_file_system,
 };
+use ngrs_ngtsc::linker::{LinkerPluginOptions, UnknownDeclarationVersionHandling};
+use ngrs_ngtsc::logging::{Logger, MockLogger};
 use ngrs_ngtsc::perform_compile::{
-    PerformCompilationOptions, exit_code_from_result, perform_compilation,
+    DEFAULT_ERROR_CODE, PerformCompilationOptions, exit_code_from_result, perform_compilation,
     read_configuration_with_fs,
 };
 use ngrs_ngtsc::transform::CompilationMode;
@@ -137,6 +140,25 @@ pub struct NapiCompileResult {
 pub struct NapiI18nResult {
     pub bundle_content: String,
     pub message_count: u32,
+    pub diagnostics: Vec<NapiDiagnostic>,
+}
+
+/// Options controlling Angular Ivy partial-declaration linking via [`link_file`].
+#[napi(object)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NapiLinkerOptions {
+    pub source_mapping: Option<bool>,
+    pub linker_jit_mode: Option<bool>,
+    pub unknown_declaration_version_handling: Option<String>,
+}
+
+/// Output of [`link_file`].
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NapiLinkResult {
+    pub code: String,
+    pub source_map: Option<String>,
+    pub linked: bool,
     pub diagnostics: Vec<NapiDiagnostic>,
 }
 
@@ -557,6 +579,134 @@ pub fn extract_i18n_from_template(
     }
 }
 
+/// Fast pre-check returning `true` if `source` contains any `ɵɵngDeclare*` Angular partial
+/// declaration function names and may require Ivy linking.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn needs_linking(path: String, source: String) -> bool {
+    ngrs_ngtsc::linker::needs_linking(&path, &source)
+}
+
+/// Links partially compiled Angular Ivy declarations (`ɵɵngDeclareComponent`,
+/// `ɵɵngDeclareDirective`, `ɵɵngDeclarePipe`, `ɵɵngDeclareInjectable`, `ɵɵngDeclareNgModule`,
+/// `ɵɵngDeclareFactory`, etc.) in `.js`/`.mjs` files into full Ivy runtime definitions
+/// (`ɵɵdefine*`).
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn link_file(
+    path: String,
+    source: String,
+    options: Option<NapiLinkerOptions>,
+) -> NapiLinkResult {
+    let opts = options.unwrap_or_default();
+    let file_opt = (!path.trim().is_empty()).then(|| path.clone());
+
+    let version_handling = match parse_unknown_declaration_version_handling(
+        opts.unknown_declaration_version_handling.as_deref(),
+    ) {
+        Ok(handling) => handling,
+        Err(bad_value) => {
+            return NapiLinkResult {
+                code: source,
+                source_map: None,
+                linked: false,
+                diagnostics: vec![NapiDiagnostic {
+                    code: DEFAULT_ERROR_CODE,
+                    category: NgDiagnosticCategory::Error.as_str().to_owned(),
+                    message: format!(
+                        "Unsupported unknownDeclarationVersionHandling '{bad_value}'. Expected 'ignore', 'warn', or 'error'."
+                    ),
+                    file: file_opt,
+                    start: None,
+                    length: None,
+                    line: None,
+                    column: None,
+                }],
+            };
+        }
+    };
+
+    if file_opt.is_some()
+        && !ngrs_ngtsc::linker::needs_linking(&path, &source)
+        && !source.contains("\\u0275")
+    {
+        return NapiLinkResult {
+            code: source,
+            source_map: None,
+            linked: false,
+            diagnostics: Vec::new(),
+        };
+    }
+
+    let os_fs: Arc<dyn ReadonlyFileSystem> = Arc::new(OsFileSystem::new());
+    let logger = Arc::new(MockLogger::new());
+    let mut plugin_opts =
+        LinkerPluginOptions::new(os_fs, Arc::clone(&logger) as Arc<dyn Logger>);
+    plugin_opts.source_mapping = opts.source_mapping;
+    plugin_opts.linker_jit_mode = opts.linker_jit_mode;
+    plugin_opts.unknown_declaration_version_handling = version_handling;
+
+    let link_outcome = ngrs_ngtsc::linker::link_file(&path, &source, &plugin_opts);
+    let recorded_logs = logger.logs();
+
+    let mut diagnostics =
+        Vec::with_capacity(recorded_logs.warn.len() + recorded_logs.error.len() + 1);
+    for warn_parts in recorded_logs.warn {
+        diagnostics.push(NapiDiagnostic {
+            code: DEFAULT_ERROR_CODE,
+            category: NgDiagnosticCategory::Warning.as_str().to_owned(),
+            message: warn_parts.join(" "),
+            file: file_opt.clone(),
+            start: None,
+            length: None,
+            line: None,
+            column: None,
+        });
+    }
+    for err_parts in recorded_logs.error {
+        diagnostics.push(NapiDiagnostic {
+            code: DEFAULT_ERROR_CODE,
+            category: NgDiagnosticCategory::Error.as_str().to_owned(),
+            message: err_parts.join(" "),
+            file: file_opt.clone(),
+            start: None,
+            length: None,
+            line: None,
+            column: None,
+        });
+    }
+
+    match link_outcome {
+        Ok(res) => NapiLinkResult {
+            code: res.code,
+            source_map: res.map.map(|m| m.to_json()),
+            linked: res.has_linked_declarations,
+            diagnostics,
+        },
+        Err(err) => {
+            let err_text = err.to_string();
+            let (line, column, start) = extract_linker_error_location(&err_text, &source);
+            let length = start.map(|s| u32::from((s as usize) < source.len()));
+            diagnostics.push(NapiDiagnostic {
+                code: DEFAULT_ERROR_CODE,
+                category: NgDiagnosticCategory::Error.as_str().to_owned(),
+                message: err_text,
+                file: file_opt,
+                start,
+                length,
+                line,
+                column,
+            });
+            NapiLinkResult {
+                code: source,
+                source_map: None,
+                linked: false,
+                diagnostics,
+            }
+        }
+    }
+}
+
 /// Returns the `ngrs_napi` crate version.
 #[napi]
 pub fn version() -> String {
@@ -573,6 +723,44 @@ fn parse_compilation_mode(mode: Option<&str>) -> CompilationMode {
         Some("experimental-local" | "local") => CompilationMode::Local,
         _ => CompilationMode::Full,
     }
+}
+
+fn parse_unknown_declaration_version_handling(
+    raw: Option<&str>,
+) -> Result<Option<UnknownDeclarationVersionHandling>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    match val.trim().to_ascii_lowercase().as_str() {
+        "ignore" => Ok(Some(UnknownDeclarationVersionHandling::Ignore)),
+        "warn" => Ok(Some(UnknownDeclarationVersionHandling::Warn)),
+        "error" => Ok(Some(UnknownDeclarationVersionHandling::Error)),
+        _ => Err(val.to_owned()),
+    }
+}
+
+fn extract_linker_error_location(
+    err_msg: &str,
+    source: &str,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let before_frame = err_msg.split("\n> ").next().unwrap_or(err_msg).trim_end();
+    if let Some(without_paren) = before_frame.strip_suffix(')')
+        && let Some((_, coords)) = without_paren.rsplit_once(" (")
+        && let Some((line_str, col_str)) = coords.split_once(':')
+        && let (Ok(line), Ok(col)) = (line_str.parse::<u32>(), col_str.parse::<u32>())
+        && line >= 1
+        && col >= 1
+    {
+        let starts = compute_ecma_line_starts(source);
+        let line_idx = (line - 1) as usize;
+        let start = starts.get(line_idx).map(|&line_start| {
+            line_start
+                .saturating_add(col - 1)
+                .min(source.len() as u32)
+        });
+        return (Some(line), Some(col), start);
+    }
+    (None, None, None)
 }
 
 fn parse_view_encapsulation(encap: Option<&str>) -> ViewEncapsulation {
@@ -1295,5 +1483,252 @@ mod tests {
         assert!(bad_html.bundle_content.is_empty());
         assert!(!bad_html.diagnostics.is_empty());
         assert_eq!(bad_html.diagnostics[0].category, "error");
+    }
+
+    #[test]
+    fn needs_linking_and_link_file_handle_component_directive_pipe_injectable_and_non_angular_js() {
+        // 1. Non-Angular JS / MJS files
+        let plain_mjs = "export function add(a, b) {\n  const note = 'ngDeclareComponent';\n  return a + b;\n}\n";
+        assert!(!needs_linking(
+            "/node_modules/pkg/math.mjs".to_owned(),
+            plain_mjs.to_owned()
+        ));
+        let plain_res = link_file(
+            "/node_modules/pkg/math.mjs".to_owned(),
+            plain_mjs.to_owned(),
+            None,
+        );
+        assert!(!plain_res.linked);
+        assert_eq!(plain_res.code, plain_mjs);
+        assert!(plain_res.source_map.is_none());
+        assert!(plain_res.diagnostics.is_empty());
+
+        // 2. Partial `ɵɵngDeclareComponent` (+ `ɵɵngDeclareFactory`) with sourcemap generation
+        let partial_cmp = r#"import * as i0 from '@angular/core';
+export class AlertCardComponent {
+    constructor() {
+        this.heading = 'Ready';
+        this.open = true;
+    }
+}
+AlertCardComponent.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, type: AlertCardComponent, deps: [], target: i0.ɵɵFactoryTarget.Component });
+AlertCardComponent.ɵcmp = i0.ɵɵngDeclareComponent({
+    minVersion: "17.0.0",
+    version: "19.0.0",
+    type: AlertCardComponent,
+    isStandalone: true,
+    selector: "ui-alert-card",
+    ngImport: i0,
+    template: "@if (open) { <section class=\"alert\"><h2>{{ heading }}</h2></section> }",
+    isInline: true,
+    styles: [".alert { border: 1px solid crimson; }"],
+    encapsulation: i0.ViewEncapsulation.Emulated
+});
+"#;
+        assert!(needs_linking(
+            "/node_modules/@ui/alert/fesm2022/alert.mjs".to_owned(),
+            partial_cmp.to_owned()
+        ));
+        let cmp_res = link_file(
+            "/node_modules/@ui/alert/fesm2022/alert.mjs".to_owned(),
+            partial_cmp.to_owned(),
+            Some(NapiLinkerOptions {
+                source_mapping: Some(true),
+                linker_jit_mode: Some(false),
+                unknown_declaration_version_handling: Some("error".to_owned()),
+            }),
+        );
+        assert!(cmp_res.linked);
+        assert!(
+            cmp_res.diagnostics.is_empty(),
+            "unexpected component linker diagnostics: {:#?}",
+            cmp_res.diagnostics
+        );
+        assert!(cmp_res.code.contains("ɵɵdefineComponent"));
+        assert!(cmp_res.code.contains("ɵɵconditional"));
+        assert!(cmp_res.code.contains(".alert[_ngcontent-%COMP%]"));
+        assert!(!cmp_res.code.contains("ɵɵngDeclareComponent"));
+        assert!(!cmp_res.code.contains("ɵɵngDeclareFactory"));
+        let sm_json = cmp_res
+            .source_map
+            .as_deref()
+            .expect("expected Source Map v3 JSON when source_mapping is true");
+        assert!(sm_json.contains("\"version\":3"));
+        assert!(sm_json.contains("alert.mjs"));
+
+        // 3. Partial `ɵɵngDeclareDirective` with `source_mapping: Some(false)`
+        let partial_dir = r#"import * as i0 from '@angular/core';
+export class TooltipDirective {}
+TooltipDirective.ɵdir = i0.ɵɵngDeclareDirective({
+    minVersion: "14.0.0",
+    version: "19.0.0",
+    type: TooltipDirective,
+    isStandalone: true,
+    selector: "[uiTooltip]",
+    inputs: { text: ["uiTooltip", "text"] },
+    outputs: { shown: "shown" },
+    host: { listeners: { "mouseenter": "onEnter()" }, properties: { "attr.aria-label": "text" } },
+    exportAs: ["uiTooltip"],
+    ngImport: i0
+});
+"#;
+        assert!(needs_linking(
+            "/node_modules/@ui/tooltip/index.mjs".to_owned(),
+            partial_dir.to_owned()
+        ));
+        let dir_res = link_file(
+            "/node_modules/@ui/tooltip/index.mjs".to_owned(),
+            partial_dir.to_owned(),
+            Some(NapiLinkerOptions {
+                source_mapping: Some(false),
+                ..NapiLinkerOptions::default()
+            }),
+        );
+        assert!(dir_res.linked);
+        assert!(dir_res.diagnostics.is_empty());
+        assert!(dir_res.code.contains("ɵɵdefineDirective"));
+        assert!(dir_res.code.contains("uiTooltip"));
+        assert!(!dir_res.code.contains("ɵɵngDeclareDirective"));
+        assert!(dir_res.source_map.is_none());
+
+        // 4. Partial `ɵɵngDeclarePipe`
+        let partial_pipe = r#"import * as i0 from '@angular/core';
+export class TruncatePipe {
+    transform(v, max) { return v.slice(0, max); }
+}
+TruncatePipe.ɵpipe = i0.ɵɵngDeclarePipe({
+    minVersion: "14.0.0",
+    version: "19.0.0",
+    ngImport: i0,
+    type: TruncatePipe,
+    name: "truncate",
+    pure: true,
+    isStandalone: true
+});
+"#;
+        assert!(needs_linking(
+            "/node_modules/@ui/pipes/truncate.mjs".to_owned(),
+            partial_pipe.to_owned()
+        ));
+        let pipe_res = link_file(
+            "/node_modules/@ui/pipes/truncate.mjs".to_owned(),
+            partial_pipe.to_owned(),
+            None,
+        );
+        assert!(pipe_res.linked);
+        assert!(pipe_res.diagnostics.is_empty());
+        assert!(pipe_res.code.contains("ɵɵdefinePipe"));
+        assert!(pipe_res.code.contains("\"truncate\""));
+        assert!(!pipe_res.code.contains("ɵɵngDeclarePipe"));
+
+        // 5. Partial `ɵɵngDeclareInjectable`
+        let partial_inj = r#"import * as i0 from '@angular/core';
+export class AuthService {}
+AuthService.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, type: AuthService, deps: [], target: i0.ɵɵFactoryTarget.Injectable });
+AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
+    minVersion: "12.0.0",
+    version: "19.0.0",
+    ngImport: i0,
+    type: AuthService,
+    providedIn: "root"
+});
+"#;
+        assert!(needs_linking(
+            "/node_modules/@ui/auth/auth.service.mjs".to_owned(),
+            partial_inj.to_owned()
+        ));
+        let inj_res = link_file(
+            "/node_modules/@ui/auth/auth.service.mjs".to_owned(),
+            partial_inj.to_owned(),
+            None,
+        );
+        assert!(inj_res.linked);
+        assert!(inj_res.diagnostics.is_empty());
+        assert!(inj_res.code.contains("ɵɵdefineInjectable"));
+        assert!(inj_res.code.contains("providedIn: \"root\""));
+        assert!(!inj_res.code.contains("ɵɵngDeclareInjectable"));
+
+        // 6. End-to-end round-trip: `transform_angular_files` (partial) -> `link_file` (full Ivy)
+        let partial_build = transform_angular_files(
+            vec![NapiVirtualFile {
+                path: "/pkg/badge.component.ts".to_owned(),
+                content: r"
+                    import { Component, Input } from '@angular/core';
+                    @Component({
+                        selector: 'pkg-badge',
+                        template: '<span class=pill>{{ label }}</span>',
+                        styles: ['.pill { padding: 2px 6px; }'],
+                    })
+                    export class BadgeComponent {
+                        @Input() label: string = 'NEW';
+                    }
+                "
+                .to_owned(),
+            }],
+            Some(NapiTransformOptions {
+                compilation_mode: Some("partial".to_owned()),
+                source_map: Some(false),
+                strict_templates: Some(true),
+                additional_files: None,
+            }),
+        );
+        assert_eq!(partial_build.exit_code, 0);
+        let emitted_partial_js = &partial_build.files[0].js;
+        assert!(needs_linking(
+            "/pkg/badge.component.js".to_owned(),
+            emitted_partial_js.clone()
+        ));
+        let linked_roundtrip = link_file(
+            "/pkg/badge.component.js".to_owned(),
+            emitted_partial_js.clone(),
+            None,
+        );
+        assert!(linked_roundtrip.linked);
+        assert!(linked_roundtrip.diagnostics.is_empty());
+        assert!(linked_roundtrip.code.contains("ɵɵdefineComponent"));
+        assert!(!linked_roundtrip.code.contains("ɵɵngDeclareComponent"));
+
+        // 7. `unknown_declaration_version_handling` ("warn" vs "error" vs invalid option)
+        let future_ver_pipe = partial_pipe.replace("\"14.0.0\"", "\"99.0.0\"");
+        let warn_res = link_file(
+            "/node_modules/@ui/pipes/future.mjs".to_owned(),
+            future_ver_pipe.clone(),
+            Some(NapiLinkerOptions {
+                source_mapping: Some(false),
+                linker_jit_mode: None,
+                unknown_declaration_version_handling: Some("warn".to_owned()),
+            }),
+        );
+        assert!(warn_res.linked);
+        assert_eq!(warn_res.diagnostics.len(), 1);
+        assert_eq!(warn_res.diagnostics[0].category, "warning");
+
+        let err_res = link_file(
+            "/node_modules/@ui/pipes/future.mjs".to_owned(),
+            future_ver_pipe,
+            Some(NapiLinkerOptions {
+                source_mapping: Some(false),
+                linker_jit_mode: None,
+                unknown_declaration_version_handling: Some("error".to_owned()),
+            }),
+        );
+        assert!(!err_res.linked);
+        assert_eq!(err_res.diagnostics.len(), 1);
+        assert_eq!(err_res.diagnostics[0].category, "error");
+        assert!(err_res.diagnostics[0].line.is_some());
+        assert!(err_res.diagnostics[0].column.is_some());
+
+        let invalid_opt_res = link_file(
+            "/node_modules/@ui/pipes/truncate.mjs".to_owned(),
+            partial_pipe.to_owned(),
+            Some(NapiLinkerOptions {
+                source_mapping: None,
+                linker_jit_mode: None,
+                unknown_declaration_version_handling: Some("bogus".to_owned()),
+            }),
+        );
+        assert!(!invalid_opt_res.linked);
+        assert_eq!(invalid_opt_res.diagnostics.len(), 1);
+        assert_eq!(invalid_opt_res.diagnostics[0].category, "error");
     }
 }

@@ -22,9 +22,9 @@ ngrs/
 | Crate | Responsibility |
 | :--- | :--- |
 | **`ngrs_compiler`** | HTML/XML/ICU lexer & AST (`ml_parser`), Angular expression parser & validator (`expression_parser`), `ShadowCss` & CSS keyframes/variable scoping, `ConstantPool`, `SelectorMatcher`, XLIFF 1.2 / XLIFF 2.0 / XMB `i18n` pipeline, `@if`/`@for`/`@switch`/`@let`/`@defer` R3 AST, `TemplatePipeline` (70+ compilation phases), partial linker declarations (`ɵɵngDeclare*`), and JS emitter with source maps. |
-| **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, template indexer, API docs extractor, incremental dependency graph, `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
-| **`ngrs` (`bins/ngrs`)** | Standalone native CLI executable supporting both drop-in `ngc` flags and explicit `compile`, `watch`, and `xi18n` subcommands. |
-| **`ngrs_napi` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing template compilation, CSS encapsulation shimming, in-memory multi-file compilation, on-disk `tsconfig.json` builds, and `i18n` extraction for Vite/esbuild/Rspack plugins. |
+| **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, template indexer, API docs extractor, incremental dependency graph, Angular Ivy Linker (`linker`), `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
+| **`ngrs` (`bins/ngrs`)** | Standalone native CLI executable supporting both drop-in `ngc` flags and explicit `compile`, `watch`, `xi18n`, and `link` subcommands. |
+| **`ngrs_napi` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing template compilation, CSS encapsulation shimming, in-memory multi-file compilation, on-disk `tsconfig.json` builds, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile`) for Vite/esbuild/Rspack/Rolldown/Webpack plugins. |
 
 ### Powered by `tsrs`
 
@@ -38,7 +38,7 @@ ngrs/
 
 ## CLI Usage (`ngrs`)
 
-`ngrs` accepts standard `ngc` flags directly as well as explicit subcommands (`compile`, `watch`, `xi18n`).
+`ngrs` accepts standard `ngc` flags directly as well as explicit subcommands (`compile`, `watch`, `xi18n`, `link`).
 
 ### Build an Angular Project (`full` Ivy mode)
 
@@ -73,6 +73,21 @@ Watches `.ts`, `.html`, `.css`/`.scss`, and `tsconfig.json` files via OS file no
 ```bash
 # Extract XLIFF 1.2 (default), XLIFF 2.0 (xlf2), or XMB (xmb)
 ngrs xi18n -p tsconfig.json --i18nFormat xlf2 --outFile messages.xlf --locale en-US
+```
+
+### Link Partially Compiled Angular Libraries (`link`)
+
+Links partially compiled Angular Ivy `.js` / `.mjs` packages (`ɵɵngDeclareComponent`, `ɵɵngDeclareDirective`, `ɵɵngDeclarePipe`, `ɵɵngDeclareInjectable`, `ɵɵngDeclareNgModule`, `ɵɵngDeclareFactory`, etc.) into finalized `ɵɵdefine*` Ivy runtime definitions without Babel:
+
+```bash
+# Link a single .mjs/.js file into an output file
+ngrs link ./dist-lib/fesm2022/my-lib.mjs -o ./dist-linked/my-lib.mjs
+
+# Link an entire directory tree with flattened Source Map v3 (.map) emission
+ngrs link ./dist-lib -o ./dist-linked --source-map
+
+# Link in-place when -o is omitted
+ngrs link ./node_modules/@acme/ui/fesm2022
 ```
 
 ### Compilation Modes (`angularCompilerOptions.compilationMode`)
@@ -120,6 +135,8 @@ const {
   transformAngularFiles,
   compileProjectOnDisk,
   extractI18nFromTemplate,
+  needsLinking,
+  linkFile,
   version,
 } = require('./ngrs_napi.node');
 
@@ -162,6 +179,19 @@ const i18n = extractI18nFromTemplate(
   'xlf2',
   'en',
 );
+
+// 6. Native Rust Angular Ivy Linker for Vite / esbuild / Rspack / Rolldown / Webpack plugins
+if (needsLinking(filePath, code)) {
+  const linked = linkFile(filePath, code, {
+    sourceMapping: true,
+    linkerJitMode: false,
+    unknownDeclarationVersionHandling: 'error', // 'ignore' | 'warn' | 'error'
+  });
+  // linked.code        -> transformed JS with ɵɵdefine*
+  // linked.sourceMap   -> optional Source Map v3 JSON string
+  // linked.linked      -> boolean
+  // linked.diagnostics -> structured errors/warnings
+}
 ```
 
 ---

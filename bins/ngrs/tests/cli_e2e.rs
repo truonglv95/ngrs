@@ -636,3 +636,204 @@ export class LiveBannerComponent {}
         "expected incremental watch status message, got: {logged:#?}"
     );
 }
+
+// ============================================================================
+// Test 6 — Partial Library Build (`"compilationMode": "partial"`) + `ngrs link`
+// ============================================================================
+
+#[test]
+fn test_6_partial_compilation_followed_by_ngrs_link_emits_ivy_definitions_on_disk() {
+    let proj = TempProjectDir::new("partial_then_link");
+
+    proj.write_file(
+        "src/format.pipe.ts",
+        r"
+import { Pipe, PipeTransform } from '@angular/core';
+
+@Pipe({ name: 'caps' })
+export class CapsPipe implements PipeTransform {
+    transform(value: string): string {
+        return value.toUpperCase();
+    }
+}
+",
+    );
+
+    proj.write_file(
+        "src/highlight.directive.ts",
+        r"
+import { Directive, Input } from '@angular/core';
+
+@Directive({
+    selector: '[libHighlight]',
+    host: { '[style.backgroundColor]': 'color' },
+})
+export class HighlightDirective {
+    @Input('libHighlight') color: string = 'yellow';
+}
+",
+    );
+
+    proj.write_file(
+        "src/theme.service.ts",
+        r"
+import { Injectable } from '@angular/core';
+
+@Injectable({ providedIn: 'root' })
+export class ThemeService {
+    accent = 'royalblue';
+}
+",
+    );
+
+    proj.write_file(
+        "src/banner.component.ts",
+        r#"
+import { Component, Input } from '@angular/core';
+import { CapsPipe } from './format.pipe';
+import { HighlightDirective } from './highlight.directive';
+
+@Component({
+    selector: 'lib-banner',
+    imports: [CapsPipe, HighlightDirective],
+    template: '@if (visible) { <div class="banner" [libHighlight]="bg">{{ title | caps }}</div> }',
+    styles: ['.banner { padding: 8px 16px; border-radius: 4px; }'],
+})
+export class BannerComponent {
+    @Input() title: string = 'Library Ready';
+    @Input() bg: string = '#eef';
+    visible = true;
+}
+"#,
+    );
+
+    let tsconfig_partial = proj.write_file(
+        "tsconfig.lib.json",
+        r#"{
+    "compilerOptions": {
+        "target": "es2022",
+        "module": "es2022",
+        "moduleResolution": "bundler",
+        "experimentalDecorators": true,
+        "strict": true,
+        "declaration": true,
+        "sourceMap": true,
+        "noLib": true,
+        "rootDir": "./src",
+        "outDir": "./dist-partial"
+    },
+    "include": ["src/**/*.ts"],
+    "angularCompilerOptions": {
+        "strictTemplates": true,
+        "compilationMode": "partial"
+    }
+}"#,
+    );
+
+    // Step 1: Compile Angular library in `"partial"` mode with `ngrs`
+    let partial_out = run_ngrs(&["-p", tsconfig_partial.to_str().unwrap()]);
+    assert_eq!(
+        partial_out.status.code(),
+        Some(0),
+        "expected exit code 0 on partial compilation!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&partial_out.stdout),
+        String::from_utf8_lossy(&partial_out.stderr),
+    );
+
+    let partial_banner = proj.read_file("dist-partial/banner.component.js");
+    assert!(
+        partial_banner.contains("ɵɵngDeclareComponent")
+            && partial_banner.contains("ɵɵngDeclareFactory")
+            && !partial_banner.contains("ɵɵdefineComponent"),
+        "expected partial component declarations in dist-partial/banner.component.js:\n{partial_banner}"
+    );
+    assert!(proj.read_file("dist-partial/highlight.directive.js").contains("ɵɵngDeclareDirective"));
+    assert!(proj.read_file("dist-partial/format.pipe.js").contains("ɵɵngDeclarePipe"));
+    assert!(proj.read_file("dist-partial/theme.service.js").contains("ɵɵngDeclareInjectable"));
+
+    // Step 2: Link the entire partial output directory into `dist-linked` with `--source-map`
+    let dist_partial = proj.join("dist-partial");
+    let dist_linked = proj.join("dist-linked");
+    let link_dir_out = run_ngrs(&[
+        "link",
+        dist_partial.to_str().unwrap(),
+        "-o",
+        dist_linked.to_str().unwrap(),
+        "--source-map",
+    ]);
+    assert_eq!(
+        link_dir_out.status.code(),
+        Some(0),
+        "expected exit code 0 from ngrs link <dir>!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&link_dir_out.stdout),
+        String::from_utf8_lossy(&link_dir_out.stderr),
+    );
+    assert!(
+        link_dir_out.stderr.is_empty(),
+        "expected empty stderr from ngrs link, got:\n{}",
+        String::from_utf8_lossy(&link_dir_out.stderr)
+    );
+
+    let linked_banner = proj.read_file("dist-linked/banner.component.js");
+    assert!(
+        linked_banner.contains("ɵɵdefineComponent"),
+        "expected ɵɵdefineComponent in dist-linked/banner.component.js:\n{linked_banner}"
+    );
+    assert!(
+        linked_banner.contains("ɵɵconditional"),
+        "expected compiled @if instruction in dist-linked/banner.component.js:\n{linked_banner}"
+    );
+    assert!(
+        linked_banner.contains(".banner[_ngcontent-%COMP%]"),
+        "expected scoped component CSS in dist-linked/banner.component.js:\n{linked_banner}"
+    );
+    assert!(
+        !linked_banner.contains("ɵɵngDeclareComponent")
+            && !linked_banner.contains("ɵɵngDeclareFactory"),
+        "expected all ɵɵngDeclare* calls to be replaced in dist-linked/banner.component.js:\n{linked_banner}"
+    );
+    assert!(
+        linked_banner.contains("//# sourceMappingURL=banner.component.js.map"),
+        "expected sourceMappingURL trailer in dist-linked/banner.component.js:\n{linked_banner}"
+    );
+
+    // Verify linked directive, pipe, injectable, copied .d.ts files, and emitted .js.map
+    let linked_dir = proj.read_file("dist-linked/highlight.directive.js");
+    assert!(linked_dir.contains("ɵɵdefineDirective") && !linked_dir.contains("ɵɵngDeclareDirective"));
+
+    let linked_pipe = proj.read_file("dist-linked/format.pipe.js");
+    assert!(linked_pipe.contains("ɵɵdefinePipe") && !linked_pipe.contains("ɵɵngDeclarePipe"));
+
+    let linked_svc = proj.read_file("dist-linked/theme.service.js");
+    assert!(linked_svc.contains("ɵɵdefineInjectable") && !linked_svc.contains("ɵɵngDeclareInjectable"));
+
+    assert!(proj.join("dist-linked/banner.component.d.ts").is_file());
+    assert!(proj.join("dist-linked/banner.component.js.map").is_file());
+    let banner_map = proj.read_file("dist-linked/banner.component.js.map");
+    assert!(
+        banner_map.contains("\"version\":3")
+            && banner_map.contains("\"file\":\"banner.component.js\"")
+            && banner_map.contains("\"sources\":[\"banner.component.js\"]")
+            && !banner_map.contains("\"mappings\":\"\""),
+        "expected valid Source Map v3 in banner.component.js.map:\n{banner_map}"
+    );
+
+    // Step 3: Link a single partial `.js` file directly to `-o single-linked.js`
+    let single_in = proj.join("dist-partial/banner.component.js");
+    let single_out = proj.join("single-linked.js");
+    let link_file_out = run_ngrs(&[
+        "link",
+        single_in.to_str().unwrap(),
+        "-o",
+        single_out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        link_file_out.status.code(),
+        Some(0),
+        "expected exit code 0 from single-file ngrs link!\nstderr:\n{}",
+        String::from_utf8_lossy(&link_file_out.stderr)
+    );
+    let single_js = proj.read_file("single-linked.js");
+    assert!(single_js.contains("ɵɵdefineComponent"));
+    assert!(!single_js.contains("ɵɵngDeclareComponent"));
+}
