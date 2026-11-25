@@ -57,6 +57,12 @@ export interface NapiLinkerOptions {
   sourceMapping?: boolean;
   linkerJitMode?: boolean;
   unknownDeclarationVersionHandling?: string;
+  optimizeForBundling?: boolean;
+}
+
+export interface NapiSassResult {
+  css: string;
+  loadedFiles: Array<string>;
 }
 
 export interface NapiLinkResult {
@@ -78,6 +84,10 @@ export interface NapiProjectOptions {
   compilationMode?: string;
   resourceOverrides?: Array<NapiVirtualFile>;
   singleThreaded?: boolean;
+  emitDts?: boolean;
+  deferTypecheck?: boolean;
+  supportTestBed?: boolean;
+  supportJitMode?: boolean;
 }
 
 export interface NapiExtractI18nOptions {
@@ -116,6 +126,9 @@ export declare class NapiProjectCompiler {
   getHmrUpdateModule(hmrId: string): string | null;
   getHmrIdsForFile(filePath: string): Array<string>;
   rebuild(changedFiles: Array<string>): NapiRebuildResult;
+  startDeferredTypecheck(): void;
+  finishDeferredTypecheck(): Array<NapiDiagnostic>;
+  finishDeferredTypecheckAsync(): Promise<Array<NapiDiagnostic>>;
 }
 
 export declare function compileTemplate(
@@ -164,5 +177,24 @@ export declare function linkFileAsync(
   source: string,
   options?: NapiLinkerOptions | null,
 ): Promise<NapiLinkResult>;
+
+export declare function compileSass(
+  filePath: string,
+  loadPaths?: Array<string> | null,
+  minify?: boolean | null,
+): string;
+
+export declare function compileSassWithDeps(
+  filePath: string,
+  loadPaths?: Array<string> | null,
+  minify?: boolean | null,
+): NapiSassResult;
+
+export declare function compileSassString(
+  source: string,
+  loadPaths?: Array<string> | null,
+  minify?: boolean | null,
+  indented?: boolean | null,
+): string;
 
 export declare function version(): string;

@@ -10,7 +10,8 @@
 | :--- | :--- | :--- |
 | **TypeScript Analysis, Scope & TCB Type-Checking** | `ngrs_ngtsc` + `tsrs` | **Rust** |
 | **Angular Ivy Template, Defer, i18n & ShadowCss Codegen** | `ngrs_compiler` | **Rust** |
-| **Partial-Ivy Library Linking (`node_modules`)** | `ngrs_ngtsc::linker` (`@ngrs/napi`) | **Rust** (zero Babel) |
+| **SCSS / Sass Preprocessing** | `grass_compiler` (`@ngrs/napi`) | **Rust** |
+| **Partial-Ivy Library Linking & Production Tree-Shaking (`node_modules`)** | `ngrs_ngtsc::linker` (`@ngrs/napi`) | **Rust** (zero Babel) |
 | **Dependency Pre-Bundling & Production Bundling** | **Vite 8 + Rolldown** (`rolldownOptions`) | **Rust** |
 | **JS & CSS Production Minification** | **Oxc** + **LightningCSS** | **Rust** |
 
@@ -18,18 +19,18 @@
 
 ## Performance Benchmarks (Apple M2, 16 GiB RAM — Angular `21.2.26`)
 
-Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](file:///Users/truong/Documents/product/ngrs/benchmarks/run-benchmarks.mjs), raw data in [`benchmarks/results.json`](file:///Users/truong/Documents/product/ngrs/benchmarks/results.json)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `tsrs`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
+Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](file:///Users/truong/Documents/product/ngrs/benchmarks/run-benchmarks.mjs), raw data in [`benchmarks/results.json`](file:///Users/truong/Documents/product/ngrs/benchmarks/results.json)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `tsrs`, `grass_compiler`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
 
 | Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **149.75 ms** | 1,117.05 ms | **`7.46x`** | **94.8 MiB** vs 426.1 MiB (**`4.49x` lower**) |
-| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **537.48 ms** | 2,622.49 ms | **`4.88x`** | **273.6 MiB** vs 589.6 MiB (**`2.16x` lower**) |
-| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **1,754.54 ms** | 6,168.37 ms | **`3.52x`** | **783.8 MiB** vs 888.0 MiB (**`1.13x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.12 ms** | 307.98 ms | **`7.87x`** | **124.3 MiB** vs 399.7 MiB (**`3.22x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`)** | **142.52 ms** | 335.01 ms | **`2.35x`** | **124.3 MiB** vs 399.7 MiB (**`3.22x` lower**) |
-| **Incremental `.html` Template Rebuild (150-Component App)** | **12.36 ms** | 418.56 ms | **`33.86x`** | **390.1 MiB** vs 652.4 MiB (**`1.67x` lower**) |
-| **Incremental `.ts` Class Rebuild (150-Component App)** | **72.25 ms** | 415.05 ms | **`5.74x`** | **390.1 MiB** vs 652.4 MiB (**`1.67x` lower**) |
-| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **813.13 ms** | 3,390.74 ms | **`4.17x`** | **551.0 MiB** vs 1,535.5 MiB (**`2.79x` lower**) |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **105.93 ms** | 1,112.80 ms | **`10.51x`** | **97.6 MiB** vs 426.5 MiB (**`4.37x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **419.64 ms** | 2,478.56 ms | **`5.91x`** | **277.0 MiB** vs 591.8 MiB (**`2.14x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **1,306.53 ms** | 5,932.91 ms | **`4.54x`** | **785.7 MiB** vs 884.5 MiB (**`1.13x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.16 ms** | 312.28 ms | **`7.97x`** | **124.5 MiB** vs 410.1 MiB (**`3.29x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`)** | **142.21 ms** | 338.01 ms | **`2.38x`** | **124.5 MiB** vs 410.1 MiB (**`3.29x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **13.33 ms** | 416.28 ms | **`31.23x`** | **392.4 MiB** vs 661.9 MiB (**`1.69x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **70.71 ms** | 412.31 ms | **`5.83x`** | **392.4 MiB** vs 661.9 MiB (**`1.69x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **533.07 ms** | 3,167.04 ms | **`5.94x`** | **483.1 MiB** vs 1,528.4 MiB (**`3.16x` lower**) |
 
 See [`benchmarks/README.md`](file:///Users/truong/Documents/product/ngrs/benchmarks/README.md) for instructions to reproduce all suites locally.
 
@@ -237,6 +238,9 @@ const {
   NapiProjectCompiler,
   compileTemplate,
   shimStyles,
+  compileSass,
+  compileSassWithDeps,
+  compileSassString,
   transformAngularFiles,
   compileProjectOnDisk,
   extractI18nFromTemplate,

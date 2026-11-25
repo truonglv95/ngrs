@@ -45,6 +45,7 @@ notify = "9"
 napi = { version = "3", features = ["serde-json"] }
 napi-derive = "3"
 napi-build = "2"
+grass_compiler = "0.13.4"
 
 # Testing
 insta = "1.43"

@@ -81,6 +81,9 @@ impl TemplateCheck for UnusedLetDeclarationCheck {
         component: &ClassDeclaration,
         template: &[r3_ast::Node],
     ) -> Vec<TemplateDiagnostic> {
+        if !template_has_let_declaration(template) {
+            return Vec::new();
+        }
         self.all_let_declarations.clear();
         self.seen_let_keys.clear();
         self.used_let_keys.clear();
@@ -115,6 +118,97 @@ impl TemplateCheck for UnusedLetDeclarationCheck {
 #[allow(clippy::unnecessary_wraps)]
 fn create(_options: &NgCompilerOptions) -> Option<Box<dyn TemplateCheck>> {
     Some(Box::new(UnusedLetDeclarationCheck::default()))
+}
+
+fn template_has_let_declaration(nodes: &[r3_ast::Node]) -> bool {
+    for node in nodes {
+        match node {
+            r3_ast::Node::LetDeclaration(_) => return true,
+            r3_ast::Node::Element(el) if template_has_let_declaration(&el.children) => {
+                return true;
+            }
+            r3_ast::Node::Template(tpl) if template_has_let_declaration(&tpl.children) => {
+                return true;
+            }
+            r3_ast::Node::Content(c) if template_has_let_declaration(&c.children) => return true,
+            r3_ast::Node::ContentBlock(cb) if template_has_let_declaration(&cb.children) => {
+                return true;
+            }
+            r3_ast::Node::IfBlock(ib)
+                if ib
+                    .branches
+                    .iter()
+                    .any(|br| template_has_let_declaration(&br.children)) =>
+            {
+                return true;
+            }
+            r3_ast::Node::IfBlockBranch(br) if template_has_let_declaration(&br.children) => {
+                return true;
+            }
+            r3_ast::Node::ForLoopBlock(fl)
+                if template_has_let_declaration(&fl.children)
+                    || fl
+                        .empty
+                        .as_ref()
+                        .is_some_and(|e| template_has_let_declaration(&e.children)) =>
+            {
+                return true;
+            }
+            r3_ast::Node::ForLoopBlockEmpty(e) if template_has_let_declaration(&e.children) => {
+                return true;
+            }
+            r3_ast::Node::SwitchBlock(sw)
+                if sw
+                    .groups
+                    .iter()
+                    .any(|g| template_has_let_declaration(&g.children)) =>
+            {
+                return true;
+            }
+            r3_ast::Node::SwitchBlockCaseGroup(g) if template_has_let_declaration(&g.children) => {
+                return true;
+            }
+            r3_ast::Node::DeferredBlock(d)
+                if template_has_let_declaration(&d.children)
+                    || d.placeholder
+                        .as_ref()
+                        .is_some_and(|p| template_has_let_declaration(&p.children))
+                    || d.loading
+                        .as_ref()
+                        .is_some_and(|l| template_has_let_declaration(&l.children))
+                    || d.error
+                        .as_ref()
+                        .is_some_and(|e| template_has_let_declaration(&e.children)) =>
+            {
+                return true;
+            }
+            r3_ast::Node::DeferredBlockPlaceholder(p)
+                if template_has_let_declaration(&p.children) =>
+            {
+                return true;
+            }
+            r3_ast::Node::DeferredBlockLoading(l) if template_has_let_declaration(&l.children) => {
+                return true;
+            }
+            r3_ast::Node::DeferredBlockError(e) if template_has_let_declaration(&e.children) => {
+                return true;
+            }
+            r3_ast::Node::BoundaryBlock(bb)
+                if template_has_let_declaration(&bb.children)
+                    || bb
+                        .error_blocks
+                        .iter()
+                        .any(|eb| template_has_let_declaration(&eb.children)) =>
+            {
+                return true;
+            }
+            r3_ast::Node::BoundaryErrorBlock(eb) if template_has_let_declaration(&eb.children) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Factory for [`UnusedLetDeclarationCheck`] (`NG8112`).

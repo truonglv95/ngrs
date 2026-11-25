@@ -3,9 +3,11 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/src/template_symbol_builder.ts`.
 
+use std::cell::OnceCell;
+
 use indexmap::IndexMap;
 use ngrs_compiler::expression_parser::ast::{
-    AST, Binary, BindingPipe, Unary, unwrap_write_target,
+    AST, AbsoluteSourceSpan, Binary, BindingPipe, Unary, unwrap_write_target,
 };
 use ngrs_compiler::property_mapping::ClassPropertyMapping;
 use ngrs_compiler::render3::r3_ast::{
@@ -17,8 +19,9 @@ use ngrs_compiler::render3::view::t2_api::{
     ReferenceTarget, TemplateEntity,
 };
 use ngrs_compiler::typecheck::api::TypeCheckingConfig;
+use ngrs_compiler::typecheck::ops::codegen::SpanInfo;
 use ngrs_compiler::util::ParseSourceSpan;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{
     Kind, Node, get_source_file_of_node, is_call_expression, is_conditional_expression,
     is_element_access_expression, is_for_of_statement, is_identifier, is_indexed_access_type_node,
@@ -40,7 +43,7 @@ use super::api::{
     SymbolReference, TcbLocation, TemplateSymbol, VariableSymbol,
 };
 use super::comments::{
-    FindOptions, find_all_matching_nodes, find_first_matching_node, read_directive_id_from_comment,
+    read_directive_id_from_comment, read_span_comment,
 };
 use super::ts_util::{is_access_expression, is_directive_declaration};
 
@@ -136,6 +139,10 @@ pub struct SymbolBuilder {
     type_check_block: P<Node>,
     bound_target: Box<dyn SymbolBoundTarget>,
     type_checking_config: TypeCheckingConfig,
+    /// Lazy pre-order index mapping `/*start,end*/` span comments inside `type_check_block` to AST
+    /// nodes, turning repeated `ExtendedTemplateChecker` symbol lookups from $O(N)$ tree walks into
+    /// $O(1)$ hash lookups.
+    span_index: OnceCell<FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>>>,
 }
 
 impl SymbolBuilder {
@@ -153,7 +160,86 @@ impl SymbolBuilder {
             type_check_block,
             bound_target,
             type_checking_config,
+            span_index: OnceCell::new(),
         }
+    }
+
+    fn span_nodes_map(&self) -> &FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>> {
+        fn index_rec(
+            node: P<Node>,
+            sf: P<tsrs_ast::SourceFile>,
+            map: &mut FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>>,
+        ) {
+            if let Some(span) = read_span_comment(node, Some(sf)) {
+                map.entry(span).or_default().push(node);
+            }
+            node.for_each_child(&mut |child| {
+                index_rec(child, sf, map);
+                false
+            });
+        }
+
+        self.span_index.get_or_init(|| {
+            let mut map: FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>> = FxHashMap::default();
+            let Some(sf) = get_source_file_of_node(self.type_check_block) else {
+                return map;
+            };
+            index_rec(self.type_check_block, sf, &mut map);
+            map
+        })
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn find_first_with_span<F>(&self, span: impl SpanInfo, filter: F) -> Option<P<Node>>
+    where
+        F: Fn(P<Node>) -> bool,
+    {
+        let (start, end) = span.span_offsets();
+        let key = AbsoluteSourceSpan::new(start, end);
+        let candidates = self.span_nodes_map().get(&key)?;
+        let root = self.type_check_block;
+        candidates
+            .iter()
+            .copied()
+            .find(|&n| n != root && filter(n))
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn find_all_with_span<F>(&self, span: impl SpanInfo, filter: F) -> Vec<P<Node>>
+    where
+        F: Fn(P<Node>) -> bool,
+    {
+        let (start, end) = span.span_offsets();
+        let key = AbsoluteSourceSpan::new(start, end);
+        let Some(candidates) = self.span_nodes_map().get(&key) else {
+            return Vec::new();
+        };
+        let mut results: Vec<P<Node>> = Vec::new();
+        for &n in candidates {
+            if !filter(n) {
+                continue;
+            }
+            // Mirror `collect_matching_nodes`: once an ancestor matches, do not descend into its children.
+            let has_matched_ancestor = !results.is_empty() && {
+                let mut cur = n.parent();
+                let mut hit = false;
+                while let Some(p) = cur {
+                    if results.contains(&p) {
+                        hit = true;
+                        break;
+                    }
+                    if p == self.type_check_block {
+                        break;
+                    }
+                    cur = p.parent();
+                }
+                hit
+            };
+            if !has_matched_ancestor {
+                results.push(n);
+            }
+        }
+        results
     }
 
     /// Resolves a [`Symbol`] for `node`.
@@ -188,10 +274,7 @@ impl SymbolBuilder {
     }
 
     fn get_symbol_of_element(&self, element: &Element) -> Option<ElementSymbol> {
-        let node = find_first_matching_node(
-            self.type_check_block,
-            &FindOptions::new(is_variable_declaration).with_span(&element.start_source_span),
-        )?;
+        let node = self.find_first_with_span(&element.start_source_span, is_variable_declaration)?;
         let tcb_location = self.get_tcb_location_for_node(node);
         let directives = self.get_directives_of_element(element);
         Some(ElementSymbol {
@@ -244,10 +327,7 @@ impl SymbolBuilder {
         bound_directives: &[SymbolDirectiveMeta],
         span: &ParseSourceSpan,
     ) -> Vec<DirectiveSymbol> {
-        let nodes = find_all_matching_nodes(
-            self.type_check_block,
-            &FindOptions::new(is_directive_declaration).with_span(span),
-        );
+        let nodes = self.find_all_with_span(span, is_directive_declaration);
 
         let mut host_directive_map: IndexMap<String, HostDirectiveMeta> = IndexMap::new();
         for d in bound_directives {
@@ -334,21 +414,17 @@ impl SymbolBuilder {
         };
 
         let expected_ref = expected_access.as_str();
-        let output_accesses = find_all_matching_nodes(
-            self.type_check_block,
-            &FindOptions::new(|n: P<Node>| {
-                if !is_access_expression(n) {
-                    return false;
-                }
-                if is_property_access_expression(n) {
-                    n.as_property_access_expression().name().text() == expected_ref
-                } else {
-                    let arg = n.as_element_access_expression().argument_expression;
-                    is_string_literal(arg) && arg.text() == expected_ref
-                }
-            })
-            .with_span(&event_binding.key_span),
-        );
+        let output_accesses = self.find_all_with_span(&event_binding.key_span, |n: P<Node>| {
+            if !is_access_expression(n) {
+                return false;
+            }
+            if is_property_access_expression(n) {
+                n.as_property_access_expression().name().text() == expected_ref
+            } else {
+                let arg = n.as_element_access_expression().argument_expression;
+                is_string_literal(arg) && arg.text() == expected_ref
+            }
+        });
 
         let mut bindings = Vec::new();
         for access in output_accesses {
@@ -421,10 +497,7 @@ impl SymbolBuilder {
                 if !dir.inputs.has_binding_property_name(binding.name()) {
                     return None;
                 }
-                let nodes = find_all_matching_nodes(
-                    self.type_check_block,
-                    &FindOptions::new(is_assignment).with_span(binding.source_span()),
-                );
+                let nodes = self.find_all_with_span(binding.source_span(), is_assignment);
 
                 let mut bindings = Vec::new();
                 for node in nodes {
@@ -497,10 +570,7 @@ impl SymbolBuilder {
     }
 
     fn get_symbol_of_variable(&self, variable: &Variable) -> Option<VariableSymbol> {
-        let node = find_first_matching_node(
-            self.type_check_block,
-            &FindOptions::new(is_variable_declaration).with_span(&variable.source_span),
-        )?;
+        let node = self.find_first_with_span(&variable.source_span, is_variable_declaration)?;
         let var_decl = node.as_variable_declaration();
         let is_in_for_of = node
             .parent()
@@ -521,10 +591,7 @@ impl SymbolBuilder {
     }
 
     fn get_symbol_of_let_declaration(&self, decl: &LetDeclaration) -> Option<LetDeclarationSymbol> {
-        let node = find_first_matching_node(
-            self.type_check_block,
-            &FindOptions::new(is_variable_declaration).with_span(&decl.source_span),
-        )?;
+        let node = self.find_first_with_span(&decl.source_span, is_variable_declaration)?;
         let var_decl = node.as_variable_declaration();
         let init = var_decl.initializer()?;
         Some(LetDeclarationSymbol {
@@ -548,10 +615,7 @@ impl SymbolBuilder {
             return None;
         }
 
-        let node = find_first_matching_node(
-            self.type_check_block,
-            &FindOptions::new(is_variable_declaration).with_span(&ref_.source_span),
-        )?;
+        let node = self.find_first_with_span(&ref_.source_span, is_variable_declaration)?;
         let var_decl = node.as_variable_declaration();
         let init = var_decl.initializer()?;
         if is_call_expression(init) {
@@ -596,10 +660,7 @@ impl SymbolBuilder {
     }
 
     fn get_symbol_of_pipe(&self, expression: &BindingPipe) -> Option<PipeSymbol> {
-        let method_access_id = find_first_matching_node(
-            self.type_check_block,
-            &FindOptions::new(is_identifier).with_span(expression.name_span),
-        )?;
+        let method_access_id = self.find_first_with_span(expression.name_span, is_identifier)?;
         let method_access = method_access_id.parent()?;
         if !is_property_access_expression(method_access) {
             return None;
@@ -659,24 +720,15 @@ impl SymbolBuilder {
 
         let mut node: Option<P<Node>> = None;
         if is_prop_read || is_safe_prop_read {
-            node = find_first_matching_node(
-                self.type_check_block,
-                &FindOptions::new(is_property_access_expression).with_span(with_span),
-            );
+            node = self.find_first_with_span(with_span, is_property_access_expression);
         }
         if node.is_none() {
-            node = find_first_matching_node(
-                self.type_check_block,
-                &FindOptions::new(|_| true).with_span(with_span),
-            );
+            node = self.find_first_with_span(with_span, |_| true);
         }
 
         if node.is_none()
             && let AST::SafePropertyRead(spr) = expression
-            && let Some(name_node) = find_first_matching_node(
-                self.type_check_block,
-                &FindOptions::new(|_| true).with_span(spr.name_span),
-            )
+            && let Some(name_node) = self.find_first_with_span(spr.name_span, |_| true)
         {
             let mut cur = name_node;
             while let Some(parent) = cur.parent() {

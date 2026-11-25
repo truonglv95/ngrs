@@ -112,21 +112,22 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
         }
 
         let is_component = def.name == "ɵcmp";
-        let ctor_params = self.reflector.get_constructor_parameters(clazz);
-
         let is_structural = !is_component
-            && ctor_params.is_some_and(|params| {
-                params.iter().any(|param| {
-                    matches!(
-                        &param.type_value_reference,
-                        TypeValueReference::Imported {
-                            module_name,
-                            imported_name,
-                            ..
-                        } if module_name == "@angular/core" && imported_name == "TemplateRef"
-                    )
-                })
-            });
+            && self
+                .reflector
+                .get_constructor_parameters(clazz)
+                .is_some_and(|params| {
+                    params.iter().any(|param| {
+                        matches!(
+                            &param.type_value_reference,
+                            TypeValueReference::Imported {
+                                module_name,
+                                imported_name,
+                                ..
+                            } if module_name == "@angular/core" && imported_name == "TemplateRef"
+                        )
+                    })
+                });
 
         let selector = read_string_type(type_args[1]);
         let export_as = type_args.get(2).and_then(|&t| {

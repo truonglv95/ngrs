@@ -3339,4 +3339,263 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             .borrow_mut()
             .insert(output.class_decl.clone(), output);
     }
+
+    fn preparse_templates_parallel(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+    ) {
+        use rayon::prelude::*;
+        use tsrs_ast::{is_no_substitution_template_literal, is_string_literal};
+
+        enum PendingTemplateKind {
+            External {
+                url: String,
+                expr: P<Node>,
+            },
+            Inline {
+                src_text: String,
+                range: Option<ngrs_compiler::ml_parser::lexer::LexerRange>,
+                content: String,
+                expr: P<Node>,
+            },
+        }
+
+        struct PendingComponent {
+            sf: P<SourceFile>,
+            clazz: ClassDeclaration,
+            containing_file: String,
+            tpl: PendingTemplateKind,
+        }
+
+        struct PreparseJob {
+            class_node: DeclarationNode,
+            clazz: ClassDeclaration,
+            declaration: super::resources::TemplateDeclaration,
+            source_mapping: SourceMapping,
+            source_str: String,
+            range: Option<ngrs_compiler::ml_parser::lexer::LexerRange>,
+            escaped_string: bool,
+            source_map_url: Option<String>,
+            content: String,
+            extract_opts: ExtractTemplateOptions,
+        }
+
+        if self.options.compilation_mode == CompilationMode::Local
+            || self.resource_loader.can_preprocess()
+            || files.len() <= 4
+        {
+            return;
+        }
+
+        let mut resource_requests: Vec<(String, String)> = Vec::new();
+        let mut pending_components: Vec<PendingComponent> = Vec::new();
+
+        for &sf in files {
+            let containing_file = sf.file_name().to_owned();
+            for &stmt in sf.statements().nodes() {
+                let Some(clazz) = self.reflector.as_class_declaration(stmt) else {
+                    continue;
+                };
+                let Some(decorators) = self.reflector.get_decorators_of_declaration(clazz.node)
+                else {
+                    continue;
+                };
+                let Some(detected) = self.detect(&clazz, Some(&decorators)) else {
+                    continue;
+                };
+                let Some(args) = detected.metadata.args.as_deref().filter(|a| a.len() == 1) else {
+                    continue;
+                };
+                let meta = unwrap_expression(args[0]);
+                if !is_object_literal_expression(meta) {
+                    continue;
+                }
+                let component = reflect_object_literal(meta);
+
+                if let Some(&s_expr) = component.get("styleUrl")
+                    && (is_string_literal(s_expr) || is_no_substitution_template_literal(s_expr))
+                {
+                    resource_requests.push((s_expr.text().to_owned(), containing_file.clone()));
+                }
+                if let Some(&s_arr) = component.get("styleUrls")
+                    && is_array_literal_expression(s_arr)
+                {
+                    for &el in s_arr.as_array_literal_expression().elements().nodes() {
+                        if is_string_literal(el) || is_no_substitution_template_literal(el) {
+                            resource_requests.push((el.text().to_owned(), containing_file.clone()));
+                        }
+                    }
+                }
+
+                let has_custom_tpl_opts = component.contains_key("preserveWhitespaces")
+                    || component.contains_key("interpolation");
+
+                if let Some(&tpl_url_expr) = component.get("templateUrl") {
+                    if is_string_literal(tpl_url_expr)
+                        || is_no_substitution_template_literal(tpl_url_expr)
+                    {
+                        let url = tpl_url_expr.text().to_owned();
+                        resource_requests.push((url.clone(), containing_file.clone()));
+                        if !has_custom_tpl_opts {
+                            pending_components.push(PendingComponent {
+                                sf,
+                                clazz,
+                                containing_file: containing_file.clone(),
+                                tpl: PendingTemplateKind::External {
+                                    url,
+                                    expr: tpl_url_expr,
+                                },
+                            });
+                        }
+                    }
+                } else if !has_custom_tpl_opts
+                    && let Some(&tpl_expr) = component.get("template")
+                    && (is_string_literal(tpl_expr)
+                        || is_no_substitution_template_literal(tpl_expr))
+                {
+                    let range = super::resources::get_template_range(tpl_expr, sf);
+                    pending_components.push(PendingComponent {
+                        sf,
+                        clazz,
+                        containing_file: containing_file.clone(),
+                        tpl: PendingTemplateKind::Inline {
+                            src_text: sf.text().to_owned(),
+                            range,
+                            content: tpl_expr.text().to_owned(),
+                            expr: tpl_expr,
+                        },
+                    });
+                }
+            }
+        }
+
+        if !resource_requests.is_empty() {
+            preload_resources(&resource_requests);
+        }
+
+        if pending_components.len() <= 2 {
+            return;
+        }
+
+        let extract_opts = self.options.extract_template_options();
+        let preserve_ws = self.options.default_preserve_whitespaces;
+        let mut jobs: Vec<PreparseJob> = Vec::with_capacity(pending_components.len());
+
+        for item in pending_components {
+            match item.tpl {
+                PendingTemplateKind::External { url, expr } => {
+                    let Ok(resolved_url) =
+                        self.resource_loader.resolve(&url, &item.containing_file)
+                    else {
+                        continue;
+                    };
+                    let Ok(template_content) = self.resource_loader.load(&resolved_url) else {
+                        continue;
+                    };
+                    if let Some(tracker) = self.dep_tracker {
+                        tracker.add_resource_dependency(
+                            item.sf,
+                            &super::resources::safe_abs_path(&resolved_url),
+                        );
+                    }
+                    let decl = super::resources::TemplateDeclaration::External(
+                        super::resources::ExternalTemplateDeclaration {
+                            common: super::resources::CommonTemplateDeclaration {
+                                preserve_whitespaces: preserve_ws,
+                                template_url: url,
+                                resolved_template_url: resolved_url.clone(),
+                            },
+                            template_url_expression: expr,
+                        },
+                    );
+                    let mapping = SourceMapping::External {
+                        component_class: item.clazz.clone(),
+                        node: expr,
+                        template: template_content.clone(),
+                        template_url: resolved_url.clone(),
+                    };
+                    jobs.push(PreparseJob {
+                        class_node: item.clazz.node,
+                        clazz: item.clazz,
+                        declaration: decl,
+                        source_mapping: mapping,
+                        source_str: template_content.clone(),
+                        range: None,
+                        escaped_string: false,
+                        source_map_url: Some(resolved_url),
+                        content: template_content,
+                        extract_opts,
+                    });
+                }
+                PendingTemplateKind::Inline {
+                    src_text,
+                    range,
+                    content,
+                    expr,
+                } => {
+                    let decl = super::resources::TemplateDeclaration::Inline(
+                        super::resources::InlineTemplateDeclaration {
+                            common: super::resources::CommonTemplateDeclaration {
+                                preserve_whitespaces: preserve_ws,
+                                template_url: item.containing_file.clone(),
+                                resolved_template_url: item.containing_file.clone(),
+                            },
+                            expression: expr,
+                        },
+                    );
+                    let mapping = SourceMapping::Direct { node: expr };
+                    jobs.push(PreparseJob {
+                        class_node: item.clazz.node,
+                        clazz: item.clazz,
+                        declaration: decl,
+                        source_mapping: mapping,
+                        source_str: src_text,
+                        range,
+                        escaped_string: true,
+                        source_map_url: Some(item.containing_file),
+                        content,
+                        extract_opts,
+                    });
+                }
+            }
+        }
+
+        if jobs.len() <= 2 {
+            return;
+        }
+
+        let preparsed: Vec<(DeclarationNode, ParsedTemplateWithSource)> =
+            tsrs_compiler::worker_pool().install(|| {
+                jobs.into_par_iter()
+                    .map(|job| {
+                        let _ = &job.clazz;
+                        let parsed_cmp = super::resources::parse_extracted_template(
+                            &job.declaration,
+                            &job.source_str,
+                            job.range,
+                            job.escaped_string,
+                            job.source_map_url.as_deref(),
+                            job.extract_opts,
+                        );
+                        (
+                            job.class_node,
+                            ParsedTemplateWithSource {
+                                parsed: parsed_cmp.parsed,
+                                diag_nodes: parsed_cmp.diag_nodes,
+                                file: parsed_cmp.file,
+                                content: job.content,
+                                source_mapping: job.source_mapping,
+                                declaration: job.declaration,
+                            },
+                        )
+                    })
+                    .collect()
+            });
+
+        let mut cache = self.preanalyze_template_cache.borrow_mut();
+        for (decl_node, tpl) in preparsed {
+            cache.insert(decl_node, tpl);
+        }
+    }
 }

@@ -60,6 +60,37 @@ pub struct IncrementalCompilation<AnalysisT = (), FileTypeCheckDataT = ()> {
     inner: RwLock<CompilationInner<AnalysisT, FileTypeCheckDataT>>,
 }
 
+impl<AnalysisT, FileTypeCheckDataT> IncrementalCompilation<AnalysisT, FileTypeCheckDataT> {
+    /// Visits every cached `AnalysisT` record stored across `step` and `inner.state`.
+    pub fn for_each_analysis_record(&self, mut f: impl FnMut(&AnalysisT)) {
+        if let Some(ref step) = self.step {
+            for list in step.prior_state.prior_analysis.values() {
+                for rec in list {
+                    f(rec);
+                }
+            }
+        }
+        let guard = self.inner.read().unwrap();
+        match &guard.state {
+            IncrementalState::Fresh => {}
+            IncrementalState::Delta(delta) => {
+                for list in delta.last_analyzed_state.prior_analysis.values() {
+                    for rec in list {
+                        f(rec);
+                    }
+                }
+            }
+            IncrementalState::Analyzed(analyzed) => {
+                for list in analyzed.prior_analysis.values() {
+                    for rec in list {
+                        f(rec);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
     IncrementalCompilation<AnalysisT, FileTypeCheckDataT>
 {

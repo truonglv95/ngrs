@@ -13,6 +13,7 @@ const {
   needsLinking,
   linkFile,
   linkFileAsync,
+  compileSassWithDeps,
 } = napi;
 
 const linkFileAsyncFn =
@@ -103,10 +104,30 @@ async function loadSassPreprocessor(fromRoot) {
 }
 
 async function compileSassResource(filePath, includePaths, sassOptions, workspaceRoot) {
+  const hasJsSassCallbacks =
+    sassOptions &&
+    (sassOptions.functions !== undefined || sassOptions.importers !== undefined);
+
+  let nativeError = null;
+  if (!hasJsSassCallbacks && typeof compileSassWithDeps === 'function') {
+    try {
+      const nativeRes = compileSassWithDeps(filePath, includePaths, false);
+      return {
+        css: nativeRes.css,
+        loadedFiles: (nativeRes.loadedFiles || []).map((p) => toPosixPath(p)),
+      };
+    } catch (err) {
+      nativeError = err;
+    }
+  }
+
   const sass = await loadSassPreprocessor(workspaceRoot);
   if (!sass) {
+    if (nativeError) {
+      throw nativeError;
+    }
     throw new Error(
-      `Component stylesheet "${filePath}" uses Sass/SCSS, but the "sass" package is not installed. Install "sass" to compile .scss/.sass files.`,
+      `Component stylesheet "${filePath}" uses Sass/SCSS, but compilation failed and the "sass" package is not installed.`,
     );
   }
   const isIndented = filePath.toLowerCase().endsWith('.sass');
@@ -310,6 +331,7 @@ export function angularCompilerPlugin(options = {}) {
 
   /** @type {Set<string>} clean paths already served via `load` during one-shot build */
   const servedViaLoad = new Set();
+  let pendingDeferredTypecheck = false;
 
   function isOneShotBuild() {
     return resolvedConfig?.command === 'build' && !resolvedConfig?.build?.watch;
@@ -737,14 +759,30 @@ export function angularCompilerPlugin(options = {}) {
       compiledComponentStyleCss.clear();
       fileContentSnapshots.clear();
       servedViaLoad.clear();
+      pendingDeferredTypecheck = false;
 
       const oneShot = isOneShotBuild();
+      const modeName = options.compilationMode ?? 'full';
+      const isProdOptimized = oneShot && resolvedConfig?.define?.ngDevMode === 'false';
+      const useDeferredTypecheck =
+        oneShot &&
+        modeName !== 'experimental-local' &&
+        (options.deferTypecheck ?? true) &&
+        typeof NapiProjectCompiler.prototype.finishDeferredTypecheckAsync === 'function';
 
       compiler = NapiProjectCompiler.open(tsconfigPath, {
         fileReplacements: normalizedReplacements,
         hmr: enableHmr,
         sourceMap: enableSourceMap,
-        compilationMode: options.compilationMode ?? 'full',
+        compilationMode: modeName,
+        emitDts: options.emitDts ?? false,
+        deferTypecheck: useDeferredTypecheck,
+        ...(isProdOptimized
+          ? {
+              supportTestBed: options.supportTestBed ?? false,
+              supportJitMode: options.supportJitMode ?? Boolean(options.jit),
+            }
+          : {}),
       });
 
       const allResources = compiler.getAllResources();
@@ -760,7 +798,27 @@ export function angularCompilerPlugin(options = {}) {
       }
 
       collectComponentStylesForBudgets();
-      surfaceDiagnostics(compiler.getDiagnostics(), this, null);
+      if (useDeferredTypecheck) {
+        compiler.startDeferredTypecheck();
+        pendingDeferredTypecheck = true;
+      } else {
+        surfaceDiagnostics(compiler.getDiagnostics(), this, null);
+      }
+    },
+
+    async generateBundle() {
+      if (compiler && pendingDeferredTypecheck) {
+        pendingDeferredTypecheck = false;
+        const diags = await compiler.finishDeferredTypecheckAsync();
+        surfaceDiagnostics(diags, this, null);
+      }
+    },
+
+    async buildEnd(err) {
+      if (err && compiler && pendingDeferredTypecheck) {
+        pendingDeferredTypecheck = false;
+        await compiler.finishDeferredTypecheckAsync().catch(() => {});
+      }
     },
 
     load: {
@@ -1092,7 +1150,6 @@ export function angularLinkerPlugin(options = {}) {
     transform: {
       filter: {
         id: /\/node_modules\/.*\.[cm]?js(?:$|\?)/,
-        code: /(?:ɵɵngDeclare|\\u0275)/,
       },
       async handler(code, id) {
         if (id.startsWith('\0')) {
@@ -1103,7 +1160,23 @@ export function angularLinkerPlugin(options = {}) {
         if (!posixId.includes('/node_modules/') || !JS_MODULE_RE.test(posixId)) {
           return null;
         }
-        if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
+
+        const optimizeForBundling =
+          options.optimizeForBundling ??
+          (resolvedConfig?.command === 'build' &&
+            !resolvedConfig?.build?.watch &&
+            resolvedConfig?.define?.ngDevMode === 'false' &&
+            !linkerJitMode);
+
+        const canOptimizeWithoutLinking =
+          optimizeForBundling &&
+          (posixId.includes('/node_modules/@angular/') ||
+            code.includes('setClassMetadata') ||
+            code.includes('setClassDebugInfo') ||
+            code.includes('static ɵ') ||
+            code.includes('InjectionToken'));
+
+        if (!canOptimizeWithoutLinking && !needsLinking(cleanId, code) && !code.includes('\\u0275')) {
           return null;
         }
 
@@ -1111,6 +1184,7 @@ export function angularLinkerPlugin(options = {}) {
           sourceMapping,
           linkerJitMode,
           unknownDeclarationVersionHandling,
+          optimizeForBundling,
         });
 
         if (result.diagnostics?.length) {

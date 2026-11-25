@@ -4,7 +4,6 @@ import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { angular } from '@ngrs/vite';
-import * as sass from 'sass';
 import * as vite from 'vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets, formatSize } from '../../budgets.mjs';
@@ -19,6 +18,10 @@ import {
   toPosixPath,
 } from '../../workspace.mjs';
 
+const localRequire = createRequire(import.meta.url);
+const { compileSass: nativeCompileSass, compileSassString: nativeCompileSassString } =
+  localRequire('@ngrs/napi');
+
 const { build: viteBuild } = vite;
 const isRolldownVite = 'rolldownVersion' in vite && Boolean(vite.rolldownVersion);
 
@@ -27,14 +30,21 @@ const VIRTUAL_ENTRY_ID = '/@ngrs/entry.js';
 const RESOLVED_POLYFILLS_ID = '\0ngrs:polyfills.js';
 const RESOLVED_ENTRY_ID = '\0ngrs:entry.js';
 
+let cachedDartSassPromise;
+function loadDartSassFallback() {
+  if (!cachedDartSassPromise) {
+    cachedDartSassPromise = import('sass');
+  }
+  return cachedDartSassPromise;
+}
+
 let cachedLightningCss;
 function loadLightningCss() {
   if (cachedLightningCss !== undefined) {
     return cachedLightningCss;
   }
   try {
-    const req = createRequire(import.meta.url);
-    const vitePkgPath = req.resolve('vite/package.json');
+    const vitePkgPath = localRequire.resolve('vite/package.json');
     const viteReq = createRequire(vitePkgPath);
     cachedLightningCss = viteReq('lightningcss');
   } catch {
@@ -119,13 +129,33 @@ async function compileGlobalStyleBundle(bundle, appOptions) {
     }
     const lower = absFile.toLowerCase();
     if (lower.endsWith('.scss') || lower.endsWith('.sass')) {
-      const compiled = sass.compile(absFile, {
-        loadPaths: appOptions.stylePreprocessorOptions.includePaths,
-        syntax: lower.endsWith('.sass') ? 'indented' : 'scss',
-        style: appOptions.optimization.styles.minify ? 'compressed' : 'expanded',
-        ...(appOptions.stylePreprocessorOptions.sass || {}),
-      });
-      parts.push(compiled.css);
+      const sassCustomOpts = appOptions.stylePreprocessorOptions.sass;
+      const hasJsSassCallbacks =
+        sassCustomOpts &&
+        (sassCustomOpts.functions !== undefined || sassCustomOpts.importers !== undefined);
+      let compiledCss = null;
+      if (!hasJsSassCallbacks && typeof nativeCompileSass === 'function') {
+        try {
+          compiledCss = nativeCompileSass(
+            absFile,
+            appOptions.stylePreprocessorOptions.includePaths,
+            Boolean(appOptions.optimization.styles.minify),
+          );
+        } catch {
+          compiledCss = null;
+        }
+      }
+      if (compiledCss === null) {
+        const sass = await loadDartSassFallback();
+        const compiled = sass.compile(absFile, {
+          loadPaths: appOptions.stylePreprocessorOptions.includePaths,
+          syntax: lower.endsWith('.sass') ? 'indented' : 'scss',
+          style: appOptions.optimization.styles.minify ? 'compressed' : 'expanded',
+          ...(sassCustomOpts || {}),
+        });
+        compiledCss = compiled.css;
+      }
+      parts.push(compiledCss);
     } else {
       parts.push(await readFile(absFile, 'utf8'));
     }
@@ -143,7 +173,10 @@ async function compileGlobalStyleBundle(bundle, appOptions) {
             minify: true,
           });
           css = Buffer.from(out.code).toString('utf8');
+        } else if (typeof nativeCompileSassString === 'function') {
+          css = nativeCompileSassString(css, null, true, false);
         } else {
+          const sass = await loadDartSassFallback();
           css = sass.compileString(css, { style: 'compressed' }).css;
         }
       } else if (typeof vite.transformWithEsbuild === 'function') {
@@ -241,6 +274,7 @@ export async function executeApplicationBuild(
           ...(appOptions.aot !== false ? { ngJitMode: 'false' } : {}),
         }
       : {}),
+    ngServerMode: 'false',
     ...(appOptions.define || {}),
   };
 

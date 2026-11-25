@@ -27,6 +27,7 @@ indexmap = { workspace = true }
 rustc-hash = { workspace = true }
 napi = { workspace = true }
 napi-derive = { workspace = true }
+grass_compiler = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

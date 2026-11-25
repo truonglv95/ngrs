@@ -27,9 +27,42 @@ use super::ast_factory::{
 use crate::imports::{OwningModule, Reference};
 use crate::reflection::ClassDeclaration;
 
+pub(crate) type RecordedSyntheticComments = FxHashMap<P<Node>, Vec<(Kind, String, bool)>>;
+
 thread_local! {
     static DEFAULT_EMIT_CONTEXT: RefCell<Option<P<EmitContext>>> = const { RefCell::new(None) };
     static RAW_TEMPLATE_OVERRIDES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    static RECORDED_SYNTHETIC_COMMENTS: RefCell<RecordedSyntheticComments> =
+        RefCell::new(FxHashMap::default());
+}
+
+/// Records a synthetic leading comment attached to `node` so downstream JS printing can restore
+/// `/*@__PURE__*/`, `/** @pureOrBreakMyCode */`, `/** @nocollapse */`, and `/* @ts-ignore */` in
+/// $O(1)$ without re-printing subtrees via a probe printer.
+#[inline]
+pub(crate) fn record_synthetic_leading_comment(
+    node: P<Node>,
+    kind: Kind,
+    text: &str,
+    has_trailing_new_line: bool,
+) {
+    RECORDED_SYNTHETIC_COMMENTS.with(|slot| {
+        slot.borrow_mut().entry(node).or_default().push((
+            kind,
+            text.to_owned(),
+            has_trailing_new_line,
+        ));
+    });
+}
+
+/// Drains and returns all synthetic leading comments recorded on the current thread since the last drain/clear.
+pub(crate) fn take_recorded_synthetic_comments() -> RecordedSyntheticComments {
+    RECORDED_SYNTHETIC_COMMENTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
+/// Clears any pending recorded synthetic leading comments on the current thread.
+pub(crate) fn clear_recorded_synthetic_comments() {
+    RECORDED_SYNTHETIC_COMMENTS.with(|slot| slot.borrow_mut().clear());
 }
 
 /// Drains and returns any pending raw template-literal text overrides recorded on the current
@@ -254,6 +287,12 @@ pub fn attach_comments(
         };
         let rendered = comment.to_string();
         if comment.multiline {
+            record_synthetic_leading_comment(
+                node,
+                comment_kind,
+                &rendered,
+                comment.trailing_newline,
+            );
             emit_context.add_synthetic_leading_comment(
                 node,
                 comment_kind,
@@ -262,6 +301,12 @@ pub fn attach_comments(
             );
         } else {
             for line in rendered.split('\n') {
+                record_synthetic_leading_comment(
+                    node,
+                    comment_kind,
+                    line,
+                    comment.trailing_newline,
+                );
                 emit_context.add_synthetic_leading_comment(
                     node,
                     comment_kind,
@@ -497,10 +542,12 @@ impl TypeScriptAstFactory {
         } else {
             PureAnnotation::Terser
         };
+        let comment_text = annotation.as_comment_text();
+        record_synthetic_leading_comment(node, Kind::MultiLineCommentTrivia, comment_text, false);
         self.emit_context.add_synthetic_leading_comment(
             node,
             Kind::MultiLineCommentTrivia,
-            annotation.as_comment_text(),
+            comment_text,
             false,
         )
     }

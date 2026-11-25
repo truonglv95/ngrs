@@ -101,6 +101,10 @@ pub trait NgCompilerAdapter: SourceFileTypeIdentifier {
     fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
         None
     }
+
+    /// Pre-populates the underlying resource loader cache in parallel across worker threads for
+    /// `(url, containing_file)` pairs when supported by the host.
+    fn preload_resources_parallel(&self, _requests: &[(String, String)]) {}
 }
 
 /// [`ResourceHost`] adapter bridging [`NgtscCompilerHost`] to [`AdapterResourceLoader`].
@@ -383,5 +387,20 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
 
     fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
         self.modified_resource_files.clone()
+    }
+
+    fn preload_resources_parallel(&self, requests: &[(String, String)]) {
+        use rayon::prelude::*;
+        if requests.len() <= 2 || self.resource_loader.can_preprocess() {
+            return;
+        }
+        let loader = &self.resource_loader;
+        tsrs_compiler::worker_pool().install(|| {
+            requests.par_iter().for_each(|(url, containing_file)| {
+                if let Ok(resolved) = loader.resolve(url, containing_file) {
+                    let _ = loader.load(&resolved);
+                }
+            });
+        });
     }
 }

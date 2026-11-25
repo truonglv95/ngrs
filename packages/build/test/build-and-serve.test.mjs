@@ -819,6 +819,48 @@ test('checkBudgets computes initial, bundle, anyScript, and anyComponentStyle th
   assert.equal(results.filter((r) => r.severity === 'error').length, 1);
 });
 
+test('Production buildApplication surfaces Angular template type errors (NG9 / TS2339) cleanly under concurrent deferred type-checking', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-build-typeerr-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await createAngularWorkspaceFixture(dir);
+
+  // Enable strictTemplates and introduce a template property error in AppComponent's template
+  await writeFile(
+    path.join(dir, 'tsconfig.app.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ES2022',
+        moduleResolution: 'bundler',
+        experimentalDecorators: true,
+        strict: true,
+      },
+      angularCompilerOptions: {
+        strictTemplates: true,
+      },
+      files: ['src/main.ts'],
+    }),
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.html'),
+    `<main>{{ nonExistentTemplateProp }}</main>\n`,
+  );
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const results = [];
+  for await (const out of buildApplication(
+    { configuration: 'production' },
+    { workspaceRoot: dir, target: { project: 'modern-app', target: 'build' }, logger: silentLogger },
+  )) {
+    results.push(out);
+  }
+
+  assert.equal(results.length, 1);
+  assert.equal(results[0].success, false, 'Expected production build to fail on template type error');
+  assert.ok(Array.isArray(results[0].errors) && results[0].errors.length > 0);
+  assert.match(results[0].errors.join('\n'), /nonExistentTemplateProp/);
+});
+
 test('Upstream sync script (`./scripts/upstream-sync.sh ensure`) succeeds with exit code 0', async () => {
   const { stdout } = await execFileAsync('bash', [UPSTREAM_SYNC_SCRIPT, 'ensure'], {
     cwd: REPO_ROOT,

@@ -11,7 +11,7 @@ use tsrs_ast::{
     is_property_access_expression, is_type_alias_declaration, is_type_node,
     is_variable_declaration,
 };
-use tsrs_checker::Checker;
+use tsrs_checker::{Checker, TypeFlags};
 use tsrs_core::P;
 
 use super::api::{Symbol, SymbolKind, TcbLocation, TemplateTypeChecker};
@@ -119,11 +119,29 @@ pub fn is_signal_reference(symbol: &Symbol, type_checker: &mut dyn TemplateTypeC
         return true;
     }
 
+    let non_signal_primitive_flags = TypeFlags::Intrinsic
+        | TypeFlags::PossiblyFalsy
+        | TypeFlags::Enum
+        | TypeFlags::UniqueESSymbol
+        | TypeFlags::StringLike;
+    if !ts_type.flags().intersects(TypeFlags::Union | TypeFlags::Intersection)
+        && ts_type.flags().intersects(non_signal_primitive_flags)
+    {
+        return false;
+    }
+
     // Also recognize callable Signal types carrying a `[SIGNAL]` / `ɵSIGNAL` /
     // `ɵINPUT_SIGNAL_BRAND_WRITE_TYPE` brand property (e.g. intersection types or custom stubs).
     let program = type_checker.get_type_check_program();
     let ctx = tsrs_compiler::Context::default();
-    let mut checker = program.get_type_checker(&ctx);
+    let mut checker = if let Some(prog_sf) = program
+        .get_source_file(location.tcb_path.as_str())
+        .and_then(|sf| program.get_source_file_by_path(sf.path()))
+    {
+        program.get_type_checker_for_file(&ctx, prog_sf)
+    } else {
+        program.get_type_checker(&ctx)
+    };
     let call_sigs = checker.get_signatures_of_type_exported(ts_type, tsrs_checker::SignatureKind::Call);
     if !call_sigs.is_empty() {
         let props = checker.get_properties_of_type(ts_type);

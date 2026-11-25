@@ -1601,7 +1601,10 @@ pub(crate) fn safe_abs_path(path: &str) -> AbsoluteFsPath {
     }
 }
 
-fn get_template_range(template_expr: P<Node>, sf: P<tsrs_ast::SourceFile>) -> Option<LexerRange> {
+pub(crate) fn get_template_range(
+    template_expr: P<Node>,
+    sf: P<tsrs_ast::SourceFile>,
+) -> Option<LexerRange> {
     let start_quote = node_start(template_expr, Some(sf))?;
     let end_quote = template_expr.end().source_offset()?;
     if end_quote < start_quote + 2 {

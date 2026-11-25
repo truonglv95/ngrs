@@ -163,6 +163,15 @@ pub struct NapiLinkerOptions {
     pub source_mapping: Option<bool>,
     pub linker_jit_mode: Option<bool>,
     pub unknown_declaration_version_handling: Option<String>,
+    pub optimize_for_bundling: Option<bool>,
+}
+
+/// Output of [`compile_sass_with_deps`].
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NapiSassResult {
+    pub css: String,
+    pub loaded_files: Vec<String>,
 }
 
 /// Output of [`link_file`].
@@ -193,6 +202,10 @@ pub struct NapiProjectOptions {
     pub compilation_mode: Option<String>,
     pub resource_overrides: Option<Vec<NapiVirtualFile>>,
     pub single_threaded: Option<bool>,
+    pub emit_dts: Option<bool>,
+    pub defer_typecheck: Option<bool>,
+    pub support_test_bed: Option<bool>,
+    pub support_jit_mode: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -774,7 +787,16 @@ pub fn link_file(
         }
     };
 
+    let optimize_bundling = opts.optimize_for_bundling.unwrap_or(false);
+    let can_optimize_without_linking = optimize_bundling
+        && (path.replace('\\', "/").contains("/node_modules/@angular/")
+            || source.contains("setClassMetadata")
+            || source.contains("setClassDebugInfo")
+            || source.contains("static ɵ")
+            || source.contains("InjectionToken"));
+
     if file_opt.is_some()
+        && !can_optimize_without_linking
         && !ngrs_ngtsc::linker::needs_linking(&path, &source)
         && !source.contains("\\u0275")
     {
@@ -793,6 +815,7 @@ pub fn link_file(
     plugin_opts.source_mapping = opts.source_mapping;
     plugin_opts.linker_jit_mode = opts.linker_jit_mode;
     plugin_opts.unknown_declaration_version_handling = version_handling;
+    plugin_opts.optimize_for_bundling = opts.optimize_for_bundling.unwrap_or(false);
 
     let link_outcome = ngrs_ngtsc::linker::link_file(&path, &source, &plugin_opts);
     let recorded_logs = logger.logs();
@@ -901,6 +924,186 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+#[derive(Debug, Default)]
+struct TrackingSassFs {
+    loaded: Mutex<IndexSet<String>>,
+}
+
+impl grass_compiler::Fs for TrackingSassFs {
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let bytes = std::fs::read(path)?;
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let norm = normalize_forward_slashes(&resolved.to_string_lossy());
+        self.loaded.lock().unwrap().insert(norm);
+        Ok(bytes)
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<std::path::PathBuf> {
+        std::fs::canonicalize(path)
+    }
+}
+
+/// Compiles a `.scss` or `.sass` stylesheet file on disk to CSS using the pure-Rust
+/// `grass_compiler` engine (avoiding loading `Dart2JS` `sass`).
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn compile_sass(
+    file_path: String,
+    load_paths: Option<Vec<String>>,
+    minify: Option<bool>,
+) -> napi::Result<String> {
+    let style = if minify == Some(true) {
+        grass_compiler::OutputStyle::Compressed
+    } else {
+        grass_compiler::OutputStyle::Expanded
+    };
+    let mut opts = grass_compiler::Options::default()
+        .style(style)
+        .logger(&grass_compiler::NullLogger);
+    if let Some(paths) = &load_paths {
+        opts = opts.load_paths(paths.as_slice());
+    }
+    grass_compiler::from_path(&file_path, &opts)
+        .map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+/// Compiles a `.scss` or `.sass` stylesheet file on disk to CSS and returns all resolved file
+/// paths read during compilation (`@use` / `@forward` / `@import` partials) for Vite HMR tracking.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn compile_sass_with_deps(
+    file_path: String,
+    load_paths: Option<Vec<String>>,
+    minify: Option<bool>,
+) -> napi::Result<NapiSassResult> {
+    let tracking_fs = TrackingSassFs::default();
+    let style = if minify == Some(true) {
+        grass_compiler::OutputStyle::Compressed
+    } else {
+        grass_compiler::OutputStyle::Expanded
+    };
+    let mut opts = grass_compiler::Options::default()
+        .fs(&tracking_fs)
+        .style(style)
+        .logger(&grass_compiler::NullLogger);
+    if let Some(paths) = &load_paths {
+        opts = opts.load_paths(paths.as_slice());
+    }
+    let css = grass_compiler::from_path(&file_path, &opts)
+        .map_err(|err| napi::Error::from_reason(err.to_string()))?;
+    let loaded_files = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
+    Ok(NapiSassResult { css, loaded_files })
+}
+
+/// Compiles an inline `.scss` or `.sass` stylesheet string to CSS using pure-Rust `grass_compiler`.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn compile_sass_string(
+    source: String,
+    load_paths: Option<Vec<String>>,
+    minify: Option<bool>,
+    indented: Option<bool>,
+) -> napi::Result<String> {
+    let style = if minify == Some(true) {
+        grass_compiler::OutputStyle::Compressed
+    } else {
+        grass_compiler::OutputStyle::Expanded
+    };
+    let syntax = if indented == Some(true) {
+        grass_compiler::InputSyntax::Sass
+    } else {
+        grass_compiler::InputSyntax::Scss
+    };
+    let mut opts = grass_compiler::Options::default()
+        .style(style)
+        .input_syntax(syntax)
+        .logger(&grass_compiler::NullLogger);
+    if let Some(paths) = &load_paths {
+        opts = opts.load_paths(paths.as_slice());
+    }
+    grass_compiler::from_string(source, &opts)
+        .map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+struct SendNgCompiler(Option<NgCompiler>);
+
+// SAFETY: `SendNgCompiler` transfers exclusive ownership of `NgCompiler` between threads (never
+// shared concurrently), adopting the current thread token before access or drop.
+unsafe impl Send for SendNgCompiler {}
+
+impl SendNgCompiler {
+    fn new(compiler: NgCompiler) -> Self {
+        Self(Some(compiler))
+    }
+
+    fn take(&mut self) -> Option<NgCompiler> {
+        let mut comp = self.0.take()?;
+        // SAFETY: Exclusive ownership is held by the caller.
+        unsafe {
+            comp.adopt_current_thread();
+        }
+        Some(comp)
+    }
+}
+
+impl Drop for SendNgCompiler {
+    fn drop(&mut self) {
+        if let Some(mut comp) = self.0.take() {
+            // SAFETY: Exclusive ownership is held during `Drop`.
+            unsafe {
+                comp.adopt_current_thread();
+            }
+            drop(comp);
+        }
+    }
+}
+
+type DeferredTypecheckJoinResult = (SendNgCompiler, Vec<NapiDiagnostic>, i32);
+type DeferredTypecheckHandleSlot =
+    Arc<Mutex<Option<std::thread::JoinHandle<DeferredTypecheckJoinResult>>>>;
+type DeferredTypecheckOutcomeSlot =
+    Arc<Mutex<Option<(Option<SendNgCompiler>, Vec<NapiDiagnostic>, i32)>>>;
+
+/// Asynchronous libuv worker task awaiting completion of the background Rust template
+/// type-checking OS thread without blocking the Node.js event loop while Rolldown bundles.
+pub struct FinishDeferredTypecheckTask {
+    handle_slot: DeferredTypecheckHandleSlot,
+    outcome_slot: DeferredTypecheckOutcomeSlot,
+}
+
+#[napi]
+impl napi::Task for FinishDeferredTypecheckTask {
+    type Output = Vec<NapiDiagnostic>;
+    type JsValue = Vec<NapiDiagnostic>;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let join_handle_opt = self.handle_slot.lock().unwrap().take();
+        if let Some(handle) = join_handle_opt {
+            let (send_comp, diags, exit_code) = handle.join().map_err(|_| {
+                napi::Error::from_reason("Deferred Angular typecheck worker thread panicked.")
+            })?;
+            *self.outcome_slot.lock().unwrap() = Some((Some(send_comp), diags.clone(), exit_code));
+            return Ok(diags);
+        }
+        if let Some((_, diags, _)) = &*self.outcome_slot.lock().unwrap() {
+            return Ok(diags.clone());
+        }
+        Ok(Vec::new())
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
 // ============================================================================
 // Stateful Incremental Project Compiler (`NapiProjectCompiler`)
 // ============================================================================
@@ -933,6 +1136,9 @@ pub struct NapiProjectCompiler {
     resource_to_owners: HashMap<String, Vec<String>>,
     hmr_updates: HashMap<String, String>,
     file_to_hmr_ids: HashMap<String, Vec<String>>,
+    defer_active: bool,
+    deferred_handle: DeferredTypecheckHandleSlot,
+    deferred_outcome: DeferredTypecheckOutcomeSlot,
 }
 
 #[napi]
@@ -980,6 +1186,8 @@ impl NapiProjectCompiler {
             &fs_dyn,
         );
 
+        let defer_active = project_options.defer_typecheck == Some(true);
+
         let mut instance = Self {
             tsconfig_path,
             project_file: resolved_paths.project_file,
@@ -1004,10 +1212,111 @@ impl NapiProjectCompiler {
             resource_to_owners: HashMap::new(),
             hmr_updates: HashMap::new(),
             file_to_hmr_ids: HashMap::new(),
+            defer_active,
+            deferred_handle: Arc::new(Mutex::new(None)),
+            deferred_outcome: Arc::new(Mutex::new(None)),
         };
 
         let _ = instance.execute_compilation(None, false, &[], false);
         Ok(instance)
+    }
+
+    /// Spawns a dedicated 64 MiB Rust OS thread running full TypeScript + Angular template +
+    /// extended diagnostics concurrently while Vite / Rolldown bundles emitted JavaScript.
+    #[napi]
+    pub fn start_deferred_typecheck(&mut self) -> napi::Result<()> {
+        if self.deferred_handle.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        self.defer_active = false;
+        let Some(compiler) = self.live_compiler.take() else {
+            return Ok(());
+        };
+        // Ensure no `NgIncrementalState` clone of `TraitData` lingers on the main thread while
+        // `compiler` is owned by the background typecheck thread.
+        self.prior_state = None;
+        *self.deferred_outcome.lock().unwrap() = None;
+
+        let fs_dyn = Arc::clone(&self.fs_dyn);
+        let config_errors = self.cached_config.errors.clone();
+        let mut send_comp = SendNgCompiler::new(compiler);
+
+        let handle = std::thread::Builder::new()
+            .name("ngrs-deferred-typecheck".to_owned())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || -> DeferredTypecheckJoinResult {
+                set_file_system(Arc::clone(&fs_dyn));
+                tsrs_ast::use_id_blocks();
+                let mut comp = send_comp.take().expect("compiler present");
+                let mut raw_diags = config_errors;
+                raw_diags.extend(comp.get_diagnostics());
+                let has_any_error = raw_diags
+                    .iter()
+                    .any(|d| d.category == NgDiagnosticCategory::Error);
+                let exit_code = i32::from(has_any_error);
+                let diags = deduplicate_napi_diagnostics(&raw_diags, &*fs_dyn);
+                (SendNgCompiler::new(comp), diags, exit_code)
+            })
+            .map_err(|e| napi::Error::from_reason(format!("Failed to spawn typecheck thread: {e}")))?;
+
+        *self.deferred_handle.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    /// Synchronously joins any in-flight deferred typecheck thread and returns all diagnostics.
+    #[napi]
+    pub fn finish_deferred_typecheck(&mut self) -> napi::Result<Vec<NapiDiagnostic>> {
+        if self.defer_active {
+            self.start_deferred_typecheck()?;
+        }
+        self.reclaim_deferred_compiler()?;
+        Ok(self.diagnostics.clone())
+    }
+
+    /// Returns a `Promise<NapiDiagnostic[]>` that joins the background Rust typecheck OS thread on
+    /// libuv's worker pool without blocking the Node.js main thread while Rolldown finishes bundling.
+    #[napi]
+    pub fn finish_deferred_typecheck_async(
+        &mut self,
+    ) -> napi::Result<napi::bindgen_prelude::AsyncTask<FinishDeferredTypecheckTask>> {
+        if self.defer_active {
+            self.start_deferred_typecheck()?;
+        }
+        Ok(napi::bindgen_prelude::AsyncTask::new(
+            FinishDeferredTypecheckTask {
+                handle_slot: Arc::clone(&self.deferred_handle),
+                outcome_slot: Arc::clone(&self.deferred_outcome),
+            },
+        ))
+    }
+
+    fn reclaim_deferred_compiler(&mut self) -> napi::Result<()> {
+        let handle_opt = self.deferred_handle.lock().unwrap().take();
+        if let Some(handle) = handle_opt {
+            let (mut send_comp, diags, _) = handle.join().map_err(|_| {
+                napi::Error::from_reason("Deferred Angular typecheck worker thread panicked.")
+            })?;
+            self.diagnostics.clone_from(&diags);
+            if let Some(comp) = send_comp.take() {
+                self.prior_program = Some(comp.program());
+                self.prior_state = Some(comp.incremental_state());
+                self.live_compiler = Some(comp);
+            }
+            return Ok(());
+        }
+
+        let outcome_opt = self.deferred_outcome.lock().unwrap().take();
+        if let Some((send_comp_opt, diags, _)) = outcome_opt {
+            self.diagnostics.clone_from(&diags);
+            if let Some(mut send_comp) = send_comp_opt
+                && let Some(comp) = send_comp.take()
+            {
+                self.prior_program = Some(comp.program());
+                self.prior_state = Some(comp.incremental_state());
+                self.live_compiler = Some(comp);
+            }
+        }
+        Ok(())
     }
 
     /// Looks up cached emitted JavaScript for `file_path` (accepting `.ts`/`.tsx`/`.mts`/`.cts`
@@ -1032,7 +1341,8 @@ impl NapiProjectCompiler {
 
     /// Returns diagnostics from the most recent compilation (`open` or `rebuild`).
     #[napi]
-    pub fn get_diagnostics(&self) -> Vec<NapiDiagnostic> {
+    pub fn get_diagnostics(&mut self) -> Vec<NapiDiagnostic> {
+        let _ = self.reclaim_deferred_compiler();
         self.diagnostics.clone()
     }
 
@@ -1127,6 +1437,7 @@ impl NapiProjectCompiler {
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
     pub fn rebuild(&mut self, changed_files: Vec<String>) -> NapiRebuildResult {
+        let _ = self.reclaim_deferred_compiler();
         set_file_system(Arc::clone(&self.fs_dyn));
 
         let mut modified_resources: FxHashSet<String> = FxHashSet::default();
@@ -1527,6 +1838,38 @@ impl NapiProjectCompiler {
             }
         };
 
+        let emit_dts = self
+            .project_options
+            .emit_dts
+            .unwrap_or_else(|| config.ts_options.get_emit_declarations());
+
+        if self.defer_active {
+            compiler.analyze_sync();
+            if !only_resources_changed {
+                self.refresh_resource_dependency_caches(&mut compiler);
+            }
+            let mut raw_diags = config.errors.clone();
+            let emit_result = compiler.emit_with_options(false, true, emit_dts);
+            raw_diags.extend(emit_result.diagnostics.iter().cloned());
+            let (outputs, reemitted_sf_names) =
+                self.update_emitted_caches(compiler.program(), &config.ts_options, &emit_result);
+            if config.ng_options.enable_hmr {
+                let hmr_filter =
+                    (is_incremental_build && !needs_config_reload).then_some(&reemitted_sf_names);
+                self.refresh_hmr_update_caches(&mut compiler, hmr_filter);
+            }
+            let diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
+            self.diagnostics.clone_from(&diagnostics);
+            self.prior_program = Some(compiler.program());
+            self.prior_state = None;
+            self.live_compiler = Some(compiler);
+            return NapiRebuildResult {
+                emitted_files: outputs,
+                diagnostics,
+                exit_code: 0,
+            };
+        }
+
         let mut raw_diags = config.errors.clone();
         raw_diags.extend(compiler.get_diagnostics());
 
@@ -1542,7 +1885,8 @@ impl NapiProjectCompiler {
         let emitted_this_build = if has_blocking_error {
             Vec::new()
         } else {
-            let emit_result = compiler.emit();
+            let emit_js = !config.ts_options.emit_declaration_only.is_true();
+            let emit_result = compiler.emit_with_options(false, emit_js, emit_dts);
             raw_diags.extend(emit_result.diagnostics.iter().cloned());
             let (outputs, reemitted_sf_names) =
                 self.update_emitted_caches(compiler.program(), &config.ts_options, &emit_result);
@@ -2173,8 +2517,18 @@ fn load_project_configuration(
     if let Some(hmr) = project_options.hmr {
         config.ng_options.enable_hmr = hmr;
     }
+    if let Some(stb) = project_options.support_test_bed {
+        config.ng_options.support_test_bed = stb;
+    }
+    if let Some(sjm) = project_options.support_jit_mode {
+        config.ng_options.support_jit_mode = sjm;
+    }
     if let Some(sm) = project_options.source_map {
         config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
+    }
+    if project_options.emit_dts == Some(false) {
+        config.ts_options.declaration = Tristate::False;
+        config.ts_options.declaration_map = Tristate::False;
     }
 
     config.ts_options.single_threaded = if project_options.single_threaded == Some(true) {
@@ -3228,6 +3582,7 @@ AlertCardComponent.ɵcmp = i0.ɵɵngDeclareComponent({
                 source_mapping: Some(true),
                 linker_jit_mode: Some(false),
                 unknown_declaration_version_handling: Some("error".to_owned()),
+                ..NapiLinkerOptions::default()
             }),
         );
         assert!(cmp_res.linked);
@@ -3389,6 +3744,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 source_mapping: Some(false),
                 linker_jit_mode: None,
                 unknown_declaration_version_handling: Some("warn".to_owned()),
+                ..NapiLinkerOptions::default()
             }),
         );
         assert!(warn_res.linked);
@@ -3402,6 +3758,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 source_mapping: Some(false),
                 linker_jit_mode: None,
                 unknown_declaration_version_handling: Some("error".to_owned()),
+                ..NapiLinkerOptions::default()
             }),
         );
         assert!(!err_res.linked);
@@ -3417,6 +3774,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 source_mapping: None,
                 linker_jit_mode: None,
                 unknown_declaration_version_handling: Some("bogus".to_owned()),
+                ..NapiLinkerOptions::default()
             }),
         );
         assert!(!invalid_opt_res.linked);
@@ -3615,6 +3973,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 compilation_mode: Some("full".to_owned()),
                 resource_overrides: None,
                 single_threaded: None,
+                ..NapiProjectOptions::default()
             }),
         )
         .expect("NapiProjectCompiler::open should succeed");

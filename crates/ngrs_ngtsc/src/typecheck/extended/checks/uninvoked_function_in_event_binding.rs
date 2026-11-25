@@ -5,7 +5,7 @@
 
 use ngrs_compiler::expression_parser::ast::{AST, ParsedEventType};
 use ngrs_compiler::render3::r3_ast::{self, BoundEvent};
-use tsrs_checker::SignatureKind;
+use tsrs_checker::{SignatureKind, TypeFlags};
 
 use crate::core::NgCompilerOptions;
 use crate::diagnostics::{ErrorCode, ExtendedTemplateDiagnosticName};
@@ -108,6 +108,17 @@ fn assert_expression_invoked(
     let Some(ts_type) = ctx.template_type_checker.get_type_of_symbol(&symbol) else {
         return Vec::new();
     };
+
+    let non_callable_primitive_flags = TypeFlags::Intrinsic
+        | TypeFlags::PossiblyFalsy
+        | TypeFlags::Enum
+        | TypeFlags::UniqueESSymbol
+        | TypeFlags::StringLike;
+    if !ts_type.flags().intersects(TypeFlags::Union | TypeFlags::Intersection)
+        && ts_type.flags().intersects(non_callable_primitive_flags)
+    {
+        return Vec::new();
+    }
 
     let has_call_signatures = ctx.with_type_checker(|checker| {
         !checker

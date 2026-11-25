@@ -17,11 +17,12 @@ use tsrs_core::P;
 use crate::reflection::host::{
     ClassDeclaration, ClassMember, ClassMemberAccessLevel, ClassMemberKind, CtorParameter,
     Declaration, DeclarationNode, Decorator, FunctionDefinition, Import, Parameter, ReflectionHost,
-    ViaModule, is_decorator_identifier,
+    TypeValueReference, ViaModule, is_decorator_identifier,
 };
 use crate::reflection::type_to_value::{
     SyntacticDeclMatch, find_syntactic_import_binding, find_syntactic_local_decl,
-    resolve_export_from_sf, resolve_exported_decl_in_files, type_to_value, type_to_value_syntactic,
+    resolve_export_from_sf, resolve_exported_decl_in_files, type_node_to_value_expr, type_to_value,
+    type_to_value_syntactic,
 };
 use crate::reflection::util::is_named_class_declaration;
 
@@ -31,6 +32,9 @@ enum CheckerBackend<'a> {
     Syntactic,
 }
 
+/// Cached zero-checker module export resolution entry: `(decl_node, has_runtime_value_decl)`.
+type CachedModuleExport = Option<(P<Node>, bool)>;
+
 /// Static reflection implementation over TypeScript ASTs using `tsrs_checker::Checker`
 /// with syntactic/binder fallback for standalone parsed [`SourceFile`]s.
 pub struct TypeScriptReflectionHost<'a> {
@@ -39,6 +43,7 @@ pub struct TypeScriptReflectionHost<'a> {
     is_local_compilation: bool,
     skip_private_value_declaration_types: bool,
     local_exports_cache: RefCell<FxHashMap<NodeId, FxHashSet<P<Node>>>>,
+    module_export_cache: RefCell<FxHashMap<(P<SourceFile>, String), CachedModuleExport>>,
 }
 
 impl<'a> TypeScriptReflectionHost<'a> {
@@ -62,6 +67,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
             is_local_compilation,
             skip_private_value_declaration_types,
             local_exports_cache: RefCell::new(FxHashMap::default()),
+            module_export_cache: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -151,8 +157,11 @@ impl<'a> TypeScriptReflectionHost<'a> {
         .flatten()
     }
 
-    fn checker_unwrap_aliases(&self, symbol: P<Symbol>) -> Option<P<Symbol>> {
-        self.with_checker(|checker| {
+    fn checker_unwrap_aliases(&self, anchor: Option<P<Node>>, symbol: P<Symbol>) -> Option<P<Symbol>> {
+        let loc_opt = anchor
+            .or_else(|| symbol.value_declaration())
+            .or_else(|| symbol.declarations().first().copied());
+        let run = |checker: &mut Checker| {
             let mut cur = symbol;
             while cur.flags().intersects(SymbolFlags::Alias) {
                 let next = checker.get_aliased_symbol(cur);
@@ -162,16 +171,26 @@ impl<'a> TypeScriptReflectionHost<'a> {
                 cur = next;
             }
             (!checker.is_unknown_symbol(cur)).then_some(cur)
-        })
-        .flatten()
+        };
+        if let Some(loc) = loc_opt {
+            self.with_checker_for_node(loc, run).flatten()
+        } else {
+            self.with_checker(run).flatten()
+        }
     }
 
-    fn checker_exports_of_module(&self, module_symbol: P<Symbol>) -> Option<Vec<P<Symbol>>> {
-        self.with_checker(|checker| checker.get_exports_of_module_exported(module_symbol))
+    fn checker_exports_of_module(
+        &self,
+        node: P<Node>,
+        module_symbol: P<Symbol>,
+    ) -> Option<Vec<P<Symbol>>> {
+        self.with_checker_for_node(node, |checker| {
+            checker.get_exports_of_module_exported(module_symbol)
+        })
     }
 
     fn checker_call_signature_count(&self, node: P<Node>) -> Option<usize> {
-        self.with_checker(|checker| {
+        self.with_checker_for_node(node, |checker| {
             let t = checker.get_type_at_location(node);
             checker.get_signatures_of_type(t, SignatureKind::Call).len()
         })
@@ -181,13 +200,419 @@ impl<'a> TypeScriptReflectionHost<'a> {
         let Some(val_decl) = symbol.value_declaration() else {
             return false;
         };
-        self.with_checker(|checker| {
+        self.with_checker_for_node(val_decl, |checker| {
             checker
                 .get_type_of_symbol_at_location(symbol, Some(val_decl))
                 .and_then(|t| t.symbol())
                 .is_some_and(|s| s.name().starts_with('ɵ'))
         })
         .unwrap_or(false)
+    }
+
+    fn resolve_module_export_zero_checker(
+        &self,
+        program: &'static Program,
+        target_sf: P<SourceFile>,
+        exported_name: &str,
+        depth: usize,
+    ) -> CachedModuleExport {
+        if depth >= 8 {
+            return None;
+        }
+        let cache_key = (target_sf, exported_name.to_owned());
+        if let Some(&cached) = self.module_export_cache.borrow().get(&cache_key) {
+            return cached;
+        }
+
+        if target_sf.statements().nodes().iter().any(|&s| {
+            matches!(s.kind(), Kind::ModuleDeclaration | Kind::ExportAssignment)
+        }) {
+            return None;
+        }
+        if target_sf.symbol().is_none() {
+            tsrs_binder::bind_source_file(target_sf);
+        }
+
+        let mut resolved_out: CachedModuleExport = None;
+        if let Some(sf_sym) = target_sf.symbol() {
+            if let Some(exp_sym) = sf_sym.exports().and_then(|exp| (*exp).get(exported_name)) {
+                if !exp_sym.flags().intersects(SymbolFlags::Alias) {
+                    if !exp_sym.flags().intersects(SymbolFlags::ConstEnum) {
+                        let has_val = exp_sym.value_declaration().is_some();
+                        let decl_opt = exp_sym
+                            .value_declaration()
+                            .or_else(|| exp_sym.declarations().first().copied())
+                            .filter(|&d| {
+                                !tsrs_ast::is_shorthand_property_assignment(d)
+                                    && !tsrs_ast::is_export_specifier(d)
+                            });
+                        resolved_out = decl_opt.map(|d| (d, has_val));
+                    }
+                } else if exp_sym.declarations().len() == 1
+                    && tsrs_ast::is_export_specifier(exp_sym.declarations()[0])
+                {
+                    let exp_spec = exp_sym.declarations()[0];
+                    let es = exp_spec.as_export_specifier();
+                    if !es.is_type_only()
+                        && let Some(export_decl) = exp_spec
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .filter(|&n| tsrs_ast::is_export_declaration(n))
+                        && !export_decl.as_export_declaration().is_type_only()
+                    {
+                        let orig_name = es.property_name().unwrap_or_else(|| es.name()).text();
+                        if let Some(mod_spec) = export_decl.as_export_declaration().module_specifier()
+                        {
+                            if tsrs_ast::is_string_literal(mod_spec)
+                                && let Some(prog_target) =
+                                    program.get_source_file_by_path(target_sf.path())
+                                && let Some(res) = program
+                                    .get_resolved_module_from_module_specifier(prog_target, mod_spec)
+                                && res.is_resolved()
+                                && let Some(sub_sf) = program.get_source_file(res.resolved_file_name)
+                            {
+                                resolved_out = self.resolve_module_export_zero_checker(
+                                    program,
+                                    sub_sf,
+                                    orig_name,
+                                    depth + 1,
+                                );
+                            }
+                        } else if let Some(local_sym) =
+                            target_sf.locals().and_then(|loc| (*loc).get(orig_name))
+                        {
+                            if !local_sym.flags().intersects(SymbolFlags::Alias) {
+                                if !local_sym.flags().intersects(SymbolFlags::ConstEnum) {
+                                    let has_val = local_sym.value_declaration().is_some();
+                                    let decl_opt = local_sym
+                                        .value_declaration()
+                                        .or_else(|| local_sym.declarations().first().copied())
+                                        .filter(|&d| {
+                                            !tsrs_ast::is_shorthand_property_assignment(d)
+                                                && !tsrs_ast::is_export_specifier(d)
+                                        });
+                                    resolved_out = decl_opt.map(|d| (d, has_val));
+                                }
+                            } else if local_sym.declarations().len() == 1
+                                && tsrs_ast::is_import_specifier(local_sym.declarations()[0])
+                            {
+                                let imp_spec = local_sym.declarations()[0];
+                                let is = imp_spec.as_import_specifier();
+                                if !is.is_type_only()
+                                    && let Some(imp_decl) = get_containing_import_declaration(imp_spec)
+                                    && imp_decl
+                                        .as_import_declaration()
+                                        .import_clause()
+                                        .is_none_or(|ic| {
+                                            ic.as_import_clause().phase_modifier()
+                                                != Kind::TypeKeyword
+                                        })
+                                {
+                                    let mod_spec =
+                                        imp_decl.as_import_declaration().module_specifier();
+                                    let imp_orig =
+                                        is.property_name().unwrap_or_else(|| is.name()).text();
+                                    if tsrs_ast::is_string_literal(mod_spec)
+                                        && let Some(prog_target) =
+                                            program.get_source_file_by_path(target_sf.path())
+                                        && let Some(res) = program
+                                            .get_resolved_module_from_module_specifier(
+                                                prog_target,
+                                                mod_spec,
+                                            )
+                                        && res.is_resolved()
+                                        && let Some(sub_sf) =
+                                            program.get_source_file(res.resolved_file_name)
+                                    {
+                                        resolved_out = self.resolve_module_export_zero_checker(
+                                            program,
+                                            sub_sf,
+                                            imp_orig,
+                                            depth + 1,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if exported_name != "default" {
+                for &stmt in target_sf.statements().nodes() {
+                    if !tsrs_ast::is_export_declaration(stmt) {
+                        continue;
+                    }
+                    let ed = stmt.as_export_declaration();
+                    if ed.export_clause().is_some() || ed.is_type_only() {
+                        continue;
+                    }
+                    let Some(mod_spec) = ed.module_specifier().filter(|&m| tsrs_ast::is_string_literal(m)) else {
+                        continue;
+                    };
+                    if let Some(prog_target) = program.get_source_file_by_path(target_sf.path())
+                        && let Some(res) =
+                            program.get_resolved_module_from_module_specifier(prog_target, mod_spec)
+                        && res.is_resolved()
+                        && let Some(sub_sf) = program.get_source_file(res.resolved_file_name)
+                        && let Some(found) = self.resolve_module_export_zero_checker(
+                            program,
+                            sub_sf,
+                            exported_name,
+                            depth + 1,
+                        )
+                    {
+                        resolved_out = Some(found);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if resolved_out.is_some() {
+            self.module_export_cache
+                .borrow_mut()
+                .insert(cache_key, resolved_out);
+        }
+        resolved_out
+    }
+
+    fn try_get_declaration_zero_checker(&self, id: P<Node>) -> Option<Declaration> {
+        let CheckerBackend::Program(program) = &self.backend else {
+            return None;
+        };
+        if self.skip_private_value_declaration_types {
+            return None;
+        }
+        let sf = tsrs_ast::get_source_file_of_node(id)?;
+        if sf.is_declaration_file()
+            || sf
+                .statements()
+                .nodes()
+                .iter()
+                .any(|&s| s.kind() == Kind::ModuleDeclaration)
+        {
+            return None;
+        }
+        let is_member_rhs = id.parent().is_some_and(|p| {
+            (p.kind() == Kind::PropertyAccessExpression
+                && p.as_property_access_expression().name() == id)
+                || (p.kind() == Kind::QualifiedName && p.as_qualified_name().right() == id)
+                || (p.kind() == Kind::PropertyAssignment
+                    && p.as_property_assignment().name() == id)
+        });
+        if is_member_rhs || is_shadowed_locally(id, id.text()) {
+            return None;
+        }
+        if sf.symbol().is_none() {
+            tsrs_binder::bind_source_file(sf);
+        }
+        let locals = sf.locals()?;
+        let top_sym = (*locals).get(id.text())?;
+
+        if !top_sym.flags().intersects(SymbolFlags::Alias) {
+            if top_sym.declarations().len() != 1 {
+                return None;
+            }
+            let decl = top_sym
+                .value_declaration()
+                .unwrap_or(top_sym.declarations()[0]);
+            if tsrs_ast::is_shorthand_property_assignment(decl)
+                || tsrs_ast::is_export_specifier(decl)
+                || tsrs_ast::get_source_file_of_node(decl) != Some(sf)
+            {
+                return None;
+            }
+            return Some(Declaration {
+                node: decl,
+                via_module: None,
+                identity: None,
+            });
+        }
+
+        if top_sym.declarations().len() != 1 {
+            return None;
+        }
+        let binding = top_sym.declarations()[0];
+        if !tsrs_ast::is_import_specifier(binding) && !tsrs_ast::is_import_clause(binding) {
+            return None;
+        }
+        let import_decl = get_containing_import_declaration(binding)?;
+        let mod_spec = import_decl.as_import_declaration().module_specifier();
+        if !tsrs_ast::is_string_literal(mod_spec) {
+            return None;
+        }
+        let exported_name = get_exported_name(binding, id);
+        let prog_sf = program.get_source_file_by_path(sf.path())?;
+        let resolved = program.get_resolved_module_from_module_specifier(prog_sf, mod_spec)?;
+        if !resolved.is_resolved() {
+            return None;
+        }
+        let target_sf = program.get_source_file(resolved.resolved_file_name)?;
+        let (decl_node, _) =
+            self.resolve_module_export_zero_checker(program, target_sf, &exported_name, 0)?;
+        let imp = Import {
+            name: exported_name,
+            from: mod_spec.text().to_owned(),
+            node: import_decl,
+        };
+        Some(Declaration {
+            node: decl_node,
+            via_module: compute_via_module(decl_node, Some(id), Some(&imp)),
+            identity: None,
+        })
+    }
+
+    fn try_type_to_value_zero_checker(
+        &self,
+        type_node: Option<P<Node>>,
+    ) -> Option<TypeValueReference> {
+        let Some(tn) = type_node else {
+            return Some(type_to_value_syntactic(
+                None,
+                &self.source_files,
+                self.is_local_compilation,
+            ));
+        };
+        if !tsrs_ast::is_type_reference_node(tn) {
+            return Some(type_to_value_syntactic(
+                Some(tn),
+                &self.source_files,
+                self.is_local_compilation,
+            ));
+        }
+        if self.is_local_compilation {
+            return None;
+        }
+        let CheckerBackend::Program(program) = &self.backend else {
+            return None;
+        };
+        let sf = tsrs_ast::get_source_file_of_node(tn)?;
+        if sf
+            .statements()
+            .nodes()
+            .iter()
+            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+        {
+            return None;
+        }
+        let type_name = tn.as_type_reference_node().type_name();
+        if sf.symbol().is_none() {
+            tsrs_binder::bind_source_file(sf);
+        }
+        let locals = sf.locals()?;
+
+        if tsrs_ast::is_identifier(type_name) {
+            if has_enclosing_type_parameter_in_scope(tn, type_name.text())
+                || is_shadowed_locally(type_name, type_name.text())
+            {
+                return None;
+            }
+            let top_sym = (*locals).get(type_name.text())?;
+            if !top_sym.flags().intersects(SymbolFlags::Alias) {
+                if !top_sym.flags().intersects(SymbolFlags::ConstEnum)
+                    && top_sym.value_declaration().is_some()
+                {
+                    let expression = type_node_to_value_expr(tn)?;
+                    return Some(TypeValueReference::Local {
+                        expression,
+                        default_import_statement: None,
+                        value_unverified: false,
+                    });
+                }
+                return None;
+            }
+            if top_sym.declarations().len() == 1 {
+                let binding = top_sym.declarations()[0];
+                if tsrs_ast::is_import_specifier(binding)
+                    && !binding.as_import_specifier().is_type_only()
+                    && let Some(import_decl) = get_containing_import_declaration(binding)
+                    && import_decl
+                        .as_import_declaration()
+                        .import_clause()
+                        .is_none_or(|ic| {
+                            ic.as_import_clause().phase_modifier() != Kind::TypeKeyword
+                        })
+                {
+                    let mod_spec = import_decl.as_import_declaration().module_specifier();
+                    if tsrs_ast::is_string_literal(mod_spec) {
+                        let es = binding.as_import_specifier();
+                        let exported_name =
+                            es.property_name().unwrap_or_else(|| es.name()).text();
+                        let prog_sf = program.get_source_file_by_path(sf.path())?;
+                        let resolved =
+                            program.get_resolved_module_from_module_specifier(prog_sf, mod_spec)?;
+                        if resolved.is_resolved()
+                            && let Some(target_sf) =
+                                program.get_source_file(resolved.resolved_file_name)
+                            && let Some((val_decl, true)) = self.resolve_module_export_zero_checker(
+                                program,
+                                target_sf,
+                                exported_name,
+                                0,
+                            )
+                        {
+                            return Some(TypeValueReference::Imported {
+                                value_declaration: Some(val_decl),
+                                module_name: mod_spec.text().to_owned(),
+                                imported_name: exported_name.to_owned(),
+                                nested_path: None,
+                                value_unverified: false,
+                            });
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        if tsrs_ast::is_qualified_name(type_name) {
+            let qn = type_name.as_qualified_name();
+            let left = qn.left();
+            let right = qn.right();
+            if tsrs_ast::is_identifier(left)
+                && tsrs_ast::is_identifier(right)
+                && !is_shadowed_locally(left, left.text())
+                && let Some(top_sym) = (*locals).get(left.text())
+                && top_sym.declarations().len() == 1
+            {
+                let binding = top_sym.declarations()[0];
+                if tsrs_ast::is_namespace_import(binding)
+                    && let Some(import_decl) = get_containing_import_declaration(binding)
+                    && import_decl
+                        .as_import_declaration()
+                        .import_clause()
+                        .is_none_or(|ic| {
+                            ic.as_import_clause().phase_modifier() != Kind::TypeKeyword
+                        })
+                {
+                    let mod_spec = import_decl.as_import_declaration().module_specifier();
+                    if tsrs_ast::is_string_literal(mod_spec) {
+                        let prog_sf = program.get_source_file_by_path(sf.path())?;
+                        let resolved =
+                            program.get_resolved_module_from_module_specifier(prog_sf, mod_spec)?;
+                        if resolved.is_resolved()
+                            && let Some(target_sf) =
+                                program.get_source_file(resolved.resolved_file_name)
+                            && let Some((val_decl, true)) = self.resolve_module_export_zero_checker(
+                                program,
+                                target_sf,
+                                right.text(),
+                                0,
+                            )
+                        {
+                            return Some(TypeValueReference::Imported {
+                                value_declaration: Some(val_decl),
+                                module_name: mod_spec.text().to_owned(),
+                                imported_name: right.text().to_owned(),
+                                nested_path: None,
+                                value_unverified: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     fn get_direct_import_of_identifier(&self, id: P<Node>) -> Option<Import> {
@@ -352,7 +777,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
         }
 
         let import_info = original_id.and_then(|id| self.get_import_of_identifier(id));
-        let resolved = self.checker_unwrap_aliases(symbol)?;
+        let resolved = self.checker_unwrap_aliases(original_id, symbol)?;
 
         if let Some(val_decl) = resolved.value_declaration()
             && (!self.skip_private_value_declaration_types
@@ -496,11 +921,73 @@ impl<'a> TypeScriptReflectionHost<'a> {
 
         let mut export_set = FxHashSet::default();
 
+        if file.symbol().is_none() {
+            tsrs_binder::bind_source_file(file);
+        }
+        let mut can_resolve_without_checker = file.symbol().is_some();
+        if let Some(sf_sym) = file.symbol()
+            && let Some(exports_table) = sf_sym.exports()
+        {
+            for exported_symbol in exports_table.values() {
+                if !exported_symbol.flags().intersects(SymbolFlags::Alias) {
+                    if let Some(val_decl) = exported_symbol.value_declaration()
+                        && tsrs_ast::get_source_file_of_node(val_decl) == Some(file)
+                    {
+                        export_set.insert(val_decl);
+                    }
+                } else if exported_symbol.declarations().len() == 1
+                    && tsrs_ast::is_export_specifier(exported_symbol.declarations()[0])
+                {
+                    let exp_spec = exported_symbol.declarations()[0];
+                    let es = exp_spec.as_export_specifier();
+                    if let Some(export_decl) = exp_spec
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .filter(|&n| tsrs_ast::is_export_declaration(n))
+                    {
+                        if export_decl.as_export_declaration().module_specifier().is_some() {
+                            continue;
+                        }
+                        if es.is_type_only() || export_decl.as_export_declaration().is_type_only() {
+                            continue;
+                        }
+                        let orig_name = es.property_name().unwrap_or_else(|| es.name()).text();
+                        if let Some(local_sym) = file.locals().and_then(|loc| (*loc).get(orig_name))
+                        {
+                            if !local_sym.flags().intersects(SymbolFlags::Alias) {
+                                if let Some(val_decl) = local_sym.value_declaration()
+                                    && tsrs_ast::get_source_file_of_node(val_decl) == Some(file)
+                                {
+                                    export_set.insert(val_decl);
+                                }
+                            } else {
+                                can_resolve_without_checker = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        can_resolve_without_checker = false;
+                        break;
+                    }
+                } else {
+                    can_resolve_without_checker = false;
+                    break;
+                }
+            }
+        }
+        if can_resolve_without_checker {
+            self.local_exports_cache
+                .borrow_mut()
+                .insert(sf_id, export_set.clone());
+            return export_set;
+        }
+        export_set.clear();
+
         if let Some(sf_symbol) = self.checker_symbol_at_location(file.as_node()) {
             if let Some(exports_table) = sf_symbol.exports() {
                 for exported_symbol in exports_table.values() {
                     let unwrapped = if exported_symbol.flags().intersects(SymbolFlags::Alias) {
-                        self.checker_unwrap_aliases(exported_symbol)
+                        self.checker_unwrap_aliases(Some(file.as_node()), exported_symbol)
                     } else {
                         Some(exported_symbol)
                     };
@@ -574,6 +1061,7 @@ impl TypeScriptReflectionHost<'static> {
             is_local_compilation,
             skip_private_value_declaration_types,
             local_exports_cache: RefCell::new(FxHashMap::default()),
+            module_export_cache: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -599,6 +1087,7 @@ impl TypeScriptReflectionHost<'static> {
             is_local_compilation,
             skip_private_value_declaration_types: false,
             local_exports_cache: RefCell::new(FxHashMap::default()),
+            module_export_cache: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -681,8 +1170,12 @@ impl ReflectionHost for TypeScriptReflectionHost<'_> {
                     }
                 }
 
-                let type_value_reference = if self.has_checker() {
-                    self.with_checker(|checker| {
+                let type_value_reference = if let Some(fast) =
+                    self.try_type_to_value_zero_checker(effective_type_node)
+                {
+                    fast
+                } else if self.has_checker() {
+                    self.with_checker_for_node(param_node, |checker| {
                         type_to_value(effective_type_node, checker, self.is_local_compilation)
                     })
                     .unwrap()
@@ -783,6 +1276,9 @@ impl ReflectionHost for TypeScriptReflectionHost<'_> {
         if !tsrs_ast::is_identifier(id) {
             return None;
         }
+        if let Some(fast_decl) = self.try_get_declaration_zero_checker(id) {
+            return Some(fast_decl);
+        }
         if let Some(symbol) = self.checker_symbol_at_location(id)
             && let Some(decl) = self.get_declaration_of_symbol(symbol, Some(id)) {
                 return Some(decl);
@@ -804,7 +1300,7 @@ impl ReflectionHost for TypeScriptReflectionHost<'_> {
 
         if self.has_checker() {
             let symbol = self.checker_symbol_at_location(node)?;
-            let exports = self.checker_exports_of_module(symbol)?;
+            let exports = self.checker_exports_of_module(node, symbol)?;
             let mut map = IndexMap::new();
             for export_symbol in exports {
                 if let Some(decl) = self.get_declaration_of_symbol(export_symbol, None) {
@@ -1292,6 +1788,34 @@ fn syntactic_signature_count(node: P<Node>) -> usize {
 
 fn is_shadowed_locally(id: P<Node>, name: &str) -> bool {
     find_enclosing_scoped_declaration(id, name).is_some()
+}
+
+fn has_enclosing_type_parameter_in_scope(start: P<Node>, name: &str) -> bool {
+    let mut current = start.parent();
+    while let Some(node) = current {
+        if tsrs_ast::is_source_file(node) {
+            break;
+        }
+        let can_have_type_params = matches!(
+            node.kind(),
+            Kind::ClassDeclaration
+                | Kind::ClassExpression
+                | Kind::InterfaceDeclaration
+                | Kind::TypeAliasDeclaration
+                | Kind::JSTypeAliasDeclaration
+        ) || tsrs_ast::is_function_like_declaration(node);
+        if can_have_type_params
+            && let Some(list) = node.type_parameter_list()
+        {
+            for &tp in list.nodes() {
+                if tp.name().is_some_and(|n| n.text() == name) {
+                    return true;
+                }
+            }
+        }
+        current = node.parent();
+    }
+    false
 }
 
 fn find_enclosing_scoped_declaration(start: P<Node>, name: &str) -> Option<P<Node>> {

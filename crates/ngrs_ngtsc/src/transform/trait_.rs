@@ -89,6 +89,22 @@ impl TraitRecord {
         }
     }
 
+    /// Updates the owning thread token on all [`TraitData`] fields in this record.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive ownership of the enclosing compiler state.
+    pub(crate) unsafe fn adopt_current_thread(&self) {
+        unsafe {
+            self.detected.metadata.adopt_current_thread();
+            if let Some(ref a) = self.analysis {
+                a.adopt_current_thread();
+            }
+            if let Some(ref r) = self.resolution {
+                r.adopt_current_thread();
+            }
+        }
+    }
+
     /// Transitions a [`TraitState::Pending`] trait to [`TraitState::Analyzed`].
     pub fn to_analyzed(
         &mut self,

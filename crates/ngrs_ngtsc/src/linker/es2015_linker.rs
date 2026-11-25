@@ -77,6 +77,11 @@ pub struct LinkerPluginOptions {
     /// When `true` (or when `@angular/core` is already imported for `ɵɵngDeclare*` named bindings
     /// while `ngImport` is an unbound identifier), emits `import * as <ngImport> from '@angular/core';`.
     pub ensure_core_import: bool,
+    /// When `true` (used for production bundler linking in `@ngrs/vite` / `@ngrs/build`), elides
+    /// top-level `ɵsetClassMetadata` / `ɵsetClassDebugInfo` dev-mode IIFEs and wraps top-level
+    /// Angular `ɵ*` classes in `/*@__PURE__*/ (() => { class X { ... } return X; })()` so bundlers
+    /// (Rolldown / Rollup / esbuild) tree-shake unused framework classes cleanly.
+    pub optimize_for_bundling: bool,
 }
 
 impl Default for LinkerPluginOptions {
@@ -98,6 +103,7 @@ impl LinkerPluginOptions {
             cwd: None,
             annotate_for_closure_compiler: false,
             ensure_core_import: false,
+            optimize_for_bundling: false,
         }
     }
 
@@ -114,6 +120,7 @@ impl LinkerPluginOptions {
             cwd: None,
             annotate_for_closure_compiler: false,
             ensure_core_import: false,
+            optimize_for_bundling: false,
         }
     }
 
@@ -153,6 +160,12 @@ impl LinkerPluginOptions {
     #[must_use]
     pub const fn with_ensure_core_import(mut self, ensure: bool) -> Self {
         self.ensure_core_import = ensure;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_optimize_for_bundling(mut self, optimize: bool) -> Self {
+        self.optimize_for_bundling = optimize;
         self
     }
 
@@ -405,6 +418,28 @@ pub fn link_file_with_hooks(
     }
 
     if linked_count == 0 && hooks.post_passes.is_empty() {
+        if options.optimize_for_bundling {
+            let is_safe_angular_pkg = source_url.as_str().contains("/node_modules/@angular/");
+            let optimized_sf =
+                optimize_linked_sf_for_bundling(sf, emit_context, is_safe_angular_pkg);
+            if optimized_sf != sf {
+                let (printed_code, generated_map) = emit_linked_output(
+                    optimized_sf,
+                    sf,
+                    &source_url,
+                    emit_context,
+                    source_mapping_enabled,
+                    &*options.file_system,
+                    file_linker.environment().source_file_loader.as_deref(),
+                    FxHashMap::default(),
+                );
+                return Ok(LinkFileResult {
+                    code: printed_code,
+                    map: generated_map,
+                    has_linked_declarations: true,
+                });
+            }
+        }
         return Ok(LinkFileResult {
             code: code.to_owned(),
             map: None,
@@ -425,6 +460,11 @@ pub fn link_file_with_hooks(
 
     for pass in &mut hooks.post_passes {
         final_sf = pass(final_sf, emit_context);
+    }
+
+    if options.optimize_for_bundling {
+        let is_safe_angular_pkg = source_url.as_str().contains("/node_modules/@angular/");
+        final_sf = optimize_linked_sf_for_bundling(final_sf, emit_context, is_safe_angular_pkg);
     }
 
     let external_sources: FxHashMap<P<Node>, P<ExternalSourceMapSource>> = ast_factory
@@ -935,6 +975,728 @@ fn prepend_missing_core_namespace_imports(
     f.update_source_file(
         sf.as_node(),
         f.new_node_list(combined),
+        sf.end_of_file_token,
+    )
+    .as_source_file_p()
+}
+
+/// Production bundler optimization pass mirroring `@angular/build`'s
+/// `elide-angular-metadata` + `adjust-static-class-members` Babel plugins:
+/// 1. Elides top-level `ɵsetClassMetadata` / `ɵsetClassMetadataAsync` / `ɵsetClassDebugInfo`
+///    dev-mode IIFEs so they never pin otherwise-unused classes against bundler tree-shaking.
+/// 2. Wraps top-level Angular `ɵ*` classes (plus any contiguous `Class.ɵ* = ...;` static property
+///    assignments) in `let Class = /*@__PURE__*/ (() => { class Class { ... } return Class; })();`
+///    so Rolldown / Rollup / esbuild can tree-shake unused framework classes whose static `ɵprov` /
+///    `ɵfac` / `ɵcmp` / `ɵdir` fields reference `Class.ɵfac` or `new Optional()`.
+fn optimize_linked_sf_for_bundling(
+    sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    is_safe_angular_pkg: bool,
+) -> P<SourceFile> {
+    use rustc_hash::FxHashSet;
+    use tsrs_ast::{ModifierFlags, NodeFlags};
+
+    fn unwrap_parens(mut expr: P<Node>) -> P<Node> {
+        while expr.kind() == Kind::ParenthesizedExpression {
+            expr = expr.as_parenthesized_expression().expression();
+        }
+        expr
+    }
+
+    fn has_leading_pure_trivia(node: P<Node>, sf_text: &str) -> bool {
+        let Some(pos_u32) = node.pos().source_offset() else {
+            return false;
+        };
+        let Some(end_u32) = node.end().source_offset() else {
+            return false;
+        };
+        let pos = pos_u32 as usize;
+        let end = end_u32 as usize;
+        if end <= pos || pos >= sf_text.len() {
+            return false;
+        }
+        let window_end = end.min(sf_text.len()).min(pos.saturating_add(160));
+        sf_text
+            .get(pos..window_end)
+            .is_some_and(|s| s.contains("@__PURE__") || s.contains("#__PURE__") || s.contains("@pureOrBreakMyCode"))
+    }
+
+    fn is_set_metadata_call(expr: P<Node>) -> bool {
+        let e = unwrap_parens(expr);
+        let inner = if e.kind() == Kind::VoidExpression {
+            unwrap_parens(e.as_void_expression().expression())
+        } else {
+            e
+        };
+        if !is_call_expression(inner) {
+            return false;
+        }
+        let args = inner.as_call_expression().arguments().nodes();
+        match get_callee_name(inner).as_deref() {
+            Some("ɵsetClassMetadata" | "setClassMetadata") => {
+                args.len() == 4 && is_identifier(args[0])
+            }
+            Some("ɵsetClassMetadataAsync" | "setClassMetadataAsync") => {
+                args.len() == 3 && is_identifier(args[0])
+            }
+            Some("ɵsetClassDebugInfo" | "setClassDebugInfo") => {
+                args.len() == 2 && is_identifier(args[0])
+            }
+            _ => false,
+        }
+    }
+
+    fn is_angular_metadata_expr(expr: P<Node>) -> bool {
+        let e = unwrap_parens(expr);
+        if is_set_metadata_call(e) {
+            return true;
+        }
+        if e.kind() == Kind::BinaryExpression {
+            let bin = e.as_binary_expression();
+            if bin.operator_token().kind() == Kind::AmpersandAmpersandToken {
+                return is_set_metadata_call(bin.right());
+            }
+        }
+        false
+    }
+
+    fn is_top_level_metadata_iife_stmt(stmt: P<Node>) -> bool {
+        if stmt.kind() != Kind::ExpressionStatement {
+            return false;
+        }
+        let expr = unwrap_parens(stmt.as_expression_statement().expression());
+        let target = if expr.kind() == Kind::VoidExpression {
+            unwrap_parens(expr.as_void_expression().expression())
+        } else {
+            expr
+        };
+        if !is_call_expression(target) {
+            return false;
+        }
+        let call = target.as_call_expression();
+        if !call.arguments().nodes().is_empty() {
+            return false;
+        }
+        let callee = unwrap_parens(call.expression());
+        if !matches!(callee.kind(), Kind::ArrowFunction | Kind::FunctionExpression) {
+            return false;
+        }
+        if !callee.parameters().is_empty() {
+            return false;
+        }
+        let Some(body) = callee.body() else {
+            return false;
+        };
+        if body.kind() == Kind::Block {
+            let stmts = body.statements();
+            if stmts.len() != 1 || stmts[0].kind() != Kind::ExpressionStatement {
+                return false;
+            }
+            is_angular_metadata_expr(stmts[0].as_expression_statement().expression())
+        } else {
+            is_angular_metadata_expr(body)
+        }
+    }
+
+    fn is_pure_expr(expr: P<Node>, sf_text: &str) -> bool {
+        let e = unwrap_parens(expr);
+        if has_leading_pure_trivia(expr, sf_text) || has_leading_pure_trivia(e, sf_text) {
+            return true;
+        }
+        match e.kind() {
+            Kind::NumericLiteral
+            | Kind::BigIntLiteral
+            | Kind::StringLiteral
+            | Kind::NoSubstitutionTemplateLiteral
+            | Kind::RegularExpressionLiteral
+            | Kind::TrueKeyword
+            | Kind::FalseKeyword
+            | Kind::NullKeyword
+            | Kind::UndefinedKeyword
+            | Kind::VoidExpression
+            | Kind::Identifier
+            | Kind::ArrowFunction
+            | Kind::FunctionExpression => true,
+            Kind::PrefixUnaryExpression => {
+                let p = e.as_prefix_unary_expression();
+                matches!(
+                    p.operator(),
+                    Kind::PlusToken | Kind::MinusToken | Kind::TildeToken | Kind::ExclamationToken
+                ) && is_pure_expr(p.operand(), sf_text)
+            }
+            Kind::BinaryExpression => {
+                let b = e.as_binary_expression();
+                !tsrs_ast::is_assignment_operator(b.operator_token().kind())
+                    && is_pure_expr(b.left(), sf_text)
+                    && is_pure_expr(b.right(), sf_text)
+            }
+            Kind::ArrayLiteralExpression => e
+                .as_array_literal_expression()
+                .elements()
+                .nodes()
+                .iter()
+                .all(|&el| el.kind() != Kind::SpreadElement && is_pure_expr(el, sf_text)),
+            Kind::ObjectLiteralExpression => e
+                .as_object_literal_expression()
+                .properties()
+                .nodes()
+                .iter()
+                .all(|&prop| {
+                    prop.kind() == Kind::PropertyAssignment
+                        && prop
+                            .name()
+                            .is_some_and(|n| matches!(n.kind(), Kind::Identifier | Kind::StringLiteral | Kind::NumericLiteral))
+                        && is_pure_expr(prop.as_property_assignment().initializer(), sf_text)
+                }),
+            Kind::NewExpression => {
+                let ne = e.as_new_expression();
+                let callee = ne.expression();
+                is_identifier(callee)
+                    && callee.text() == "InjectionToken"
+                    && ne
+                        .arguments()
+                        .is_none_or(|al| al.nodes().iter().all(|&a| is_pure_expr(a, sf_text)))
+            }
+            Kind::CallExpression => {
+                matches!(
+                    get_callee_name(e).as_deref(),
+                    Some(
+                        "ɵɵdefineComponent"
+                            | "__defineComponent"
+                            | "ɵɵdefineDirective"
+                            | "__defineDirective"
+                            | "ɵɵdefinePipe"
+                            | "__definePipe"
+                            | "ɵɵdefineInjectable"
+                            | "__defineInjectable"
+                            | "ɵɵdefineInjector"
+                            | "__defineInjector"
+                            | "ɵɵdefineNgModule"
+                            | "__defineNgModule"
+                            | "forwardRef"
+                    )
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_wrappable_angular_static_name(name: &str) -> bool {
+        name.starts_with('ɵ') || name == "INJECTOR_KEY"
+    }
+
+    fn is_elidable_jit_static_assignment(stmt: P<Node>, class_name: &str) -> bool {
+        if stmt.kind() != Kind::ExpressionStatement {
+            return false;
+        }
+        let expr = stmt.as_expression_statement().expression();
+        if expr.kind() != Kind::BinaryExpression {
+            return false;
+        }
+        let bin = expr.as_binary_expression();
+        if bin.operator_token().kind() != Kind::EqualsToken {
+            return false;
+        }
+        let lhs = bin.left();
+        if !is_property_access_expression(lhs) {
+            return false;
+        }
+        let pae = lhs.as_property_access_expression();
+        if !is_identifier(pae.expression())
+            || pae.expression().text() != class_name
+            || !is_identifier(pae.name())
+        {
+            return false;
+        }
+        let rhs = unwrap_parens(bin.right());
+        match pae.name().text() {
+            "ctorParameters" => matches!(rhs.kind(), Kind::FunctionExpression | Kind::ArrowFunction),
+            "decorators" => rhs.kind() == Kind::ArrayLiteralExpression,
+            "propDecorators" => rhs.kind() == Kind::ObjectLiteralExpression,
+            _ => false,
+        }
+    }
+
+    fn is_safe_static_assignment_for(stmt: P<Node>, class_name: &str, sf_text: &str) -> bool {
+        if stmt.kind() != Kind::ExpressionStatement {
+            return false;
+        }
+        let expr = stmt.as_expression_statement().expression();
+        if expr.kind() != Kind::BinaryExpression {
+            return false;
+        }
+        let bin = expr.as_binary_expression();
+        if bin.operator_token().kind() != Kind::EqualsToken {
+            return false;
+        }
+        let lhs = bin.left();
+        if !is_property_access_expression(lhs) {
+            return false;
+        }
+        let pae = lhs.as_property_access_expression();
+        is_identifier(pae.expression())
+            && pae.expression().text() == class_name
+            && is_identifier(pae.name())
+            && (is_wrappable_angular_static_name(pae.name().text())
+                || is_pure_expr(bin.right(), sf_text))
+    }
+
+    fn analyze_class_static_members(cls: P<Node>, sf_text: &str) -> (bool, bool) {
+        let mut should_wrap = false;
+        for &m in cls.members() {
+            if m.kind() == Kind::ClassStaticBlockDeclaration {
+                let body_stmts = m.as_class_static_block_declaration().body().statements();
+                if body_stmts.len() > 1 {
+                    return (false, true);
+                }
+                if let Some(&only_stmt) = body_stmts.first() {
+                    if only_stmt.kind() != Kind::ExpressionStatement {
+                        return (false, true);
+                    }
+                    let expr = only_stmt.as_expression_statement().expression();
+                    if expr.kind() != Kind::BinaryExpression {
+                        return (false, true);
+                    }
+                    let bin = expr.as_binary_expression();
+                    if bin.operator_token().kind() != Kind::EqualsToken
+                        || !is_property_access_expression(bin.left())
+                    {
+                        return (false, true);
+                    }
+                    let pae = bin.left().as_property_access_expression();
+                    if pae.expression().kind() != Kind::ThisKeyword
+                        || !is_identifier(pae.name())
+                        || !(is_wrappable_angular_static_name(pae.name().text())
+                            || is_pure_expr(bin.right(), sf_text))
+                    {
+                        return (false, true);
+                    }
+                    should_wrap = true;
+                }
+                continue;
+            }
+            if !tsrs_ast::has_static_modifier(m) || m.kind() != Kind::PropertyDeclaration {
+                continue;
+            }
+            let Some(name_node) = m.name().filter(|&n| is_identifier(n)) else {
+                return (false, true);
+            };
+            let prop_name = name_node.text();
+            if is_wrappable_angular_static_name(prop_name)
+                || m.initializer().is_none_or(|init| is_pure_expr(init, sf_text))
+            {
+                should_wrap = true;
+            } else {
+                return (false, true);
+            }
+        }
+        (should_wrap, false)
+    }
+
+    fn try_wrap_ts_enum(
+        var_stmt: P<Node>,
+        next_stmt: P<Node>,
+        f: &tsrs_ast::NodeFactory,
+        emit_context: P<EmitContext>,
+        sf_text: &str,
+        pure_nodes: &mut FxHashSet<P<Node>>,
+    ) -> Option<P<Node>> {
+        if var_stmt.kind() != Kind::VariableStatement || next_stmt.kind() != Kind::ExpressionStatement {
+            return None;
+        }
+        let decl_list = var_stmt.as_variable_statement().declaration_list();
+        if decl_list
+            .flags()
+            .intersects(NodeFlags::Let | NodeFlags::Const)
+        {
+            return None;
+        }
+        let decls = decl_list.as_variable_declaration_list().declarations().nodes();
+        if decls.len() != 1 {
+            return None;
+        }
+        let decl = decls[0].as_variable_declaration();
+        if decl.initializer().is_some() || !is_identifier(decl.name()) {
+            return None;
+        }
+        let enum_name = decl.name().text();
+
+        let call_node = unwrap_parens(next_stmt.as_expression_statement().expression());
+        if !is_call_expression(call_node) {
+            return None;
+        }
+        let call = call_node.as_call_expression();
+        if call.arguments().nodes().len() != 1 {
+            return None;
+        }
+        let arg0 = call.arguments().nodes()[0];
+        if arg0.kind() != Kind::BinaryExpression {
+            return None;
+        }
+        let or_bin = arg0.as_binary_expression();
+        if or_bin.operator_token().kind() != Kind::BarBarToken
+            || !is_identifier(or_bin.left())
+            || or_bin.left().text() != enum_name
+        {
+            return None;
+        }
+        let right_unwrapped = unwrap_parens(or_bin.right());
+        if right_unwrapped.kind() != Kind::BinaryExpression {
+            return None;
+        }
+        let assign_bin = right_unwrapped.as_binary_expression();
+        if assign_bin.operator_token().kind() != Kind::EqualsToken
+            || !is_identifier(assign_bin.left())
+            || unwrap_parens(assign_bin.right()).kind() != Kind::ObjectLiteralExpression
+        {
+            return None;
+        }
+
+        let callee = unwrap_parens(call.expression());
+        if callee.kind() != Kind::FunctionExpression || callee.parameters().len() != 1 {
+            return None;
+        }
+        let param_name = callee.parameters()[0].name()?;
+        if !is_identifier(param_name) {
+            return None;
+        }
+        let body = callee.body()?;
+        if body.kind() != Kind::Block {
+            return None;
+        }
+        let body_stmts = body.statements();
+        if body_stmts.is_empty() {
+            return None;
+        }
+        for &es in body_stmts {
+            if es.kind() != Kind::ExpressionStatement {
+                return None;
+            }
+            let inner = es.as_expression_statement().expression();
+            if inner.kind() != Kind::BinaryExpression {
+                return None;
+            }
+            let b = inner.as_binary_expression();
+            if b.operator_token().kind() != Kind::EqualsToken || !is_pure_expr(b.right(), sf_text) {
+                return None;
+            }
+        }
+
+        let mut new_body_stmts = Vec::with_capacity(body_stmts.len() + 1);
+        new_body_stmts.extend_from_slice(body_stmts);
+        new_body_stmts.push(
+            f.new_return_statement(Some(f.new_identifier(f.alloc_text(param_name.text())))),
+        );
+        let fn_expr = callee.as_function_expression();
+        let new_fn = f.new_function_expression(
+            fn_expr.modifiers(),
+            fn_expr.asterisk_token(),
+            fn_expr.name(),
+            fn_expr.type_parameters(),
+            fn_expr.parameters(),
+            fn_expr.type_(),
+            None,
+            Some(f.new_block(f.new_node_list(new_body_stmts), true)),
+        );
+        let new_arg = f.new_binary_expression(
+            None,
+            f.new_identifier(f.alloc_text(enum_name)),
+            None,
+            f.new_token(Kind::BarBarToken),
+            f.new_object_literal_expression(f.new_node_list(Vec::new()), false),
+        );
+        let enum_iife = f.new_call_expression(
+            f.new_parenthesized_expression(new_fn),
+            None,
+            None,
+            f.new_node_list(vec![new_arg]),
+            NodeFlags::None,
+        );
+        emit_context.add_synthetic_leading_comment(
+            enum_iife,
+            Kind::MultiLineCommentTrivia,
+            "@__PURE__",
+            false,
+        );
+        pure_nodes.insert(enum_iife);
+
+        let new_var_decl = f.new_variable_declaration(
+            f.new_identifier(f.alloc_text(enum_name)),
+            None,
+            None,
+            Some(enum_iife),
+        );
+        let new_decl_list = f.new_variable_declaration_list(
+            f.new_node_list(vec![new_var_decl]),
+            NodeFlags::None,
+        );
+        Some(f.new_variable_statement(var_stmt.as_variable_statement().modifiers(), new_decl_list))
+    }
+
+    fn annotate_top_level_pure_rec(
+        node: P<Node>,
+        is_safe_angular_pkg: bool,
+        sf_text: &str,
+        emit_context: P<EmitContext>,
+        pure_nodes: &mut FxHashSet<P<Node>>,
+        changed: &mut bool,
+    ) {
+        if matches!(
+            node.kind(),
+            Kind::FunctionDeclaration
+                | Kind::FunctionExpression
+                | Kind::ArrowFunction
+                | Kind::MethodDeclaration
+                | Kind::Constructor
+                | Kind::GetAccessor
+                | Kind::SetAccessor
+                | Kind::ClassDeclaration
+                | Kind::ClassExpression
+                | Kind::ClassStaticBlockDeclaration
+        ) {
+            return;
+        }
+
+        if node.kind() == Kind::CallExpression {
+            let call = node.as_call_expression();
+            let callee = unwrap_parens(call.expression());
+            let is_nonempty_iife = matches!(callee.kind(), Kind::FunctionExpression | Kind::ArrowFunction)
+                && !call.arguments().nodes().is_empty();
+            let is_helper = is_identifier(callee)
+                && (callee.text().starts_with("__") || callee.text() == "_defineProperty");
+            let is_forward_ref =
+                matches!(get_callee_name(node).as_deref(), Some("forwardRef"));
+
+            if !is_nonempty_iife
+                && !is_helper
+                && (is_safe_angular_pkg || is_forward_ref)
+                && !pure_nodes.contains(&node)
+                && !has_leading_pure_trivia(node, sf_text)
+            {
+                emit_context.add_synthetic_leading_comment(
+                    node,
+                    Kind::MultiLineCommentTrivia,
+                    "@__PURE__",
+                    false,
+                );
+                pure_nodes.insert(node);
+                *changed = true;
+            }
+        } else if node.kind() == Kind::NewExpression {
+            let callee = unwrap_parens(node.as_new_expression().expression());
+            let is_safe_ctor = is_safe_angular_pkg
+                || (is_identifier(callee) && callee.text() == "InjectionToken")
+                || (is_property_access_expression(callee)
+                    && is_identifier(callee.as_property_access_expression().name())
+                    && callee.as_property_access_expression().name().text() == "InjectionToken");
+            if is_safe_ctor
+                && !pure_nodes.contains(&node)
+                && !has_leading_pure_trivia(node, sf_text)
+            {
+                emit_context.add_synthetic_leading_comment(
+                    node,
+                    Kind::MultiLineCommentTrivia,
+                    "@__PURE__",
+                    false,
+                );
+                pure_nodes.insert(node);
+                *changed = true;
+            }
+        }
+
+        node.for_each_child(&mut |child| {
+            annotate_top_level_pure_rec(
+                child,
+                is_safe_angular_pkg,
+                sf_text,
+                emit_context,
+                pure_nodes,
+                changed,
+            );
+            false
+        });
+    }
+
+    let sf_text = sf.text();
+    let f = emit_context.factory.as_node_factory();
+    let stmts = sf.statements().nodes();
+    let mut out_stmts: Vec<P<Node>> = Vec::with_capacity(stmts.len());
+    let mut pure_nodes: FxHashSet<P<Node>> = FxHashSet::default();
+    let mut changed = false;
+    let mut idx = 0usize;
+
+    while idx < stmts.len() {
+        let stmt = stmts[idx];
+        if is_top_level_metadata_iife_stmt(stmt) {
+            changed = true;
+            idx += 1;
+            continue;
+        }
+
+        if idx + 1 < stmts.len()
+            && let Some(wrapped_enum) = try_wrap_ts_enum(
+                stmt,
+                stmts[idx + 1],
+                f,
+                emit_context,
+                sf_text,
+                &mut pure_nodes,
+            )
+        {
+            changed = true;
+            out_stmts.push(wrapped_enum);
+            idx += 2;
+            continue;
+        }
+
+        if stmt.kind() == Kind::ClassDeclaration
+            && stmt.decorators().is_empty()
+            && !tsrs_ast::has_syntactic_modifier(stmt, ModifierFlags::Default)
+            && !tsrs_ast::has_syntactic_modifier(stmt, ModifierFlags::Ambient)
+            && let Some(name_ident) = stmt.name().filter(|&n| is_identifier(n))
+        {
+            let class_name = name_ident.text();
+            let mut next_idx = idx + 1;
+            let mut trailing_ivy_stmts: Vec<P<Node>> = Vec::new();
+            let mut sibling_unsafe = false;
+            while next_idx < stmts.len() {
+                if is_top_level_metadata_iife_stmt(stmts[next_idx])
+                    || is_elidable_jit_static_assignment(stmts[next_idx], class_name)
+                {
+                    changed = true;
+                    next_idx += 1;
+                    continue;
+                }
+                if is_safe_static_assignment_for(stmts[next_idx], class_name, sf_text) {
+                    trailing_ivy_stmts.push(stmts[next_idx]);
+                    next_idx += 1;
+                    continue;
+                }
+                // Check if this is an unsafe `ClassName.other = <side-effect>` assignment
+                if stmts[next_idx].kind() == Kind::ExpressionStatement {
+                    let expr = stmts[next_idx].as_expression_statement().expression();
+                    if expr.kind() == Kind::BinaryExpression {
+                        let bin = expr.as_binary_expression();
+                        if bin.operator_token().kind() == Kind::EqualsToken
+                            && is_property_access_expression(bin.left())
+                            && is_identifier(bin.left().as_property_access_expression().expression())
+                            && bin.left().as_property_access_expression().expression().text()
+                                == class_name
+                        {
+                            sibling_unsafe = true;
+                        }
+                    }
+                }
+                break;
+            }
+
+            let (should_wrap_statics, has_unsafe_statics) =
+                analyze_class_static_members(stmt, sf_text);
+
+            if !sibling_unsafe
+                && !has_unsafe_statics
+                && (should_wrap_statics || !trailing_ivy_stmts.is_empty())
+            {
+                changed = true;
+                let was_exported = tsrs_ast::has_syntactic_modifier(stmt, ModifierFlags::Export);
+                let inner_cls = if was_exported {
+                    let cd = stmt.as_class_declaration();
+                    let kept_mods: Vec<P<Node>> = stmt
+                        .modifier_nodes()
+                        .iter()
+                        .copied()
+                        .filter(|&m| m.kind() != Kind::ExportKeyword)
+                        .collect();
+                    let mod_list =
+                        (!kept_mods.is_empty()).then(|| f.new_modifier_list(kept_mods));
+                    f.update_class_declaration(
+                        stmt,
+                        mod_list,
+                        cd.name(),
+                        cd.type_parameters(),
+                        cd.heritage_clauses(),
+                        cd.members(),
+                    )
+                } else {
+                    stmt
+                };
+
+                let mut iife_stmts = Vec::with_capacity(2 + trailing_ivy_stmts.len());
+                iife_stmts.push(inner_cls);
+                iife_stmts.extend(trailing_ivy_stmts);
+                let ret_ident = f.new_identifier(f.alloc_text(class_name));
+                iife_stmts.push(f.new_return_statement(Some(ret_ident)));
+
+                let block = f.new_block(f.new_node_list(iife_stmts), true);
+                let arrow = f.new_arrow_function(
+                    None,
+                    None,
+                    Some(f.new_node_list(Vec::new())),
+                    None,
+                    None,
+                    Some(f.new_token(Kind::EqualsGreaterThanToken)),
+                    Some(block),
+                );
+                let paren_arrow = f.new_parenthesized_expression(arrow);
+                let iife_call = f.new_call_expression(
+                    paren_arrow,
+                    None,
+                    None,
+                    f.new_node_list(Vec::new()),
+                    NodeFlags::None,
+                );
+                emit_context.add_synthetic_leading_comment(
+                    iife_call,
+                    Kind::MultiLineCommentTrivia,
+                    "@__PURE__",
+                    false,
+                );
+                pure_nodes.insert(iife_call);
+
+                let binding_ident = f.new_identifier(f.alloc_text(class_name));
+                let var_decl =
+                    f.new_variable_declaration(binding_ident, None, None, Some(iife_call));
+                let var_list =
+                    f.new_variable_declaration_list(f.new_node_list(vec![var_decl]), NodeFlags::Let);
+                let var_stmt = f.new_variable_statement(None, var_list);
+                out_stmts.push(var_stmt);
+
+                if was_exported {
+                    let exp_ident = f.new_identifier(f.alloc_text(class_name));
+                    let exp_spec = f.new_export_specifier(false, None, exp_ident);
+                    let named_exports = f.new_named_exports(f.new_node_list(vec![exp_spec]));
+                    let exp_decl =
+                        f.new_export_declaration(None, false, Some(named_exports), None, None);
+                    out_stmts.push(exp_decl);
+                }
+
+                idx = next_idx;
+                continue;
+            }
+        }
+
+        out_stmts.push(stmt);
+        idx += 1;
+    }
+
+    for &stmt in &out_stmts {
+        annotate_top_level_pure_rec(
+            stmt,
+            is_safe_angular_pkg,
+            sf_text,
+            emit_context,
+            &mut pure_nodes,
+            &mut changed,
+        );
+    }
+
+    if !changed {
+        return sf;
+    }
+
+    f.update_source_file(
+        sf.as_node(),
+        f.new_node_list(out_stmts),
         sf.end_of_file_token,
     )
     .as_source_file_p()

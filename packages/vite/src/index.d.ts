@@ -16,6 +16,7 @@ export interface AngularLinkerOptions {
   sourceMapping?: boolean;
   linkerJitMode?: boolean;
   unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error';
+  optimizeForBundling?: boolean;
 }
 
 export interface AngularVitePluginOptions {
@@ -76,6 +77,28 @@ export interface AngularVitePluginOptions {
    * Optional observer callback receiving component stylesheet byte sizes (used for budget checks).
    */
   onComponentStylesCollected?: (styles: CollectedComponentStyle[]) => void;
+  /**
+   * Emit `.d.ts` declaration files in `NapiProjectCompiler` (defaults to `false` for bundler builds).
+   */
+  emitDts?: boolean;
+  /**
+   * Overlap Angular template type-checking on a background Rust OS thread concurrently with
+   * Rolldown bundling during one-shot `vite build` (defaults to `true`).
+   */
+  deferTypecheck?: boolean;
+  /**
+   * Enable pure-class IIFE wrapping + metadata elision on linked `node_modules` packages during
+   * production builds so Rolldown tree-shakes unused framework classes.
+   */
+  optimizeForBundling?: boolean;
+  /**
+   * Override `supportTestBed` (`ɵsetClassMetadata` emission) during production builds.
+   */
+  supportTestBed?: boolean;
+  /**
+   * Override `supportJitMode` during production builds.
+   */
+  supportJitMode?: boolean;
 }
 
 export declare const isRolldownVite: boolean;

@@ -107,6 +107,9 @@ const {
   needsLinking,
   linkFile,
   linkFileAsync,
+  compileSass,
+  compileSassWithDeps,
+  compileSassString,
   NapiProjectCompiler,
   version,
 } = nativeBinding;
@@ -121,6 +124,8 @@ module.exports.extractI18nForProject = extractI18nProject;
 module.exports.needsLinking = needsLinking;
 module.exports.linkFile = linkFile;
 module.exports.linkFileAsync = linkFileAsync;
-module.exports.linkFile = linkFile;
+module.exports.compileSass = compileSass;
+module.exports.compileSassWithDeps = compileSassWithDeps;
+module.exports.compileSassString = compileSassString;
 module.exports.NapiProjectCompiler = NapiProjectCompiler;
 module.exports.version = version;

@@ -610,6 +610,12 @@ pub(crate) fn add_tracked_synthetic_leading_comment(
     text: &str,
     has_trailing_new_line: bool,
 ) {
+    crate::translator::typescript_ast_factory::record_synthetic_leading_comment(
+        node,
+        kind,
+        text,
+        has_trailing_new_line,
+    );
     ctx.add_synthetic_leading_comment(node, kind, text, has_trailing_new_line);
     TRACKED_SYNTHETIC_COMMENTS.with(|cell| {
         cell.borrow_mut()

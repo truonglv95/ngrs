@@ -109,6 +109,12 @@ fn create_ng_dev_mode_conditional(
     dev_mode_expr: P<Node>,
     prod_mode_expr: P<Node>,
 ) -> P<Node> {
+    crate::translator::typescript_ast_factory::record_synthetic_leading_comment(
+        prod_mode_expr,
+        Kind::MultiLineCommentTrivia,
+        " istanbul ignore next ",
+        false,
+    );
     ctx.add_synthetic_leading_comment(
         prod_mode_expr,
         Kind::MultiLineCommentTrivia,
@@ -217,6 +223,12 @@ fn insert_debug_name_into_call_expression(
             factory.new_array_literal_expression(factory.new_node_list(Vec::new()), false);
         let spread = factory
             .new_spread_element(create_ng_dev_mode_conditional(factory, ctx, dev_arr, prod_arr));
+        crate::translator::typescript_ast_factory::record_synthetic_leading_comment(
+            spread,
+            Kind::MultiLineCommentTrivia,
+            " @ts-ignore ",
+            true,
+        );
         ctx.add_synthetic_leading_comment(
             spread,
             Kind::MultiLineCommentTrivia,

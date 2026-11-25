@@ -3,9 +3,49 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/transform/src/api.ts`.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
-use std::thread::ThreadId;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TRAIT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THIS_TRAIT_THREAD_TOKEN: u64 =
+        NEXT_TRAIT_THREAD_TOKEN.fetch_add(1, Ordering::Relaxed);
+    static ACTIVE_TRAIT_OWNER_TOKEN: RefCell<Option<Arc<AtomicU64>>> =
+        const { RefCell::new(None) };
+}
+
+/// Returns a unique monotonic token identifying the current OS thread.
+#[inline]
+pub fn current_trait_thread_token() -> u64 {
+    THIS_TRAIT_THREAD_TOKEN.with(|&id| id)
+}
+
+/// RAII guard binding newly constructed [`TraitData`] values on the current thread to a shared
+/// owner token (`Arc<AtomicU64>`) so exclusive ownership of an `NgCompiler` can be transferred
+/// cleanly onto a background type-checking OS thread.
+pub struct TraitOwnerScopeGuard {
+    prev: Option<Arc<AtomicU64>>,
+}
+
+impl TraitOwnerScopeGuard {
+    /// Enters a [`TraitOwnerScopeGuard`] setting `token` as the active [`TraitData`] owner.
+    pub fn enter(token: Arc<AtomicU64>) -> Self {
+        let prev = ACTIVE_TRAIT_OWNER_TOKEN.with(|cell| cell.borrow_mut().replace(token));
+        Self { prev }
+    }
+}
+
+impl Drop for TraitOwnerScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_TRAIT_OWNER_TOKEN.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
 
 use ngrs_compiler::ConstantPool;
 use ngrs_compiler::output::output_ast::{Expression, Statement, Type};
@@ -61,32 +101,39 @@ pub enum HandlerPrecedence {
 pub struct TraitData {
     inner: Arc<dyn Any>,
     type_name: &'static str,
-    origin_thread: ThreadId,
+    owner_token: Arc<AtomicU64>,
 }
 
-// SAFETY: `downcast_ref` and `Drop` verify `std::thread::current().id() == self.origin_thread`
+// SAFETY: `downcast_ref` and `Drop` verify `current_trait_thread_token() == self.owner_token.load(...)`
 // before accessing `self.inner`, preventing cross-thread dereference or drop of non-`Send`/`Sync`
-// values (same soundness invariant as `fragile::Fragile`).
+// values unless exclusive compiler ownership was explicitly transferred via `adopt_current_thread`.
 unsafe impl Send for TraitData {}
 unsafe impl Sync for TraitData {}
 
 impl TraitData {
     /// Wraps an arbitrary `'static` payload in a [`TraitData`].
     pub fn new<T: 'static>(value: T) -> Self {
+        let cur_tok = current_trait_thread_token();
+        let owner_token = ACTIVE_TRAIT_OWNER_TOKEN.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(AtomicU64::new(cur_tok)))
+        });
         Self {
             inner: Arc::new(value),
             type_name: std::any::type_name::<T>(),
-            origin_thread: std::thread::current().id(),
+            owner_token,
         }
     }
 
-    /// Downcasts the stored payload back to `&T` on the originating thread.
+    /// Downcasts the stored payload back to `&T` on the owning thread.
     #[inline]
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
         assert_eq!(
-            std::thread::current().id(),
-            self.origin_thread,
-            "TraitData<{}> accessed from a thread other than its creator",
+            current_trait_thread_token(),
+            self.owner_token.load(Ordering::Acquire),
+            "TraitData<{}> accessed from a thread other than its owner",
             self.type_name
         );
         self.inner.downcast_ref::<T>()
@@ -97,15 +144,25 @@ impl TraitData {
     pub const fn type_name(&self) -> &'static str {
         self.type_name
     }
+
+    /// Updates the owning thread token for this [`TraitData`] to the current OS thread.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive access to all live [`TraitData`] clones sharing `self.owner_token`.
+    #[inline]
+    pub(crate) unsafe fn adopt_current_thread(&self) {
+        self.owner_token
+            .store(current_trait_thread_token(), Ordering::Release);
+    }
 }
 
 impl Drop for TraitData {
     fn drop(&mut self) {
         if Arc::strong_count(&self.inner) == 1 {
             assert_eq!(
-                std::thread::current().id(),
-                self.origin_thread,
-                "TraitData<{}> dropped on a thread other than its creator",
+                current_trait_thread_token(),
+                self.owner_token.load(Ordering::Acquire),
+                "TraitData<{}> dropped on a thread other than its owner",
                 self.type_name
             );
         }
@@ -545,6 +602,15 @@ pub trait DecoratorHandler {
 
     /// Stores a precompiled component output produced on a worker thread.
     fn store_precompiled_component(&self, _output: PrecompiledComponentOutput) {}
+
+    /// Optional parallel pre-analysis hook preloading external resources and pre-parsing component
+    /// templates across worker threads prior to synchronous analysis.
+    fn preparse_templates_parallel(
+        &self,
+        _files: &[P<SourceFile>],
+        _preload_resources: &dyn Fn(&[(String, String)]),
+    ) {
+    }
 }
 
 /// Thread-safe component compilation inputs extracted on the main thread for parallel 75-phase
@@ -662,6 +728,11 @@ pub trait DynDecoratorHandler {
         mode: CompilationMode,
     ) -> Option<PreparedComponentPrecompile>;
     fn store_precompiled_component_erased(&self, output: PrecompiledComponentOutput);
+    fn preparse_templates_parallel_erased(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+    );
 }
 
 impl<H: DecoratorHandler> DynDecoratorHandler for H {
@@ -882,6 +953,14 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
 
     fn store_precompiled_component_erased(&self, output: PrecompiledComponentOutput) {
         DecoratorHandler::store_precompiled_component(self, output);
+    }
+
+    fn preparse_templates_parallel_erased(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+    ) {
+        DecoratorHandler::preparse_templates_parallel(self, files, preload_resources);
     }
 }
 

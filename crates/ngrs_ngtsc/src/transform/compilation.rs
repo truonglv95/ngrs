@@ -225,6 +225,35 @@ impl<'a> TraitCompiler<'a> {
         self.analyze_internal(sf, false);
     }
 
+    /// Preloads external component resources and pre-parses component HTML templates in parallel
+    /// across worker threads for all unanalyzed `files` that have no reusable incremental records.
+    pub fn preparse_component_templates_parallel(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+    ) {
+        if self.compilation_mode == CompilationMode::Local || files.len() <= 4 {
+            return;
+        }
+        let fresh_files: Vec<P<SourceFile>> = files
+            .iter()
+            .copied()
+            .filter(|&sf| {
+                !sf.is_declaration_file.get()
+                    && !is_dts_path(sf.file_name())
+                    && !self.source_file_type_identifier.is_shim(sf)
+                    && !self.source_file_type_identifier.is_resource(sf)
+                    && self.incremental_build.prior_analysis_for(sf).is_none()
+            })
+            .collect();
+        if fresh_files.len() <= 4 {
+            return;
+        }
+        for handler in &self.handlers {
+            handler.preparse_templates_parallel_erased(&fresh_files, preload_resources);
+        }
+    }
+
     /// Runs `preanalyze` followed by `analyze` on all classes in `sf` (`preanalyze = true`).
     pub fn analyze_async(&mut self, sf: P<SourceFile>) {
         self.analyze_internal(sf, true);
@@ -1072,6 +1101,21 @@ impl<'a> TraitCompiler<'a> {
     #[inline]
     pub fn export_statements(&self) -> &IndexMap<String, IndexMap<String, (String, String)>> {
         &self.reexport_map
+    }
+
+    /// Transfers thread ownership of all [`TraitRecord`]s stored in this [`TraitCompiler`] to the
+    /// calling OS thread.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive `&mut self` ownership of the enclosing compiler.
+    pub(crate) unsafe fn adopt_current_thread(&self) {
+        for rec in self.classes.values() {
+            for tr in &rec.traits {
+                unsafe {
+                    tr.adopt_current_thread();
+                }
+            }
+        }
     }
 }
 

@@ -114,9 +114,20 @@ impl<'a> TemplateContext<'a> {
     /// Drop the returned handle before calling any `&mut self` methods on `self.template_type_checker`!
     pub fn type_checker(&self) -> CheckerHandle {
         let ctx = TsCompilerContext::default();
-        self.template_type_checker
-            .get_type_check_program()
-            .get_type_checker(&ctx)
+        let program = self.template_type_checker.get_type_check_program();
+        if let Some(comp_sf) = tsrs_ast::get_source_file_of_node(self.component.node) {
+            let sf_abs = crate::file_system::AbsoluteFsPath::try_new(comp_sf.file_name())
+                .unwrap_or_else(|_| crate::file_system::AbsoluteFsPath::new_unchecked(comp_sf.file_name()));
+            let shim_path = crate::typecheck::TypeCheckShimGenerator::shim_for(&sf_abs);
+            if let Some(prog_sf) = program
+                .get_source_file(shim_path.as_str())
+                .or_else(|| program.get_source_file(comp_sf.file_name()))
+                .and_then(|sf| program.get_source_file_by_path(sf.path()))
+            {
+                return program.get_type_checker_for_file(&ctx, prog_sf);
+            }
+        }
+        program.get_type_checker(&ctx)
     }
 
     /// Executes `f` with a short-lived `&mut tsrs_checker::Checker` bound to the type-checking
