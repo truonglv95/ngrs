@@ -59,3 +59,9 @@ export {
   executeExtractI18nBuilder,
   extractI18nBuilder,
 } from './builders/extract-i18n/index.mjs';
+export {
+  BUILDER_MIGRATIONS,
+  initWorkspaceWithNgrsBuild,
+  migrateWorkspaceJsoncText,
+  ngAdd,
+} from './ng-add.mjs';

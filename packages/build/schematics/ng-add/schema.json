@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "$id": "SchematicsNgrsBuildNgAdd",
+  "title": "@ngrs/build ng-add Options Schema",
+  "type": "object",
+  "description": "Configures an Angular workspace (angular.json) to use @ngrs/build for build, serve, and extract-i18n targets.",
+  "properties": {
+    "project": {
+      "type": "string",
+      "description": "Name of a specific project in angular.json to configure. Defaults to all compatible projects in the workspace."
+    }
+  },
+  "additionalProperties": false
+}

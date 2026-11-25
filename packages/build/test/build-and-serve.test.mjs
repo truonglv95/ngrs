@@ -16,8 +16,10 @@ import {
   devServerBuilder,
   executeApplicationBuild,
   extractI18nBuilder,
+  initWorkspaceWithNgrsBuild,
   loadProxyConfiguration,
   loadWorkspace,
+  ngAdd,
   normalizeApplicationOptions,
   normalizeDevServerOptions,
   resolveProjectName,
@@ -902,4 +904,99 @@ test('Upstream sync script (`./scripts/upstream-sync.sh ensure`) succeeds with e
   });
   assert.match(stdout, /\[angular\] Ready at/);
   assert.match(stdout, /\[angular-cli\] Ready at/);
+});
+
+test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json while preserving JSONC comments', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-ng-add-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const jsoncWithComments = `{
+  // Top-level workspace comment preserved by jsonc-parser
+  "version": 1,
+  "projects": {
+    "app-one": {
+      "projectType": "application",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:application",
+          "options": { "tsConfig": "tsconfig.app.json" }
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server"
+        },
+        "extract-i18n": {
+          "builder": "@angular/build:extract-i18n"
+        },
+        "test": {
+          "builder": "@angular/build:unit-test"
+        }
+      }
+    },
+    "legacy-two": {
+      "projectType": "application",
+      "architect": {
+        "build": {
+          "builder": "@angular-devkit/build-angular:browser",
+          "options": { "tsConfig": "tsconfig.app.json" }
+        },
+        "serve": {
+          "builder": "@angular-devkit/build-angular:dev-server"
+        }
+      }
+    }
+  }
+}
+`;
+
+  // 1. Test `ngAdd({ project: 'app-one' })` against an Angular Schematics-compatible virtual Tree
+  const virtualFiles = new Map([['/angular.json', Buffer.from(jsoncWithComments, 'utf8')]]);
+  const logs = [];
+  const tree = {
+    exists: (p) => virtualFiles.has(p),
+    read: (p) => virtualFiles.get(p) ?? null,
+    overwrite: (p, content) =>
+      virtualFiles.set(p, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8')),
+  };
+  const rule = ngAdd({ project: 'app-one' });
+  rule(tree, { logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) } });
+
+  const afterSingleProject = virtualFiles.get('/angular.json').toString('utf8');
+  assert.match(afterSingleProject, /\/\/ Top-level workspace comment preserved/);
+  const parsedSingle = JSON.parse(afterSingleProject.replace(/^\s*\/\/.*$/gm, ''));
+  assert.equal(parsedSingle.projects['app-one'].architect.build.builder, '@ngrs/build:application');
+  assert.equal(parsedSingle.projects['app-one'].architect.serve.builder, '@ngrs/build:dev-server');
+  assert.equal(
+    parsedSingle.projects['app-one'].architect['extract-i18n'].builder,
+    '@ngrs/build:extract-i18n',
+  );
+  // `test` target stays untouched
+  assert.equal(parsedSingle.projects['app-one'].architect.test.builder, '@angular/build:unit-test');
+  // `legacy-two` was not targeted yet
+  assert.equal(
+    parsedSingle.projects['legacy-two'].architect.build.builder,
+    '@angular-devkit/build-angular:browser',
+  );
+
+  // 2. Test `ngrs-build init` on disk (migrates all remaining projects & is idempotent on second run)
+  await writeFile(path.join(dir, 'angular.json'), afterSingleProject, 'utf8');
+  const { stdout: initOut1 } = await execFileAsync(process.execPath, [CLI_BIN, 'init'], {
+    cwd: dir,
+  });
+  assert.match(initOut1, /legacy-two:build.*@ngrs\/build:browser/);
+  assert.match(initOut1, /legacy-two:serve.*@ngrs\/build:dev-server/);
+  assert.match(initOut1, /UPDATE angular\.json/);
+
+  const diskFinal = await readFile(path.join(dir, 'angular.json'), 'utf8');
+  assert.match(diskFinal, /\/\/ Top-level workspace comment preserved/);
+  const parsedFinal = JSON.parse(diskFinal.replace(/^\s*\/\/.*$/gm, ''));
+  assert.equal(parsedFinal.projects['legacy-two'].architect.build.builder, '@ngrs/build:browser');
+  assert.equal(
+    parsedFinal.projects['legacy-two'].architect.serve.builder,
+    '@ngrs/build:dev-server',
+  );
+
+  // Idempotent re-run
+  const res2 = await initWorkspaceWithNgrsBuild({ workspaceRoot: dir });
+  assert.equal(res2.changed, false);
+  assert.equal(res2.alreadyConfiguredCount, 5);
 });

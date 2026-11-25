@@ -127,3 +127,27 @@ export declare function executeExtractI18nBuilder(
 export declare const applicationBuilder: any;
 export declare const devServerBuilder: any;
 export declare const extractI18nBuilder: any;
+
+export declare const BUILDER_MIGRATIONS: Readonly<Record<string, string>>;
+export declare function migrateWorkspaceJsoncText(
+  rawText: string,
+  options?: { project?: string },
+): {
+  updatedText: string;
+  changed: boolean;
+  updates: Array<{ project: string; target: string; from: string; to: string }>;
+  alreadyConfiguredCount: number;
+};
+export declare function ngAdd(options?: { project?: string }): (tree: any, context?: any) => any;
+export declare function initWorkspaceWithNgrsBuild(options?: {
+  workspaceRoot?: string;
+  project?: string;
+  dryRun?: boolean;
+  logger?: Record<string, any>;
+}): Promise<{
+  workspaceFile: string;
+  updatedText: string;
+  changed: boolean;
+  updates: Array<{ project: string; target: string; from: string; to: string }>;
+  alreadyConfiguredCount: number;
+}>;

@@ -1,0 +1,10 @@
+{
+  "schematics": {
+    "ng-add": {
+      "description": "Configures an Angular CLI workspace (angular.json) to build and serve using @ngrs/build.",
+      "factory": "./ng-add/index.cjs",
+      "schema": "./ng-add/schema.json",
+      "aliases": ["install", "init"]
+    }
+  }
+}

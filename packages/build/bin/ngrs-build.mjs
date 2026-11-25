@@ -8,6 +8,7 @@ import {
   createConsoleLogger,
   createWorkspaceBuilderContext,
   executeExtractI18nBuilder,
+  initWorkspaceWithNgrsBuild,
   loadWorkspace,
   normalizeApplicationOptions,
   normalizeDevServerOptions,
@@ -25,8 +26,11 @@ const HELP_TEXT = `\
 ngrs-build v${pkgJson.version} — Rust-native Angular Application Builder & Vite Dev-Server
 
 USAGE:
+  ng add @ngrs/build [--project <name>]
+  ngrs init [project] [--dry-run]
   ngrs build [project] [options]
   ngrs serve [project] [options]
+  ngrs-build init [project] [--dry-run]
   ngrs-build build [project] [options]
   ngrs-build serve [project] [options]
   ngrs-build extract-i18n [project] [options]
@@ -105,7 +109,8 @@ function parseCliArgs(argv) {
       argv[0] === 's' ||
       argv[0] === 'dev' ||
       argv[0] === 'extract-i18n' ||
-      argv[0] === 'xi18n'
+      argv[0] === 'xi18n' ||
+      argv[0] === 'init'
     ) {
       command =
         argv[0] === 'b'
@@ -250,6 +255,12 @@ function parseCliArgs(argv) {
         case '--no-colors':
           overrides.colors = false;
           break;
+        case '--project':
+          project = takeValue(long.value);
+          break;
+        case '--dry-run':
+          overrides.dryRun = parseBooleanInline(long.value, true);
+          break;
         case '--port':
           overrides.port = Number(takeValue(long.value));
           break;
@@ -359,9 +370,20 @@ async function main() {
     return 0;
   }
 
+  const logger = createConsoleLogger(Boolean(parsed.overrides.verbose));
+
+  if (parsed.command === 'init') {
+    await initWorkspaceWithNgrsBuild({
+      workspaceRoot: process.cwd(),
+      project: parsed.project,
+      dryRun: Boolean(parsed.overrides.dryRun),
+      logger,
+    });
+    return 0;
+  }
+
   const loaded = await loadWorkspace(process.cwd());
   const projectName = resolveProjectName(loaded.workspace, parsed.project);
-  const logger = createConsoleLogger(Boolean(parsed.overrides.verbose));
 
   if (parsed.command === 'build') {
     const targetSpec = {

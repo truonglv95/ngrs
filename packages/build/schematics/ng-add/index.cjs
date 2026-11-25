@@ -1,0 +1,152 @@
+'use strict';
+
+const { applyEdits, modify, parse, printParseErrorCode } = require('jsonc-parser');
+
+const WORKSPACE_CANDIDATES = ['/angular.json', '/workspace.json'];
+
+const BUILDER_MIGRATIONS = Object.freeze({
+  '@angular/build:application': '@ngrs/build:application',
+  '@angular-devkit/build-angular:application': '@ngrs/build:application',
+  '@angular-devkit/build-angular:browser-esbuild': '@ngrs/build:browser-esbuild',
+  '@angular-devkit/build-angular:browser': '@ngrs/build:browser',
+  '@angular/build:dev-server': '@ngrs/build:dev-server',
+  '@angular-devkit/build-angular:dev-server': '@ngrs/build:dev-server',
+  '@angular/build:extract-i18n': '@ngrs/build:extract-i18n',
+  '@angular-devkit/build-angular:extract-i18n': '@ngrs/build:extract-i18n',
+});
+
+/**
+ * Surgically updates builder strings in an `angular.json` / `workspace.json` JSONC document while
+ * preserving comments, formatting, and untouched keys.
+ *
+ * @param {string} rawText
+ * @param {{ project?: string }} [options]
+ * @returns {{ updatedText: string, changed: boolean, updates: Array<{ project: string, target: string, from: string, to: string }>, alreadyConfiguredCount: number }}
+ */
+function migrateWorkspaceJsoncText(rawText, options = {}) {
+  const parseErrors = [];
+  const workspace = parse(rawText, parseErrors, { allowTrailingComma: true });
+  if (parseErrors.length > 0) {
+    const first = parseErrors[0];
+    throw new Error(
+      `Failed to parse Angular workspace configuration: ${printParseErrorCode(first.error)} at offset ${first.offset}.`,
+    );
+  }
+
+  const projects = workspace && typeof workspace === 'object' ? workspace.projects || {} : {};
+  const allProjectNames = Object.keys(projects);
+  if (allProjectNames.length === 0) {
+    throw new Error('No projects found in angular.json.');
+  }
+
+  let targetProjectNames = allProjectNames;
+  if (options.project) {
+    if (!projects[options.project]) {
+      throw new Error(
+        `Project "${options.project}" does not exist in angular.json. Available projects: ${allProjectNames.join(', ')}.`,
+      );
+    }
+    targetProjectNames = [options.project];
+  }
+
+  let updatedText = rawText;
+  const updates = [];
+  let alreadyConfiguredCount = 0;
+
+  for (const projName of targetProjectNames) {
+    const proj = projects[projName];
+    if (!proj || typeof proj !== 'object') {
+      continue;
+    }
+
+    for (const sectionKey of ['architect', 'targets']) {
+      const targetsObj = proj[sectionKey];
+      if (!targetsObj || typeof targetsObj !== 'object') {
+        continue;
+      }
+
+      for (const [targetName, targetDef] of Object.entries(targetsObj)) {
+        const currentBuilder = targetDef && targetDef.builder;
+        if (typeof currentBuilder !== 'string') {
+          continue;
+        }
+        if (currentBuilder.startsWith('@ngrs/build:')) {
+          alreadyConfiguredCount += 1;
+          continue;
+        }
+        const nextBuilder = BUILDER_MIGRATIONS[currentBuilder];
+        if (!nextBuilder) {
+          continue;
+        }
+
+        const edits = modify(
+          updatedText,
+          ['projects', projName, sectionKey, targetName, 'builder'],
+          nextBuilder,
+          { formattingOptions: { tabSize: 2, insertSpaces: true } },
+        );
+        updatedText = applyEdits(updatedText, edits);
+        updates.push({
+          project: projName,
+          target: targetName,
+          from: currentBuilder,
+          to: nextBuilder,
+        });
+      }
+    }
+  }
+
+  return {
+    updatedText,
+    changed: updates.length > 0 && updatedText !== rawText,
+    updates,
+    alreadyConfiguredCount,
+  };
+}
+
+/**
+ * Official Angular CLI `ng add @ngrs/build` Schematic Rule factory.
+ *
+ * @param {{ project?: string }} [options]
+ */
+function ngAdd(options = {}) {
+  return (tree, context) => {
+    const workspacePath = WORKSPACE_CANDIDATES.find((candidate) => tree.exists(candidate));
+    if (!workspacePath) {
+      throw new Error(
+        'Could not find an Angular workspace configuration file (angular.json or workspace.json).',
+      );
+    }
+
+    const buffer = tree.read(workspacePath);
+    if (!buffer) {
+      throw new Error(`Unable to read "${workspacePath}".`);
+    }
+
+    const rawText = buffer.toString('utf8');
+    const result = migrateWorkspaceJsoncText(rawText, options);
+
+    if (result.changed) {
+      tree.overwrite(workspacePath, result.updatedText);
+      for (const item of result.updates) {
+        context?.logger?.info?.(
+          `Configured ${item.project}:${item.target} builder (${item.from} -> ${item.to})`,
+        );
+      }
+    } else if (result.alreadyConfiguredCount > 0) {
+      context?.logger?.info?.('Workspace targets are already configured to use @ngrs/build.');
+    } else {
+      context?.logger?.warn?.(
+        'No compatible Angular application build/serve targets were found to update.',
+      );
+    }
+
+    return tree;
+  };
+}
+
+module.exports = ngAdd;
+module.exports.default = ngAdd;
+module.exports.ngAdd = ngAdd;
+module.exports.BUILDER_MIGRATIONS = BUILDER_MIGRATIONS;
+module.exports.migrateWorkspaceJsoncText = migrateWorkspaceJsoncText;

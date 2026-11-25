@@ -4,6 +4,10 @@
   "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/napi and @ngrs/vite",
   "type": "module",
   "builders": "./builders.json",
+  "schematics": "./schematics/collection.json",
+  "ng-add": {
+    "save": "devDependencies"
+  },
   "bin": {
     "ngrs-build": "./bin/ngrs-build.mjs"
   },
@@ -32,12 +36,14 @@
       "import": "./src/builders/extract-i18n/index.mjs",
       "require": "./src/builders/extract-i18n/index.cjs"
     },
+    "./schematics/*": "./schematics/*",
     "./package.json": "./package.json"
   },
   "files": [
     "bin",
     "builders.json",
     "schemas",
+    "schematics",
     "src"
   ],
   "dependencies": {
