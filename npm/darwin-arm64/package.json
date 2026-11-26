@@ -1,0 +1,18 @@
+{
+  "name": "@ngrs/darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt native Rust Angular compiler binary for ngrs (darwin-arm64)",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "main": "ngrs.darwin-arm64.node",
+  "files": [
+    "ngrs.darwin-arm64.node"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

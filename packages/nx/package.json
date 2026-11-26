@@ -61,5 +61,18 @@
   "engines": {
     "node": ">=18.19.0"
   },
+  "keywords": [
+    "angular",
+    "nx",
+    "monorepo",
+    "vite",
+    "rolldown",
+    "vitest",
+    "happy-dom",
+    "rust"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "license": "MIT"
 }

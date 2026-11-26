@@ -9,7 +9,8 @@
     "save": "devDependencies"
   },
   "bin": {
-    "ngrs-build": "./bin/ngrs-build.mjs"
+    "ngrs": "bin/ngrs.mjs",
+    "ngrs-build": "bin/ngrs-build.mjs"
   },
   "main": "./src/index.cjs",
   "module": "./src/index.mjs",
@@ -62,6 +63,19 @@
   },
   "engines": {
     "node": ">=18.19.0"
+  },
+  "keywords": [
+    "angular",
+    "angular-cli",
+    "builder",
+    "vite",
+    "rolldown",
+    "vitest",
+    "happy-dom",
+    "rust"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "license": "MIT"
 }

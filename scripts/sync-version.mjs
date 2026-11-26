@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PLATFORM_TARGETS } from './platform-targets.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+const newVersion = process.argv[2];
+if (!newVersion || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(newVersion)) {
+  console.error('Usage: node scripts/sync-version.mjs <semver> (e.g. 0.1.0 or 0.2.0-beta.1)');
+  process.exit(1);
+}
+
+function updateJsonVersion(absFile) {
+  const pkg = JSON.parse(fs.readFileSync(absFile, 'utf8'));
+  pkg.version = newVersion;
+
+  for (const depSection of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+    if (!pkg[depSection] || typeof pkg[depSection] !== 'object') continue;
+    for (const depName of Object.keys(pkg[depSection])) {
+      if (depName.startsWith('@ngrs/')) {
+        pkg[depSection][depName] = newVersion;
+      }
+    }
+  }
+
+  fs.writeFileSync(absFile, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+  console.log(`Updated ${path.relative(REPO_ROOT, absFile)} -> ${newVersion}`);
+}
+
+function updateCargoTomlVersion(absFile) {
+  if (!fs.existsSync(absFile)) return;
+  const raw = fs.readFileSync(absFile, 'utf8');
+  const updated = raw.replace(
+    /^(\[package\][\s\S]*?^version\s*=\s*)"[^"]+"/m,
+    `$1"${newVersion}"`,
+  );
+  if (updated !== raw) {
+    fs.writeFileSync(absFile, updated, 'utf8');
+    console.log(`Updated ${path.relative(REPO_ROOT, absFile)} -> ${newVersion}`);
+  }
+}
+
+// 1. Root + JS packages + NAPI wrapper
+const packageJsonFiles = [
+  path.join(REPO_ROOT, 'package.json'),
+  path.join(REPO_ROOT, 'napi', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'vite', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'build', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'nx', 'package.json'),
+  ...PLATFORM_TARGETS.map((t) => path.join(REPO_ROOT, 'npm', t.npmDir, 'package.json')),
+];
+
+for (const file of packageJsonFiles) {
+  if (fs.existsSync(file)) {
+    updateJsonVersion(file);
+  }
+}
+
+// 2. Update `@ngrs/nx` generators.json version
+const nxGenJsonPath = path.join(REPO_ROOT, 'packages', 'nx', 'generators.json');
+if (fs.existsSync(nxGenJsonPath)) {
+  const gen = JSON.parse(fs.readFileSync(nxGenJsonPath, 'utf8'));
+  gen.version = newVersion;
+  fs.writeFileSync(nxGenJsonPath, JSON.stringify(gen, null, 2) + '\n', 'utf8');
+}
+
+// 3. Cargo crates
+for (const relCargo of [
+  'crates/ngrs_compiler/Cargo.toml',
+  'crates/ngrs_ngtsc/Cargo.toml',
+  'bins/ngrs/Cargo.toml',
+  'napi/Cargo.toml',
+]) {
+  updateCargoTomlVersion(path.join(REPO_ROOT, relCargo));
+}

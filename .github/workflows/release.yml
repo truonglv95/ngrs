@@ -1,0 +1,163 @@
+name: Release & Publish @ngrs/* to npmjs
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run npm publish in --dry-run mode'
+        required: false
+        default: false
+        type: boolean
+      dist_tag:
+        description: 'npm dist-tag (latest, beta, next)'
+        required: false
+        default: 'latest'
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-napi:
+    name: Build @ngrs/${{ matrix.npm_dir }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            npm_dir: darwin-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            npm_dir: darwin-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            npm_dir: linux-x64-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            npm_dir: linux-x64-musl
+            apt_pkgs: musl-tools
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            npm_dir: linux-arm64-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            npm_dir: linux-arm64-musl
+            apt_pkgs: musl-tools
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            npm_dir: win32-x64
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            npm_dir: win32-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux musl toolchain
+        if: matrix.apt_pkgs != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt_pkgs }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace JS dependencies
+        run: npm ci
+
+      - name: Build N-API binary (${{ matrix.target }})
+        run: node scripts/build-napi.mjs --release --target ${{ matrix.target }}
+
+      - name: Upload staged binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ngrs-binary-${{ matrix.npm_dir }}
+          path: npm/${{ matrix.npm_dir }}/*.node
+          if-no-files-found: error
+
+  smoke-test:
+    name: Cleanroom Tarball Smoke Test (${{ matrix.os }})
+    needs: build-napi
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            npm_dir: linux-x64-gnu
+          - os: macos-latest
+            npm_dir: darwin-arm64
+          - os: windows-latest
+            npm_dir: win32-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install workspace JS dependencies
+        run: npm ci
+
+      - name: Download host binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ngrs-binary-${{ matrix.npm_dir }}
+          path: npm/${{ matrix.npm_dir }}
+
+      - name: Run cleanroom tarball verification
+        run: node scripts/verify-cleanroom-pack.mjs
+
+  publish:
+    name: Publish all 12 @ngrs/* packages to npmjs
+    needs: [build-napi, smoke-test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Install workspace JS dependencies
+        run: npm ci
+
+      - name: Download all 8 platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ngrs-binary-*
+          path: .artifacts
+
+      - name: Place binaries into npm/<target>/ directories
+        run: |
+          for dir in .artifacts/ngrs-binary-*; do
+            target_name="${dir#.artifacts/ngrs-binary-}"
+            cp "$dir"/*.node "npm/$target_name/"
+          done
+          ls -lh npm/*/*.node
+
+      - name: Publish @ngrs/* packages in dependency order
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          EXTRA_FLAGS="--tag ${{ inputs.dist_tag || 'latest' }}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --dry-run"
+          fi
+          node scripts/publish-npm.mjs $EXTRA_FLAGS

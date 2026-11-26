@@ -41,5 +41,16 @@
   "engines": {
     "node": ">=18.19.0"
   },
+  "keywords": [
+    "angular",
+    "vite",
+    "rolldown",
+    "vitest",
+    "hmr",
+    "rust"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "license": "MIT"
 }

@@ -9,12 +9,18 @@
   ],
   "scripts": {
     "build:rust": "cargo build --release -p ngrs -p ngrs_napi",
-    "build:napi": "cargo build --release -p ngrs_napi",
+    "build:napi": "node scripts/build-napi.mjs --release",
+    "build:napi:debug": "node scripts/build-napi.mjs",
+    "pack:verify": "node scripts/verify-cleanroom-pack.mjs",
+    "publish:npm": "node scripts/publish-npm.mjs",
+    "version:sync": "node scripts/sync-version.mjs",
     "test:rust": "cargo test --workspace",
     "test:js": "node --test packages/*/test/*.test.mjs",
     "test": "npm run test:js"
   },
   "devDependencies": {
+    "@napi-rs/cli": "^3.10.12",
+    "happy-dom": "^20.0.0",
     "jsonc-parser": "^3.3.1",
     "mrmime": "^2.0.1",
     "picomatch": "^4.0.2",
