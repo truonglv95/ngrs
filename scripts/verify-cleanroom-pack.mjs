@@ -66,19 +66,19 @@ async function main() {
     const packedBuild = npmPackJson(path.join(REPO_ROOT, 'packages', 'build'), tarballsDir);
     const packedNx = npmPackJson(path.join(REPO_ROOT, 'packages', 'nx'), tarballsDir);
 
-    // Verify `@ngrs/napi` tarball hygiene: tiny JS/DTS wrapper ONLY (zero `.node` binaries!)
+    // Verify `@ngrs/compiler` tarball hygiene: tiny JS/DTS wrapper ONLY (zero `.node` binaries!)
     const napiFiles = packedNapi.files.map((f) => f.path);
     console.log(
-      `[cleanroom]    @ngrs/napi tarball: ${packedNapi.size} bytes, files=[${napiFiles.join(', ')}]`,
+      `[cleanroom]    @ngrs/compiler tarball: ${packedNapi.size} bytes, files=[${napiFiles.join(', ')}]`,
     );
     assert.equal(
       napiFiles.some((f) => f.endsWith('.node')),
       false,
-      '@ngrs/napi tarball MUST NOT bundle local .node binaries!',
+      '@ngrs/compiler tarball MUST NOT bundle local .node binaries!',
     );
     assert.ok(
       packedNapi.size < 30_000,
-      `Expected @ngrs/napi tarball < 30 kB, got ${packedNapi.size} bytes`,
+      `Expected @ngrs/compiler tarball < 30 kB, got ${packedNapi.size} bytes`,
     );
 
     // Verify `@ngrs/<host>` platform tarball contains `.node` binary
@@ -106,7 +106,7 @@ async function main() {
     await mkdir(path.join(nmRoot, '@ngrs'), { recursive: true });
 
     extractTarball(packedPlatform.tarballPath, path.join(nmRoot, '@ngrs', hostTarget.npmDir));
-    extractTarball(packedNapi.tarballPath, path.join(nmRoot, '@ngrs', 'napi'));
+    extractTarball(packedNapi.tarballPath, path.join(nmRoot, '@ngrs', 'compiler'));
     extractTarball(packedVite.tarballPath, path.join(nmRoot, '@ngrs', 'vite'));
     extractTarball(packedBuild.tarballPath, path.join(nmRoot, '@ngrs', 'build'));
     extractTarball(packedNx.tarballPath, path.join(nmRoot, '@ngrs', 'nx'));
@@ -257,7 +257,7 @@ console.log(AppComponent);
     );
     assert.match(emittedMain, /Cleanroom Tarball OK/);
 
-    console.log(`[cleanroom] 5. Running 'ngrs link' from unpacked @ngrs/build + @ngrs/napi...`);
+    console.log(`[cleanroom] 5. Running 'ngrs link' from unpacked @ngrs/build + @ngrs/compiler...`);
     const partialJsPath = path.join(appDir, 'partial-lib.mjs');
     await writeFile(
       partialJsPath,

@@ -13,6 +13,7 @@ const IS_WIN = process.platform === 'win32';
 function parseArgs(argv) {
   let dryRun = false;
   let tag = 'latest';
+  let otp = process.env.NPM_CONFIG_OTP || '';
   let provenance = Boolean(process.env.GITHUB_ACTIONS);
   let allowPartialTargets = false;
 
@@ -24,17 +25,38 @@ function parseArgs(argv) {
     else if (a === '--no-provenance') provenance = false;
     else if (a === '--tag' && argv[i + 1]) tag = argv[++i];
     else if (a.startsWith('--tag=')) tag = a.slice('--tag='.length);
+    else if (a === '--otp' && argv[i + 1]) otp = argv[++i];
+    else if (a.startsWith('--otp=')) otp = a.slice('--otp='.length);
   }
-  return { dryRun, tag, provenance, allowPartialTargets };
+  return { dryRun, tag, otp, provenance, allowPartialTargets };
 }
 
-function publishPackageDir(pkgDir, { dryRun, tag, provenance }) {
+async function isVersionAlreadyPublished(pkgName, version) {
+  try {
+    const res = await fetch(
+      `https://registry.npmjs.org/${encodeURIComponent(pkgName)}/${encodeURIComponent(version)}`,
+      { headers: { Accept: 'application/json' } },
+    );
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+async function publishPackageDir(pkgDir, { dryRun, tag, otp, provenance }) {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+
+  if (!dryRun && (await isVersionAlreadyPublished(pkgJson.name, pkgJson.version))) {
+    console.log(`\n[skip] ${pkgJson.name}@${pkgJson.version} is already live on registry.npmjs.org`);
+    return 'skipped';
+  }
+
   const args = ['publish', '--access', 'public', '--tag', tag];
   if (dryRun) {
     args.push('--dry-run');
-  } else if (provenance) {
-    args.push('--provenance');
+  } else {
+    if (provenance) args.push('--provenance');
+    if (otp) args.push(`--otp=${otp}`);
   }
 
   console.log(`\n=== Publishing ${pkgJson.name}@${pkgJson.version} (${dryRun ? 'dry-run' : 'live'}) ===`);
@@ -46,9 +68,10 @@ function publishPackageDir(pkgDir, { dryRun, tag, provenance }) {
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
   }
+  return 'published';
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
   // 1. Verify all 8 platform `.node` binaries are staged (unless `--allow-partial-targets` is set)
@@ -72,20 +95,30 @@ function main() {
     process.exit(1);
   }
 
+  let publishedCount = 0;
+  let skippedCount = 0;
+
   // 2. Publish in strict topological order:
   //    Step A: Platform binary packages (`@ngrs/darwin-arm64`, `@ngrs/linux-x64-gnu`, `@ngrs/win32-x64`, ...)
   for (const t of readyTargets) {
-    publishPackageDir(path.join(REPO_ROOT, 'npm', t.npmDir), opts);
+    const status = await publishPackageDir(path.join(REPO_ROOT, 'npm', t.npmDir), opts);
+    if (status === 'skipped') skippedCount++;
+    else publishedCount++;
   }
 
-  //    Step B: Core JS/N-API packages in dependency order
+  //    Step B: Core JS/Compiler packages in dependency order (`@ngrs/compiler` -> `@ngrs/vite` -> `@ngrs/build` -> `@ngrs/nx`)
   for (const relDir of ['napi', 'packages/vite', 'packages/build', 'packages/nx']) {
-    publishPackageDir(path.join(REPO_ROOT, relDir), opts);
+    const status = await publishPackageDir(path.join(REPO_ROOT, relDir), opts);
+    if (status === 'skipped') skippedCount++;
+    else publishedCount++;
   }
 
   console.log(
-    `\nSuccessfully ${opts.dryRun ? 'validated (dry-run)' : 'published'} ${readyTargets.length + 4} @ngrs/* packages!`,
+    `\nSuccessfully ${opts.dryRun ? 'validated (dry-run)' : 'completed'} @ngrs/* release: ${publishedCount} published, ${skippedCount} already live!`,
   );
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

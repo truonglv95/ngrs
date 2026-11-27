@@ -1,6 +1,6 @@
 # `@ngrs/build`
 
-Drop-in 1:1 Rust-native replacement for `@angular/build` (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test` with Vitest + `happy-dom`, and `extract-i18n`), powered by `@ngrs/napi` and Vite 8 Rolldown.
+Drop-in 1:1 Rust-native replacement for `@angular/build` (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test` with Vitest + `happy-dom`, and `extract-i18n`), powered by `@ngrs/compiler` and Vite 8 Rolldown.
 
 ## Quick Setup (1 Command)
 

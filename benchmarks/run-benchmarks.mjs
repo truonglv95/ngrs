@@ -173,7 +173,7 @@ function collectSystemInfo() {
     rustcVersion: safeExec('rustc --version'),
     nodeVersion: process.version,
     versions: {
-      ngrs: reqRoot('@ngrs/napi').version(),
+      ngrs: reqRoot('@ngrs/compiler').version(),
       tsrs: '7.1.0-beta.tsrs4',
       vite: vitePkg.version,
       rolldown: safeExec(
@@ -907,7 +907,7 @@ bootstrapApplication(AppComponent).catch((err) => console.error(err));
 
 async function executeWorkerMode(mode) {
   if (mode === 'link-rust') {
-    const napi = reqRoot('@ngrs/napi');
+    const napi = reqRoot('@ngrs/compiler');
     const bundles = loadAngularFesmBundles();
     let linked = 0;
     for (const b of bundles) {
@@ -952,7 +952,7 @@ async function executeWorkerMode(mode) {
   }
 
   if (mode === 'incr-rust') {
-    const napi = reqRoot('@ngrs/napi');
+    const napi = reqRoot('@ngrs/compiler');
     const appDir = path.join(TMP_DIR, 'suite1-medium-150');
     const comp = napi.NapiProjectCompiler.open(path.join(appDir, 'tsconfig.ngrs.json'), {
       hmr: true,
@@ -1176,7 +1176,7 @@ function runSuite1() {
 }
 
 // ============================================================================
-// Suite 2: Partial Ivy Library Linking (`@ngrs/napi` vs `@babel/core` Linker)
+// Suite 2: Partial Ivy Library Linking (`@ngrs/compiler` vs `@babel/core` Linker)
 // ============================================================================
 
 async function runSuite2() {
@@ -1184,7 +1184,7 @@ async function runSuite2() {
   console.log('Suite 2: Partial Ivy Library Linking (@angular/* FESM2022 Bundles)');
   console.log('======================================================================');
 
-  const napi = reqRoot('@ngrs/napi');
+  const napi = reqRoot('@ngrs/compiler');
   const babel = reqBench('@babel/core');
   const linkerMain = await import(reqBench.resolve('@angular/compiler-cli/linker'));
   const linkerBabel = await import(reqBench.resolve('@angular/compiler-cli/linker/babel'));
@@ -1316,7 +1316,7 @@ async function runSuite2() {
         : null;
 
     console.log(
-      `   [@ngrs/napi]  median=${rustStats.medianMs} ms (min=${rustStats.minMs}, max=${rustStats.maxMs}) | Subprocess RSS=${rustStats.peakRssMiB} MiB`,
+      `   [@ngrs/compiler]  median=${rustStats.medianMs} ms (min=${rustStats.minMs}, max=${rustStats.maxMs}) | Subprocess RSS=${rustStats.peakRssMiB} MiB`,
     );
     console.log(
       `   [@babel/core] median=${babelStats.medianMs} ms (min=${babelStats.minMs}, max=${babelStats.maxMs}) | Subprocess RSS=${babelStats.peakRssMiB} MiB`,
@@ -1359,7 +1359,7 @@ async function runSuite3() {
     });
   }
 
-  const napi = reqRoot('@ngrs/napi');
+  const napi = reqRoot('@ngrs/compiler');
   const compilerCli = await import(reqBench.resolve('@angular/compiler-cli'));
 
   // Measure isolated incremental session RSS in clean subprocesses
@@ -1437,7 +1437,7 @@ async function runSuite3() {
   const tsOpenMs = performance.now() - tsOpenStart;
 
   console.log(
-    `   Initial in-memory cold open: @ngrs/napi=${round2(rustOpenMs)} ms vs NgtscProgram=${round2(tsOpenMs)} ms`,
+    `   Initial in-memory cold open: @ngrs/compiler=${round2(rustOpenMs)} ms vs NgtscProgram=${round2(tsOpenMs)} ms`,
   );
 
   const warmupCount = QUICK_MODE ? 1 : 3;
@@ -1609,13 +1609,13 @@ async function runSuite3() {
       : null;
 
   console.log(
-    `   [HTML Edit] @ngrs/napi=${rustHtmlStats.medianMs} ms vs NgtscProgram=${tsHtmlStats.medianMs} ms => ${htmlSpeedup}x faster`,
+    `   [HTML Edit] @ngrs/compiler=${rustHtmlStats.medianMs} ms vs NgtscProgram=${tsHtmlStats.medianMs} ms => ${htmlSpeedup}x faster`,
   );
   console.log(
-    `   [TS Edit]   @ngrs/napi=${rustTsStats.medianMs} ms vs NgtscProgram=${tsTsStats.medianMs} ms => ${tsSpeedup}x faster`,
+    `   [TS Edit]   @ngrs/compiler=${rustTsStats.medianMs} ms vs NgtscProgram=${tsTsStats.medianMs} ms => ${tsSpeedup}x faster`,
   );
   console.log(
-    `   [Memory]    @ngrs/napi=${rustHtmlStats.peakRssMiB} MiB vs NgtscProgram=${tsHtmlStats.peakRssMiB} MiB => ${memoryReduction}x lower RSS`,
+    `   [Memory]    @ngrs/compiler=${rustHtmlStats.peakRssMiB} MiB vs NgtscProgram=${tsHtmlStats.peakRssMiB} MiB => ${memoryReduction}x lower RSS`,
   );
 
   return {

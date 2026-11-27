@@ -10,7 +10,7 @@ import {
 } from '../../workspace.mjs';
 
 const require = createRequire(import.meta.url);
-const napi = require('@ngrs/napi');
+const napi = require('@ngrs/compiler');
 
 /**
  * Architect-compatible `executeExtractI18nBuilder` (`@ngrs/build:extract-i18n`).

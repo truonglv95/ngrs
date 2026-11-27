@@ -9,7 +9,7 @@ import * as vite from 'vite';
 import { toArchitectContext } from '../context-adapter.mjs';
 
 const localRequire = createRequire(import.meta.url);
-const { NapiProjectCompiler } = localRequire('@ngrs/napi');
+const { NapiProjectCompiler } = localRequire('@ngrs/compiler');
 const isRolldownVite = 'rolldownVersion' in vite && Boolean(vite.rolldownVersion);
 
 function slugifyPackageName(pkgName) {

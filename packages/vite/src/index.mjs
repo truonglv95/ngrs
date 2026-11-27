@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import * as viteNamespace from 'vite';
 
 const require = createRequire(import.meta.url);
-const napi = require('@ngrs/napi');
+const napi = require('@ngrs/compiler');
 
 const {
   NapiProjectCompiler,
@@ -293,11 +293,11 @@ async function compileSassResource(filePath, includePaths, sassOptions, workspac
 }
 
 /**
- * Formats an array of `@ngrs/napi` diagnostics into human-readable compiler messages.
+ * Formats an array of `@ngrs/compiler` diagnostics into human-readable compiler messages.
  *
- * @param {import('@ngrs/napi').NapiDiagnostic[]} diagnostics
+ * @param {import('@ngrs/compiler').NapiDiagnostic[]} diagnostics
  * @param {string} [rootDir]
- * @returns {{ warnings: string[], errors: string[], firstError?: import('@ngrs/napi').NapiDiagnostic }}
+ * @returns {{ warnings: string[], errors: string[], firstError?: import('@ngrs/compiler').NapiDiagnostic }}
  */
 export function formatDiagnostics(diagnostics, rootDir = process.cwd()) {
   const warnings = [];
@@ -338,7 +338,7 @@ export function formatDiagnostics(diagnostics, rootDir = process.cwd()) {
 
 /**
  * Creates a native Rolldown plugin for Vite 8+ `optimizeDeps.rolldownOptions.plugins` that runs
- * the native Rust Angular Ivy Linker (`@ngrs/napi` `needsLinking` + `linkFile`) on partially
+ * the native Rust Angular Ivy Linker (`@ngrs/compiler` `needsLinking` + `linkFile`) on partially
  * compiled Angular packages inside `node_modules`.
  *
  * @param {import('./index.js').AngularLinkerOptions} [options]
@@ -389,7 +389,7 @@ export function createRolldownLinkerPlugin(options = {}) {
 
 /**
  * Creates a legacy esbuild plugin for Vite 6/7 `optimizeDeps.esbuildOptions.plugins` fallback that
- * runs the native Rust Angular Ivy Linker (`@ngrs/napi` `needsLinking` + `linkFile`) on partially
+ * runs the native Rust Angular Ivy Linker (`@ngrs/compiler` `needsLinking` + `linkFile`) on partially
  * compiled Angular packages inside `node_modules`.
  *
  * @param {import('./index.js').AngularLinkerOptions} [options]
@@ -443,7 +443,7 @@ export function createEsbuildLinkerPlugin(options = {}) {
  * Plugin 1: `ngrs:angular-compiler`
  *
  * Stateful incremental Angular TypeScript + Ivy template/style compiler backed by
- * `NapiProjectCompiler` (`@ngrs/napi`).
+ * `NapiProjectCompiler` (`@ngrs/compiler`).
  *
  * @param {import('./index.js').AngularVitePluginOptions} [options]
  * @returns {import('vite').Plugin}
@@ -1301,7 +1301,7 @@ export function angularCompilerPlugin(options = {}) {
 /**
  * Plugin 2: `ngrs:ivy-linker`
  *
- * 100% native Rust Angular Ivy Linker (`@ngrs/napi` `needsLinking` + `linkFile` — zero `@babel/core`)
+ * 100% native Rust Angular Ivy Linker (`@ngrs/compiler` `needsLinking` + `linkFile` — zero `@babel/core`)
  * running both during Vite dependency pre-bundling (`optimizeDeps.rolldownOptions.plugins` on Vite 8
  * Rolldown, with `optimizeDeps.esbuildOptions.plugins` fallback on Vite 6/7) and on any un-prebundled
  * `node_modules` `.js`/`.mjs` modules during `vite serve` and `vite build`.

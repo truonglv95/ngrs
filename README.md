@@ -1,6 +1,6 @@
 # `ngrs` — 100% Rust Angular Compiler, Linker, Vite 8 (Rolldown) Plugin & CLI
 
-`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), CLI (`ngrs` / `ngc` / `ng-xi18n`), Node.js N-API toolchain (`@ngrs/napi`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), and 1:1 Angular CLI compatible build system (`@ngrs/build`), powered in-process by **`tsrs`** (TypeScript 7 in Rust) and **Vite 8's native Rust Rolldown bundler** (Rolldown + Oxc + LightningCSS).
+`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), CLI (`ngrs` / `ngc` / `ng-xi18n`), Node.js N-API toolchain (`@ngrs/compiler`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), and 1:1 Angular CLI compatible build system (`@ngrs/build`), powered in-process by **`tsrs`** (TypeScript 7 in Rust) and **Vite 8's native Rust Rolldown bundler** (Rolldown + Oxc + LightningCSS).
 
 ---
 
@@ -10,8 +10,8 @@
 | :--- | :--- | :--- |
 | **TypeScript Analysis, Scope & TCB Type-Checking** | `ngrs_ngtsc` + `tsrs` | **Rust** |
 | **Angular Ivy Template, Defer, i18n & ShadowCss Codegen** | `ngrs_compiler` | **Rust** |
-| **SCSS / Sass Preprocessing** | `grass_compiler` (`@ngrs/napi`) | **Rust** |
-| **Partial-Ivy Library Linking & Production Tree-Shaking (`node_modules`)** | `ngrs_ngtsc::linker` (`@ngrs/napi`) | **Rust** (zero Babel) |
+| **SCSS / Sass Preprocessing** | `grass_compiler` (`@ngrs/compiler`) | **Rust** |
+| **Partial-Ivy Library Linking & Production Tree-Shaking (`node_modules`)** | `ngrs_ngtsc::linker` (`@ngrs/compiler`) | **Rust** (zero Babel) |
 | **Dependency Pre-Bundling & Production Bundling** | **Vite 8 + Rolldown** (`rolldownOptions`) | **Rust** |
 | **JS & CSS Production Minification** | **Oxc** + **LightningCSS** | **Rust** |
 
@@ -46,7 +46,7 @@ ngrs/
 │                        # extended diagnostics, incremental graph, watch mode, xi18n, linker & CLI
 ├── bins/
 │   └── ngrs/            # Native `ngrs` CLI binary (`build`, `serve`, `compile`, `watch`, `xi18n`, `link`)
-├── napi/                # `@ngrs/napi` Node.js N-API native bindings (`cdylib`)
+├── napi/                # `@ngrs/compiler` Node.js N-API native bindings (`cdylib`)
 ├── packages/
 │   ├── vite/            # `@ngrs/vite` Vite 8 (Rolldown) compiler & native Rust Ivy linker plugins
 │   └── build/           # `@ngrs/build` 1:1 `angular.json` Application Builder, Vite 8 Dev-Server & CLI
@@ -62,7 +62,7 @@ ngrs/
 | **`ngrs_compiler`** | HTML/XML/ICU lexer & AST (`ml_parser`), Angular expression parser & validator (`expression_parser`), `ShadowCss` & CSS keyframes/variable scoping, `ConstantPool`, `SelectorMatcher`, XLIFF 1.2 / XLIFF 2.0 / XMB `i18n` pipeline, `@if`/`@for`/`@switch`/`@let`/`@defer` R3 AST, `TemplatePipeline` (70+ compilation phases), partial linker declarations (`ɵɵngDeclare*`), and JS emitter with source maps. |
 | **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, incremental dependency graph, Angular Ivy Linker (`linker`), `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
 | **`ngrs` (`bins/ngrs`)** | Unified native CLI executable supporting `ngrs build`, `ngrs serve`, `ngrs compile`, `ngrs watch`, `ngrs xi18n`, `ngrs link`, and drop-in `ngc` flags. |
-| **`@ngrs/napi` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NapiProjectCompiler`, template/style compilation, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile`). |
+| **`@ngrs/compiler` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NapiProjectCompiler`, template/style compilation, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile`). |
 | **`@ngrs/vite` (`packages/vite/`)** | Vite 8 (Rolldown) plugin suite (`ngrs:angular-compiler` + `ngrs:ivy-linker`) compiling Angular TypeScript, templates, and `.scss` stylesheets incrementally with live HMR while linking `node_modules` Angular packages in native Rust via `optimizeDeps.rolldownOptions.plugins` (with Vite 6/7 `esbuildOptions` fallback). |
 | **`@ngrs/build` (`packages/build/`)** | 1:1 `angular.json` Application Builder (`build.rolldownOptions` + Oxc + LightningCSS), Vite 8 Dev-Server (`serveApplication`), and `@angular-devkit/architect` builders (`application`, `browser-esbuild`, `browser`, `dev-server`, `extract-i18n`). |
 
@@ -228,7 +228,7 @@ Use [`./scripts/upstream-sync.sh`](file:///Users/truong/Documents/product/ngrs/s
 
 ---
 
-## Node.js N-API Reference (`@ngrs/napi`)
+## Node.js N-API Reference (`@ngrs/compiler`)
 
 ```js
 import { createRequire } from 'node:module';
@@ -249,7 +249,7 @@ const {
   linkFile,
   linkFileAsync,
   version,
-} = require('@ngrs/napi');
+} = require('@ngrs/compiler');
 
 // Stateful incremental project compiler (used by @ngrs/vite & @ngrs/build)
 const compiler = NapiProjectCompiler.open('./tsconfig.app.json', {

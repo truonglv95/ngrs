@@ -1,7 +1,7 @@
 {
   "name": "@ngrs/build",
-  "version": "0.1.0",
-  "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/napi and @ngrs/vite",
+  "version": "0.2.0",
+  "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/compiler and @ngrs/vite",
   "type": "module",
   "builders": "./builders.json",
   "schematics": "./schematics/collection.json",
@@ -52,8 +52,8 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/napi": "0.1.0",
-    "@ngrs/vite": "0.1.0",
+    "@ngrs/compiler": "0.2.0",
+    "@ngrs/vite": "0.2.0",
     "happy-dom": "^20.0.0",
     "jsonc-parser": "^3.3.1",
     "mrmime": "^2.0.1",

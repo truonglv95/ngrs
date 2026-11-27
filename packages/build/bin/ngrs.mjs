@@ -51,7 +51,7 @@ function delegateToNgrsBuild(argv) {
 }
 
 async function runLinkCommand(argv) {
-  const napi = localRequire('@ngrs/napi');
+  const napi = localRequire('@ngrs/compiler');
   let inputTarget = null;
   let outputTarget = null;
   let sourceMapping = false;
@@ -120,7 +120,7 @@ async function runLinkCommand(argv) {
 }
 
 async function runCompileOrXi18n(mode, argv) {
-  const napi = localRequire('@ngrs/napi');
+  const napi = localRequire('@ngrs/compiler');
   let project = 'tsconfig.json';
   let format = 'xlf';
   let locale;

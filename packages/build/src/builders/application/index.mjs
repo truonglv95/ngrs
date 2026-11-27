@@ -28,7 +28,7 @@ import {
 
 const localRequire = createRequire(import.meta.url);
 const { compileSass: nativeCompileSass, compileSassString: nativeCompileSassString } =
-  localRequire('@ngrs/napi');
+  localRequire('@ngrs/compiler');
 
 const { build: viteBuild } = vite;
 const isRolldownVite = 'rolldownVersion' in vite && Boolean(vite.rolldownVersion);

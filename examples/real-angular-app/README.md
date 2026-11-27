@@ -1,6 +1,6 @@
 # Real Angular 21 Showcase (`@ngrs/build`)
 
-A full-featured Angular 21 CLI application (`zoneless` signals, lazy `@angular/router` routes, `FormsModule` + `model()`, `@defer`, custom pipes/directives, component + global SCSS, and `fileReplacements`) integrated with `@ngrs/build` (`@ngrs/vite` + `@ngrs/napi` + Vite 8 Rolldown).
+A full-featured Angular 21 CLI application (`zoneless` signals, lazy `@angular/router` routes, `FormsModule` + `model()`, `@defer`, custom pipes/directives, component + global SCSS, and `fileReplacements`) integrated with `@ngrs/build` (`@ngrs/vite` + `@ngrs/compiler` + Vite 8 Rolldown).
 
 ## Commands
 

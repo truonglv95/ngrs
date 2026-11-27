@@ -46,8 +46,8 @@ function patchGeneratedIndexJs(indexJsPath) {
   let code = fs.readFileSync(indexJsPath, 'utf8');
 
   for (const t of PLATFORM_TARGETS) {
-    const defaultNapiPkg = `@ngrs/napi-${t.napiAbi}`;
-    // 1. Rewrite both `@ngrs/napi-<abi>` and `@ngrs/napi-<abi>/package.json` -> `@ngrs/<npmDir>`
+    const defaultNapiPkg = `@ngrs/compiler-${t.napiAbi}`;
+    // 1. Rewrite both `@ngrs/compiler-<abi>` and `@ngrs/compiler-<abi>/package.json` -> `@ngrs/<npmDir>`
     code = code.replaceAll(`${defaultNapiPkg}/package.json`, `${t.pkgName}/package.json`);
     code = code.replaceAll(`'${defaultNapiPkg}'`, `'${t.pkgName}'`);
     code = code.replaceAll(`"${defaultNapiPkg}"`, `"${t.pkgName}"`);

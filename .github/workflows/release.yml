@@ -149,6 +149,9 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
+      - name: Upgrade npm CLI for OIDC & Staged Publishing compatibility
+        run: npm install -g npm@latest
+
       - name: Install workspace JS dependencies
         run: npm ci
 

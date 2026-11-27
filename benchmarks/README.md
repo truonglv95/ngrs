@@ -17,14 +17,14 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
      - **Large Enterprise App**: 500 components across 50 feature areas (~60,000+ lines)
    - Measures clean subprocess wall-clock time (ms) and kernel-reported Peak RSS (MiB via `/usr/bin/time -l` on macOS).
 
-2. **Suite 2 — Partial Ivy Library Linking (`@ngrs/napi` vs `@babel/core` + `@angular/compiler-cli/linker/babel`)**
+2. **Suite 2 — Partial Ivy Library Linking (`@ngrs/compiler` vs `@babel/core` + `@angular/compiler-cli/linker/babel`)**
    - Scans and links all 40 official FESM2022 `.mjs` bundles (1.89 MiB total; 21 matching `needsLinking`, 20 containing `ɵɵngDeclare*` partial declarations) across `@angular/{core,common,router,forms,platform-browser}`:
      - **Case 2A**: `sourceMapping: false`
      - **Case 2B**: `sourceMapping: true` (full source-map flattening)
    - Verifies zero errors and zero unlinked `ɵɵngDeclare*` calls in both outputs.
 
 3. **Suite 3 — Incremental Rebuild Latency (150-Component Medium App — In-Memory Dev Loop)**
-   - Compares stateful `@ngrs/napi` `NapiProjectCompiler` (`open` + `rebuild([changedFile])`) against official `@angular/compiler-cli` `NgtscProgram` incremental reuse (`new NgtscProgram(rootNames, options, host, prevProgram)`):
+   - Compares stateful `@ngrs/compiler` `NapiProjectCompiler` (`open` + `rebuild([changedFile])`) against official `@angular/compiler-cli` `NgtscProgram` incremental reuse (`new NgtscProgram(rootNames, options, host, prevProgram)`):
      - **Case 3A**: Single component `.html` template edit
      - **Case 3B**: Single component `.ts` class edit
 

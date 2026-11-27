@@ -25,7 +25,7 @@ export class ProjectMetricsService {
   readonly targets = signal<BuildTargetMetric[]>([
     {
       id: 'ngrs-aot',
-      name: 'Rust Ivy AOT Compiler (@ngrs/napi)',
+      name: 'Rust Ivy AOT Compiler (@ngrs/compiler)',
       engine: 'Rust + Rayon',
       durationMs: 42,
       bundleKb: 68.4,
@@ -60,7 +60,7 @@ export class ProjectMetricsService {
   readonly tasks = signal<WorkspaceTask[]>([
     {
       id: 'task-1',
-      title: 'Compile standalone Angular 21 signal components via @ngrs/napi',
+      title: 'Compile standalone Angular 21 signal components via @ngrs/compiler',
       area: 'compiler',
       completed: true,
       priority: 'high',

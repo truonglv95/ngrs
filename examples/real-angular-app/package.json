@@ -28,7 +28,7 @@
     "@angular/cli": "^21.2.31",
     "@angular/compiler-cli": "^21.2.0",
     "@ngrs/build": "file:../../packages/build",
-    "@ngrs/napi": "file:../../napi",
+    "@ngrs/compiler": "file:../../napi",
     "@ngrs/vite": "file:../../packages/vite",
     "prettier": "^3.8.1",
     "sass": "^1.85.0",

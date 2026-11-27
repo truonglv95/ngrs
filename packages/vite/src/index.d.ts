@@ -1,4 +1,4 @@
-import type { NapiDiagnostic, NapiFileReplacement } from '@ngrs/napi';
+import type { NapiDiagnostic, NapiFileReplacement } from '@ngrs/compiler';
 import type { Plugin } from 'vite';
 
 export interface AngularStylePreprocessorOptions {

@@ -1,4 +1,4 @@
-# `@ngrs/napi`
+# `@ngrs/compiler`
 
 Native Rust Angular compiler (`ngtsc`), Ivy partial linker, template type-checker, and SCSS preprocessor bindings for Node.js, powered by NAPI-RS.
 

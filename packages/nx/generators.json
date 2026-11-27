@@ -1,13 +1,16 @@
 {
   "name": "@ngrs/nx",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "generators": {
     "init": {
       "factory": "./src/generators/init/index.cjs",
       "schema": "./src/generators/init/schema.json",
       "description": "Initialize @ngrs/nx in an Nx monorepo and migrate Angular project.json / nx.json targets.",
       "hidden": false,
-      "aliases": ["ng-add", "install"]
+      "aliases": [
+        "ng-add",
+        "install"
+      ]
     },
     "ng-add": {
       "factory": "./src/generators/init/index.cjs",
