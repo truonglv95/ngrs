@@ -65,10 +65,13 @@ jobs:
           cache: 'npm'
 
       - name: Install Rust toolchain & target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: '1.100.0'
           targets: ${{ matrix.target }}
+
+      - name: Ensure target is added to active workspace toolchain
+        run: rustup target add ${{ matrix.target }}
 
       - name: Setup Zig for musl cross-linking
         if: matrix.use_zig == true
