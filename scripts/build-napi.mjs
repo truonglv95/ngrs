@@ -15,6 +15,7 @@ const NPM_PLATFORMS_DIR = path.join(REPO_ROOT, 'npm');
 function parseArgs(argv) {
   let release = false;
   let patchOnly = false;
+  let crossCompile = false;
   let targetTriple = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -22,13 +23,15 @@ function parseArgs(argv) {
       release = true;
     } else if (a === '--patch-only') {
       patchOnly = true;
+    } else if (a === '--cross-compile' || a === '-x') {
+      crossCompile = true;
     } else if (a === '--target' && argv[i + 1]) {
       targetTriple = argv[++i];
     } else if (a.startsWith('--target=')) {
       targetTriple = a.slice('--target='.length);
     }
   }
-  return { release, patchOnly, targetTriple };
+  return { release, patchOnly, crossCompile, targetTriple };
 }
 
 function resolveNapiCliBin() {
@@ -62,7 +65,7 @@ function patchGeneratedIndexJs(indexJsPath) {
 }
 
 function main() {
-  const { release, patchOnly, targetTriple } = parseArgs(process.argv.slice(2));
+  const { release, patchOnly, crossCompile, targetTriple } = parseArgs(process.argv.slice(2));
   const indexJsPath = path.join(NAPI_DIR, 'index.js');
 
   if (patchOnly) {
@@ -87,7 +90,8 @@ function main() {
     'index.d.ts',
     '-o',
     NAPI_DIR,
-    ...(release ? ['--release'] : []),
+    ...(release ? ['--release', '--strip'] : []),
+    ...(crossCompile ? ['--cross-compile'] : []),
     ...(targetTriple ? ['--target', targetTriple] : []),
   ];
 

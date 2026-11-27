@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import { PLATFORM_TARGETS } from './platform-targets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
+const IS_WIN = process.platform === 'win32';
 
 function parseArgs(argv) {
   let dryRun = false;
@@ -37,10 +38,14 @@ function publishPackageDir(pkgDir, { dryRun, tag, provenance }) {
   }
 
   console.log(`\n=== Publishing ${pkgJson.name}@${pkgJson.version} (${dryRun ? 'dry-run' : 'live'}) ===`);
-  execFileSync('npm', args, {
+  const res = spawnSync(IS_WIN ? 'npm.cmd' : 'npm', args, {
     cwd: pkgDir,
     stdio: 'inherit',
+    shell: IS_WIN,
   });
+  if (res.status !== 0) {
+    process.exit(res.status ?? 1);
+  }
 }
 
 function main() {

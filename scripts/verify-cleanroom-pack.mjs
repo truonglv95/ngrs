@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -11,13 +11,22 @@ import { detectHostPlatformTarget } from './platform-targets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
+const IS_WIN = process.platform === 'win32';
 
 function npmPackJson(pkgDir, packDest) {
-  const stdout = execFileSync('npm', ['pack', '--json', '--pack-destination', packDest], {
-    cwd: pkgDir,
-    encoding: 'utf8',
-  });
-  const parsed = JSON.parse(stdout);
+  const res = spawnSync(
+    IS_WIN ? 'npm.cmd' : 'npm',
+    ['pack', '--json', '--pack-destination', packDest],
+    {
+      cwd: pkgDir,
+      encoding: 'utf8',
+      shell: IS_WIN,
+    },
+  );
+  if (res.status !== 0) {
+    throw new Error(`npm pack failed in ${pkgDir}:\n${res.stderr || res.stdout || res.error}`);
+  }
+  const parsed = JSON.parse(res.stdout);
   const info = Array.isArray(parsed) ? parsed[0] : parsed;
   return {
     ...info,
@@ -27,7 +36,9 @@ function npmPackJson(pkgDir, packDest) {
 
 function extractTarball(tarballPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
-  execFileSync('tar', ['-xzf', tarballPath, '--strip-components=1', '-C', destDir]);
+  execFileSync('tar', ['-xzf', path.basename(tarballPath), '--strip-components=1', '-C', destDir], {
+    cwd: path.dirname(tarballPath),
+  });
 }
 
 async function main() {
@@ -108,29 +119,27 @@ async function main() {
       'ngrs-build': 'bin/ngrs-build.mjs',
     });
 
-    // Link third-party runtime dependencies (`vite`, `rolldown`, `@rolldown`, `lightningcss`, `jsonc-parser`, `picomatch`, `mrmime`, `happy-dom`)
+    // Link third-party runtime dependencies (`vite`, `rolldown`, `@rolldown`, `lightningcss*`, `jsonc-parser`, `picomatch`, `mrmime`, `happy-dom`, `sass`)
     // from root node_modules so the cleanroom verification runs 100% offline & fast!
+    const rootNmEntries = fs.readdirSync(path.join(REPO_ROOT, 'node_modules'));
+    const lightningPkgs = rootNmEntries.filter((name) => name.startsWith('lightningcss'));
     for (const extPkg of [
       'vite',
       'rolldown',
       '@rolldown',
-      'lightningcss',
-      'lightningcss-darwin-arm64',
-      'lightningcss-darwin-x64',
-      'lightningcss-linux-x64-gnu',
-      'lightningcss-linux-arm64-gnu',
-      'lightningcss-win32-x64-msvc',
+      ...lightningPkgs,
       'detect-libc',
       'jsonc-parser',
       'picomatch',
       'mrmime',
       'happy-dom',
+      'sass',
     ]) {
       const srcDep = path.join(REPO_ROOT, 'node_modules', extPkg);
       if (fs.existsSync(srcDep)) {
         const destDep = path.join(nmRoot, extPkg);
         await mkdir(path.dirname(destDep), { recursive: true });
-        await symlink(srcDep, destDep, 'dir');
+        await symlink(srcDep, destDep, IS_WIN ? 'junction' : 'dir');
       }
     }
 

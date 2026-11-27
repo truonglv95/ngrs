@@ -41,14 +41,14 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             npm_dir: linux-x64-musl
-            apt_pkgs: musl-tools
+            use_zig: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             npm_dir: linux-arm64-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             npm_dir: linux-arm64-musl
-            apt_pkgs: musl-tools
+            use_zig: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             npm_dir: win32-x64
@@ -59,19 +59,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux musl toolchain
-        if: matrix.apt_pkgs != ''
-        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt_pkgs }}
-
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install Rust toolchain & target
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
+
+      - name: Setup Zig for musl cross-linking
+        if: matrix.use_zig == true
+        uses: mlugg/setup-zig@v2
+
+      - name: Install prebuilt cargo-zigbuild
+        if: matrix.use_zig == true
+        uses: taiki-e/install-action@cargo-zigbuild
 
       - uses: Swatinem/rust-cache@v2
 
@@ -79,7 +84,13 @@ jobs:
         run: npm ci
 
       - name: Build N-API binary (${{ matrix.target }})
-        run: node scripts/build-napi.mjs --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          CROSS_FLAG=""
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            CROSS_FLAG="--cross-compile"
+          fi
+          node scripts/build-napi.mjs --release --target ${{ matrix.target }} $CROSS_FLAG
 
       - name: Upload staged binary artifact
         uses: actions/upload-artifact@v4
@@ -157,6 +168,9 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           EXTRA_FLAGS="--tag ${{ inputs.dist_tag || 'latest' }}"
+          if [ "${{ github.event.repository.private }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --no-provenance"
+          fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             EXTRA_FLAGS="$EXTRA_FLAGS --dry-run"
           fi
