@@ -2,9 +2,15 @@
   "name": "@ngrs/linux-x64-gnu",
   "version": "0.1.0",
   "description": "Prebuilt native Rust Angular compiler binary for ngrs (linux-x64-gnu)",
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
   "main": "ngrs.linux-x64-gnu.node",
   "files": [
     "ngrs.linux-x64-gnu.node"
@@ -15,5 +21,14 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "npm/linux-x64-gnu"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
   }
 }

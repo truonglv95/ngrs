@@ -74,5 +74,14 @@
   "publishConfig": {
     "access": "public"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "packages/nx"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
+  }
 }

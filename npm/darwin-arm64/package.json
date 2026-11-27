@@ -2,8 +2,12 @@
   "name": "@ngrs/darwin-arm64",
   "version": "0.1.0",
   "description": "Prebuilt native Rust Angular compiler binary for ngrs (darwin-arm64)",
-  "os": ["darwin"],
-  "cpu": ["arm64"],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
   "main": "ngrs.darwin-arm64.node",
   "files": [
     "ngrs.darwin-arm64.node"
@@ -14,5 +18,14 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "npm/darwin-arm64"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
   }
 }

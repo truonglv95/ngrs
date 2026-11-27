@@ -2,8 +2,12 @@
   "name": "@ngrs/win32-arm64",
   "version": "0.1.0",
   "description": "Prebuilt native Rust Angular compiler binary for ngrs (win32-arm64)",
-  "os": ["win32"],
-  "cpu": ["arm64"],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
   "main": "ngrs.win32-arm64-msvc.node",
   "files": [
     "ngrs.win32-arm64-msvc.node"
@@ -14,5 +18,14 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "npm/win32-arm64"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
   }
 }
