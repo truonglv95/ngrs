@@ -182,7 +182,7 @@ impl<AnalysisT: Clone, FileTypeCheckDataT: ReusableTypeCheckData>
                 }
                 let sf_path = source_file_to_abs_path(&sf);
 
-                deleted_ts_files.shift_remove(&sf_path);
+                deleted_ts_files.swap_remove(&sf_path);
 
                 if old_files_set.contains(&sf) {
                     // Same `SourceFile` AST identity as the previous program: check optional

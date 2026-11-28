@@ -310,6 +310,12 @@ impl<'a> TraitCompiler<'a> {
         self.classes.get(clazz)
     }
 
+    /// Borrows all tracked [`ClassRecord`]s without cloning.
+    #[inline]
+    pub fn class_records(&self) -> &IndexMap<ClassDeclaration, ClassRecord> {
+        &self.classes
+    }
+
     /// Returns all analyzed [`ClassRecord`]s grouped by [`SourceFile`] (including empty `Vec`
     /// entries for analyzed files that contained no Angular traits).
     pub fn get_analyzed_records(&self) -> IndexMap<P<SourceFile>, Vec<ClassRecord>> {
@@ -345,6 +351,9 @@ impl<'a> TraitCompiler<'a> {
 
             match prior_trait.state {
                 TraitState::Analyzed | TraitState::Resolved => {
+                    let can_reuse_resolution = prior_trait.state == TraitState::Resolved
+                        && prior_trait.analysis_diagnostics.is_none()
+                        && prior_trait.resolve_diagnostics.is_none();
                     let symbol = self.make_symbol_for_trait(
                         handler_idx,
                         &node,
@@ -352,6 +361,10 @@ impl<'a> TraitCompiler<'a> {
                     );
                     if let Some(ref analysis) = prior_trait.analysis {
                         self.handlers[handler_idx].register_erased(&node, analysis);
+                    }
+                    if can_reuse_resolution {
+                        trait_rec.prior_symbol = prior_trait.symbol;
+                        trait_rec.prior_resolution = prior_trait.resolution;
                     }
                     trait_rec.to_analyzed(
                         prior_trait.analysis,
@@ -575,7 +588,86 @@ impl<'a> TraitCompiler<'a> {
 
     /// Runs whole-program resolution across all analyzed traits.
     pub fn resolve(&mut self) {
+        self.resolve_with_parallelism(false);
+    }
+
+    /// Runs whole-program resolution across all analyzed traits, optionally pre-binding component
+    /// templates in parallel across worker threads when multiple components require resolution.
+    pub fn resolve_with_parallelism(&mut self, parallel: bool) {
         let class_keys: Vec<ClassDeclaration> = self.classes.keys().cloned().collect();
+
+        // Pass 1: Fast per-component semantic resolution reuse for adopted, unaffected traits.
+        for clazz in &class_keys {
+            let trait_len = self.classes.get(clazz).map_or(0, |r| r.traits.len());
+            for trait_idx in 0..trait_len {
+                let candidate = {
+                    let record = self.classes.get(clazz).expect("class record exists");
+                    let tr = &record.traits[trait_idx];
+                    if tr.state == TraitState::Analyzed
+                        && let (Some(analysis), Some(prior_res)) =
+                            (tr.analysis.as_ref(), tr.prior_resolution.as_ref())
+                    {
+                        Some((
+                            tr.handler_name.clone(),
+                            analysis.clone(),
+                            tr.symbol.clone(),
+                            tr.prior_symbol.clone(),
+                            prior_res.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+
+                let Some((handler_name, analysis, symbol, prior_symbol, prior_res)) = candidate
+                else {
+                    continue;
+                };
+
+                let handler_idx = self.handlers_by_name[&handler_name];
+                if self.handlers[handler_idx].try_reuse_prior_resolution_erased(
+                    clazz,
+                    &analysis,
+                    symbol.as_ref(),
+                    prior_symbol.as_ref(),
+                    &prior_res,
+                ) {
+                    let record = self.classes.get_mut(clazz).expect("class record exists");
+                    record.traits[trait_idx].to_resolved(Some(prior_res), None);
+                } else {
+                    let record = self.classes.get_mut(clazz).expect("class record exists");
+                    record.traits[trait_idx].prior_symbol = None;
+                    record.traits[trait_idx].prior_resolution = None;
+                }
+            }
+        }
+
+        // Pass 2: Parallel `SelectorMatcher` + `R3TargetBinder` pre-resolution across worker
+        // threads when > 4 components still need full resolution.
+        if parallel
+            && self.compilation_mode != CompilationMode::Local
+            && let Some(&comp_idx) = self.handlers_by_name.get("ComponentDecoratorHandler")
+        {
+            let mut remaining_components: Vec<(ClassDeclaration, TraitData)> = Vec::new();
+            for clazz in &class_keys {
+                if let Some(record) = self.classes.get(clazz) {
+                    for tr in &record.traits {
+                        if tr.state == TraitState::Analyzed
+                            && tr.handler_name == "ComponentDecoratorHandler"
+                            && let Some(ref analysis) = tr.analysis
+                        {
+                            remaining_components.push((clazz.clone(), analysis.clone()));
+                        }
+                    }
+                }
+            }
+            if remaining_components.len() > 4 {
+                self.handlers[comp_idx]
+                    .preresolve_components_parallel_erased(&remaining_components);
+            }
+        }
+
+        // Pass 3: Full resolution on all remaining unresolved traits.
         for clazz in class_keys {
             let trait_len = self.classes.get(&clazz).map_or(0, |r| r.traits.len());
             for trait_idx in 0..trait_len {
@@ -591,12 +683,11 @@ impl<'a> TraitCompiler<'a> {
                 };
 
                 match state {
-                    TraitState::Skipped => continue,
+                    TraitState::Skipped | TraitState::Resolved => continue,
                     TraitState::Pending => panic!(
                         "Resolving a trait that hasn't been analyzed: {} / {handler_name}",
                         clazz.name
                     ),
-                    TraitState::Resolved => panic!("Resolving an already resolved trait"),
                     TraitState::Analyzed => {}
                 }
 

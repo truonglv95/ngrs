@@ -611,6 +611,23 @@ pub trait DecoratorHandler {
         _preload_resources: &dyn Fn(&[(String, String)]),
     ) {
     }
+
+    /// Attempts to reuse `prior_resolution` for an adopted trait whose own file and semantic
+    /// dependencies had no public API changes, re-linking semantic graph edges in place.
+    fn try_reuse_prior_resolution(
+        &self,
+        _node: &ClassDeclaration,
+        _analysis: &Self::Analysis,
+        _symbol: Option<&SemanticSymbolRef>,
+        _prior_symbol: Option<&SemanticSymbolRef>,
+        _prior_resolution: &Self::Resolution,
+    ) -> bool {
+        false
+    }
+
+    /// Optional parallel pre-resolution hook computing pure `SelectorMatcher` + `R3TargetBinder`
+    /// template bindings across worker threads when many components require resolution.
+    fn preresolve_components_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
 }
 
 /// Thread-safe component compilation inputs extracted on the main thread for parallel 75-phase
@@ -733,6 +750,15 @@ pub trait DynDecoratorHandler {
         files: &[P<SourceFile>],
         preload_resources: &dyn Fn(&[(String, String)]),
     );
+    fn try_reuse_prior_resolution_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        symbol: Option<&SemanticSymbolRef>,
+        prior_symbol: Option<&SemanticSymbolRef>,
+        prior_resolution: &TraitData,
+    ) -> bool;
+    fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
 }
 
 impl<H: DecoratorHandler> DynDecoratorHandler for H {
@@ -961,6 +987,39 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
         preload_resources: &dyn Fn(&[(String, String)]),
     ) {
         DecoratorHandler::preparse_templates_parallel(self, files, preload_resources);
+    }
+
+    fn try_reuse_prior_resolution_erased(
+        &self,
+        node: &ClassDeclaration,
+        analysis: &TraitData,
+        symbol: Option<&SemanticSymbolRef>,
+        prior_symbol: Option<&SemanticSymbolRef>,
+        prior_resolution: &TraitData,
+    ) -> bool {
+        let Some(a) = analysis.downcast_ref::<H::Analysis>() else {
+            return false;
+        };
+        let Some(pr) = prior_resolution.downcast_ref::<H::Resolution>() else {
+            return false;
+        };
+        DecoratorHandler::try_reuse_prior_resolution(self, node, a, symbol, prior_symbol, pr)
+    }
+
+    fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut typed_items: Vec<(ClassDeclaration, &H::Analysis)> =
+            Vec::with_capacity(items.len());
+        for (decl, data) in items {
+            if let Some(a) = data.downcast_ref::<H::Analysis>() {
+                typed_items.push((decl.clone(), a));
+            }
+        }
+        if !typed_items.is_empty() {
+            DecoratorHandler::preresolve_components_parallel(self, &typed_items);
+        }
     }
 }
 

@@ -1659,33 +1659,67 @@ impl NgCompiler {
             }
         }
 
-        // Build reverse module import adjacency (`target_abs -> importers`) across both `old_program`
-        // and `self.program` (including value imports, `import type`, `export ... from`, and dynamic `import()`).
+        // Build reverse module import adjacency (`target_abs -> importers`) across `self.program`
+        // plus only the changed/deleted files from `old_program`, using a pre-indexed
+        // `file_name -> AbsoluteFsPath` map to avoid thousands of repeated `to_path` allocations.
+        let prog_sfs = self.program.get_source_files();
+        let mut new_sf_abs_by_name: FxHashMap<&str, AbsoluteFsPath> = FxHashMap::default();
+        let mut user_new_sfs: Vec<(P<SourceFile>, AbsoluteFsPath)> = Vec::new();
+        for sf in prog_sfs {
+            if sf.is_declaration_file()
+                || is_dts_path(sf.file_name())
+                || self.program.is_source_file_from_external_library(*sf)
+                || self.program.is_source_file_default_library(sf.path())
+                || sf.file_name().ends_with(".ngtypecheck.ts")
+            {
+                continue;
+            }
+            let abs = source_file_to_abs_path(sf);
+            new_sf_abs_by_name.insert(sf.file_name(), abs.clone());
+            user_new_sfs.push((*sf, abs));
+        }
+
         let mut reverse_imports: FxHashMap<AbsoluteFsPath, Vec<AbsoluteFsPath>> =
             FxHashMap::default();
-        for prog in [old_program, self.program] {
-            for &sf in prog.get_source_files() {
-                if sf.is_declaration_file()
-                    || is_dts_path(sf.file_name())
-                    || prog.is_source_file_from_external_library(sf)
-                    || prog.is_source_file_default_library(sf.path())
-                    || sf.file_name().ends_with(".ngtypecheck.ts")
+        for (sf, importer_abs) in &user_new_sfs {
+            for &spec in sf.imports() {
+                if let Some(resolved) =
+                    self.program.get_resolved_module_from_module_specifier(*sf, spec)
+                    && resolved.is_resolved()
+                    && let Some(target_abs) = new_sf_abs_by_name.get(resolved.resolved_file_name)
                 {
-                    continue;
+                    reverse_imports
+                        .entry(target_abs.clone())
+                        .or_default()
+                        .push(importer_abs.clone());
                 }
-                let importer_abs = source_file_to_abs_path(&sf);
-                for &spec in sf.imports() {
+            }
+        }
+        for p in phys_changed.iter().chain(deleted.iter()) {
+            if let Some(old_sf) = old_program.get_source_file(p.as_str())
+                && !old_sf.is_declaration_file()
+            {
+                let importer_abs = source_file_to_abs_path(&old_sf);
+                for &spec in old_sf.imports() {
                     if let Some(resolved) =
-                        prog.get_resolved_module_from_module_specifier(sf, spec)
+                        old_program.get_resolved_module_from_module_specifier(old_sf, spec)
                         && resolved.is_resolved()
-                        && let Some(target_sf) = prog.get_source_file(resolved.resolved_file_name)
-                        && !target_sf.is_declaration_file()
                     {
-                        let target_abs = source_file_to_abs_path(&target_sf);
-                        reverse_imports
-                            .entry(target_abs)
-                            .or_default()
-                            .push(importer_abs.clone());
+                        let target_abs = new_sf_abs_by_name
+                            .get(resolved.resolved_file_name)
+                            .cloned()
+                            .or_else(|| {
+                                old_program
+                                    .get_source_file(resolved.resolved_file_name)
+                                    .filter(|tsf| !tsf.is_declaration_file())
+                                    .map(|tsf| source_file_to_abs_path(&tsf))
+                            });
+                        if let Some(target_abs) = target_abs {
+                            reverse_imports
+                                .entry(target_abs)
+                                .or_default()
+                                .push(importer_abs.clone());
+                        }
                     }
                 }
             }
@@ -1823,13 +1857,10 @@ impl NgCompiler {
         {
             let l1 = unsafe { &*pipeline.layer1 };
             let mut updater = l1.semantic_dep_graph_updater.borrow_mut();
-            let analyzed_map = pipeline.l4().trait_compiler.get_analyzed_records();
-            for class_records in analyzed_map.values() {
-                for class_rec in class_records {
-                    for trait_rec in &class_rec.traits {
-                        if let Some(ref sym) = trait_rec.symbol {
-                            updater.register_symbol(sym.clone());
-                        }
+            for class_rec in pipeline.l4().trait_compiler.class_records().values() {
+                for trait_rec in &class_rec.traits {
+                    if let Some(ref sym) = trait_rec.symbol {
+                        updater.register_symbol(sym.clone());
                     }
                 }
             }
@@ -1837,7 +1868,10 @@ impl NgCompiler {
 
         // 2. Whole-program resolution (`resolve` on all analyzed records)
         let mut res_t = std::time::Instant::now();
-        pipeline.l4_mut().trait_compiler.resolve();
+        pipeline
+            .l4_mut()
+            .trait_compiler
+            .resolve_with_parallelism(!program.single_threaded());
         log_phase("  03c_trait_compiler_resolve", &mut res_t);
 
         // 3. Populate `SimpleTemplateUsageTracker` from resolved `ComponentSymbol`s so
@@ -1850,68 +1884,73 @@ impl NgCompiler {
             let l2 = unsafe { &*pipeline.layer2 };
             let l3b = unsafe { &*pipeline.layer3b };
             let meta_reader = l1.meta_reader.as_ref();
-            let analyzed_map = pipeline.l4().trait_compiler.get_analyzed_records();
-            for class_records in analyzed_map.values() {
-                for class_rec in class_records {
-                    let has_class_errors = class_rec.meta_diagnostics.as_ref().is_some_and(|ds| {
-                        ds.iter()
-                            .any(|d| d.category == crate::diagnostics::NgDiagnosticCategory::Error)
+            for class_rec in pipeline.l4().trait_compiler.class_records().values() {
+                let has_class_errors = class_rec.meta_diagnostics.as_ref().is_some_and(|ds| {
+                    ds.iter()
+                        .any(|d| d.category == crate::diagnostics::NgDiagnosticCategory::Error)
+                });
+                if has_class_errors {
+                    continue;
+                }
+                let clean_standalone = !class_rec.traits.is_empty()
+                    && class_rec.traits.iter().all(|tr| {
+                        tr.is_standalone
+                            && tr.analysis_diagnostics.is_none()
+                            && tr.resolve_diagnostics.is_none()
+                            && tr.resolution.is_some()
                     });
-                    if has_class_errors {
-                        continue;
-                    }
-                    let scope_poisoned = l3b
+                let scope_poisoned = !clean_standalone
+                    && l3b
                         .scope_reader
                         .get_scope_for_component(&class_rec.node)
                         .is_some_and(|s| s.is_poisoned());
-                    if scope_poisoned {
+                if scope_poisoned {
+                    continue;
+                }
+                for trait_rec in &class_rec.traits {
+                    let has_trait_errors = trait_rec
+                        .analysis_diagnostics
+                        .as_ref()
+                        .is_some_and(|ds| {
+                            ds.iter().any(|d| {
+                                d.category == crate::diagnostics::NgDiagnosticCategory::Error
+                            })
+                        })
+                        || trait_rec.resolve_diagnostics.as_ref().is_some_and(|ds| {
+                            ds.iter().any(|d| {
+                                d.category == crate::diagnostics::NgDiagnosticCategory::Error
+                            })
+                        });
+                    if has_trait_errors {
                         continue;
                     }
-                    for trait_rec in &class_rec.traits {
-                        let has_trait_errors = trait_rec
-                            .analysis_diagnostics
-                            .as_ref()
-                            .is_some_and(|ds| {
-                                ds.iter().any(|d| {
-                                    d.category == crate::diagnostics::NgDiagnosticCategory::Error
-                                })
-                            })
-                            || trait_rec.resolve_diagnostics.as_ref().is_some_and(|ds| {
-                                ds.iter().any(|d| {
-                                    d.category == crate::diagnostics::NgDiagnosticCategory::Error
-                                })
-                            });
-                        if has_trait_errors {
-                            continue;
+                    let Some(sym_ref) = &trait_rec.symbol else {
+                        continue;
+                    };
+                    let Some(cmp_sym) = sym_ref.downcast_ref::<ComponentSymbol>() else {
+                        continue;
+                    };
+                    let mut used_dirs = Vec::new();
+                    for sem_dir in cmp_sym.used_directives() {
+                        let ref_ = Reference::new(sem_dir.symbol.decl().clone());
+                        if let Some(dir_meta) = meta_reader.get_directive_metadata(&ref_) {
+                            used_dirs.push(dir_meta);
                         }
-                        let Some(sym_ref) = &trait_rec.symbol else {
-                            continue;
-                        };
-                        let Some(cmp_sym) = sym_ref.downcast_ref::<ComponentSymbol>() else {
-                            continue;
-                        };
-                        let mut used_dirs = Vec::new();
-                        for sem_dir in cmp_sym.used_directives() {
-                            let ref_ = Reference::new(sem_dir.symbol.decl().clone());
-                            if let Some(dir_meta) = meta_reader.get_directive_metadata(&ref_) {
-                                used_dirs.push(dir_meta);
-                            }
-                        }
-                        let mut used_pipe_names = Vec::new();
-                        for sem_pipe in cmp_sym.used_pipes() {
-                            let ref_ = Reference::new(sem_pipe.symbol.decl().clone());
-                            if let Some(pipe_meta) = meta_reader.get_pipe_metadata(&ref_)
-                                && let Some(name) = pipe_meta.name
-                            {
-                                used_pipe_names.push(name);
-                            }
-                        }
-                        l2.usage_tracker.record_component_usage(
-                            class_rec.node.clone(),
-                            used_dirs,
-                            used_pipe_names,
-                        );
                     }
+                    let mut used_pipe_names = Vec::new();
+                    for sem_pipe in cmp_sym.used_pipes() {
+                        let ref_ = Reference::new(sem_pipe.symbol.decl().clone());
+                        if let Some(pipe_meta) = meta_reader.get_pipe_metadata(&ref_)
+                            && let Some(name) = pipe_meta.name
+                        {
+                            used_pipe_names.push(name);
+                        }
+                    }
+                    l2.usage_tracker.record_component_usage(
+                        class_rec.node.clone(),
+                        used_dirs,
+                        used_pipe_names,
+                    );
                 }
             }
         }
@@ -3377,19 +3416,27 @@ impl NgCompiler {
                 vec![Vec::new(); batch_files.len()];
             if !no_check && !batch_files.is_empty() {
                 tc_prog.bind_source_files();
-                let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..batch_files.len())
-                    .map(|_| Mutex::new(Vec::new()))
-                    .collect();
-                tc_prog.for_each_checker_group(&batch_files, |checker, idx, file| {
-                    tsrs_ast::use_id_blocks();
-                    let sem = tc_prog.get_semantic_diagnostics_with_checker(&ctx, checker, file);
-                    *slots[idx].lock().unwrap() =
-                        tsrs_compiler::sort_and_deduplicate_diagnostics(&sem);
-                });
-                collected = slots
-                    .into_iter()
-                    .map(|m| m.into_inner().unwrap())
-                    .collect();
+                if batch_files.len() <= 2 {
+                    for (idx, &file) in batch_files.iter().enumerate() {
+                        let sem = tc_prog.get_semantic_diagnostics(&ctx, Some(file));
+                        collected[idx] = tsrs_compiler::sort_and_deduplicate_diagnostics(&sem);
+                    }
+                } else {
+                    let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..batch_files.len())
+                        .map(|_| Mutex::new(Vec::new()))
+                        .collect();
+                    tc_prog.for_each_checker_group(&batch_files, |checker, idx, file| {
+                        tsrs_ast::use_id_blocks();
+                        let sem =
+                            tc_prog.get_semantic_diagnostics_with_checker(&ctx, checker, file);
+                        *slots[idx].lock().unwrap() =
+                            tsrs_compiler::sort_and_deduplicate_diagnostics(&sem);
+                    });
+                    collected = slots
+                        .into_iter()
+                        .map(|m| m.into_inner().unwrap())
+                        .collect();
+                }
             } else if !batch_files.is_empty() {
                 tc_prog.bind_source_files();
             }

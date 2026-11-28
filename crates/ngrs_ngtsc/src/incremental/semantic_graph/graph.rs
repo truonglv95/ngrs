@@ -115,6 +115,18 @@ impl SemanticDepGraphUpdater {
         }
     }
 
+    /// Returns the prior compilation's [`SemanticDepGraph`], if incremental.
+    #[inline]
+    pub fn prior_graph(&self) -> Option<&SemanticDepGraph> {
+        self.prior_graph.as_ref()
+    }
+
+    /// Returns the new [`SemanticDepGraph`] currently being populated.
+    #[inline]
+    pub fn new_graph(&self) -> &SemanticDepGraph {
+        &self.new_graph
+    }
+
     /// Registers `symbol` in the new semantic graph under construction.
     pub fn register_symbol(&mut self, symbol: SemanticSymbolRef) {
         self.new_graph.register_symbol(symbol);

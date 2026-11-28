@@ -677,8 +677,6 @@ impl ProgramDriver for TsCreateProgramDriver {
         }
 
         let current_dir = self.original_host.get_current_directory();
-        let mut single_changed_path: Option<Path> = None;
-        let is_single_update = contents.len() == 1;
         let mut changed_overlay_paths: FxHashSet<Path> =
             FxHashSet::with_capacity_and_hasher(contents.len(), rustc_hash::FxBuildHasher);
 
@@ -686,9 +684,29 @@ impl ProgramDriver for TsCreateProgramDriver {
             let normalized_name =
                 tspath::get_normalized_absolute_path(abs_path.as_str(), current_dir);
             let path = self.to_path(&normalized_name);
-            if is_single_update {
-                single_changed_path = Some(path.clone());
+
+            // Fast skip on incremental updates when an out-of-line shim's text is byte-for-byte
+            // identical to the `SourceFile` already present in `self.program` (or existing overlay).
+            if update_mode == UpdateMode::Incremental
+                && update.original_file.is_none()
+                && update.original_text.is_none()
+            {
+                if let Some(existing) = self.overlays.get(&abs_path) {
+                    if existing.original_file.is_none()
+                        && existing.original_text.is_none()
+                        && existing.new_text == update.new_text
+                    {
+                        continue;
+                    }
+                } else if self
+                    .program
+                    .get_source_file_by_path(&path)
+                    .is_some_and(|sf| sf.text() == update.new_text)
+                {
+                    continue;
+                }
             }
+
             changed_overlay_paths.insert(path.clone());
 
             // Resolve `original_file` from `original_program` when `original_text` was supplied
@@ -711,6 +729,14 @@ impl ProgramDriver for TsCreateProgramDriver {
                 },
             );
         }
+
+        if update_mode == UpdateMode::Incremental && changed_overlay_paths.is_empty() {
+            return;
+        }
+
+        let is_single_update = changed_overlay_paths.len() == 1;
+        let single_changed_path: Option<Path> =
+            is_single_update.then(|| changed_overlay_paths.iter().next().cloned()).flatten();
 
         let mut overlay_map =
             FxHashMap::with_capacity_and_hasher(self.overlays.len(), rustc_hash::FxBuildHasher);

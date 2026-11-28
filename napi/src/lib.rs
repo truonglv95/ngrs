@@ -2079,13 +2079,37 @@ impl NgrsProgram {
                 });
                 host = host.with_custom_tsrs_host(caching_host);
 
-                let single_changed = (!needs_config_reload && changed_ts_files.len() == 1)
-                    .then(|| changed_ts_files[0].as_str());
+                let reuse_candidate = if let Some(tc_prog) = old_tc_program
+                    && !std::ptr::eq(tc_prog, old_program)
+                    && old_program.command_line().file_names().len()
+                        != tc_prog.command_line().file_names().len()
+                    && old_program
+                        .get_source_files()
+                        .iter()
+                        .filter(|sf| !sf.is_declaration_file())
+                        .all(|&sf| {
+                            tc_prog
+                                .get_source_file_by_path(sf.path())
+                                .is_some_and(|tsf| std::ptr::eq(&*tsf, &*sf))
+                        })
+                {
+                    tc_prog
+                } else {
+                    old_program
+                };
+
+                let single_changed_owned = (!needs_config_reload && changed_ts_files.len() == 1)
+                    .then(|| {
+                        self.lookup_keys_for_path(&changed_ts_files[0])
+                            .into_iter()
+                            .find(|k| reuse_candidate.get_source_file(k).is_some())
+                            .unwrap_or_else(|| changed_ts_files[0].clone())
+                    });
 
                 let new_program = host.create_or_reuse_program(
                     config.ng_options.ts_options,
-                    Some(old_program),
-                    single_changed,
+                    Some(reuse_candidate),
+                    single_changed_owned.as_deref(),
                 );
                 self.sync_program_file_versions(new_program);
                 let adapter = host.create_adapter(new_program, &config.ng_options);
@@ -2138,7 +2162,14 @@ impl NgrsProgram {
         if self.defer_active {
             compiler.analyze_sync();
             if !only_resources_changed {
-                self.refresh_resource_dependency_caches(&mut compiler);
+                if is_incremental_build && !needs_config_reload && !changed_ts_files.is_empty() {
+                    self.refresh_resource_dependency_caches_incremental(
+                        &mut compiler,
+                        changed_ts_files,
+                    );
+                } else {
+                    self.refresh_resource_dependency_caches(&mut compiler);
+                }
             }
             let mut raw_diags = config.errors.clone();
             let emit_result = compiler.emit_with_options(false, true, emit_dts);
@@ -2166,7 +2197,14 @@ impl NgrsProgram {
         raw_diags.extend(compiler.get_diagnostics());
 
         if !only_resources_changed {
-            self.refresh_resource_dependency_caches(&mut compiler);
+            if is_incremental_build && !needs_config_reload && !changed_ts_files.is_empty() {
+                self.refresh_resource_dependency_caches_incremental(
+                    &mut compiler,
+                    changed_ts_files,
+                );
+            } else {
+                self.refresh_resource_dependency_caches(&mut compiler);
+            }
         }
 
         let has_blocking_error = config.ng_options.compilation_mode != CompilationMode::Local
@@ -2205,6 +2243,103 @@ impl NgrsProgram {
             emitted_files: emitted_this_build,
             diagnostics,
             exit_code,
+        }
+    }
+
+    fn refresh_resource_dependency_caches_incremental(
+        &mut self,
+        compiler: &mut NgCompiler,
+        changed_ts_files: &[String],
+    ) {
+        if self.ts_to_resources.is_empty() || self.source_to_output_path.is_empty() {
+            self.refresh_resource_dependency_caches(compiler);
+            return;
+        }
+
+        let program = compiler.program();
+        let mut user_sf_count = 0usize;
+        let mut all_known = true;
+        for &sf in program.get_source_files() {
+            if sf.is_declaration_file()
+                || is_dts_file_path(sf.file_name())
+                || program.is_source_file_from_external_library(sf)
+                || program.is_source_file_default_library(sf.path())
+                || sf.file_name().ends_with(".ngtypecheck.ts")
+            {
+                continue;
+            }
+            user_sf_count += 1;
+            if !self.source_to_output_path.contains_key(sf.file_name()) {
+                all_known = false;
+                break;
+            }
+        }
+
+        if !all_known || user_sf_count != self.source_to_output_path.len() {
+            self.refresh_resource_dependency_caches(compiler);
+            return;
+        }
+
+        let mut changed_keys_set: FxHashSet<String> = FxHashSet::default();
+        for changed in changed_ts_files {
+            for k in self.lookup_keys_for_path(changed) {
+                changed_keys_set.insert(k);
+            }
+        }
+
+        let mut target_sfs: Vec<String> = Vec::new();
+        for &sf in program.get_source_files() {
+            if sf.is_declaration_file()
+                || is_dts_file_path(sf.file_name())
+                || program.is_source_file_from_external_library(sf)
+                || program.is_source_file_default_library(sf.path())
+                || sf.file_name().ends_with(".ngtypecheck.ts")
+            {
+                continue;
+            }
+            if changed_keys_set.contains(sf.file_name()) {
+                target_sfs.push(sf.file_name().to_owned());
+            }
+        }
+
+        if target_sfs.is_empty() {
+            return;
+        }
+
+        for sf_name in target_sfs {
+            let sf_keys = self.lookup_keys_for_path(&sf_name);
+            let mut old_deps_union: Vec<String> = Vec::new();
+            for sf_key in &sf_keys {
+                if let Some(old_deps) = self.ts_to_resources.remove(sf_key) {
+                    for dep in old_deps {
+                        push_unique_string(&mut old_deps_union, dep);
+                    }
+                }
+            }
+
+            for old_dep in &old_deps_union {
+                for res_key in self.lookup_keys_for_path(old_dep) {
+                    let mut remove_res_entry = false;
+                    if let Some(owners) = self.resource_to_owners.get_mut(&res_key) {
+                        owners.retain(|o| o != &sf_name && !sf_keys.contains(o));
+                        remove_res_entry = owners.is_empty();
+                    }
+                    if remove_res_entry {
+                        self.resource_to_owners.remove(&res_key);
+                    }
+                }
+            }
+
+            let deps = compiler.get_resource_dependencies(&sf_name);
+            for sf_key in sf_keys {
+                self.ts_to_resources.insert(sf_key, deps.clone());
+            }
+            for dep in &deps {
+                for res_key in self.lookup_keys_for_path(dep) {
+                    let owners = self.resource_to_owners.entry(res_key).or_default();
+                    push_unique_string(owners, sf_name.clone());
+                }
+            }
         }
     }
 
@@ -2291,8 +2426,6 @@ impl NgrsProgram {
             self.file_to_hmr_ids.clear();
         }
 
-        let eager_emit = filter_sf_names.is_some();
-
         for (sf_name, classes) in sf_classes {
             let sf_keys = self.lookup_keys_for_path(&sf_name);
             if filter_sf_names.is_some() {
@@ -2323,14 +2456,7 @@ impl NgrsProgram {
                 let decoded_id = percent_decode_str(&encoded_id);
                 self.hmr_id_to_class
                     .insert(encoded_id.clone(), class_decl.clone());
-                self.hmr_id_to_class.insert(decoded_id.clone(), class_decl.clone());
-
-                if eager_emit
-                    && let Some(update_js) = compiler.emit_hmr_update_module(&class_decl)
-                {
-                    self.hmr_updates.insert(encoded_id.clone(), update_js.clone());
-                    self.hmr_updates.insert(decoded_id, update_js);
-                }
+                self.hmr_id_to_class.insert(decoded_id, class_decl);
                 push_unique_string(&mut ids_for_sf, encoded_id);
             }
 
@@ -2350,6 +2476,118 @@ impl NgrsProgram {
     ) -> (Vec<EmittedFile>, FxHashSet<String>) {
         let attach_inline_sourcemap =
             ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
+
+        // Incremental $O(\Delta)$ fast path when the project's user `SourceFile` set is unchanged.
+        if !self.source_to_output_path.is_empty()
+            && emit_result.emitted_files.len() < self.source_to_output_path.len()
+        {
+            let mut user_sfs: Vec<tsrs_core::P<tsrs_ast::SourceFile>> =
+                Vec::with_capacity(self.source_to_output_path.len());
+            let mut all_present = true;
+            for &sf in program.get_source_files() {
+                if sf.is_declaration_file()
+                    || is_dts_file_path(sf.file_name())
+                    || program.is_source_file_from_external_library(sf)
+                    || program.is_source_file_default_library(sf.path())
+                    || sf.file_name().ends_with(".ngtypecheck.ts")
+                {
+                    continue;
+                }
+                if !self.source_to_output_path.contains_key(sf.file_name()) {
+                    all_present = false;
+                    break;
+                }
+                user_sfs.push(sf);
+            }
+
+            if all_present && user_sfs.len() == self.source_to_output_path.len() {
+                if emit_result.emitted_files.is_empty() {
+                    return (Vec::new(), FxHashSet::default());
+                }
+
+                let mut build_outputs: IndexMap<String, EmittedFile> =
+                    IndexMap::with_capacity(emit_result.emitted_files.len());
+                let mut reemitted_sf_names: FxHashSet<String> = FxHashSet::default();
+
+                for sf in user_sfs {
+                    let sf_name = sf.file_name();
+                    let Some(js_out_path) = self.source_to_output_path.get(sf_name).cloned() else {
+                        continue;
+                    };
+                    let Some(raw_js) = emit_result.get(&js_out_path) else {
+                        continue;
+                    };
+
+                    reemitted_sf_names.insert(sf_name.to_owned());
+                    let map_json_arc: Option<Arc<str>> =
+                        if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
+                            Some(Arc::from(build_source_map_json(
+                                raw_js,
+                                &js_out_path,
+                                sf_name,
+                                sf.text(),
+                            )))
+                        } else {
+                            None
+                        };
+                    let clean_js_arc: Arc<str> = Arc::from(raw_js);
+                    let full_js_for_emitted = if let Some(ref map_json) = map_json_arc {
+                        attach_inline_source_map_json(raw_js, map_json)
+                    } else {
+                        raw_js.to_owned()
+                    };
+
+                    let dts_path = matching_dts_path(&js_out_path);
+                    let dts_code = emit_result.get(&dts_path).map(str::to_owned).or_else(|| {
+                        self.emitted_by_output_path
+                            .get(&js_out_path)
+                            .and_then(|prev| prev.dts.clone())
+                    });
+
+                    let entry = EmittedFile {
+                        path: js_out_path.clone(),
+                        js: full_js_for_emitted,
+                        dts: dts_code,
+                    };
+                    self.emitted_by_output_path
+                        .insert(js_out_path.clone(), entry.clone());
+                    build_outputs.insert(js_out_path.clone(), entry);
+
+                    let stem_js = default_stem_js_path(sf_name);
+                    for key in self
+                        .lookup_keys_for_path(sf_name)
+                        .into_iter()
+                        .chain(self.lookup_keys_for_path(&js_out_path))
+                        .chain(self.lookup_keys_for_path(&stem_js))
+                    {
+                        self.cached_js.insert(key.clone(), Arc::clone(&clean_js_arc));
+                        if let Some(ref map_arc) = map_json_arc {
+                            self.cached_maps.insert(key, Arc::clone(map_arc));
+                        } else {
+                            self.cached_maps.remove(&key);
+                        }
+                    }
+                }
+
+                for emitted in collect_emitted_files(emit_result) {
+                    if build_outputs.contains_key(&emitted.path) {
+                        continue;
+                    }
+                    if !emitted.js.is_empty() {
+                        let js_arc: Arc<str> = Arc::from(emitted.js.as_str());
+                        for key in self.lookup_keys_for_path(&emitted.path) {
+                            self.cached_js.insert(key.clone(), Arc::clone(&js_arc));
+                            self.cached_maps.remove(&key);
+                        }
+                    }
+                    self.emitted_by_output_path
+                        .insert(emitted.path.clone(), emitted.clone());
+                    build_outputs.insert(emitted.path.clone(), emitted);
+                }
+
+                return (build_outputs.into_values().collect(), reemitted_sf_names);
+            }
+        }
         let mut active_output_paths: HashSet<String> = HashSet::new();
         let mut current_source_to_output: HashMap<String, String> = HashMap::new();
         let mut build_outputs: IndexMap<String, EmittedFile> = IndexMap::new();

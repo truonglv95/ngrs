@@ -59,6 +59,10 @@ pub struct TraitRecord {
     pub symbol: Option<SemanticSymbolRef>,
     /// Resolution payload produced by `handler.resolve(...)`, if any.
     pub resolution: Option<TraitData>,
+    /// Optional prior semantic symbol preserved during `TraitCompiler::adopt` for incremental resolution reuse.
+    pub prior_symbol: Option<SemanticSymbolRef>,
+    /// Optional prior resolution payload preserved during `TraitCompiler::adopt` for incremental resolution reuse.
+    pub prior_resolution: Option<TraitData>,
     /// Diagnostics produced during the `analyze` phase, if any.
     pub analysis_diagnostics: Option<Vec<NgDiagnostic>>,
     /// Diagnostics produced during the `resolve` phase, if any.
@@ -83,6 +87,8 @@ impl TraitRecord {
             is_standalone: false,
             symbol: None,
             resolution: None,
+            prior_symbol: None,
+            prior_resolution: None,
             analysis_diagnostics: None,
             resolve_diagnostics: None,
             type_check_diagnostics: None,
@@ -101,6 +107,9 @@ impl TraitRecord {
             }
             if let Some(ref r) = self.resolution {
                 r.adopt_current_thread();
+            }
+            if let Some(ref pr) = self.prior_resolution {
+                pr.adopt_current_thread();
             }
         }
     }
@@ -132,6 +141,8 @@ impl TraitRecord {
             "Cannot transition an Analyzed trait with a null analysis to Resolved"
         );
         self.resolution = resolution;
+        self.prior_symbol = None;
+        self.prior_resolution = None;
         self.resolve_diagnostics = diagnostics;
         self.type_check_diagnostics = None;
         self.state = TraitState::Resolved;

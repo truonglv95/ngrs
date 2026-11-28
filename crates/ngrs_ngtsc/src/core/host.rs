@@ -255,6 +255,7 @@ impl NgCompilerHost {
         }
 
         let mut files = self.input_files.clone();
+        let mut seen_files: rustc_hash::FxHashSet<String> = files.iter().cloned().collect();
         let cwd = self.delegate.get_current_directory();
         let cs = self.delegate.use_case_sensitive_file_names();
         let mut active_shims: FxHashMap<Path, (String, String, AbsoluteFsPath)> =
@@ -265,17 +266,23 @@ impl NgCompilerHost {
                 continue;
             };
             let ts_cand = self.fs().resolve(&[&format!("{stem}.ts")]);
-            let tsx_cand = self.fs().resolve(&[&format!("{stem}.tsx")]);
-            let orig_abs = if self.fs().exists(&ts_cand) {
+            let orig_abs = if seen_files.contains(ts_cand.as_str()) {
                 ts_cand
-            } else if self.fs().exists(&tsx_cand) {
-                tsx_cand
             } else {
-                continue;
+                let tsx_cand = self.fs().resolve(&[&format!("{stem}.tsx")]);
+                if seen_files.contains(tsx_cand.as_str()) {
+                    tsx_cand
+                } else if self.fs().exists(&ts_cand) {
+                    ts_cand
+                } else if self.fs().exists(&tsx_cand) {
+                    tsx_cand
+                } else {
+                    continue;
+                }
             };
 
             let shim_str = shim_abs.as_str().to_owned();
-            if !files.contains(&shim_str) {
+            if seen_files.insert(shim_str.clone()) {
                 files.push(shim_str.clone());
             }
             let path_key = tspath::to_path(&shim_str, &cwd, cs);
