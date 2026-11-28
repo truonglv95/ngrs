@@ -84,6 +84,7 @@ export const isRolldownVite =
 
 const INLINE_SOURCEMAP_RE =
   /\n?\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,([A-Za-z0-9+/=]+)\s*$/;
+const supportsEnvironmentHotUpdate = 'DevEnvironment' in viteNamespace;
 const TS_FILE_RE = /\.[cm]?tsx?$/;
 const DTS_FILE_RE = /\.d\.[cm]?ts$/;
 const JS_MODULE_RE = /\.[cm]?js$/;
@@ -636,6 +637,35 @@ export function angularCompilerPlugin(options = {}) {
   /** @type {Set<string>} clean paths already served via `load` during one-shot build */
   const servedViaLoad = new Set();
   let pendingDeferredTypecheck = false;
+  let pendingHandledComponentHtmlCount = 0;
+
+  function resolveWorkspaceFileCandidates(rawFilePath) {
+    const abs = path.resolve(rawFilePath);
+    const out = [abs, toPosixPath(abs)];
+    try {
+      const realAbs = fs.realpathSync(abs);
+      if (!out.includes(realAbs)) out.push(realAbs);
+      const realPosix = toPosixPath(realAbs);
+      if (!out.includes(realPosix)) out.push(realPosix);
+      const realRoot = fs.realpathSync(workspaceRoot);
+      if (realRoot !== workspaceRoot) {
+        if (realAbs.startsWith(realRoot + path.sep)) {
+          const mapped = path.join(workspaceRoot, realAbs.slice(realRoot.length));
+          if (!out.includes(mapped)) out.push(mapped);
+          const mappedPosix = toPosixPath(mapped);
+          if (!out.includes(mappedPosix)) out.push(mappedPosix);
+        } else if (abs.startsWith(workspaceRoot + path.sep)) {
+          const mappedReal = path.join(realRoot, abs.slice(workspaceRoot.length));
+          if (!out.includes(mappedReal)) out.push(mappedReal);
+          const mappedRealPosix = toPosixPath(mappedReal);
+          if (!out.includes(mappedRealPosix)) out.push(mappedRealPosix);
+        }
+      }
+    } catch {
+      // Ignore missing realpath
+    }
+    return out;
+  }
 
   function isOneShotBuild() {
     return resolvedConfig?.command === 'build' && !resolvedConfig?.build?.watch;
@@ -995,10 +1025,29 @@ export function angularCompilerPlugin(options = {}) {
             // Ignore missing realpath
           }
         }
+        const existingHotUpdateEnvs = userConfig?.server?.hotUpdateEnvironments;
         patch.server = {
           fs: {
             allow: [...allowDirs],
           },
+          ...(supportsEnvironmentHotUpdate
+            ? {
+                async hotUpdateEnvironments(srv, hmr) {
+                  if (pendingHandledComponentHtmlCount > 0) {
+                    pendingHandledComponentHtmlCount--;
+                    const nonClientEnvs = Object.values(srv.environments).filter(
+                      (e) => e.name !== 'client',
+                    );
+                    await Promise.all(nonClientEnvs.map((e) => hmr(e)));
+                    return;
+                  }
+                  if (typeof existingHotUpdateEnvs === 'function') {
+                    return existingHotUpdateEnvs(srv, hmr);
+                  }
+                  await Promise.all(Object.values(srv.environments).map((e) => hmr(e)));
+                },
+              }
+            : {}),
         };
       }
 
@@ -1096,6 +1145,7 @@ export function angularCompilerPlugin(options = {}) {
       fileContentSnapshots.clear();
       servedViaLoad.clear();
       pendingDeferredTypecheck = false;
+      pendingHandledComponentHtmlCount = 0;
 
       const oneShot = isOneShotBuild();
       const isTestMode = Boolean(
@@ -1357,205 +1407,274 @@ export function angularCompilerPlugin(options = {}) {
           },
         }),
 
-    async handleHotUpdate(ctx) {
-      if (!compiler) {
-        return undefined;
-      }
-      const cleanFile = stripQueryAndHash(ctx.file);
-      const normFile = toPosixPath(path.resolve(cleanFile));
-      if (normFile.includes('/node_modules/') || DTS_FILE_RE.test(normFile)) {
-        return undefined;
-      }
-
-      const isTsChange = TS_FILE_RE.test(normFile);
-      const isResourceChange = RESOURCE_FILE_RE.test(normFile);
-      const isTsconfigChange =
-        normFile.endsWith('/tsconfig.json') || /tsconfig.*\.json$/i.test(path.basename(normFile));
-
-      if (!isTsChange && !isResourceChange && !isTsconfigChange) {
-        return undefined;
-      }
-
-      // 1. Handle external component resource (.html / .css / .scss / .sass + SCSS partials)
-      if (isResourceChange && !isTsChange) {
-        const directOwners = compiler.getAffectedComponentsForResource(cleanFile);
-        const affectedStylePaths = new Set();
-
-        if (SASS_FILE_RE.test(normFile)) {
-          if (directOwners.length > 0) {
-            affectedStylePaths.add(normFile);
-          }
-          let dependentStyles = partialToComponentStyles.get(normFile);
-          if (!dependentStyles) {
-            try {
-              dependentStyles = partialToComponentStyles.get(
-                toPosixPath(fs.realpathSync(cleanFile)),
-              );
-            } catch {
-              // Ignore missing realpath
+    ...(supportsEnvironmentHotUpdate
+      ? {
+          async hotUpdate(ctx) {
+            if (this.environment && this.environment.name !== 'client') {
+              return undefined;
             }
-          }
+            return processHotUpdate(ctx);
+          },
+        }
+      : {
+          async handleHotUpdate(ctx) {
+            return processHotUpdate(ctx);
+          },
+        }),
+  };
+
+  async function processHotUpdate(ctx) {
+    if (!compiler || ctx.type === 'delete') {
+      return undefined;
+    }
+    const cleanFile = stripQueryAndHash(ctx.file);
+    const candidates = resolveWorkspaceFileCandidates(cleanFile);
+    const normFile = toPosixPath(path.resolve(cleanFile));
+    if (normFile.includes('/node_modules/') || DTS_FILE_RE.test(normFile)) {
+      return undefined;
+    }
+
+    const isTsChange = TS_FILE_RE.test(normFile);
+    const isResourceChange = RESOURCE_FILE_RE.test(normFile);
+    const isTsconfigChange =
+      normFile.endsWith('/tsconfig.json') || /tsconfig.*\.json$/i.test(path.basename(normFile));
+
+    if (!isTsChange && !isResourceChange && !isTsconfigChange) {
+      return undefined;
+    }
+
+    // 1. Handle external component resource (.html / .css / .scss / .sass + SCSS partials)
+    if (isResourceChange && !isTsChange) {
+      let matchedResourceFile = cleanFile;
+      let directOwners = [];
+      for (const cand of candidates) {
+        const owners = compiler.getAffectedComponentsForResource(cand);
+        if (owners.length > 0) {
+          directOwners = owners;
+          matchedResourceFile = cand;
+          break;
+        }
+      }
+      const matchedNormFile = toPosixPath(path.resolve(workspaceRoot, matchedResourceFile));
+      const affectedStylePaths = new Set();
+
+      if (SASS_FILE_RE.test(normFile)) {
+        if (directOwners.length > 0) {
+          affectedStylePaths.add(matchedNormFile);
+        }
+        for (const cand of candidates) {
+          const dependentStyles = partialToComponentStyles.get(toPosixPath(cand));
           if (dependentStyles) {
             for (const depStyle of dependentStyles) {
               affectedStylePaths.add(depStyle);
             }
           }
         }
+      }
 
-        const rebuildTargets =
-          affectedStylePaths.size > 0 ? [...affectedStylePaths] : directOwners.length > 0 ? [cleanFile] : [];
+      const rebuildTargets =
+        affectedStylePaths.size > 0
+          ? [...affectedStylePaths]
+          : directOwners.length > 0
+            ? [matchedResourceFile]
+            : [];
 
-        if (rebuildTargets.length === 0) {
-          // Global stylesheet or unrelated static HTML file — let Vite handle natively
-          if (/\.(?:css|scss|sass|less)$/i.test(normFile)) {
-            options.onDevServerUpdate?.({ kind: 'style-update', file: cleanFile });
-          }
-          return undefined;
+      if (rebuildTargets.length === 0) {
+        // Global stylesheet or unrelated static HTML file — let Vite handle natively
+        if (/\.(?:css|scss|sass|less)$/i.test(normFile)) {
+          options.onDevServerUpdate?.({ kind: 'style-update', file: cleanFile });
         }
+        return undefined;
+      }
 
-        const resourceRebuildStart = performance.now();
-        if (affectedStylePaths.size > 0) {
-          try {
-            const overrides = await preprocessComponentStyles([...affectedStylePaths]);
-            if (overrides.length > 0) {
-              compiler.setResourceOverrides(overrides);
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!options.suppressViteDiagnosticsLog) {
-              resolvedConfig?.logger?.error(msg);
-            }
-            ctx.server.ws.send({
-              type: 'error',
-              err: { message: msg, stack: '', id: cleanFile, plugin: 'ngrs:angular-compiler' },
-            });
-            options.onDevServerUpdate?.({ kind: 'error', file: cleanFile, message: msg });
-            return [];
-          }
-        }
+      // Preserve only genuine Vite global CSS pipeline modules (e.g. `styles.scss?direct` with
+      // `type === 'css'` / `isSelfAccepting`, or Sass partial `asset` nodes imported by global CSS).
+      // Never return synthetic `type === 'js'` nodes registered via `this.addWatchFile(...)`,
+      // which have `isSelfAccepting === false` and would otherwise force a Vite `full-reload`!
+      const isStylesheetFile = /\.(?:css|scss|sass|less)$/i.test(normFile);
+      const isHtmlTemplateFile = /\.html?$/i.test(normFile);
+      const isGlobalCssPipelineMod = (m) =>
+        m.type === 'css' ||
+        Boolean(m.isSelfAccepting) ||
+        (m.type === 'asset' &&
+          Boolean(
+            m.importers &&
+              [...m.importers].some((imp) => imp.type === 'css' || Boolean(imp.isSelfAccepting)),
+          ));
+      const passthroughCssMods = isStylesheetFile
+        ? (ctx.modules || []).filter(isGlobalCssPipelineMod)
+        : [];
 
-        const rebuildResult = compiler.rebuild(rebuildTargets);
-        const resourceRebuildMs = performance.now() - resourceRebuildStart;
-        for (const target of rebuildTargets) {
-          recordSnapshot(target);
-        }
-        recordSnapshot(cleanFile);
-        surfaceDiagnostics(rebuildResult.diagnostics, null, ctx.server);
-
-        const allOwners = new Set(directOwners);
-        for (const target of rebuildTargets) {
-          for (const owner of compiler.getAffectedComponentsForResource(target)) {
-            allOwners.add(owner);
-          }
-        }
-        const ownerList = [...allOwners];
-        const invalidatedOwnerMods = invalidateOwnerModules(ctx.server, ownerList);
-
-        // Preserve any non-component Vite CSS modules (in case a file is both global & component CSS)
-        const passthroughCssMods = (ctx.modules || []).filter(
-          (m) => m.file && toPosixPath(m.file) === normFile,
+      // Deduplicate duplicate OS watcher events (e.g. macOS FSEvents firing for both symlinked
+      // `/var/folders/...` and canonical `/private/var/folders/...`) when content is unchanged.
+      const diskContentNow = readDiskTextSafe(matchedNormFile);
+      if (
+        enableHmr &&
+        diskContentNow !== null &&
+        fileContentSnapshots.get(matchedNormFile) === diskContentNow
+      ) {
+        const ownerHasActiveHmr = directOwners.some((owner) =>
+          compiler.getHmrIdsForFile(owner).some((id) => activeHmrUpdates.has(id)),
         );
+        if (ownerHasActiveHmr) {
+          if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
+            pendingHandledComponentHtmlCount++;
+          }
+          return passthroughCssMods;
+        }
+      }
 
-        if (enableHmr && rebuildResult.exitCode === 0) {
-          let sentLiveHmr = false;
-          const timestamp = Date.now();
-          for (const owner of ownerList) {
-            const hmrIds = compiler.getHmrIdsForFile(owner);
-            for (const hmrId of hmrIds) {
-              const updateCode = compiler.getHmrUpdateModule(hmrId);
-              if (updateCode) {
-                activeHmrUpdates.set(hmrId, updateCode);
-                ctx.server.ws.send({
-                  type: 'custom',
-                  event: 'angular:component-update',
-                  data: { id: hmrId, timestamp },
-                });
-                sentLiveHmr = true;
-              }
+      const resourceRebuildStart = performance.now();
+      if (affectedStylePaths.size > 0) {
+        try {
+          const overrides = await preprocessComponentStyles([...affectedStylePaths]);
+          if (overrides.length > 0) {
+            compiler.setResourceOverrides(overrides);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!options.suppressViteDiagnosticsLog) {
+            resolvedConfig?.logger?.error(msg);
+          }
+          ctx.server.ws.send({
+            type: 'error',
+            err: { message: msg, stack: '', id: cleanFile, plugin: 'ngrs:angular-compiler' },
+          });
+          options.onDevServerUpdate?.({ kind: 'error', file: cleanFile, message: msg });
+          if (supportsEnvironmentHotUpdate && isHtmlTemplateFile) {
+            pendingHandledComponentHtmlCount++;
+          }
+          return [];
+        }
+      }
+
+      const rebuildResult = compiler.rebuild(rebuildTargets);
+      const resourceRebuildMs = performance.now() - resourceRebuildStart;
+      for (const target of rebuildTargets) {
+        recordSnapshot(target);
+      }
+      recordSnapshot(matchedResourceFile);
+      recordSnapshot(cleanFile);
+      surfaceDiagnostics(rebuildResult.diagnostics, null, ctx.server);
+
+      const allOwners = new Set(directOwners);
+      for (const target of rebuildTargets) {
+        for (const owner of compiler.getAffectedComponentsForResource(target)) {
+          allOwners.add(owner);
+        }
+      }
+      const ownerList = [...allOwners];
+      const invalidatedOwnerMods = invalidateOwnerModules(ctx.server, ownerList);
+
+      if (enableHmr && rebuildResult.exitCode === 0) {
+        let sentLiveHmr = false;
+        const timestamp = Date.now();
+        for (const owner of ownerList) {
+          const hmrIds = compiler.getHmrIdsForFile(owner);
+          for (const hmrId of hmrIds) {
+            const updateCode = compiler.getHmrUpdateModule(hmrId);
+            if (updateCode) {
+              activeHmrUpdates.set(hmrId, updateCode);
+              ctx.server.ws.send({
+                type: 'custom',
+                event: 'angular:component-update',
+                data: { id: hmrId, timestamp },
+              });
+              sentLiveHmr = true;
             }
           }
-          if (sentLiveHmr) {
-            options.onDevServerUpdate?.({
-              kind: 'component-update',
-              file: cleanFile,
-              durationMs: resourceRebuildMs,
-            });
-            return passthroughCssMods;
-          }
         }
-
-        if (invalidatedOwnerMods.length > 0) {
+        if (sentLiveHmr) {
           options.onDevServerUpdate?.({
-            kind: 'reload',
-            file: cleanFile,
+            kind: 'component-update',
+            file: matchedResourceFile,
             durationMs: resourceRebuildMs,
           });
-          return [...invalidatedOwnerMods, ...passthroughCssMods];
+          if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
+            pendingHandledComponentHtmlCount++;
+          }
+          return passthroughCssMods;
         }
-        ctx.server.ws.send({ type: 'full-reload', path: '*' });
+      }
+
+      if (invalidatedOwnerMods.length > 0) {
         options.onDevServerUpdate?.({
           kind: 'reload',
           file: cleanFile,
           durationMs: resourceRebuildMs,
         });
-        return [];
+        return [...invalidatedOwnerMods, ...passthroughCssMods];
       }
-
-      // 2. Handle .ts / fileReplacements / tsconfig.json changes
-      if (isTsconfigChange) {
-        refreshTsconfigMappings(tsconfigPath);
-      }
-      const tsRebuildStart = performance.now();
-      compiler.rebuild([cleanFile]);
-      recordSnapshot(cleanFile);
-
-      // Check if newly added/edited component introduced new .scss resources
-      const postResources = compiler.getAllResources();
-      const uncompiledScss = postResources.filter((r) => {
-        if (!SASS_FILE_RE.test(r)) return false;
-        const norm = toPosixPath(path.resolve(workspaceRoot, r));
-        return !compiledComponentStyleCss.has(norm);
-      });
-      if (uncompiledScss.length > 0) {
-        const extraOverrides = await preprocessComponentStyles(uncompiledScss);
-        if (extraOverrides.length > 0) {
-          compiler.setResourceOverrides(extraOverrides);
-          compiler.rebuild(extraOverrides.map((o) => o.path));
-        }
-      }
-
-      const tsRebuildMs = performance.now() - tsRebuildStart;
-      surfaceDiagnostics(compiler.getDiagnostics(), null, ctx.server);
-
-      // Refresh HMR cache for modified .ts components if applicable and invalidate Vite moduleGraph
-      const changedTsPaths = [cleanFile];
-      for (const rep of normalizedReplacements) {
-        if (toPosixPath(rep.with) === normFile) {
-          changedTsPaths.push(rep.replace);
-        }
-      }
-      for (const tsPath of changedTsPaths) {
-        for (const hmrId of compiler.getHmrIdsForFile(tsPath)) {
-          const updateCode = compiler.getHmrUpdateModule(hmrId);
-          if (updateCode) {
-            activeHmrUpdates.set(hmrId, updateCode);
-          }
-        }
-      }
-
+      ctx.server.ws.send({ type: 'full-reload', path: '*' });
       options.onDevServerUpdate?.({
         kind: 'reload',
         file: cleanFile,
-        durationMs: tsRebuildMs,
+        durationMs: resourceRebuildMs,
       });
-
-      const invalidated = invalidateOwnerModules(ctx.server, changedTsPaths);
-      if (invalidated.length > 0) {
-        return invalidated;
+      if (supportsEnvironmentHotUpdate && isHtmlTemplateFile) {
+        pendingHandledComponentHtmlCount++;
       }
-      return ctx.modules;
-    },
-  };
+      return [];
+    }
+
+    // 2. Handle .ts / fileReplacements / tsconfig.json changes
+    if (isTsconfigChange) {
+      refreshTsconfigMappings(tsconfigPath);
+    }
+    const matchedTsFile =
+      candidates.find((c) => compiler.getEmittedModule?.(c) || compiler.getEmittedJs?.(c)) ||
+      cleanFile;
+    const tsRebuildStart = performance.now();
+    compiler.rebuild([matchedTsFile]);
+    recordSnapshot(matchedTsFile);
+    recordSnapshot(cleanFile);
+
+    // Check if newly added/edited component introduced new .scss resources
+    const postResources = compiler.getAllResources();
+    const uncompiledScss = postResources.filter((r) => {
+      if (!SASS_FILE_RE.test(r)) return false;
+      const norm = toPosixPath(path.resolve(workspaceRoot, r));
+      return !compiledComponentStyleCss.has(norm);
+    });
+    if (uncompiledScss.length > 0) {
+      const extraOverrides = await preprocessComponentStyles(uncompiledScss);
+      if (extraOverrides.length > 0) {
+        compiler.setResourceOverrides(extraOverrides);
+        compiler.rebuild(extraOverrides.map((o) => o.path));
+      }
+    }
+
+    const tsRebuildMs = performance.now() - tsRebuildStart;
+    surfaceDiagnostics(compiler.getDiagnostics(), null, ctx.server);
+
+    // Refresh HMR cache for modified .ts components if applicable and invalidate Vite moduleGraph
+    const changedTsPaths = [matchedTsFile];
+    for (const rep of normalizedReplacements) {
+      if (candidates.some((c) => toPosixPath(rep.with) === toPosixPath(c))) {
+        changedTsPaths.push(rep.replace);
+      }
+    }
+    for (const tsPath of changedTsPaths) {
+      for (const hmrId of compiler.getHmrIdsForFile(tsPath)) {
+        const updateCode = compiler.getHmrUpdateModule(hmrId);
+        if (updateCode) {
+          activeHmrUpdates.set(hmrId, updateCode);
+        }
+      }
+    }
+
+    options.onDevServerUpdate?.({
+      kind: 'reload',
+      file: matchedTsFile,
+      durationMs: tsRebuildMs,
+    });
+
+    const invalidated = invalidateOwnerModules(ctx.server, changedTsPaths);
+    if (invalidated.length > 0) {
+      return invalidated;
+    }
+    return ctx.modules;
+  }
 }
 
 /**

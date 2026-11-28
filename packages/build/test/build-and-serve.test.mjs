@@ -818,16 +818,94 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
     assert.equal(scriptRes.status, 200);
     assert.match(await scriptRes.text(), /__VENDOR_SCRIPT__ = 42/);
 
-    // 5. Modify `src/app/app.component.html` on disk and re-fetch `/src/app/app.component.ts`
-    // -> incremental `NgrsProgram::rebuild` serves updated template immediately!
+    // 5. Intercept HMR WebSocket payloads AFTER `/src/app/app.component.ts` was transformed
+    // (so `this.addWatchFile` has registered synthetic watched ModuleNodes for `.html`/`.scss`/partials),
+    // then modify `.html` twice, `.scss`, and `_vars.scss` partial — verifying `angular:component-update`
+    // fires WITHOUT any spurious Vite `full-reload`!
+    const hmrEvents = [];
+    const recordWsPayload = (payload) => {
+      hmrEvents.push(payload);
+    };
+    const origWsSend = srv.server.ws.send.bind(srv.server.ws);
+    srv.server.ws.send = (...args) => {
+      recordWsPayload(args[0]);
+      return origWsSend(...args);
+    };
+    if (srv.server.environments?.client?.hot) {
+      const origHotSend = srv.server.environments.client.hot.send.bind(
+        srv.server.environments.client.hot,
+      );
+      srv.server.environments.client.hot.send = (...args) => {
+        recordWsPayload(args[0]);
+        return origHotSend(...args);
+      };
+    }
+
+    const waitForComponentUpdate = async (prevCount) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const compUpdates = hmrEvents.filter(
+          (e) => e && typeof e === 'object' && e.type === 'custom' && e.event === 'angular:component-update',
+        );
+        if (compUpdates.length > prevCount) {
+          await new Promise((r) => setTimeout(r, 80));
+          return compUpdates[compUpdates.length - 1];
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.fail(`Timed out waiting for angular:component-update (events=${JSON.stringify(hmrEvents)})`);
+    };
+
+    const htmlPath = path.join(dir, 'src', 'app', 'app.component.html');
     await writeFile(
-      path.join(dir, 'src', 'app', 'app.component.html'),
-      `<main libTooltip>Hot Reloaded Banner: {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,
+      htmlPath,
+      `<main libTooltip>Hot Reloaded Banner 1: {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,
     );
+    const upd1 = await waitForComponentUpdate(0);
+    assert.ok(upd1.data?.id);
+
+    const prevUpdates1 = hmrEvents.filter(
+      (e) => e?.type === 'custom' && e?.event === 'angular:component-update',
+    ).length;
+    await writeFile(
+      htmlPath,
+      `<main libTooltip>Hot Reloaded Banner 2: {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,
+    );
+    const upd2 = await waitForComponentUpdate(prevUpdates1);
+    const hmrModRes = await fetch(
+      `${srv.baseUrl}src/app/@ng/component?c=${upd2.data.id}&t=${upd2.data.timestamp}`,
+    );
+    assert.equal(hmrModRes.status, 200);
+    assert.match(await hmrModRes.text(), /Hot Reloaded Banner 2:/);
+
+    const prevUpdates2 = hmrEvents.filter(
+      (e) => e?.type === 'custom' && e?.event === 'angular:component-update',
+    ).length;
+    await writeFile(
+      path.join(dir, 'src', 'app', 'app.component.scss'),
+      `@use 'vars';\n:host { display: block; border-top: 4px solid vars.$primary; }\nmain { color: rgb(11, 22, 33); }\n`,
+    );
+    const upd3 = await waitForComponentUpdate(prevUpdates2);
+    const hmrStyleRes = await fetch(
+      `${srv.baseUrl}src/app/@ng/component?c=${upd3.data.id}&t=${upd3.data.timestamp}`,
+    );
+    assert.match(await hmrStyleRes.text(), /rgb\(11,\s*22,\s*33\)/);
+
+    const fullReloads = hmrEvents.filter((e) => e && typeof e === 'object' && e.type === 'full-reload');
+    assert.equal(
+      fullReloads.length,
+      0,
+      `Component .html / .scss HMR must NEVER trigger full-reload, got: ${JSON.stringify(fullReloads)}`,
+    );
+    assert.ok(
+      serveInfoLogs.some((l) => l.includes('Component update sent to client(s).')),
+      'Expected dev-server logger to report Component update sent to client(s).',
+    );
+
     const appCompRes2 = await fetch(`${srv.baseUrl}src/app/app.component.ts`);
     assert.equal(appCompRes2.status, 200);
     const appCompJs2 = await appCompRes2.text();
-    assert.match(appCompJs2, /Hot Reloaded Banner:/);
+    assert.match(appCompJs2, /Hot Reloaded Banner 2:/);
     assert.doesNotMatch(appCompJs2, /Running in/);
 
     break;

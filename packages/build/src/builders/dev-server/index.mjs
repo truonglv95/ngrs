@@ -493,6 +493,7 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
           pathname === '/' ||
           pathname === '/index.html' ||
           pathname.startsWith('/@') ||
+          pathname.endsWith('/@ng/component') ||
           pathname.startsWith('/node_modules/')
         ) {
           next();

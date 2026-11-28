@@ -427,3 +427,82 @@ test('@ngrs/vite Vite 8 dev server pre-bundles Partial-Ivy deps with Rolldown, s
   const compRes3 = await fetch(`${baseUrl}/src/app/app.component.ts`);
   assert.match(await compRes3.text(), /rgb\(200,\s*100,\s*50\)/);
 });
+
+test('@ngrs/vite handleHotUpdate sends angular:component-update with zero full-reload on watched .html, .scss, and partial edits', async (t) => {
+  const dir = await createTempAngularFixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const server = await createServer({
+    configFile: false,
+    root: dir,
+    logLevel: 'silent',
+    cacheDir: path.join(dir, '.vite-cache-watch'),
+    optimizeDeps: { noDiscovery: true },
+    plugins: angular({
+      tsconfig: 'tsconfig.app.json',
+      workspaceRoot: dir,
+      hmr: true,
+      stylePreprocessorOptions: {
+        includePaths: ['src/styles'],
+      },
+    }),
+    server: { port: 0 },
+  });
+  await server.listen();
+  t.after(() => server.close());
+
+  const wsPayloads = [];
+  const origWsSend = server.ws.send.bind(server.ws);
+  server.ws.send = (...args) => {
+    wsPayloads.push(args[0]);
+    return origWsSend(...args);
+  };
+  if (server.environments?.client?.hot) {
+    const origHotSend = server.environments.client.hot.send.bind(server.environments.client.hot);
+    server.environments.client.hot.send = (...args) => {
+      wsPayloads.push(args[0]);
+      return origHotSend(...args);
+    };
+  }
+
+  // Transform component first so `this.addWatchFile` registers `.html`, `.scss`, and `_tokens.scss`
+  const tx = await server.transformRequest('/src/app/app.component.ts');
+  assert.ok(tx?.code.includes('AppComponent_HmrLoad'));
+
+  const waitForUpdates = async (minCount) => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const count = wsPayloads.filter(
+        (p) => p?.type === 'custom' && p?.event === 'angular:component-update',
+      ).length;
+      if (count >= minCount) {
+        await new Promise((r) => setTimeout(r, 80));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.fail(`Timed out waiting for ${minCount} angular:component-update events`);
+  };
+
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.html'),
+    `<div class="hero" uiHighlight><h1>Live Watcher HTML HMR: {{ mode }}</h1><ui-badge></ui-badge></div>\n`,
+  );
+  await waitForUpdates(1);
+
+  const countBeforeScss = wsPayloads.filter(
+    (p) => p?.type === 'custom' && p?.event === 'angular:component-update',
+  ).length;
+  await writeFile(
+    path.join(dir, 'src', 'styles', '_tokens.scss'),
+    `$brand-color: rgb(99, 88, 77);\n`,
+  );
+  await waitForUpdates(countBeforeScss + 1);
+
+  const fullReloads = wsPayloads.filter((p) => p?.type === 'full-reload');
+  assert.equal(
+    fullReloads.length,
+    0,
+    `Expected zero full-reload events on .html / partial .scss edits, got: ${JSON.stringify(fullReloads)}`,
+  );
+});
