@@ -123,6 +123,9 @@ function main() {
       const destDir = path.join(NPM_PLATFORMS_DIR, matchedTarget.npmDir);
       fs.mkdirSync(destDir, { recursive: true });
       const destNode = path.join(destDir, matchedTarget.nodeFile);
+      if (fs.existsSync(destNode)) {
+        fs.unlinkSync(destNode);
+      }
       fs.copyFileSync(emittedInNapi, destNode);
       fs.unlinkSync(emittedInNapi);
       console.log(

@@ -835,7 +835,7 @@ function __napiStampBindingTarget(exportsObject, target) {
 // linked import resolves to `undefined`.
 module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)
 module.exports = nativeBinding
-module.exports.NapiProjectCompiler = nativeBinding.NapiProjectCompiler
+module.exports.NgrsProgram = nativeBinding.NgrsProgram
 module.exports.compileProjectOnDisk = nativeBinding.compileProjectOnDisk
 module.exports.compileSass = nativeBinding.compileSass
 module.exports.compileSassString = nativeBinding.compileSassString

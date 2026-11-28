@@ -401,7 +401,7 @@ test('@ngrs/vite Vite 8 dev server pre-bundles Partial-Ivy deps with Rolldown, s
   assert.match(await initHmrRes.text(), /export default null/);
 
   // Modify external HTML template on disk and immediately re-fetch /src/app/app.component.ts via HTTP
-  // (even with `watch: null`, @ngrs/vite detects the resource edit and runs incremental NapiProjectCompiler::rebuild!)
+  // (even with `watch: null`, @ngrs/vite detects the resource edit and runs incremental NgrsProgram::rebuild!)
   const htmlFile = path.join(dir, 'src', 'app', 'app.component.html');
   await writeFile(
     htmlFile,

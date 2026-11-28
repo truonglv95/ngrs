@@ -165,7 +165,7 @@ if (!globalThis[ANGULAR_TESTBED_SETUP]) {
 /**
  * First-class Vitest plugin for Angular (`@ngrs/vite/testing`).
  * Configures Angular `TestBed` (`BrowserTestingModule` + `happy-dom` + zoneless / `zone.js/testing`),
- * compiles `*.spec.ts` + components/templates/SCSS via native Rust `NapiProjectCompiler`, and links
+ * compiles `*.spec.ts` + components/templates/SCSS via native Rust `NgrsProgram`, and links
  * all Partial-Ivy `node_modules` packages via native Rust Ivy Linker.
  *
  * @param {import('./testing.js').AngularTestingPluginOptions} [options]

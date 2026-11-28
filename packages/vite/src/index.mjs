@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const napi = require('@ngrs/compiler');
 
 const {
-  NapiProjectCompiler,
+  NgrsProgram,
   needsLinking,
   linkFile,
   linkFileAsync,
@@ -380,9 +380,9 @@ async function compileSassResource(filePath, includePaths, sassOptions, workspac
 /**
  * Formats an array of `@ngrs/compiler` diagnostics into human-readable compiler messages.
  *
- * @param {import('@ngrs/compiler').NapiDiagnostic[]} diagnostics
+ * @param {import('@ngrs/compiler').NgrsDiagnostic[]} diagnostics
  * @param {string} [rootDir]
- * @returns {{ warnings: string[], errors: string[], firstError?: import('@ngrs/compiler').NapiDiagnostic }}
+ * @returns {{ warnings: string[], errors: string[], firstError?: import('@ngrs/compiler').NgrsDiagnostic }}
  */
 export function formatDiagnostics(diagnostics, rootDir = process.cwd()) {
   const warnings = [];
@@ -528,7 +528,7 @@ export function createEsbuildLinkerPlugin(options = {}) {
  * Plugin 1: `ngrs:angular-compiler`
  *
  * Stateful incremental Angular TypeScript + Ivy template/style compiler backed by
- * `NapiProjectCompiler` (`@ngrs/compiler`).
+ * `NgrsProgram` (`@ngrs/compiler`).
  *
  * @param {import('./index.js').AngularVitePluginOptions} [options]
  * @returns {import('vite').Plugin}
@@ -1044,7 +1044,7 @@ export function angularCompilerPlugin(options = {}) {
         !isTestMode &&
         modeName !== 'experimental-local' &&
         (options.deferTypecheck ?? true) &&
-        typeof NapiProjectCompiler.prototype.finishDeferredTypecheckAsync === 'function';
+        typeof NgrsProgram.prototype.finishDeferredTypecheckAsync === 'function';
 
       const hasCustomJsSass = Boolean(
         options.stylePreprocessorOptions?.sass?.functions !== undefined ||
@@ -1052,9 +1052,9 @@ export function angularCompilerPlugin(options = {}) {
       );
       const canUseNativeExternalSass =
         !hasCustomJsSass &&
-        typeof NapiProjectCompiler.prototype.getUncompiledExternalSassFiles === 'function';
+        typeof NgrsProgram.prototype.getUncompiledExternalSassFiles === 'function';
 
-      compiler = NapiProjectCompiler.open(tsconfigPath, {
+      compiler = NgrsProgram.open(tsconfigPath, {
         fileReplacements: normalizedReplacements,
         hmr: enableHmr,
         sourceMap: enableSourceMap,

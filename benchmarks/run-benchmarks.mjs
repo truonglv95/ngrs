@@ -954,7 +954,7 @@ async function executeWorkerMode(mode) {
   if (mode === 'incr-rust') {
     const napi = reqRoot('@ngrs/compiler');
     const appDir = path.join(TMP_DIR, 'suite1-medium-150');
-    const comp = napi.NapiProjectCompiler.open(path.join(appDir, 'tsconfig.ngrs.json'), {
+    const comp = napi.NgrsProgram.open(path.join(appDir, 'tsconfig.ngrs.json'), {
       hmr: true,
       sourceMap: false,
     });
@@ -1385,9 +1385,9 @@ async function runSuite3() {
   const origHtml = fs.readFileSync(targetHtml, 'utf8');
   const origTs = fs.readFileSync(targetTs, 'utf8');
 
-  // 1. Open stateful Rust NapiProjectCompiler
+  // 1. Open stateful Rust NgrsProgram
   const rustOpenStart = performance.now();
-  const rustCompiler = napi.NapiProjectCompiler.open(path.join(appDir, 'tsconfig.ngrs.json'), {
+  const rustCompiler = napi.NgrsProgram.open(path.join(appDir, 'tsconfig.ngrs.json'), {
     hmr: true,
     sourceMap: false,
   });

@@ -24,7 +24,7 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
    - Verifies zero errors and zero unlinked `ɵɵngDeclare*` calls in both outputs.
 
 3. **Suite 3 — Incremental Rebuild Latency (150-Component Medium App — In-Memory Dev Loop)**
-   - Compares stateful `@ngrs/compiler` `NapiProjectCompiler` (`open` + `rebuild([changedFile])`) against official `@angular/compiler-cli` `NgtscProgram` incremental reuse (`new NgtscProgram(rootNames, options, host, prevProgram)`):
+   - Compares stateful `@ngrs/compiler` `NgrsProgram` (`open` + `rebuild([changedFile])`) against official `@angular/compiler-cli` `NgtscProgram` incremental reuse (`new NgtscProgram(rootNames, options, host, prevProgram)`):
      - **Case 3A**: Single component `.html` template edit
      - **Case 3B**: Single component `.ts` class edit
 

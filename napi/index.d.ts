@@ -14,26 +14,26 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  * in-memory output capture and optional `fileReplacements` overlay) for Vite dev-server and
  * `@ngrs/build` production builds.
  */
-export declare class NapiProjectCompiler {
+export declare class NgrsProgram {
   /**
    * Opens an Angular project from `tsconfig.json` / `tsconfig.app.json` (or its directory) on
    * disk, applies any `fileReplacements` / HMR / sourcemap / compilation-mode overrides, builds
    * a single-threaded TypeScript + Angular program, and caches initial emitted JS, `.d.ts`,
    * diagnostics, and external template/style resource dependencies.
    */
-  static open(tsconfigPath: string, options?: NapiProjectOptions | undefined | null): NapiProjectCompiler
+  static open(tsconfigPath: string, options?: NgrsProgramOptions | undefined | null): NgrsProgram
   /**
    * Spawns a dedicated 64 MiB Rust OS thread running full TypeScript + Angular template +
    * extended diagnostics concurrently while Vite / Rolldown bundles emitted JavaScript.
    */
   startDeferredTypecheck(): void
   /** Synchronously joins any in-flight deferred typecheck thread and returns all diagnostics. */
-  finishDeferredTypecheck(): Array<NapiDiagnostic>
+  finishDeferredTypecheck(): Array<NgrsDiagnostic>
   /**
-   * Returns a `Promise<NapiDiagnostic[]>` that joins the background Rust typecheck OS thread on
+   * Returns a `Promise<NgrsDiagnostic[]>` that joins the background Rust typecheck OS thread on
    * libuv's worker pool without blocking the Node.js main thread while Rolldown finishes bundling.
    */
-  finishDeferredTypecheckAsync(): Promise<Array<NapiDiagnostic>>
+  finishDeferredTypecheckAsync(): Promise<Array<NgrsDiagnostic>>
   /**
    * Looks up cached emitted JavaScript for `file_path` (accepting `.ts`/`.tsx`/`.mts`/`.cts`
    * source paths, `.js`/`.mjs`/`.cjs` output paths, relative paths, symlinked or canonical
@@ -44,7 +44,7 @@ export declare class NapiProjectCompiler {
    * Returns separated `{ code, map }` for `file_path` directly without Base64 encoding or regex
    * extraction on the JavaScript side.
    */
-  getEmittedModule(filePath: string): NapiEmittedModule | null
+  getEmittedModule(filePath: string): EmittedModule | null
   /** Returns the compiled CSS text produced by native `grass_compiler` for `style_path`, if any. */
   getCompiledStyleCss(stylePath: string): string | null
   /**
@@ -58,9 +58,9 @@ export declare class NapiProjectCompiler {
    */
   getUncompiledExternalSassFiles(): Array<string>
   /** Returns all currently cached emitted JavaScript / `.d.ts` files for the project. */
-  getAllEmittedFiles(): Array<NapiEmittedFile>
+  getAllEmittedFiles(): Array<EmittedFile>
   /** Returns diagnostics from the most recent compilation (`open` or `rebuild`). */
-  getDiagnostics(): Array<NapiDiagnostic>
+  getDiagnostics(): Array<NgrsDiagnostic>
   /**
    * Returns absolute paths of external template and stylesheet resources (`.html`, `.css`,
    * `.scss`, etc.) referenced by a `.ts` component file.
@@ -86,7 +86,7 @@ export declare class NapiProjectCompiler {
    * compiled to CSS via Dart Sass) so subsequent [`Self::rebuild`] calls encapsulate the
    * preprocessed CSS directly.
    */
-  setResourceOverrides(files: Array<NapiVirtualFile>): void
+  setResourceOverrides(files: Array<VirtualFile>): void
   /** Clears all in-memory resource overrides registered via [`Self::set_resource_overrides`]. */
   clearResourceOverrides(): void
   /**
@@ -105,14 +105,21 @@ export declare class NapiProjectCompiler {
    * `fileReplacements` targets, or `tsconfig.json`) are modified on disk, updating cached JS,
    * `.d.ts`, diagnostics, and resource dependency graphs.
    */
-  rebuild(changedFiles: Array<string>): NapiRebuildResult
+  rebuild(changedFiles: Array<string>): RebuildResult
 }
 
 /**
  * Compiles an Angular TypeScript project from disk given a path to `tsconfig.json` (or its
  * containing directory) using [`OsFileSystem`] and [`perform_compilation`].
  */
-export declare function compileProjectOnDisk(tsconfigPath: string): NapiCompileResult
+export declare function compileProjectOnDisk(tsconfigPath: string): CompileResult
+
+/** Full compilation output returned by [`transform_angular_files`] and [`compile_project_on_disk`]. */
+export interface CompileResult {
+  files: Array<EmittedFile>
+  diagnostics: Array<NgrsDiagnostic>
+  exitCode: number
+}
 
 /**
  * Compiles a `.scss` or `.sass` stylesheet file on disk to CSS using the pure-Rust
@@ -127,25 +134,67 @@ export declare function compileSassString(source: string, loadPaths?: Array<stri
  * Compiles a `.scss` or `.sass` stylesheet file on disk to CSS and returns all resolved file
  * paths read during compilation (`@use` / `@forward` / `@import` partials) for Vite HMR tracking.
  */
-export declare function compileSassWithDeps(filePath: string, loadPaths?: Array<string> | undefined | null, minify?: boolean | undefined | null): NapiSassResult
+export declare function compileSassWithDeps(filePath: string, loadPaths?: Array<string> | undefined | null, minify?: boolean | undefined | null): SassResult
 
 /**
  * Compiles an Angular HTML template and optional component styles directly into Ivy JavaScript
  * (`ɵɵdefineComponent` or `ɵɵngDeclareComponent` in `"partial"` mode).
  */
-export declare function compileTemplate(template: string, componentName: string, selector: string, options?: NapiTemplateOptions | undefined | null): NapiTemplateCompileResult
+export declare function compileTemplate(template: string, componentName: string, selector: string, options?: TemplateOptions | undefined | null): TemplateCompileResult
+
+/** Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file. */
+export interface EmittedFile {
+  path: string
+  js: string
+  dts?: string
+}
+
+/** Emitted JavaScript module and optional raw V3 source-map JSON string (avoiding inline Base64 roundtrips). */
+export interface EmittedModule {
+  code: string
+  map?: string
+}
 
 /**
  * Extracts `i18n` messages across an entire Angular `tsconfig.json` project on disk and writes
  * the resulting translation bundle (`messages.xlf`, `messages.xmb`, etc.).
  */
-export declare function extractI18nForProject(tsconfigPath: string, options?: NapiExtractI18NOptions | undefined | null): NapiProjectI18NResult
+export declare function extractI18nForProject(tsconfigPath: string, options?: ExtractI18nOptions | undefined | null): ProjectI18nResult
 
 /**
  * Extracts `i18n` messages from an Angular HTML template and serializes them into `xlf`
  * (XLIFF 1.2, default), `xlf2` (XLIFF 2.0), or `xmb`.
  */
-export declare function extractI18nFromTemplate(html: string, format?: string | undefined | null, locale?: string | undefined | null): NapiI18NResult
+export declare function extractI18nFromTemplate(html: string, format?: string | undefined | null, locale?: string | undefined | null): I18nResult
+
+/** Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`]. */
+export interface ExtractI18nOptions {
+  format?: string
+  locale?: string
+  outputPath?: string
+  outFile?: string
+}
+
+/** File replacement rule (`angular.json` `fileReplacements` entry) mapping `replace` -> `with`. */
+export interface FileReplacement {
+  replace: string
+  with: string
+}
+
+/** Output of [`extract_i18n_from_template`]. */
+export interface I18nResult {
+  bundleContent: string
+  messageCount: number
+  diagnostics: Array<NgrsDiagnostic>
+}
+
+/** Options controlling Angular Ivy partial-declaration linking via [`link_file`]. */
+export interface LinkerOptions {
+  sourceMapping?: boolean
+  linkerJitMode?: boolean
+  unknownDeclarationVersionHandling?: string
+  optimizeForBundling?: boolean
+}
 
 /**
  * Links partially compiled Angular Ivy declarations (`ɵɵngDeclareComponent`,
@@ -153,20 +202,27 @@ export declare function extractI18nFromTemplate(html: string, format?: string | 
  * `ɵɵngDeclareFactory`, etc.) in `.js`/`.mjs` files into full Ivy runtime definitions
  * (`ɵɵdefine*`).
  */
-export declare function linkFile(path: string, source: string, options?: NapiLinkerOptions | undefined | null): NapiLinkResult
+export declare function linkFile(path: string, source: string, options?: LinkerOptions | undefined | null): LinkResult
 
-/** Asynchronous worker-pool variant of [`link_file`] returning `Promise<NapiLinkResult>`. */
-export declare function linkFileAsync(path: string, source: string, options?: NapiLinkerOptions | undefined | null): Promise<NapiLinkResult>
+/** Asynchronous worker-pool variant of [`link_file`] returning `Promise<LinkResult>`. */
+export declare function linkFileAsync(path: string, source: string, options?: LinkerOptions | undefined | null): Promise<LinkResult>
 
-/** Full compilation output returned by [`transform_angular_files`] and [`compile_project_on_disk`]. */
-export interface NapiCompileResult {
-  files: Array<NapiEmittedFile>
-  diagnostics: Array<NapiDiagnostic>
-  exitCode: number
+/** Output of [`link_file`]. */
+export interface LinkResult {
+  code: string
+  sourceMap?: string
+  linked: boolean
+  diagnostics: Array<NgrsDiagnostic>
 }
 
+/**
+ * Fast pre-check returning `true` if `source` contains any `ɵɵngDeclare*` Angular partial
+ * declaration function names and may require Ivy linking.
+ */
+export declare function needsLinking(path: string, source: string): boolean
+
 /** Compiler or template diagnostic returned across the N-API boundary. */
-export interface NapiDiagnostic {
+export interface NgrsDiagnostic {
   code: number
   category: string
   message: string
@@ -177,70 +233,13 @@ export interface NapiDiagnostic {
   column?: number
 }
 
-/** Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file. */
-export interface NapiEmittedFile {
-  path: string
-  js: string
-  dts?: string
-}
-
-/** Emitted JavaScript module and optional raw V3 source-map JSON string (avoiding inline Base64 roundtrips). */
-export interface NapiEmittedModule {
-  code: string
-  map?: string
-}
-
-/** Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`]. */
-export interface NapiExtractI18NOptions {
-  format?: string
-  locale?: string
-  outputPath?: string
-  outFile?: string
-}
-
-/** File replacement rule (`angular.json` `fileReplacements` entry) mapping `replace` -> `with`. */
-export interface NapiFileReplacement {
-  replace: string
-  with: string
-}
-
-/** Output of [`extract_i18n_from_template`]. */
-export interface NapiI18NResult {
-  bundleContent: string
-  messageCount: number
-  diagnostics: Array<NapiDiagnostic>
-}
-
-/** Options controlling Angular Ivy partial-declaration linking via [`link_file`]. */
-export interface NapiLinkerOptions {
-  sourceMapping?: boolean
-  linkerJitMode?: boolean
-  unknownDeclarationVersionHandling?: string
-  optimizeForBundling?: boolean
-}
-
-/** Output of [`link_file`]. */
-export interface NapiLinkResult {
-  code: string
-  sourceMap?: string
-  linked: boolean
-  diagnostics: Array<NapiDiagnostic>
-}
-
-/** Output of [`extract_i18n_for_project`]. */
-export interface NapiProjectI18NResult {
-  outputFiles: Array<string>
-  diagnostics: Array<NapiDiagnostic>
-  exitCode: number
-}
-
-/** Options controlling stateful project compilation via [`NapiProjectCompiler::open`]. */
-export interface NapiProjectOptions {
-  fileReplacements?: Array<NapiFileReplacement>
+/** Options controlling stateful project compilation via [`NgrsProgram::open`]. */
+export interface NgrsProgramOptions {
+  fileReplacements?: Array<FileReplacement>
   hmr?: boolean
   sourceMap?: boolean
   compilationMode?: string
-  resourceOverrides?: Array<NapiVirtualFile>
+  resourceOverrides?: Array<VirtualFile>
   singleThreaded?: boolean
   emitDts?: boolean
   deferTypecheck?: boolean
@@ -251,54 +250,25 @@ export interface NapiProjectOptions {
   disableNativeExternalSass?: boolean
 }
 
-/** Output returned by [`NapiProjectCompiler::rebuild`]. */
-export interface NapiRebuildResult {
-  emittedFiles: Array<NapiEmittedFile>
-  diagnostics: Array<NapiDiagnostic>
+/** Output of [`extract_i18n_for_project`]. */
+export interface ProjectI18nResult {
+  outputFiles: Array<string>
+  diagnostics: Array<NgrsDiagnostic>
+  exitCode: number
+}
+
+/** Output returned by [`NgrsProgram::rebuild`]. */
+export interface RebuildResult {
+  emittedFiles: Array<EmittedFile>
+  diagnostics: Array<NgrsDiagnostic>
   exitCode: number
 }
 
 /** Output of [`compile_sass_with_deps`]. */
-export interface NapiSassResult {
+export interface SassResult {
   css: string
   loadedFiles: Array<string>
 }
-
-/** Output of [`compile_template`]. */
-export interface NapiTemplateCompileResult {
-  jsCode: string
-  styles: Array<string>
-  diagnostics: Array<NapiDiagnostic>
-}
-
-/** Options controlling standalone HTML template compilation via [`compile_template`]. */
-export interface NapiTemplateOptions {
-  preserveWhitespaces?: boolean
-  encapsulation?: string
-  styles?: Array<string>
-  isStandalone?: boolean
-  compilationMode?: string
-}
-
-/** Options controlling in-memory Angular file transformation via [`transform_angular_files`]. */
-export interface NapiTransformOptions {
-  compilationMode?: string
-  sourceMap?: boolean
-  strictTemplates?: boolean
-  additionalFiles?: Array<NapiVirtualFile>
-}
-
-/** Virtual file entry (`path` + UTF-8 `content`) for in-memory compilation. */
-export interface NapiVirtualFile {
-  path: string
-  content: string
-}
-
-/**
- * Fast pre-check returning `true` if `source` contains any `ɵɵngDeclare*` Angular partial
- * declaration function names and may require Ivy linking.
- */
-export declare function needsLinking(path: string, source: string): boolean
 
 /**
  * Encapsulates component CSS with `ViewEncapsulation.Emulated` attribute selectors via
@@ -306,11 +276,41 @@ export declare function needsLinking(path: string, source: string): boolean
  */
 export declare function shimStyles(css: string, contentAttr: string, hostAttr: string): string
 
+/** Output of [`compile_template`]. */
+export interface TemplateCompileResult {
+  jsCode: string
+  styles: Array<string>
+  diagnostics: Array<NgrsDiagnostic>
+}
+
+/** Options controlling standalone HTML template compilation via [`compile_template`]. */
+export interface TemplateOptions {
+  preserveWhitespaces?: boolean
+  encapsulation?: string
+  styles?: Array<string>
+  isStandalone?: boolean
+  compilationMode?: string
+}
+
 /**
  * Compiles one or more `.ts`/`.html`/`.css` files in-memory via [`MockFileSystemPosix`] and
  * [`NgCompiler`], supporting `"full"`, `"partial"`, and `"experimental-local"` modes.
  */
-export declare function transformAngularFiles(files: Array<NapiVirtualFile>, options?: NapiTransformOptions | undefined | null): NapiCompileResult
+export declare function transformAngularFiles(files: Array<VirtualFile>, options?: TransformOptions | undefined | null): CompileResult
+
+/** Options controlling in-memory Angular file transformation via [`transform_angular_files`]. */
+export interface TransformOptions {
+  compilationMode?: string
+  sourceMap?: boolean
+  strictTemplates?: boolean
+  additionalFiles?: Array<VirtualFile>
+}
 
 /** Returns the `ngrs_napi` crate version. */
 export declare function version(): string
+
+/** Virtual file entry (`path` + UTF-8 `content`) for in-memory compilation. */
+export interface VirtualFile {
+  path: string
+  content: string
+}

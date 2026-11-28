@@ -819,7 +819,7 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
     assert.match(await scriptRes.text(), /__VENDOR_SCRIPT__ = 42/);
 
     // 5. Modify `src/app/app.component.html` on disk and re-fetch `/src/app/app.component.ts`
-    // -> incremental `NapiProjectCompiler::rebuild` serves updated template immediately!
+    // -> incremental `NgrsProgram::rebuild` serves updated template immediately!
     await writeFile(
       path.join(dir, 'src', 'app', 'app.component.html'),
       `<main libTooltip>Hot Reloaded Banner: {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,

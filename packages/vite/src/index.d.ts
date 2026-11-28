@@ -1,4 +1,4 @@
-import type { NapiDiagnostic, NapiFileReplacement } from '@ngrs/compiler';
+import type { FileReplacement, NgrsDiagnostic } from '@ngrs/compiler';
 import type { Plugin } from 'vite';
 
 export interface AngularStylePreprocessorOptions {
@@ -32,7 +32,7 @@ export interface AngularVitePluginOptions {
   /**
    * File replacements (`angular.json` `fileReplacements` array).
    */
-  fileReplacements?: NapiFileReplacement[];
+  fileReplacements?: FileReplacement[];
   /**
    * Enable Angular Hot Module Replacement (defaults to `true` in `serve`, `false` in `build`).
    */
@@ -72,13 +72,13 @@ export interface AngularVitePluginOptions {
   /**
    * Optional observer callback receiving compiler diagnostics after each build/rebuild.
    */
-  onDiagnostics?: (diagnostics: NapiDiagnostic[]) => void;
+  onDiagnostics?: (diagnostics: NgrsDiagnostic[]) => void;
   /**
    * Optional observer callback receiving component stylesheet byte sizes (used for budget checks).
    */
   onComponentStylesCollected?: (styles: CollectedComponentStyle[]) => void;
   /**
-   * Emit `.d.ts` declaration files in `NapiProjectCompiler` (defaults to `false` for bundler builds).
+   * Emit `.d.ts` declaration files in `NgrsProgram` (defaults to `false` for bundler builds).
    */
   emitDts?: boolean;
   /**
@@ -108,12 +108,12 @@ export interface AngularVitePluginOptions {
 export declare const isRolldownVite: boolean;
 
 export declare function formatDiagnostics(
-  diagnostics: NapiDiagnostic[],
+  diagnostics: NgrsDiagnostic[],
   rootDir?: string,
 ): {
   warnings: string[];
   errors: string[];
-  firstError?: NapiDiagnostic;
+  firstError?: NgrsDiagnostic;
 };
 
 export declare function createRolldownLinkerPlugin(options?: AngularLinkerOptions): {

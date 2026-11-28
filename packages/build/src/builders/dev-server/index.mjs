@@ -97,7 +97,7 @@ function resolveLocalModulePath(fromFile, specifier, replacementMap) {
 
 /**
  * Computes initial dev-mode bundle statistics (`Initial chunk files` + `Lazy chunk files`) in
- * sub-millisecond time directly from `NapiProjectCompiler`'s warm emitted JS graph + global entries.
+ * sub-millisecond time directly from `NgrsProgram`'s warm emitted JS graph + global entries.
  */
 async function collectDevServerInitialStats(compiler, appOptions) {
   const replacementMap = new Map();

@@ -6,7 +6,7 @@
 //! - In-memory TypeScript + Angular transformation (`transform_angular_files` in `full`, `partial`,
 //!   and `experimental-local` modes)
 //! - Full disk-based `tsconfig.json` compilation (`compile_project_on_disk`)
-//! - Stateful incremental `tsconfig.json` project compilation (`NapiProjectCompiler`)
+//! - Stateful incremental `tsconfig.json` project compilation (`NgrsProgram`)
 //! - Template i18n message extraction (`extract_i18n_from_template` in `xlf`, `xlf2`, and `xmb`)
 //! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
 
@@ -80,7 +80,7 @@ const HOST_ATTR_PLACEHOLDER: &str = "_nghost-%COMP%";
 /// Compiler or template diagnostic returned across the N-API boundary.
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiDiagnostic {
+pub struct NgrsDiagnostic {
     pub code: i32,
     pub category: String,
     pub message: String,
@@ -94,7 +94,7 @@ pub struct NapiDiagnostic {
 /// Options controlling standalone HTML template compilation via [`compile_template`].
 #[napi(object)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NapiTemplateOptions {
+pub struct TemplateOptions {
     pub preserve_whitespaces: Option<bool>,
     pub encapsulation: Option<String>,
     pub styles: Option<Vec<String>>,
@@ -105,26 +105,26 @@ pub struct NapiTemplateOptions {
 /// Output of [`compile_template`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiTemplateCompileResult {
+pub struct TemplateCompileResult {
     pub js_code: String,
     pub styles: Vec<String>,
-    pub diagnostics: Vec<NapiDiagnostic>,
+    pub diagnostics: Vec<NgrsDiagnostic>,
 }
 
 /// Options controlling in-memory Angular file transformation via [`transform_angular_files`].
 #[napi(object)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NapiTransformOptions {
+pub struct TransformOptions {
     pub compilation_mode: Option<String>,
     pub source_map: Option<bool>,
     pub strict_templates: Option<bool>,
-    pub additional_files: Option<Vec<NapiVirtualFile>>,
+    pub additional_files: Option<Vec<VirtualFile>>,
 }
 
 /// Virtual file entry (`path` + UTF-8 `content`) for in-memory compilation.
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiVirtualFile {
+pub struct VirtualFile {
     pub path: String,
     pub content: String,
 }
@@ -132,7 +132,7 @@ pub struct NapiVirtualFile {
 /// Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file.
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiEmittedFile {
+pub struct EmittedFile {
     pub path: String,
     pub js: String,
     pub dts: Option<String>,
@@ -141,7 +141,7 @@ pub struct NapiEmittedFile {
 /// Emitted JavaScript module and optional raw V3 source-map JSON string (avoiding inline Base64 roundtrips).
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiEmittedModule {
+pub struct EmittedModule {
     pub code: String,
     pub map: Option<String>,
 }
@@ -149,25 +149,25 @@ pub struct NapiEmittedModule {
 /// Full compilation output returned by [`transform_angular_files`] and [`compile_project_on_disk`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiCompileResult {
-    pub files: Vec<NapiEmittedFile>,
-    pub diagnostics: Vec<NapiDiagnostic>,
+pub struct CompileResult {
+    pub files: Vec<EmittedFile>,
+    pub diagnostics: Vec<NgrsDiagnostic>,
     pub exit_code: i32,
 }
 
 /// Output of [`extract_i18n_from_template`].
-#[napi(object)]
+#[napi(object, js_name = "I18nResult")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiI18nResult {
+pub struct I18nResult {
     pub bundle_content: String,
     pub message_count: u32,
-    pub diagnostics: Vec<NapiDiagnostic>,
+    pub diagnostics: Vec<NgrsDiagnostic>,
 }
 
 /// Options controlling Angular Ivy partial-declaration linking via [`link_file`].
 #[napi(object)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NapiLinkerOptions {
+pub struct LinkerOptions {
     pub source_mapping: Option<bool>,
     pub linker_jit_mode: Option<bool>,
     pub unknown_declaration_version_handling: Option<String>,
@@ -177,7 +177,7 @@ pub struct NapiLinkerOptions {
 /// Output of [`compile_sass_with_deps`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiSassResult {
+pub struct SassResult {
     pub css: String,
     pub loaded_files: Vec<String>,
 }
@@ -185,30 +185,30 @@ pub struct NapiSassResult {
 /// Output of [`link_file`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiLinkResult {
+pub struct LinkResult {
     pub code: String,
     pub source_map: Option<String>,
     pub linked: bool,
-    pub diagnostics: Vec<NapiDiagnostic>,
+    pub diagnostics: Vec<NgrsDiagnostic>,
 }
 
 /// File replacement rule (`angular.json` `fileReplacements` entry) mapping `replace` -> `with`.
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiFileReplacement {
+pub struct FileReplacement {
     pub replace: String,
     pub with: String,
 }
 
-/// Options controlling stateful project compilation via [`NapiProjectCompiler::open`].
+/// Options controlling stateful project compilation via [`NgrsProgram::open`].
 #[napi(object)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NapiProjectOptions {
-    pub file_replacements: Option<Vec<NapiFileReplacement>>,
+pub struct NgrsProgramOptions {
+    pub file_replacements: Option<Vec<FileReplacement>>,
     pub hmr: Option<bool>,
     pub source_map: Option<bool>,
     pub compilation_mode: Option<String>,
-    pub resource_overrides: Option<Vec<NapiVirtualFile>>,
+    pub resource_overrides: Option<Vec<VirtualFile>>,
     pub single_threaded: Option<bool>,
     pub emit_dts: Option<bool>,
     pub defer_typecheck: Option<bool>,
@@ -220,9 +220,9 @@ pub struct NapiProjectOptions {
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
-#[napi(object)]
+#[napi(object, js_name = "ExtractI18nOptions")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NapiExtractI18nOptions {
+pub struct ExtractI18nOptions {
     pub format: Option<String>,
     pub locale: Option<String>,
     pub output_path: Option<String>,
@@ -230,20 +230,20 @@ pub struct NapiExtractI18nOptions {
 }
 
 /// Output of [`extract_i18n_for_project`].
-#[napi(object)]
+#[napi(object, js_name = "ProjectI18nResult")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiProjectI18nResult {
+pub struct ProjectI18nResult {
     pub output_files: Vec<String>,
-    pub diagnostics: Vec<NapiDiagnostic>,
+    pub diagnostics: Vec<NgrsDiagnostic>,
     pub exit_code: i32,
 }
 
-/// Output returned by [`NapiProjectCompiler::rebuild`].
+/// Output returned by [`NgrsProgram::rebuild`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NapiRebuildResult {
-    pub emitted_files: Vec<NapiEmittedFile>,
-    pub diagnostics: Vec<NapiDiagnostic>,
+pub struct RebuildResult {
+    pub emitted_files: Vec<EmittedFile>,
+    pub diagnostics: Vec<NgrsDiagnostic>,
     pub exit_code: i32,
 }
 
@@ -259,8 +259,8 @@ pub fn compile_template(
     template: String,
     component_name: String,
     selector: String,
-    options: Option<NapiTemplateOptions>,
-) -> NapiTemplateCompileResult {
+    options: Option<TemplateOptions>,
+) -> TemplateCompileResult {
     let opts = options.unwrap_or_default();
     let encapsulation = parse_view_encapsulation(opts.encapsulation.as_deref());
     let is_standalone = opts.is_standalone.unwrap_or(true);
@@ -276,7 +276,7 @@ pub fn compile_template(
         },
     );
 
-    let mut diagnostics: Vec<NapiDiagnostic> = Vec::new();
+    let mut diagnostics: Vec<NgrsDiagnostic> = Vec::new();
     let mut has_errors = false;
     if let Some(errors) = &parsed.errors {
         for err in errors {
@@ -308,7 +308,7 @@ pub fn compile_template(
     };
 
     if has_errors {
-        return NapiTemplateCompileResult {
+        return TemplateCompileResult {
             js_code: String::new(),
             styles: output_styles,
             diagnostics,
@@ -425,7 +425,7 @@ pub fn compile_template(
 
     let js_code = JsEmitter::new().emit_statements(&statements);
 
-    NapiTemplateCompileResult {
+    TemplateCompileResult {
         js_code,
         styles: output_styles,
         diagnostics,
@@ -445,11 +445,11 @@ pub fn shim_styles(css: String, content_attr: String, host_attr: String) -> Stri
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
 pub fn transform_angular_files(
-    files: Vec<NapiVirtualFile>,
-    options: Option<NapiTransformOptions>,
-) -> NapiCompileResult {
+    files: Vec<VirtualFile>,
+    options: Option<TransformOptions>,
+) -> CompileResult {
     if files.is_empty() {
-        return NapiCompileResult {
+        return CompileResult {
             files: Vec::new(),
             diagnostics: Vec::new(),
             exit_code: 0,
@@ -537,7 +537,7 @@ pub fn transform_angular_files(
 /// containing directory) using [`OsFileSystem`] and [`perform_compilation`].
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
-pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
+pub fn compile_project_on_disk(tsconfig_path: String) -> CompileResult {
     let os_fs: Arc<dyn FileSystem> = Arc::new(OsFileSystem::new());
     set_file_system(Arc::clone(&os_fs));
 
@@ -545,7 +545,7 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
     if !config.errors.is_empty() {
         let exit_code = exit_code_from_result(&config.errors);
         let diagnostics = deduplicate_napi_diagnostics(&config.errors, &*os_fs);
-        return NapiCompileResult {
+        return CompileResult {
             files: Vec::new(),
             diagnostics,
             exit_code,
@@ -568,7 +568,7 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> NapiCompileResult {
         .as_ref()
         .map_or_else(Vec::new, collect_emitted_files);
 
-    NapiCompileResult {
+    CompileResult {
         files,
         diagnostics,
         exit_code,
@@ -583,7 +583,7 @@ pub fn extract_i18n_from_template(
     html: String,
     format: Option<String>,
     locale: Option<String>,
-) -> NapiI18nResult {
+) -> I18nResult {
     let serializer: Box<dyn Serializer> = match format
         .as_deref()
         .unwrap_or("xlf")
@@ -595,10 +595,10 @@ pub fn extract_i18n_from_template(
         "xlf2" | "xliff2" => Box::new(Xliff2),
         "xmb" => Box::new(Xmb),
         other => {
-            return NapiI18nResult {
+            return I18nResult {
                 bundle_content: String::new(),
                 message_count: 0,
-                diagnostics: vec![NapiDiagnostic {
+                diagnostics: vec![NgrsDiagnostic {
                     code: ng_error_code(ErrorCode::TemplateParseError),
                     category: NgDiagnosticCategory::Error.as_str().to_owned(),
                     message: format!(
@@ -630,7 +630,7 @@ pub fn extract_i18n_from_template(
     }
 
     if has_errors {
-        return NapiI18nResult {
+        return I18nResult {
             bundle_content: String::new(),
             message_count: 0,
             diagnostics,
@@ -645,13 +645,13 @@ pub fn extract_i18n_from_template(
     let message_count = unique_ids.len() as u32;
 
     match bundle.write(serializer.as_ref(), None) {
-        Ok(bundle_content) => NapiI18nResult {
+        Ok(bundle_content) => I18nResult {
             bundle_content,
             message_count,
             diagnostics,
         },
         Err(err_msg) => {
-            diagnostics.push(NapiDiagnostic {
+            diagnostics.push(NgrsDiagnostic {
                 code: ng_error_code(ErrorCode::TemplateParseError),
                 category: NgDiagnosticCategory::Error.as_str().to_owned(),
                 message: err_msg,
@@ -661,7 +661,7 @@ pub fn extract_i18n_from_template(
                 line: None,
                 column: None,
             });
-            NapiI18nResult {
+            I18nResult {
                 bundle_content: String::new(),
                 message_count: 0,
                 diagnostics,
@@ -676,8 +676,8 @@ pub fn extract_i18n_from_template(
 #[allow(clippy::needless_pass_by_value)]
 pub fn extract_i18n_for_project(
     tsconfig_path: String,
-    options: Option<NapiExtractI18nOptions>,
-) -> NapiProjectI18nResult {
+    options: Option<ExtractI18nOptions>,
+) -> ProjectI18nResult {
     let opts = options.unwrap_or_default();
     let os_fs: Arc<dyn FileSystem> = Arc::new(OsFileSystem::new());
     set_file_system(Arc::clone(&os_fs));
@@ -720,7 +720,7 @@ pub fn extract_i18n_for_project(
     if !config.errors.is_empty() {
         let exit_code = exit_code_from_result(&config.errors);
         let diagnostics = deduplicate_napi_diagnostics(&config.errors, &*os_fs);
-        return NapiProjectI18nResult {
+        return ProjectI18nResult {
             output_files: Vec::new(),
             diagnostics,
             exit_code,
@@ -744,7 +744,7 @@ pub fn extract_i18n_for_project(
         .as_ref()
         .map_or_else(Vec::new, |er| er.emitted_files.keys().cloned().collect());
 
-    NapiProjectI18nResult {
+    ProjectI18nResult {
         output_files,
         diagnostics,
         exit_code,
@@ -768,8 +768,8 @@ pub fn needs_linking(path: String, source: String) -> bool {
 pub fn link_file(
     path: String,
     source: String,
-    options: Option<NapiLinkerOptions>,
-) -> NapiLinkResult {
+    options: Option<LinkerOptions>,
+) -> LinkResult {
     let opts = options.unwrap_or_default();
     let file_opt = (!path.trim().is_empty()).then(|| path.clone());
 
@@ -778,11 +778,11 @@ pub fn link_file(
     ) {
         Ok(handling) => handling,
         Err(bad_value) => {
-            return NapiLinkResult {
+            return LinkResult {
                 code: source,
                 source_map: None,
                 linked: false,
-                diagnostics: vec![NapiDiagnostic {
+                diagnostics: vec![NgrsDiagnostic {
                     code: DEFAULT_ERROR_CODE,
                     category: NgDiagnosticCategory::Error.as_str().to_owned(),
                     message: format!(
@@ -811,7 +811,7 @@ pub fn link_file(
         && !ngrs_ngtsc::linker::needs_linking(&path, &source)
         && !source.contains("\\u0275")
     {
-        return NapiLinkResult {
+        return LinkResult {
             code: source,
             source_map: None,
             linked: false,
@@ -834,7 +834,7 @@ pub fn link_file(
     let mut diagnostics =
         Vec::with_capacity(recorded_logs.warn.len() + recorded_logs.error.len() + 1);
     for warn_parts in recorded_logs.warn {
-        diagnostics.push(NapiDiagnostic {
+        diagnostics.push(NgrsDiagnostic {
             code: DEFAULT_ERROR_CODE,
             category: NgDiagnosticCategory::Warning.as_str().to_owned(),
             message: warn_parts.join(" "),
@@ -846,7 +846,7 @@ pub fn link_file(
         });
     }
     for err_parts in recorded_logs.error {
-        diagnostics.push(NapiDiagnostic {
+        diagnostics.push(NgrsDiagnostic {
             code: DEFAULT_ERROR_CODE,
             category: NgDiagnosticCategory::Error.as_str().to_owned(),
             message: err_parts.join(" "),
@@ -859,7 +859,7 @@ pub fn link_file(
     }
 
     match link_outcome {
-        Ok(res) => NapiLinkResult {
+        Ok(res) => LinkResult {
             code: res.code,
             source_map: res.map.map(|m| m.to_json()),
             linked: res.has_linked_declarations,
@@ -869,7 +869,7 @@ pub fn link_file(
             let err_text = err.to_string();
             let (line, column, start) = extract_linker_error_location(&err_text, &source);
             let length = start.map(|s| u32::from((s as usize) < source.len()));
-            diagnostics.push(NapiDiagnostic {
+            diagnostics.push(NgrsDiagnostic {
                 code: DEFAULT_ERROR_CODE,
                 category: NgDiagnosticCategory::Error.as_str().to_owned(),
                 message: err_text,
@@ -879,7 +879,7 @@ pub fn link_file(
                 line,
                 column,
             });
-            NapiLinkResult {
+            LinkResult {
                 code: source,
                 source_map: None,
                 linked: false,
@@ -894,13 +894,13 @@ pub fn link_file(
 pub struct LinkFileAsyncTask {
     path: String,
     source: String,
-    options: Option<NapiLinkerOptions>,
+    options: Option<LinkerOptions>,
 }
 
 #[napi]
 impl napi::Task for LinkFileAsyncTask {
-    type Output = NapiLinkResult;
-    type JsValue = NapiLinkResult;
+    type Output = LinkResult;
+    type JsValue = LinkResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         Ok(link_file(
@@ -915,12 +915,12 @@ impl napi::Task for LinkFileAsyncTask {
     }
 }
 
-/// Asynchronous worker-pool variant of [`link_file`] returning `Promise<NapiLinkResult>`.
+/// Asynchronous worker-pool variant of [`link_file`] returning `Promise<LinkResult>`.
 #[napi]
 pub fn link_file_async(
     path: String,
     source: String,
-    options: Option<NapiLinkerOptions>,
+    options: Option<LinkerOptions>,
 ) -> napi::bindgen_prelude::AsyncTask<LinkFileAsyncTask> {
     napi::bindgen_prelude::AsyncTask::new(LinkFileAsyncTask {
         path,
@@ -994,7 +994,7 @@ pub fn compile_sass_with_deps(
     file_path: String,
     load_paths: Option<Vec<String>>,
     minify: Option<bool>,
-) -> napi::Result<NapiSassResult> {
+) -> napi::Result<SassResult> {
     let tracking_fs = TrackingSassFs::default();
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
@@ -1011,7 +1011,7 @@ pub fn compile_sass_with_deps(
     let css = grass_compiler::from_path(&file_path, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))?;
     let loaded_files = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
-    Ok(NapiSassResult { css, loaded_files })
+    Ok(SassResult { css, loaded_files })
 }
 
 /// Compiles an inline `.scss` or `.sass` stylesheet string to CSS using pure-Rust `grass_compiler`.
@@ -1077,11 +1077,11 @@ impl Drop for SendNgCompiler {
     }
 }
 
-type DeferredTypecheckJoinResult = (SendNgCompiler, Vec<NapiDiagnostic>, i32);
+type DeferredTypecheckJoinResult = (SendNgCompiler, Vec<NgrsDiagnostic>, i32);
 type DeferredTypecheckHandleSlot =
     Arc<Mutex<Option<std::thread::JoinHandle<DeferredTypecheckJoinResult>>>>;
 type DeferredTypecheckOutcomeSlot =
-    Arc<Mutex<Option<(Option<SendNgCompiler>, Vec<NapiDiagnostic>, i32)>>>;
+    Arc<Mutex<Option<(Option<SendNgCompiler>, Vec<NgrsDiagnostic>, i32)>>>;
 
 /// Asynchronous libuv worker task awaiting completion of the background Rust template
 /// type-checking OS thread without blocking the Node.js event loop while Rolldown bundles.
@@ -1092,8 +1092,8 @@ pub struct FinishDeferredTypecheckTask {
 
 #[napi]
 impl napi::Task for FinishDeferredTypecheckTask {
-    type Output = Vec<NapiDiagnostic>;
-    type JsValue = Vec<NapiDiagnostic>;
+    type Output = Vec<NgrsDiagnostic>;
+    type JsValue = Vec<NgrsDiagnostic>;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let join_handle_opt = self.handle_slot.lock().unwrap().take();
@@ -1116,18 +1116,18 @@ impl napi::Task for FinishDeferredTypecheckTask {
 }
 
 // ============================================================================
-// Stateful Incremental Project Compiler (`NapiProjectCompiler`)
+// Stateful Incremental Project Compiler (`NgrsProgram`)
 // ============================================================================
 
 /// Stateful, incremental Angular TypeScript project compiler backed by [`OsFileSystem`] (with
 /// in-memory output capture and optional `fileReplacements` overlay) for Vite dev-server and
 /// `@ngrs/build` production builds.
 #[napi]
-pub struct NapiProjectCompiler {
+pub struct NgrsProgram {
     tsconfig_path: String,
     project_file: AbsoluteFsPath,
     base_path: AbsoluteFsPath,
-    project_options: NapiProjectOptions,
+    project_options: NgrsProgramOptions,
     os_fs: Arc<OsFileSystem>,
     overlay_fs: Arc<ProjectOverlayFileSystem>,
     fs_dyn: Arc<dyn FileSystem>,
@@ -1144,9 +1144,9 @@ pub struct NapiProjectCompiler {
     compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
     sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
     failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
-    emitted_by_output_path: IndexMap<String, NapiEmittedFile>,
+    emitted_by_output_path: IndexMap<String, EmittedFile>,
     source_to_output_path: HashMap<String, String>,
-    diagnostics: Vec<NapiDiagnostic>,
+    diagnostics: Vec<NgrsDiagnostic>,
     ts_to_resources: HashMap<String, Vec<String>>,
     resource_to_owners: HashMap<String, Vec<String>>,
     hmr_updates: HashMap<String, String>,
@@ -1158,14 +1158,14 @@ pub struct NapiProjectCompiler {
 }
 
 #[napi]
-impl NapiProjectCompiler {
+impl NgrsProgram {
     /// Opens an Angular project from `tsconfig.json` / `tsconfig.app.json` (or its directory) on
     /// disk, applies any `fileReplacements` / HMR / sourcemap / compilation-mode overrides, builds
     /// a single-threaded TypeScript + Angular program, and caches initial emitted JS, `.d.ts`,
     /// diagnostics, and external template/style resource dependencies.
     #[napi(factory)]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn open(tsconfig_path: String, options: Option<NapiProjectOptions>) -> napi::Result<Self> {
+    pub fn open(tsconfig_path: String, options: Option<NgrsProgramOptions>) -> napi::Result<Self> {
         let os_fs = Arc::new(OsFileSystem::new());
         let resolved_paths = calc_project_file_and_base_path(&tsconfig_path, &*os_fs);
         if !os_fs.exists(&resolved_paths.project_file)
@@ -1286,7 +1286,7 @@ impl NapiProjectCompiler {
 
     /// Synchronously joins any in-flight deferred typecheck thread and returns all diagnostics.
     #[napi]
-    pub fn finish_deferred_typecheck(&mut self) -> napi::Result<Vec<NapiDiagnostic>> {
+    pub fn finish_deferred_typecheck(&mut self) -> napi::Result<Vec<NgrsDiagnostic>> {
         if self.defer_active {
             self.start_deferred_typecheck()?;
         }
@@ -1294,7 +1294,7 @@ impl NapiProjectCompiler {
         Ok(self.diagnostics.clone())
     }
 
-    /// Returns a `Promise<NapiDiagnostic[]>` that joins the background Rust typecheck OS thread on
+    /// Returns a `Promise<NgrsDiagnostic[]>` that joins the background Rust typecheck OS thread on
     /// libuv's worker pool without blocking the Node.js main thread while Rolldown finishes bundling.
     #[napi]
     pub fn finish_deferred_typecheck_async(
@@ -1361,11 +1361,11 @@ impl NapiProjectCompiler {
     /// extraction on the JavaScript side.
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn get_emitted_module(&self, file_path: String) -> Option<NapiEmittedModule> {
+    pub fn get_emitted_module(&self, file_path: String) -> Option<EmittedModule> {
         for candidate in self.lookup_keys_for_path(&file_path) {
             if let Some(js) = self.cached_js.get(&candidate) {
                 let map = self.cached_maps.get(&candidate).map(ToString::to_string);
-                return Some(NapiEmittedModule {
+                return Some(EmittedModule {
                     code: js.to_string(),
                     map,
                 });
@@ -1415,13 +1415,13 @@ impl NapiProjectCompiler {
 
     /// Returns all currently cached emitted JavaScript / `.d.ts` files for the project.
     #[napi]
-    pub fn get_all_emitted_files(&self) -> Vec<NapiEmittedFile> {
+    pub fn get_all_emitted_files(&self) -> Vec<EmittedFile> {
         self.emitted_by_output_path.values().cloned().collect()
     }
 
     /// Returns diagnostics from the most recent compilation (`open` or `rebuild`).
     #[napi]
-    pub fn get_diagnostics(&mut self) -> Vec<NapiDiagnostic> {
+    pub fn get_diagnostics(&mut self) -> Vec<NgrsDiagnostic> {
         let _ = self.reclaim_deferred_compiler();
         self.diagnostics.clone()
     }
@@ -1478,7 +1478,7 @@ impl NapiProjectCompiler {
     /// preprocessed CSS directly.
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn set_resource_overrides(&self, files: Vec<NapiVirtualFile>) {
+    pub fn set_resource_overrides(&self, files: Vec<VirtualFile>) {
         self.overlay_fs
             .upsert_resource_overrides(&self.base_path, &files);
     }
@@ -1539,7 +1539,7 @@ impl NapiProjectCompiler {
     /// `.d.ts`, diagnostics, and resource dependency graphs.
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn rebuild(&mut self, changed_files: Vec<String>) -> NapiRebuildResult {
+    pub fn rebuild(&mut self, changed_files: Vec<String>) -> RebuildResult {
         let _ = self.reclaim_deferred_compiler();
         set_file_system(Arc::clone(&self.fs_dyn));
 
@@ -1835,13 +1835,13 @@ impl NapiProjectCompiler {
         only_resources_changed: bool,
         changed_ts_files: &[String],
         needs_config_reload: bool,
-    ) -> NapiRebuildResult {
+    ) -> RebuildResult {
         let config = self.cached_config.clone();
         if !config.errors.is_empty() && config.root_names.is_empty() {
             let exit_code = exit_code_from_result(&config.errors);
             let diagnostics = deduplicate_napi_diagnostics(&config.errors, &*self.fs_dyn);
             self.diagnostics.clone_from(&diagnostics);
-            return NapiRebuildResult {
+            return RebuildResult {
                 emitted_files: Vec::new(),
                 diagnostics,
                 exit_code,
@@ -2003,7 +2003,7 @@ impl NapiProjectCompiler {
             self.prior_program = Some(compiler.program());
             self.prior_state = None;
             self.live_compiler = Some(compiler);
-            return NapiRebuildResult {
+            return RebuildResult {
                 emitted_files: outputs,
                 diagnostics,
                 exit_code: 0,
@@ -2049,7 +2049,7 @@ impl NapiProjectCompiler {
         self.prior_state = Some(compiler.incremental_state());
         self.live_compiler = Some(compiler);
 
-        NapiRebuildResult {
+        RebuildResult {
             emitted_files: emitted_this_build,
             diagnostics,
             exit_code,
@@ -2195,12 +2195,12 @@ impl NapiProjectCompiler {
         program: &Program,
         ts_options: &CompilerOptions,
         emit_result: &NgEmitResult,
-    ) -> (Vec<NapiEmittedFile>, FxHashSet<String>) {
+    ) -> (Vec<EmittedFile>, FxHashSet<String>) {
         let attach_inline_sourcemap =
             ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
         let mut active_output_paths: HashSet<String> = HashSet::new();
         let mut current_source_to_output: HashMap<String, String> = HashMap::new();
-        let mut build_outputs: IndexMap<String, NapiEmittedFile> = IndexMap::new();
+        let mut build_outputs: IndexMap<String, EmittedFile> = IndexMap::new();
         let mut reemitted_sf_names: FxHashSet<String> = FxHashSet::default();
 
         for &sf in program.get_source_files() {
@@ -2245,7 +2245,7 @@ impl NapiProjectCompiler {
                         .and_then(|prev| prev.dts.clone())
                 });
 
-                let entry = NapiEmittedFile {
+                let entry = EmittedFile {
                     path: js_out_path.clone(),
                     js: full_js_for_emitted,
                     dts: dts_code,
@@ -2313,7 +2313,7 @@ impl NapiProjectCompiler {
     }
 }
 
-/// Overlay [`FileSystem`] wrapping [`OsFileSystem`] for [`NapiProjectCompiler`]:
+/// Overlay [`FileSystem`] wrapping [`OsFileSystem`] for [`NgrsProgram`]:
 /// 1. Transparently redirects `fileReplacements` (`replace` -> `with`) on file reads/stats while
 ///    preserving `replace`'s logical path identity.
 /// 2. Keeps synthesized `.ts` shims in memory and ignores `.js`/`.d.ts`/`.map` writes so the user's
@@ -2330,7 +2330,7 @@ impl ProjectOverlayFileSystem {
     fn new(
         os_fs: Arc<OsFileSystem>,
         base_path: &AbsoluteFsPath,
-        file_replacements: &[NapiFileReplacement],
+        file_replacements: &[FileReplacement],
     ) -> Result<Self, String> {
         let mut replacements = HashMap::new();
         let mut reverse_replacements: HashMap<AbsoluteFsPath, Vec<AbsoluteFsPath>> = HashMap::new();
@@ -2379,7 +2379,7 @@ impl ProjectOverlayFileSystem {
         })
     }
 
-    fn upsert_resource_overrides(&self, base_path: &AbsoluteFsPath, files: &[NapiVirtualFile]) {
+    fn upsert_resource_overrides(&self, base_path: &AbsoluteFsPath, files: &[VirtualFile]) {
         let mut overrides = self.resource_overrides.lock().unwrap();
         for vf in files {
             let abs = resolve_project_path(&self.os_fs, base_path, &vf.path);
@@ -2753,7 +2753,7 @@ impl FileSystem for ProjectOverlayFileSystem {
 }
 
 /// `tsrs_compiler::CompilerHost` wrapper caching parsed `P<SourceFile>` ASTs across incremental
-/// [`NapiProjectCompiler::rebuild`] runs so unchanged `.ts`, `.d.ts`, and `bundled:///libs/*`
+/// [`NgrsProgram::rebuild`] runs so unchanged `.ts`, `.d.ts`, and `bundled:///libs/*`
 /// files preserve pointer identity for `IncrementalCompilation`.
 struct ProjectSourceFileCacheHost {
     inner: Arc<dyn CompilerHost>,
@@ -2835,7 +2835,7 @@ impl CompilerHost for ProjectSourceFileCacheHost {
 
 fn load_project_configuration(
     tsconfig_path: &str,
-    project_options: &NapiProjectOptions,
+    project_options: &NgrsProgramOptions,
     fs: &Arc<dyn FileSystem>,
 ) -> ParsedConfiguration {
     let mut config = read_configuration_with_fs(tsconfig_path, None, None, fs);
@@ -3345,7 +3345,7 @@ fn collect_deferred_blocks(nodes: &[R3Node]) -> Vec<DeferredBlock> {
 fn deduplicate_napi_diagnostics(
     diags: &[NgDiagnostic],
     fs: &dyn FileSystem,
-) -> Vec<NapiDiagnostic> {
+) -> Vec<NgrsDiagnostic> {
     let mut seen = HashSet::new();
     let mut diagnostics = Vec::new();
     for diag in diags {
@@ -3371,7 +3371,7 @@ fn run_compiler_and_collect(
     compiler: &mut NgCompiler,
     fs: &dyn FileSystem,
     mut extra_diags: Vec<NgDiagnostic>,
-) -> NapiCompileResult {
+) -> CompileResult {
     let pre_emit_diags = compiler.get_diagnostics();
     let emit_result = compiler.emit();
 
@@ -3386,14 +3386,14 @@ fn run_compiler_and_collect(
     let files = collect_emitted_files(&emit_result);
     let exit_code = i32::from(has_error);
 
-    NapiCompileResult {
+    CompileResult {
         files,
         diagnostics,
         exit_code,
     }
 }
 
-fn collect_emitted_files(emit_result: &NgEmitResult) -> Vec<NapiEmittedFile> {
+fn collect_emitted_files(emit_result: &NgEmitResult) -> Vec<EmittedFile> {
     let mut out = Vec::new();
     let mut consumed_dts: HashSet<String> = HashSet::new();
 
@@ -3403,7 +3403,7 @@ fn collect_emitted_files(emit_result: &NgEmitResult) -> Vec<NapiEmittedFile> {
             consumed_dts.insert(dts_path);
             text.to_owned()
         });
-        out.push(NapiEmittedFile {
+        out.push(EmittedFile {
             path: js_path.to_owned(),
             js: js_code.to_owned(),
             dts,
@@ -3412,7 +3412,7 @@ fn collect_emitted_files(emit_result: &NgEmitResult) -> Vec<NapiEmittedFile> {
 
     for (dts_path, dts_code) in emit_result.dts_files() {
         if !consumed_dts.contains(dts_path) {
-            out.push(NapiEmittedFile {
+            out.push(EmittedFile {
                 path: dts_path.to_owned(),
                 js: String::new(),
                 dts: Some(dts_code.to_owned()),
@@ -3435,7 +3435,7 @@ fn matching_dts_path(js_path: &str) -> String {
     }
 }
 
-fn napi_diagnostic_from_parse_error(err: &ParseError, code: i32) -> NapiDiagnostic {
+fn napi_diagnostic_from_parse_error(err: &ParseError, code: i32) -> NgrsDiagnostic {
     let start = err.span.start.offset as u32;
     let end = err.span.end.offset as u32;
     let mut length = end.saturating_sub(start);
@@ -3453,7 +3453,7 @@ fn napi_diagnostic_from_parse_error(err: &ParseError, code: i32) -> NapiDiagnost
     };
     let file = (!err.span.start.file.url.is_empty()).then(|| err.span.start.file.url.clone());
 
-    NapiDiagnostic {
+    NgrsDiagnostic {
         code,
         category,
         message,
@@ -3465,7 +3465,7 @@ fn napi_diagnostic_from_parse_error(err: &ParseError, code: i32) -> NapiDiagnost
     }
 }
 
-fn napi_diagnostic_from_ng(diag: &NgDiagnostic, fs: &dyn FileSystem) -> NapiDiagnostic {
+fn napi_diagnostic_from_ng(diag: &NgDiagnostic, fs: &dyn FileSystem) -> NgrsDiagnostic {
     let file = diag
         .file
         .map(|sf| sf.file_name().to_owned())
@@ -3498,7 +3498,7 @@ fn napi_diagnostic_from_ng(diag: &NgDiagnostic, fs: &dyn FileSystem) -> NapiDiag
         None => (None, None),
     };
 
-    NapiDiagnostic {
+    NgrsDiagnostic {
         code: diag.code,
         category: diag.category.as_str().to_owned(),
         message: diag.flatten_message(),
@@ -3572,7 +3572,7 @@ mod tests {
             .to_owned(),
             "CounterComponent".to_owned(),
             "app-counter".to_owned(),
-            Some(NapiTemplateOptions {
+            Some(TemplateOptions {
                 preserve_whitespaces: Some(false),
                 encapsulation: Some("Emulated".to_owned()),
                 styles: Some(vec![":host { display: inline-block; } .cta { color: red; }".to_owned()]),
@@ -3601,7 +3601,7 @@ mod tests {
             "<span>{{ title }}</span>".to_owned(),
             "BadgeComponent".to_owned(),
             "lib-badge".to_owned(),
-            Some(NapiTemplateOptions {
+            Some(TemplateOptions {
                 preserve_whitespaces: Some(true),
                 encapsulation: Some("None".to_owned()),
                 styles: Some(vec![".badge { padding: 4px; }".to_owned()]),
@@ -3620,9 +3620,9 @@ mod tests {
             "<custom-card></custom-card>".to_owned(),
             "ShellComponent".to_owned(),
             "app-shell".to_owned(),
-            Some(NapiTemplateOptions {
+            Some(TemplateOptions {
                 compilation_mode: Some("experimental-local".to_owned()),
-                ..NapiTemplateOptions::default()
+                ..TemplateOptions::default()
             }),
         );
         assert!(local_res.diagnostics.is_empty());
@@ -3651,7 +3651,7 @@ mod tests {
         // 1. Full mode with multi-file component + pipe + external HTML/CSS via `additional_files`
         let full_res = transform_angular_files(
             vec![
-                NapiVirtualFile {
+                VirtualFile {
                     path: "/src/shout.pipe.ts".to_owned(),
                     content: r"
                         import { Pipe, PipeTransform } from '@angular/core';
@@ -3662,7 +3662,7 @@ mod tests {
                     "
                     .to_owned(),
                 },
-                NapiVirtualFile {
+                VirtualFile {
                     path: "/src/hero.component.ts".to_owned(),
                     content: r"
                         import { Component } from '@angular/core';
@@ -3680,16 +3680,16 @@ mod tests {
                     .to_owned(),
                 },
             ],
-            Some(NapiTransformOptions {
+            Some(TransformOptions {
                 compilation_mode: Some("full".to_owned()),
                 source_map: Some(false),
                 strict_templates: Some(true),
                 additional_files: Some(vec![
-                    NapiVirtualFile {
+                    VirtualFile {
                         path: "/src/hero.component.html".to_owned(),
                         content: "<h1>{{ heading | shout }}</h1>".to_owned(),
                     },
-                    NapiVirtualFile {
+                    VirtualFile {
                         path: "/src/hero.component.css".to_owned(),
                         content: "h1 { color: teal; }".to_owned(),
                     },
@@ -3716,7 +3716,7 @@ mod tests {
 
         // 2. Partial linker mode (`ɵɵngDeclareComponent` + `ɵɵngDeclareFactory` + `.d.ts`)
         let partial_res = transform_angular_files(
-            vec![NapiVirtualFile {
+            vec![VirtualFile {
                 path: "/lib/card.component.ts".to_owned(),
                 content: r"
                     import { Component, input } from '@angular/core';
@@ -3730,7 +3730,7 @@ mod tests {
                 "
                 .to_owned(),
             }],
-            Some(NapiTransformOptions {
+            Some(TransformOptions {
                 compilation_mode: Some("partial".to_owned()),
                 source_map: None,
                 strict_templates: Some(true),
@@ -3756,7 +3756,7 @@ mod tests {
 
         // 3. Experimental-local mode (single-file fast transform with unresolved external imports!)
         let local_res = transform_angular_files(
-            vec![NapiVirtualFile {
+            vec![VirtualFile {
                 path: "/app/fast.component.ts".to_owned(),
                 content: r"
                     import { Component } from '@angular/core';
@@ -3772,7 +3772,7 @@ mod tests {
                 "
                 .to_owned(),
             }],
-            Some(NapiTransformOptions {
+            Some(TransformOptions {
                 compilation_mode: Some("experimental-local".to_owned()),
                 source_map: Some(true),
                 strict_templates: Some(false),
@@ -3795,7 +3795,7 @@ mod tests {
     fn transform_angular_files_reports_template_type_errors() {
         let res = transform_angular_files(
             vec![
-                NapiVirtualFile {
+                VirtualFile {
                     path: "/src/counter.component.ts".to_owned(),
                     content: r"
                         import { Component, Input } from '@angular/core';
@@ -3809,7 +3809,7 @@ mod tests {
                     "
                     .to_owned(),
                 },
-                NapiVirtualFile {
+                VirtualFile {
                     path: "/src/parent.component.ts".to_owned(),
                     content: r#"
                         import { Component } from '@angular/core';
@@ -3826,7 +3826,7 @@ mod tests {
                     .to_owned(),
                 },
             ],
-            Some(NapiTransformOptions {
+            Some(TransformOptions {
                 compilation_mode: Some("full".to_owned()),
                 source_map: None,
                 strict_templates: Some(true),
@@ -4073,11 +4073,11 @@ AlertCardComponent.ɵcmp = i0.ɵɵngDeclareComponent({
         let cmp_res = link_file(
             "/node_modules/@ui/alert/fesm2022/alert.mjs".to_owned(),
             partial_cmp.to_owned(),
-            Some(NapiLinkerOptions {
+            Some(LinkerOptions {
                 source_mapping: Some(true),
                 linker_jit_mode: Some(false),
                 unknown_declaration_version_handling: Some("error".to_owned()),
-                ..NapiLinkerOptions::default()
+                ..LinkerOptions::default()
             }),
         );
         assert!(cmp_res.linked);
@@ -4121,9 +4121,9 @@ TooltipDirective.ɵdir = i0.ɵɵngDeclareDirective({
         let dir_res = link_file(
             "/node_modules/@ui/tooltip/index.mjs".to_owned(),
             partial_dir.to_owned(),
-            Some(NapiLinkerOptions {
+            Some(LinkerOptions {
                 source_mapping: Some(false),
-                ..NapiLinkerOptions::default()
+                ..LinkerOptions::default()
             }),
         );
         assert!(dir_res.linked);
@@ -4192,7 +4192,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
 
         // 6. End-to-end round-trip: `transform_angular_files` (partial) -> `link_file` (full Ivy)
         let partial_build = transform_angular_files(
-            vec![NapiVirtualFile {
+            vec![VirtualFile {
                 path: "/pkg/badge.component.ts".to_owned(),
                 content: r"
                     import { Component, Input } from '@angular/core';
@@ -4207,7 +4207,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 "
                 .to_owned(),
             }],
-            Some(NapiTransformOptions {
+            Some(TransformOptions {
                 compilation_mode: Some("partial".to_owned()),
                 source_map: Some(false),
                 strict_templates: Some(true),
@@ -4235,11 +4235,11 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         let warn_res = link_file(
             "/node_modules/@ui/pipes/future.mjs".to_owned(),
             future_ver_pipe.clone(),
-            Some(NapiLinkerOptions {
+            Some(LinkerOptions {
                 source_mapping: Some(false),
                 linker_jit_mode: None,
                 unknown_declaration_version_handling: Some("warn".to_owned()),
-                ..NapiLinkerOptions::default()
+                ..LinkerOptions::default()
             }),
         );
         assert!(warn_res.linked);
@@ -4249,11 +4249,11 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         let err_res = link_file(
             "/node_modules/@ui/pipes/future.mjs".to_owned(),
             future_ver_pipe,
-            Some(NapiLinkerOptions {
+            Some(LinkerOptions {
                 source_mapping: Some(false),
                 linker_jit_mode: None,
                 unknown_declaration_version_handling: Some("error".to_owned()),
-                ..NapiLinkerOptions::default()
+                ..LinkerOptions::default()
             }),
         );
         assert!(!err_res.linked);
@@ -4265,11 +4265,11 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         let invalid_opt_res = link_file(
             "/node_modules/@ui/pipes/truncate.mjs".to_owned(),
             partial_pipe.to_owned(),
-            Some(NapiLinkerOptions {
+            Some(LinkerOptions {
                 source_mapping: None,
                 linker_jit_mode: None,
                 unknown_declaration_version_handling: Some("bogus".to_owned()),
-                ..NapiLinkerOptions::default()
+                ..LinkerOptions::default()
             }),
         );
         assert!(!invalid_opt_res.linked);
@@ -4329,8 +4329,8 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
     }
 
     #[test]
-    fn napi_project_compiler_open_validates_missing_tsconfig_and_missing_file_replacement() {
-        let missing_err = NapiProjectCompiler::open(
+    fn ngrs_program_open_validates_missing_tsconfig_and_missing_file_replacement() {
+        let missing_err = NgrsProgram::open(
             "/nonexistent/ngrs/project/tsconfig.json".to_owned(),
             None,
         )
@@ -4359,14 +4359,14 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             }"#,
         );
 
-        let rep_err = NapiProjectCompiler::open(
+        let rep_err = NgrsProgram::open(
             tsconfig.as_str().to_owned(),
-            Some(NapiProjectOptions {
-                file_replacements: Some(vec![NapiFileReplacement {
+            Some(NgrsProgramOptions {
+                file_replacements: Some(vec![FileReplacement {
                     replace: "src/env.ts".to_owned(),
                     with: "src/env.missing.ts".to_owned(),
                 }]),
-                ..NapiProjectOptions::default()
+                ..NgrsProgramOptions::default()
             }),
         )
         .err()
@@ -4379,7 +4379,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
     }
 
     #[test]
-    fn napi_project_compiler_supports_file_replacements_resources_hmr_symlinks_and_incremental_rebuild() {
+    fn ngrs_program_supports_file_replacements_resources_hmr_symlinks_and_incremental_rebuild() {
         let proj = TempProjectGuard::new("incremental_full");
 
         // 1. Seed environments (`environment.ts` vs `environment.prod.ts`)
@@ -4432,7 +4432,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             ",
         );
 
-        // Include `"noEmit": true` and `"outDir": "./dist"` to verify `NapiProjectCompiler` still
+        // Include `"noEmit": true` and `"outDir": "./dist"` to verify `NgrsProgram` still
         // emits JS in-memory and never pollutes disk!
         let tsconfig = proj.write(
             "tsconfig.app.json",
@@ -4456,10 +4456,10 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             }"#,
         );
 
-        let mut compiler = NapiProjectCompiler::open(
+        let mut compiler = NgrsProgram::open(
             tsconfig.as_str().to_owned(),
-            Some(NapiProjectOptions {
-                file_replacements: Some(vec![NapiFileReplacement {
+            Some(NgrsProgramOptions {
+                file_replacements: Some(vec![FileReplacement {
                     replace: "src/environments/environment.ts".to_owned(),
                     with: "src/environments/environment.prod.ts".to_owned(),
                 }]),
@@ -4468,10 +4468,10 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 compilation_mode: Some("full".to_owned()),
                 resource_overrides: None,
                 single_threaded: None,
-                ..NapiProjectOptions::default()
+                ..NgrsProgramOptions::default()
             }),
         )
-        .expect("NapiProjectCompiler::open should succeed");
+        .expect("NgrsProgram::open should succeed");
 
         // Initial diagnostics must be empty, and disk `dist/` must NOT be polluted!
         assert!(
@@ -4481,7 +4481,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         );
         assert!(
             !proj.os_fs.exists(&proj.path("dist")),
-            "NapiProjectCompiler should keep emitted JS in-memory without writing dist/ to disk"
+            "NgrsProgram should keep emitted JS in-memory without writing dist/ to disk"
         );
 
         // Verify `fileReplacements` overlay: `environment.ts` emitted JS has `production: true` & prod URL!
@@ -4623,7 +4623,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
     }
 
     #[test]
-    fn napi_project_compiler_handles_angular21_outdir_without_rootdir_and_inline_scss() {
+    fn ngrs_program_handles_angular21_outdir_without_rootdir_and_inline_scss() {
         let proj = TempProjectGuard::new("ng21_inline_scss");
         proj.write(
             "src/styles/_tokens.scss",
@@ -4657,14 +4657,14 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             }"#,
         );
 
-        let mut compiler = NapiProjectCompiler::open(
+        let mut compiler = NgrsProgram::open(
             tsconfig.as_str().to_owned(),
-            Some(NapiProjectOptions {
+            Some(NgrsProgramOptions {
                 inline_style_language: Some("scss".to_owned()),
-                ..NapiProjectOptions::default()
+                ..NgrsProgramOptions::default()
             }),
         )
-        .expect("NapiProjectCompiler::open should succeed");
+        .expect("NgrsProgram::open should succeed");
 
         let diags = compiler.get_diagnostics();
         assert!(

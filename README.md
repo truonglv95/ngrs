@@ -28,7 +28,7 @@ Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmar
 | **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **859.83 ms** (`min 840.98 ms`) | 6,329.66 ms | **`7.36x`** | **604.0 MiB** vs 805.3 MiB (**`1.33x` lower**; **`348.7 MiB`** JS-only) |
 | **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.92 ms** (`min 39.17 ms`) | 391.88 ms | **`9.82x`** | **120.3 MiB** vs 410.2 MiB (**`3.41x` lower**) |
 | **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **97.25 ms** (`min 96.57 ms`) | 374.25 ms | **`3.85x`** | **120.3 MiB** vs 410.2 MiB (**`3.41x` lower**) |
-| **Dev Cold Open — 150-Component App (`NapiProjectCompiler`)** | **279.53 ms** | 2,274.20 ms | **`8.14x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
+| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **279.53 ms** | 2,274.20 ms | **`8.14x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
 | **Incremental `.html` Template Rebuild (150-Component App)** | **10.14 ms** | 426.39 ms | **`42.05x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
 | **Incremental `.ts` Class Rebuild (150-Component App)** | **50.72 ms** | 432.33 ms | **`8.52x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
 | **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **724.34 ms** (`min 710.00 ms`) | 3,840.02 ms | **`5.30x`** | **481.5 MiB** vs 1,453.9 MiB (**`3.02x` lower**) |
@@ -66,7 +66,7 @@ ngrs/
 | **`ngrs_compiler`** | HTML/XML/ICU lexer & AST (`ml_parser`), Angular expression parser & validator (`expression_parser`), `ShadowCss` & CSS keyframes/variable scoping, `ConstantPool`, `SelectorMatcher`, XLIFF 1.2 / XLIFF 2.0 / XMB `i18n` pipeline, `@if`/`@for`/`@switch`/`@let`/`@defer` R3 AST, `TemplatePipeline` (70+ compilation phases with boxed 32-byte `OpNode` & zero-alloc IR visitors), partial linker declarations (`ɵɵngDeclare*`), and JS emitter with source maps. |
 | **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, cached `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), parallel Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, incremental dependency graph, Angular Ivy Linker (`linker`), `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
 | **`ngrs` (`bins/ngrs`)** | Unified native CLI executable supporting `ngrs build`, `ngrs serve`, `ngrs compile`, `ngrs watch`, `ngrs xi18n`, `ngrs link`, and drop-in `ngc` flags. |
-| **`@ngrs/compiler` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NapiProjectCompiler`, single-pass inline & external `grass_compiler` Sass compilation, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile` / `linkFileAsync`). Prebuilt binaries install automatically via `optionalDependencies` (`@ngrs/darwin-arm64`, `@ngrs/darwin-x64`, `@ngrs/linux-x64-gnu`, `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-gnu`, `@ngrs/linux-arm64-musl`, `@ngrs/win32-x64`, `@ngrs/win32-arm64`). |
+| **`@ngrs/compiler` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NgrsProgram`, single-pass inline & external `grass_compiler` Sass compilation, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile` / `linkFileAsync`). Prebuilt binaries install automatically via `optionalDependencies` (`@ngrs/darwin-arm64`, `@ngrs/darwin-x64`, `@ngrs/linux-x64-gnu`, `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-gnu`, `@ngrs/linux-arm64-musl`, `@ngrs/win32-x64`, `@ngrs/win32-arm64`). |
 | **`@ngrs/vite` (`packages/vite/`)** | Vite 8 (Rolldown) plugin suite (`ngrs:angular-compiler` + `ngrs:ivy-linker` with `.angular/cache/ngrs-linker` caching) plus `@ngrs/vite/testing` (`happy-dom` Vitest integration). |
 | **`@ngrs/build` (`packages/build/`)** | 1:1 `angular.json` Application Builder (`build.rolldownOptions` + Oxc + LightningCSS), Vite 8 Dev-Server (`serveApplication`), Vitest `happy-dom` unit-test runner (`unit-test`), `ng add @ngrs/build` schematic, and `@angular-devkit/architect` builders (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`). |
 | **`@ngrs/nx` (`packages/nx/`)** | First-class Nx Monorepo plugin (`createNodesV2` computation caching), executors (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`), and `npx nx add @ngrs/nx` generator. |
@@ -189,7 +189,7 @@ export default defineConfig({
 ```
 
 `angular()` registers two coordinated Vite plugins:
-1. **`ngrs:angular-compiler`** — Opens an incremental multi-core `NapiProjectCompiler` on `tsconfig`, compiles inline and external `.scss`/`.sass` component styles in a single parallel Rust pass (`grass_compiler`), emits Ivy JavaScript + source maps, surfaces Angular (`NGxxxx`) and TypeScript (`TSxxxx`) diagnostics, and performs live component template/style HMR (`/@ng/component`).
+1. **`ngrs:angular-compiler`** — Opens an incremental multi-core `NgrsProgram` on `tsconfig`, compiles inline and external `.scss`/`.sass` component styles in a single parallel Rust pass (`grass_compiler`), emits Ivy JavaScript + source maps, surfaces Angular (`NGxxxx`) and TypeScript (`TSxxxx`) diagnostics, and performs live component template/style HMR (`/@ng/component`).
 2. **`ngrs:ivy-linker`** — Links partially compiled Angular `node_modules` libraries (`ɵɵngDeclare*` -> `ɵɵdefine*`) both during Vite 8 Rolldown dependency pre-bundling (`optimizeDeps.rolldownOptions.plugins` via `ngrs:rolldown-ivy-linker`, with fallback to `optimizeDeps.esbuildOptions.plugins` on Vite 6/7) and during `vite serve` / `vite build` using the native Rust Ivy Linker with persistent `.angular/cache/ngrs-linker` caching (zero `@babel/core`).
 
 ---
@@ -251,7 +251,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
 const {
-  NapiProjectCompiler,
+  NgrsProgram,
   compileTemplate,
   shimStyles,
   compileSass,
@@ -268,7 +268,7 @@ const {
 } = require('@ngrs/compiler');
 
 // Stateful incremental project compiler (used by @ngrs/vite & @ngrs/build)
-const compiler = NapiProjectCompiler.open('./tsconfig.app.json', {
+const compiler = NgrsProgram.open('./tsconfig.app.json', {
   hmr: true,
   sourceMap: true,
   inlineStyleLanguage: 'scss',
