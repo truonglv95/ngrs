@@ -43,9 +43,15 @@ use super::file_linker::partial_linkers::{
 };
 use crate::file_system::{AbsoluteFsPath, OsFileSystem, ReadonlyFileSystem};
 use crate::logging::{ConsoleLogger, LogLevel, Logger};
-use crate::sourcemaps::{MapAndPath, RawSourceMap};
+use crate::sourcemaps::{
+    MapAndPath, RawSourceMap, SpliceMapRegion, SynthSpliceSeg, compute_start_of_line_positions,
+    decode_vlq_mappings, merge_immediate_and_upstream_map_to_json,
+    merge_spliced_upstream_map_to_json,
+};
 use crate::translator::typescript_ast_factory::{
     ExternalSourceMapSource, TypeScriptAstFactory, apply_raw_template_overrides,
+    apply_raw_template_overrides_list, clear_recorded_synthetic_comments,
+    take_raw_template_overrides,
 };
 use crate::util::typescript::{line_and_character_of_position, node_start};
 
@@ -192,6 +198,20 @@ pub struct LinkFileResult {
     pub has_linked_declarations: bool,
 }
 
+/// Output produced by [`link_file_to_json`], returning the flattened Source Map v3 directly as a
+/// compact JSON string (avoiding redundant `RawSourceMap` deserialization/re-serialization across
+/// N-API and CLI boundaries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkFileJsonResult {
+    /// Transformed JavaScript/ESM/TypeScript source code.
+    pub code: String,
+    /// Serialized Source Map v3 JSON string, when `source_mapping` is enabled and declarations
+    /// were linked.
+    pub map_json: Option<String>,
+    /// `true` if at least one `ɵɵngDeclare*` partial declaration call was linked in the file.
+    pub has_linked_declarations: bool,
+}
+
 /// Reusable ES2015/ESM file-linker plugin instance.
 ///
 /// Mirrors the plugin created by `createEs2015LinkerPlugin` in
@@ -331,19 +351,72 @@ pub fn link_file(
     link_file_with_hooks(filename, code, options, Es2015LinkerHooks::default())
 }
 
+/// Links `code` and returns the flattened Source Map v3 directly as a serialized JSON string
+/// without intermediate [`RawSourceMap`] materialization on the fast path.
+pub fn link_file_to_json(
+    filename: &str,
+    code: &str,
+    options: &LinkerPluginOptions,
+) -> Result<LinkFileJsonResult, LinkerError> {
+    let (out_code, map_opt, map_json_opt, has_linked) =
+        link_file_internal(filename, code, options, Es2015LinkerHooks::default(), false)?;
+    let final_json = map_json_opt.or_else(|| map_opt.map(|m| m.to_json()));
+    Ok(LinkFileJsonResult {
+        code: out_code,
+        map_json: final_json,
+        has_linked_declarations: has_linked,
+    })
+}
+
 /// Variant of [`link_file`] accepting [`Es2015LinkerHooks`] for observing call visitation,
 /// supplying custom partial linkers, or chaining post-linker AST passes.
 pub fn link_file_with_hooks(
     filename: &str,
     code: &str,
     options: &LinkerPluginOptions,
-    mut hooks: Es2015LinkerHooks<'_>,
+    hooks: Es2015LinkerHooks<'_>,
 ) -> Result<LinkFileResult, LinkerError> {
+    let (out_code, map_opt, map_json_opt, has_linked) =
+        link_file_internal(filename, code, options, hooks, true)?;
+    let final_map =
+        map_opt.or_else(|| map_json_opt.and_then(|j| RawSourceMap::from_json(&j).ok()));
+    Ok(LinkFileResult {
+        code: out_code,
+        map: final_map,
+        has_linked_declarations: has_linked,
+    })
+}
+
+#[derive(Clone)]
+struct RecordedCallSplice {
+    start_byte: usize,
+    end_byte: usize,
+    replacement: P<Node>,
+    is_stmt_expr: bool,
+}
+
+fn link_file_internal(
+    filename: &str,
+    code: &str,
+    options: &LinkerPluginOptions,
+    mut hooks: Es2015LinkerHooks<'_>,
+    want_parsed_map: bool,
+) -> Result<(String, Option<RawSourceMap>, Option<String>, bool), LinkerError> {
     if filename.trim().is_empty() {
         return Err(LinkerError::message(
             "No filename (nor filenameRelative) provided by Babel. This is required for the linking of partially compiled directives and components.",
         ));
     }
+
+    let _ = take_raw_template_overrides();
+    clear_recorded_synthetic_comments();
+
+    let has_any_hooks = hooks.on_is_partial_declaration.is_some()
+        || hooks.link_partial_declaration_override.is_some()
+        || hooks.custom_linker_map.is_some()
+        || !hooks.post_passes.is_empty();
+    let can_prune_subtrees = !has_any_hooks;
+    let can_record_splices = !has_any_hooks && !options.optimize_for_bundling;
 
     let source_url = match &options.cwd {
         Some(cwd) => options.file_system.resolve(&[cwd.as_str(), filename]),
@@ -398,19 +471,24 @@ pub fn link_file_with_hooks(
     let mut missing_core_namespaces: IndexSet<String> = IndexSet::new();
     let mut linked_count = 0usize;
     let mut first_error: Option<LinkerError> = None;
+    let mut recorded_splices: Vec<RecordedCallSplice> = Vec::new();
 
     let transformed_sf = transform_partial_calls(
         sf,
+        code,
         emit_context,
         options.source_type,
         is_es_module,
         options.ensure_core_import || file_has_named_core_declare_import,
+        can_prune_subtrees,
+        can_record_splices,
         &mut file_linker,
         &mut hooks.on_is_partial_declaration,
         &mut hooks.link_partial_declaration_override,
         &mut missing_core_namespaces,
         &mut linked_count,
         &mut first_error,
+        &mut recorded_splices,
     );
 
     if let Some(err) = first_error {
@@ -423,31 +501,79 @@ pub fn link_file_with_hooks(
             let optimized_sf =
                 optimize_linked_sf_for_bundling(sf, emit_context, is_safe_angular_pkg);
             if optimized_sf != sf {
-                let (printed_code, generated_map) = emit_linked_output(
+                let (printed_code, generated_map, generated_map_json) = emit_linked_output(
                     optimized_sf,
                     sf,
                     &source_url,
                     emit_context,
                     source_mapping_enabled,
+                    want_parsed_map,
                     &*options.file_system,
                     file_linker.environment().source_file_loader.as_deref(),
                     FxHashMap::default(),
                 );
-                return Ok(LinkFileResult {
-                    code: printed_code,
-                    map: generated_map,
-                    has_linked_declarations: true,
-                });
+                return Ok((printed_code, generated_map, generated_map_json, true));
             }
         }
-        return Ok(LinkFileResult {
-            code: code.to_owned(),
-            map: None,
-            has_linked_declarations: false,
-        });
+        return Ok((code.to_owned(), None, None, false));
     }
 
     let constant_entries = file_linker.get_constant_statements()?;
+
+    let external_sources: FxHashMap<P<Node>, P<ExternalSourceMapSource>> = ast_factory
+        .borrow()
+        .external_source_ranges()
+        .iter()
+        .filter(|(_, r)| r.url != source_url.as_str())
+        .map(|(&node, r)| {
+            (
+                node,
+                P::new(ExternalSourceMapSource::new(r.url.clone(), r.content.clone())),
+            )
+        })
+        .collect();
+
+    // Surgical Span-Splicer Fast Path: when no custom hooks or `optimize_for_bundling` rewrites are
+    // active and no external `.html` template source files are referenced, print ONLY the linked
+    // replacement expressions + shared `ConstantPool` statements and `memcpy` the untouched ~96%
+    // of `.mjs` code & `.mjs.map` segments directly!
+    if can_record_splices && external_sources.is_empty() && recorded_splices.len() == linked_count {
+        if !source_mapping_enabled {
+            if let Some(spliced_js) = emit_spliced_js_only(
+                code,
+                sf,
+                emit_context,
+                &constant_entries,
+                &missing_core_namespaces,
+                &recorded_splices,
+            ) {
+                return Ok((spliced_js, None, None, true));
+            }
+        } else if let Some(loader) = file_linker.environment().source_file_loader.as_deref()
+            && let Some((map_path, upstream_map_json)) =
+                loader.try_load_external_or_implied_map_json(&source_url, code)
+            && let Some((spliced_js, merged_map_json)) = emit_spliced_js_and_merged_map(
+                code,
+                sf,
+                &source_url,
+                &map_path,
+                &upstream_map_json,
+                emit_context,
+                &*options.file_system,
+                &constant_entries,
+                &missing_core_namespaces,
+                &recorded_splices,
+            )
+        {
+            let parsed_opt = if want_parsed_map {
+                RawSourceMap::from_json(&merged_map_json).ok()
+            } else {
+                None
+            };
+            return Ok((spliced_js, parsed_opt, Some(merged_map_json), true));
+        }
+    }
+
     let mut final_sf = insert_all_constant_statements(transformed_sf, emit_context, constant_entries);
 
     if !missing_core_namespaces.is_empty() {
@@ -467,35 +593,19 @@ pub fn link_file_with_hooks(
         final_sf = optimize_linked_sf_for_bundling(final_sf, emit_context, is_safe_angular_pkg);
     }
 
-    let external_sources: FxHashMap<P<Node>, P<ExternalSourceMapSource>> = ast_factory
-        .borrow()
-        .external_source_ranges()
-        .iter()
-        .filter(|(_, r)| r.url != source_url.as_str())
-        .map(|(&node, r)| {
-            (
-                node,
-                P::new(ExternalSourceMapSource::new(r.url.clone(), r.content.clone())),
-            )
-        })
-        .collect();
-
-    let (printed_code, generated_map) = emit_linked_output(
+    let (printed_code, generated_map, generated_map_json) = emit_linked_output(
         final_sf,
         sf,
         &source_url,
         emit_context,
         source_mapping_enabled,
+        want_parsed_map,
         &*options.file_system,
         file_linker.environment().source_file_loader.as_deref(),
         external_sources,
     );
 
-    Ok(LinkFileResult {
-        code: printed_code,
-        map: generated_map,
-        has_linked_declarations: linked_count > 0,
-    })
+    Ok((printed_code, generated_map, generated_map_json, linked_count > 0))
 }
 
 fn infer_script_kind(path: &str) -> ScriptKind {
@@ -590,45 +700,57 @@ fn extract_ng_import_identifier(arg0: P<Node>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn transform_partial_calls<'h>(
     sf: P<SourceFile>,
+    code: &str,
     emit_context: P<EmitContext>,
     source_type: SourceType,
     is_es_module: bool,
     allow_auto_core_import: bool,
+    can_prune_subtrees: bool,
+    can_record_splices: bool,
     file_linker: &mut FileLinker<ConstantScopePath>,
     on_is_partial: &mut Option<IsPartialDeclarationObserver<'h>>,
     link_override: &mut Option<LinkPartialDeclarationOverride<'h>>,
     missing_core_namespaces: &mut IndexSet<String>,
     linked_count: &mut usize,
     first_error: &mut Option<LinkerError>,
+    recorded_splices: &mut Vec<RecordedCallSplice>,
 ) -> P<SourceFile> {
     struct CallTransformState<'a, 'h> {
         sf: P<SourceFile>,
+        code: &'a str,
         emit_context: P<EmitContext>,
         source_type: SourceType,
         is_es_module: bool,
         allow_auto_core_import: bool,
+        can_prune_subtrees: bool,
+        can_record_splices: bool,
         file_linker: &'a mut FileLinker<ConstantScopePath>,
         on_is_partial: &'a mut Option<IsPartialDeclarationObserver<'h>>,
         link_override: &'a mut Option<LinkPartialDeclarationOverride<'h>>,
         missing_core_namespaces: &'a mut IndexSet<String>,
         linked_count: &'a mut usize,
         first_error: &'a mut Option<LinkerError>,
+        recorded_splices: &'a mut Vec<RecordedCallSplice>,
     }
 
     // SAFETY: `state_static` is strictly scoped to this synchronous visitor walk and dropped
     // before returning from `transform_partial_calls`.
     let state = CallTransformState {
         sf,
+        code,
         emit_context,
         source_type,
         is_es_module,
         allow_auto_core_import,
+        can_prune_subtrees,
+        can_record_splices,
         file_linker,
         on_is_partial,
         link_override,
         missing_core_namespaces,
         linked_count,
         first_error,
+        recorded_splices,
     };
     let state_static: Rc<RefCell<CallTransformState<'static, 'static>>> =
         Rc::new(RefCell::new(unsafe {
@@ -639,8 +761,20 @@ fn transform_partial_calls<'h>(
 
     let cb_state = Rc::clone(&state_static);
     let visit_fn: tsrs_ast::VisitFn = Rc::new(move |ts_visitor, current| {
-        if cb_state.borrow().first_error.is_some() {
-            return Some(current);
+        {
+            let st_ref = cb_state.borrow();
+            if st_ref.first_error.is_some() {
+                return Some(current);
+            }
+            if st_ref.can_prune_subtrees
+                && current.kind() != Kind::SourceFile
+                && let (Some(pos), Some(end)) =
+                    (current.pos().source_offset(), current.end().source_offset())
+                && let Some(slice) = st_ref.code.get(pos as usize..end as usize)
+                && !slice.contains("ngDeclare")
+            {
+                return Some(current);
+            }
         }
 
         if is_call_expression(current) {
@@ -714,6 +848,21 @@ fn transform_partial_calls<'h>(
                     match link_res {
                         Ok(replacement) => {
                             *st.linked_count += 1;
+                            if st.can_record_splices
+                                && let (Some(start), Some(end)) =
+                                    (node_start(orig_call, Some(st.sf)), orig_call.end().source_offset())
+                            {
+                                let is_stmt_expr = orig_call.parent().is_some_and(|p| {
+                                    p.kind() == Kind::ExpressionStatement
+                                        && p.as_expression_statement().expression() == orig_call
+                                });
+                                st.recorded_splices.push(RecordedCallSplice {
+                                    start_byte: start as usize,
+                                    end_byte: end as usize,
+                                    replacement,
+                                    is_stmt_expr,
+                                });
+                            }
                             // Do NOT recurse into `replacement` or `args` (skips nested
                             // declarations inside metadata and skips newly synthesized calls).
                             return Some(replacement);
@@ -1702,6 +1851,480 @@ fn optimize_linked_sf_for_bundling(
     .as_source_file_p()
 }
 
+#[derive(Clone)]
+struct PreparedTextSplice {
+    start_byte: usize,
+    end_byte: usize,
+    order: u8,
+    leading_nl: bool,
+    body: String,
+    trailing_nl: bool,
+    rel_segs: Vec<(u32, u32, u32)>,
+}
+
+#[inline]
+fn utf16_len_fast(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+#[inline]
+fn advance_line_col_u16(line: &mut u32, col: &mut u32, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let nl_count = bytes.iter().filter(|&&b| b == b'\n').count();
+    if nl_count == 0 {
+        *col += utf16_len_fast(text) as u32;
+    } else {
+        *line += nl_count as u32;
+        let last_nl = text.rfind('\n').unwrap_or(0);
+        *col = utf16_len_fast(&text[last_nl + 1..]) as u32;
+    }
+}
+
+fn collect_non_call_splices(
+    code: &str,
+    sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    constant_entries: &[ConstantStatementsEntry<ConstantScopePath>],
+    missing_core_namespaces: &IndexSet<String>,
+    raw_overrides: &[(String, String)],
+    out_splices: &mut Vec<PreparedTextSplice>,
+) -> bool {
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: ScriptTarget::ES2022,
+        ..PrinterOptions::default()
+    };
+
+    if !missing_core_namespaces.is_empty() {
+        let mut import_lines = String::new();
+        for (idx, ns) in missing_core_namespaces.iter().enumerate() {
+            if idx > 0 {
+                import_lines.push('\n');
+            }
+            import_lines.push_str("import * as ");
+            import_lines.push_str(ns);
+            import_lines.push_str(" from '@angular/core';");
+        }
+        out_splices.push(PreparedTextSplice {
+            start_byte: 0,
+            end_byte: 0,
+            order: 0,
+            leading_nl: false,
+            body: import_lines,
+            trailing_nl: true,
+            rel_segs: Vec::new(),
+        });
+    }
+
+    let mut program_stmts: Vec<P<Node>> = Vec::new();
+    let mut fn_stmts: FxHashMap<P<Node>, Vec<P<Node>>> = FxHashMap::default();
+    for entry in constant_entries {
+        if entry.statements.is_empty() {
+            continue;
+        }
+        match entry.constant_scope {
+            ConstantScopePath::Program(_) => program_stmts.extend_from_slice(&entry.statements),
+            ConstantScopePath::Function(fn_node) => {
+                fn_stmts
+                    .entry(fn_node)
+                    .or_default()
+                    .extend_from_slice(&entry.statements);
+            }
+        }
+    }
+
+    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
+    let render_stmt_list = |stmts: &[P<Node>], printer: &mut tsrs_printer::Printer| -> String {
+        let mut buf = String::new();
+        for (idx, &stmt) in stmts.iter().enumerate() {
+            if idx > 0 {
+                buf.push('\n');
+            }
+            let mut w = new_text_writer("\n", 0);
+            printer.write(stmt, Some(sf), &mut *w, None);
+            let raw = apply_raw_template_overrides_list(w.string(), raw_overrides);
+            let (esc, _) = escape_replacement_and_astral_chars_with_map(raw, None);
+            buf.push_str(esc.trim_end_matches(['\n', '\r']));
+        }
+        buf
+    };
+
+    if !program_stmts.is_empty() {
+        let rendered = render_stmt_list(&program_stmts, &mut printer);
+        let existing = sf.statements().nodes();
+        let insert_before_idx = existing
+            .iter()
+            .position(|&stmt| !is_import_declaration(stmt));
+        if existing.is_empty() {
+            out_splices.push(PreparedTextSplice {
+                start_byte: 0,
+                end_byte: 0,
+                order: 1,
+                leading_nl: false,
+                body: rendered,
+                trailing_nl: true,
+                rel_segs: Vec::new(),
+            });
+        } else if insert_before_idx == Some(0) {
+            let Some(first_start) = node_start(existing[0], Some(sf)) else {
+                return false;
+            };
+            out_splices.push(PreparedTextSplice {
+                start_byte: first_start as usize,
+                end_byte: first_start as usize,
+                order: 1,
+                leading_nl: false,
+                body: rendered,
+                trailing_nl: true,
+                rel_segs: Vec::new(),
+            });
+        } else {
+            let last_imp_idx = insert_before_idx.unwrap_or(existing.len()) - 1;
+            let Some(imp_end) = existing[last_imp_idx].end().source_offset() else {
+                return false;
+            };
+            out_splices.push(PreparedTextSplice {
+                start_byte: imp_end as usize,
+                end_byte: imp_end as usize,
+                order: 1,
+                leading_nl: true,
+                body: rendered,
+                trailing_nl: false,
+                rel_segs: Vec::new(),
+            });
+        }
+    }
+
+    for (fn_node, stmts) in fn_stmts {
+        let body_opt = if is_function_declaration(fn_node) {
+            fn_node.as_function_declaration().body()
+        } else if is_function_expression(fn_node) {
+            fn_node.as_function_expression().body()
+        } else {
+            None
+        };
+        let Some(body_node) = body_opt else {
+            return false;
+        };
+        let (Some(b_pos), Some(b_end)) = (
+            body_node.pos().source_offset(),
+            body_node.end().source_offset(),
+        ) else {
+            return false;
+        };
+        let Some(body_slice) = code.get(b_pos as usize..b_end as usize) else {
+            return false;
+        };
+        let Some(rel_brace) = body_slice.find('{') else {
+            return false;
+        };
+        let insert_at = b_pos as usize + rel_brace + 1;
+        let rendered = render_stmt_list(&stmts, &mut printer);
+        out_splices.push(PreparedTextSplice {
+            start_byte: insert_at,
+            end_byte: insert_at,
+            order: 1,
+            leading_nl: true,
+            body: rendered,
+            trailing_nl: false,
+            rel_segs: Vec::new(),
+        });
+    }
+
+    true
+}
+
+fn emit_spliced_js_only(
+    code: &str,
+    sf: P<SourceFile>,
+    emit_context: P<EmitContext>,
+    constant_entries: &[ConstantStatementsEntry<ConstantScopePath>],
+    missing_core_namespaces: &IndexSet<String>,
+    recorded_splices: &[RecordedCallSplice],
+) -> Option<String> {
+    let raw_overrides = take_raw_template_overrides();
+    let mut splices = Vec::with_capacity(recorded_splices.len() + constant_entries.len() + 2);
+    if !collect_non_call_splices(
+        code,
+        sf,
+        emit_context,
+        constant_entries,
+        missing_core_namespaces,
+        &raw_overrides,
+        &mut splices,
+    ) {
+        return None;
+    }
+
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: ScriptTarget::ES2022,
+        ..PrinterOptions::default()
+    };
+    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
+    let f = emit_context.factory.as_node_factory();
+
+    for call in recorded_splices {
+        let node_to_print = if call.is_stmt_expr {
+            f.new_expression_statement(call.replacement)
+        } else {
+            call.replacement
+        };
+        let mut writer = new_text_writer("\n", 0);
+        printer.write(node_to_print, Some(sf), &mut *writer, None);
+        let raw = apply_raw_template_overrides_list(writer.string(), &raw_overrides);
+        let (esc, _) = escape_replacement_and_astral_chars_with_map(raw, None);
+        let trimmed = esc.trim_end_matches(['\n', '\r', ' ']);
+        let body = if call.is_stmt_expr {
+            trimmed.strip_suffix(';').unwrap_or(trimmed).to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        splices.push(PreparedTextSplice {
+            start_byte: call.start_byte,
+            end_byte: call.end_byte,
+            order: 2,
+            leading_nl: false,
+            body,
+            trailing_nl: false,
+            rel_segs: Vec::new(),
+        });
+    }
+
+    splices.sort_by_key(|s| (s.start_byte, s.order));
+    if splices.windows(2).any(|w| w[0].end_byte > w[1].start_byte)
+        || splices.last().is_some_and(|s| s.end_byte > code.len())
+    {
+        return None;
+    }
+
+    let mut out = String::with_capacity(code.len() + 2048);
+    let mut cursor = 0usize;
+    for s in &splices {
+        out.push_str(code.get(cursor..s.start_byte)?);
+        if s.leading_nl {
+            out.push('\n');
+        }
+        out.push_str(&s.body);
+        if s.trailing_nl {
+            out.push('\n');
+        }
+        cursor = s.end_byte;
+    }
+    out.push_str(code.get(cursor..)?);
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_spliced_js_and_merged_map(
+    code: &str,
+    sf: P<SourceFile>,
+    source_url: &AbsoluteFsPath,
+    map_path: &AbsoluteFsPath,
+    upstream_map_json: &str,
+    emit_context: P<EmitContext>,
+    fs: &dyn ReadonlyFileSystem,
+    constant_entries: &[ConstantStatementsEntry<ConstantScopePath>],
+    missing_core_namespaces: &IndexSet<String>,
+    recorded_splices: &[RecordedCallSplice],
+) -> Option<(String, String)> {
+    if upstream_map_json.contains("sourceMappingURL=") {
+        return None;
+    }
+
+    let raw_overrides = take_raw_template_overrides();
+    let mut splices = Vec::with_capacity(recorded_splices.len() + constant_entries.len() + 2);
+    if !collect_non_call_splices(
+        code,
+        sf,
+        emit_context,
+        constant_entries,
+        missing_core_namespaces,
+        &raw_overrides,
+        &mut splices,
+    ) {
+        return None;
+    }
+
+    let mjs_line_starts = compute_start_of_line_positions(code);
+    let fallback_mjs_start = mjs_line_starts.last().copied().unwrap_or(0);
+    let source_dir = fs.dirname_str(source_url.as_str());
+    let map_dir = fs.dirname_str(map_path.as_str());
+    let file_basename = fs
+        .relative_str(&source_dir, source_url.as_str())
+        .into_string();
+
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: ScriptTarget::ES2022,
+        ..PrinterOptions::default()
+    };
+    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
+    let f = emit_context.factory.as_node_factory();
+    let cmp_opts = ComparePathsOptions {
+        use_case_sensitive_file_names: fs.is_case_sensitive(),
+        current_directory: source_dir.clone(),
+    };
+
+    for call in recorded_splices {
+        let node_to_print = if call.is_stmt_expr {
+            f.new_expression_statement(call.replacement)
+        } else {
+            call.replacement
+        };
+        let mut sm_gen = new_generator(&file_basename, "", &source_dir, cmp_opts.clone());
+        let _ = sm_gen.add_source(source_url.as_str());
+        let mut writer = new_text_writer("\n", 0);
+        printer.write(node_to_print, Some(sf), &mut *writer, Some(&mut sm_gen));
+        let raw_js = apply_raw_template_overrides_list(writer.string(), &raw_overrides);
+        let tsrs_raw = sm_gen.raw_source_map();
+        let raw_snip_map = RawSourceMap {
+            version: tsrs_raw.version,
+            file: None,
+            source_root: None,
+            sources: tsrs_raw.sources,
+            names: tsrs_raw.names,
+            sources_content: None,
+            mappings: tsrs_raw.mappings,
+        };
+        let (esc, Some(adj_map)) =
+            escape_replacement_and_astral_chars_with_map(raw_js, Some(raw_snip_map))
+        else {
+            unreachable!()
+        };
+
+        let trimmed = esc.trim_end_matches(['\n', '\r', ' ']);
+        let body = if call.is_stmt_expr {
+            trimmed.strip_suffix(';').unwrap_or(trimmed).to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+
+        let mut rel_segs: Vec<(u32, u32, u32)> = Vec::new();
+        if let Ok(decoded_lines) = decode_vlq_mappings(&adj_map.mappings) {
+            for (r_line, segs) in decoded_lines.into_iter().enumerate() {
+                for seg in segs {
+                    let (Some(0), Some(orig_line), Some(orig_col)) =
+                        (seg.source_index, seg.source_line, seg.source_column)
+                    else {
+                        continue;
+                    };
+                    let mjs_pos = mjs_line_starts
+                        .get(orig_line)
+                        .copied()
+                        .unwrap_or(fallback_mjs_start)
+                        + orig_col;
+                    rel_segs.push((r_line as u32, seg.generated_column as u32, mjs_pos as u32));
+                }
+            }
+        }
+
+        splices.push(PreparedTextSplice {
+            start_byte: call.start_byte,
+            end_byte: call.end_byte,
+            order: 2,
+            leading_nl: false,
+            body,
+            trailing_nl: false,
+            rel_segs,
+        });
+    }
+
+    splices.sort_by_key(|s| (s.start_byte, s.order));
+    if splices.windows(2).any(|w| w[0].end_byte > w[1].start_byte)
+        || splices.last().is_some_and(|s| s.end_byte > code.len())
+    {
+        return None;
+    }
+
+    let mut out_js = String::with_capacity(code.len() + 2048);
+    let mut regions: Vec<SpliceMapRegion> = Vec::with_capacity(splices.len());
+    let mut cursor = 0usize;
+    let mut orig_line: u32 = 0;
+    let mut orig_col: u32 = 0;
+    let mut out_line: u32 = 0;
+    let mut out_col: u32 = 0;
+
+    for s in &splices {
+        let untouched = code.get(cursor..s.start_byte)?;
+        out_js.push_str(untouched);
+        advance_line_col_u16(&mut orig_line, &mut orig_col, untouched);
+        advance_line_col_u16(&mut out_line, &mut out_col, untouched);
+
+        let orig_start_line = orig_line;
+        let orig_start_col = orig_col;
+        let replaced = code.get(s.start_byte..s.end_byte)?;
+        advance_line_col_u16(&mut orig_line, &mut orig_col, replaced);
+        let orig_end_line = orig_line;
+        let orig_end_col = orig_col;
+
+        if s.leading_nl {
+            out_js.push('\n');
+            out_line += 1;
+            out_col = 0;
+        }
+        let body_start_line = out_line;
+        let body_start_col = out_col;
+        out_js.push_str(&s.body);
+        advance_line_col_u16(&mut out_line, &mut out_col, &s.body);
+        if s.trailing_nl {
+            out_js.push('\n');
+            out_line += 1;
+            out_col = 0;
+        }
+
+        let mut synth_segments = Vec::with_capacity(s.rel_segs.len());
+        for &(r_line, r_col, orig_mjs_pos) in &s.rel_segs {
+            let (abs_out_line, abs_out_col) = if r_line == 0 {
+                (body_start_line, body_start_col + r_col)
+            } else {
+                (body_start_line + r_line, r_col)
+            };
+            synth_segments.push(SynthSpliceSeg {
+                out_line: abs_out_line,
+                out_col: abs_out_col,
+                orig_mjs_pos,
+            });
+        }
+
+        regions.push(SpliceMapRegion {
+            orig_start_line,
+            orig_start_col,
+            orig_end_line,
+            orig_end_col,
+            out_end_line: out_line,
+            out_end_col: out_col,
+            synth_segments,
+        });
+
+        cursor = s.end_byte;
+    }
+
+    out_js.push_str(code.get(cursor..)?);
+
+    let merged_json = merge_spliced_upstream_map_to_json(
+        &regions,
+        code,
+        upstream_map_json,
+        &file_basename,
+        &source_dir,
+        &map_dir,
+        fs,
+    )?;
+
+    Some((out_js, merged_json))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_linked_output(
     final_sf: P<SourceFile>,
@@ -1709,10 +2332,11 @@ fn emit_linked_output(
     source_url: &AbsoluteFsPath,
     emit_context: P<EmitContext>,
     source_mapping_enabled: bool,
+    want_parsed_map: bool,
     fs: &dyn ReadonlyFileSystem,
     source_file_loader: Option<&crate::sourcemaps::SourceFileLoader>,
     external_sources: FxHashMap<P<Node>, P<ExternalSourceMapSource>>,
-) -> (String, Option<RawSourceMap>) {
+) -> (String, Option<RawSourceMap>, Option<String>) {
     let printer_opts = PrinterOptions {
         never_ascii_escape: true,
         terminate_unterminated_literals: true,
@@ -1724,13 +2348,14 @@ fn emit_linked_output(
         let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
         let raw_js = apply_raw_template_overrides(printer.emit_source_file(final_sf));
         let (escaped_js, _) = escape_replacement_and_astral_chars_with_map(raw_js, None);
-        return (escaped_js, None);
+        return (escaped_js, None, None);
     }
 
+    let has_external_sources = !external_sources.is_empty();
     let active_ext_stack: Rc<RefCell<Vec<Option<P<ExternalSourceMapSource>>>>> =
         Rc::new(RefCell::new(Vec::new()));
 
-    let handlers = if external_sources.is_empty() {
+    let handlers = if !has_external_sources {
         PrintHandlers::default()
     } else {
         let before_map = external_sources;
@@ -1804,10 +2429,35 @@ fn emit_linked_output(
         unreachable!()
     };
 
-    // Flatten with any upstream `.js.map` / inline source maps when `SourceFileLoader` is active,
-    // mirroring `linked_compile_spec.ts` (`loader.loadSourceFile` + `renderFlattenedSourceMap`).
+    // Fast zero-copy `&RawValue` 2-hop flattener when no external template sources exist
     if let Some(loader) = source_file_loader {
         let orig_text = original_sf.text();
+        if !has_external_sources
+            && immediate_map.sources.iter().all(|s| s == source_url.as_str())
+            && let Some((map_path, upstream_json)) =
+                loader.try_load_external_or_implied_map_json(source_url, orig_text)
+        {
+            let map_dir = fs.dirname_str(map_path.as_str());
+            if let Some(fast_json) = merge_immediate_and_upstream_map_to_json(
+                &immediate_map.mappings,
+                &printed_js,
+                orig_text,
+                &upstream_json,
+                &file_basename,
+                &source_dir,
+                &map_dir,
+                fs,
+            ) {
+                let parsed = if want_parsed_map {
+                    RawSourceMap::from_json(&fast_json).ok()
+                } else {
+                    None
+                };
+                return (printed_js, parsed, Some(fast_json));
+            }
+        }
+
+        // General multi-hop / external-template flattener via `SourceFileLoader`
         let may_have_upstream_map = !immediate_map.sources.iter().all(|s| s == source_url.as_str())
             || orig_text.contains("sourceMappingURL=")
             || fs.exists(&fs.resolve(&[&format!("{source_url}.map")]));
@@ -1821,12 +2471,13 @@ fn emit_linked_output(
                 }),
             ) && !loaded_sf.flattened_mappings.is_empty()
             {
-                return (printed_js, Some(loaded_sf.render_flattened_source_map(fs)));
+                let flattened = loaded_sf.render_flattened_source_map(fs);
+                return (printed_js, Some(flattened), None);
             }
         }
     }
 
-    (printed_js, Some(immediate_map))
+    (printed_js, Some(immediate_map), None)
 }
 
 /// Escapes `U+FFFD` (`\uFFFD`, used in Angular i18n placeholder values) and supplementary-plane

@@ -15,9 +15,10 @@ pub mod source_file_loader;
 pub use content_origin::ContentOrigin;
 pub use raw_source_map::{
     MapAndPath, RawSourceMap, SourceMapInfo, SourceMapMappings, SourceMapParseError,
-    SourceMapSegment, base64_decode, base64_encode, decode_vlq_mappings, encode_vlq_mappings,
-    encode_vlq_value, is_source_map_comment_line, parse_external_source_map_comment,
-    parse_inline_source_map_comment,
+    SourceMapSegment, SpliceMapRegion, SynthSpliceSeg, base64_decode, base64_encode,
+    decode_vlq_mappings, encode_vlq_mappings, encode_vlq_value, is_source_map_comment_line,
+    merge_immediate_and_upstream_map_to_json, merge_spliced_upstream_map_to_json,
+    parse_external_source_map_comment, parse_inline_source_map_comment,
 };
 pub use segment_marker::{SegmentMarker, compare_segments, offset_segment};
 pub use source_file::{

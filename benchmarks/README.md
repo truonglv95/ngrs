@@ -18,10 +18,10 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
    - Measures clean subprocess wall-clock time (ms) and kernel-reported Peak RSS (MiB via `/usr/bin/time -l` on macOS).
 
 2. **Suite 2 — Partial Ivy Library Linking (`@ngrs/compiler` vs `@babel/core` + `@angular/compiler-cli/linker/babel`)**
-   - Scans and links all 40 official FESM2022 `.mjs` bundles (1.89 MiB total; 21 matching `needsLinking`, 20 containing `ɵɵngDeclare*` partial declarations) across `@angular/{core,common,router,forms,platform-browser}`:
+   - Scans and links all 40 official FESM2022 `.mjs` bundles (1.89 MiB total; 21 matching `needsLinking`, 20 containing `ɵɵngDeclare*` partial declarations) across `@angular/{core,common,router,forms,platform-browser}` using both multi-core Rayon `linkFiles` and single-core `linkFile`:
      - **Case 2A**: `sourceMapping: false`
-     - **Case 2B**: `sourceMapping: true` (full source-map flattening)
-   - Verifies zero errors and zero unlinked `ɵɵngDeclare*` calls in both outputs.
+     - **Case 2B**: `sourceMapping: true` (full 2-hop `.mjs.map -> 273 .ts` source-map flattening)
+   - Verifies zero errors, flattened TypeScript `sources`, and zero unlinked `ɵɵngDeclare*` calls in both outputs.
 
 3. **Suite 3 — Incremental Rebuild Latency (150-Component Medium App — In-Memory Dev Loop)**
    - Compares stateful `@ngrs/compiler` `NgrsProgram` (`open` + `rebuild([changedFile])`) against official `@angular/compiler-cli` `NgtscProgram` incremental reuse (`new NgtscProgram(rootNames, options, host, prevProgram)`):

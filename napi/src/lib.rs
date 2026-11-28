@@ -828,7 +828,7 @@ pub fn link_file(
     plugin_opts.unknown_declaration_version_handling = version_handling;
     plugin_opts.optimize_for_bundling = opts.optimize_for_bundling.unwrap_or(false);
 
-    let link_outcome = ngrs_ngtsc::linker::link_file(&path, &source, &plugin_opts);
+    let link_outcome = ngrs_ngtsc::linker::link_file_to_json(&path, &source, &plugin_opts);
     let recorded_logs = logger.logs();
 
     let mut diagnostics =
@@ -861,7 +861,7 @@ pub fn link_file(
     match link_outcome {
         Ok(res) => LinkResult {
             code: res.code,
-            source_map: res.map.map(|m| m.to_json()),
+            source_map: res.map_json,
             linked: res.has_linked_declarations,
             diagnostics,
         },
@@ -903,6 +903,7 @@ impl napi::Task for LinkFileAsyncTask {
     type JsValue = LinkResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
+        let _id_guard = tsrs_ast::use_id_blocks();
         Ok(link_file(
             std::mem::take(&mut self.path),
             std::mem::take(&mut self.source),
@@ -927,6 +928,70 @@ pub fn link_file_async(
         source,
         options,
     })
+}
+
+/// Links a batch of `.js`/`.mjs` files in parallel across all CPU cores via Rayon using
+/// Longest-Processing-Time-First (`LPT`) work-stealing (`with_max_len(1)`) while preserving input order.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn link_files(
+    files: Vec<VirtualFile>,
+    options: Option<LinkerOptions>,
+) -> Vec<LinkResult> {
+    use rayon::prelude::*;
+    if files.len() <= 1 {
+        return files
+            .into_iter()
+            .map(|f| link_file(f.path, f.content, options.clone()))
+            .collect();
+    }
+    let mut indexed: Vec<(usize, VirtualFile)> = files.into_iter().enumerate().collect();
+    indexed.sort_unstable_by(|a, b| b.1.content.len().cmp(&a.1.content.len()));
+    let mut ordered_results: Vec<(usize, LinkResult)> = tsrs_compiler::worker_pool().install(|| {
+        indexed
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|(orig_idx, f)| {
+                let _id_guard = tsrs_ast::use_id_blocks();
+                (orig_idx, link_file(f.path, f.content, options.clone()))
+            })
+            .collect()
+    });
+    ordered_results.sort_unstable_by_key(|(orig_idx, _)| *orig_idx);
+    ordered_results.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Background multi-core Rayon task executing [`link_files`] across all CPU cores off the Node.js
+/// main thread.
+pub struct LinkFilesAsyncTask {
+    files: Vec<VirtualFile>,
+    options: Option<LinkerOptions>,
+}
+
+#[napi]
+impl napi::Task for LinkFilesAsyncTask {
+    type Output = Vec<LinkResult>;
+    type JsValue = Vec<LinkResult>;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        Ok(link_files(
+            std::mem::take(&mut self.files),
+            self.options.take(),
+        ))
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+/// Asynchronous multi-core Rayon variant of [`link_files`] returning `Promise<LinkResult[]>`.
+#[napi]
+pub fn link_files_async(
+    files: Vec<VirtualFile>,
+    options: Option<LinkerOptions>,
+) -> napi::bindgen_prelude::AsyncTask<LinkFilesAsyncTask> {
+    napi::bindgen_prelude::AsyncTask::new(LinkFilesAsyncTask { files, options })
 }
 
 /// Returns the `ngrs_napi` crate version.

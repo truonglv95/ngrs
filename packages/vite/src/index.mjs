@@ -14,6 +14,7 @@ const {
   needsLinking,
   linkFile,
   linkFileAsync,
+  linkFilesAsync,
   compileSassWithDeps,
   version: getCompilerVersion,
 } = napi;
@@ -21,10 +22,59 @@ const {
 const COMPILER_CACHE_VERSION =
   typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.2.0';
 
-const linkFileAsyncFn =
-  typeof linkFileAsync === 'function'
-    ? linkFileAsync
-    : (filePath, source, opts) => Promise.resolve(linkFile(filePath, source, opts));
+/**
+ * Coalesces concurrent `transform()` calls arriving within the same JS microtask tick into a single
+ * multi-core Rayon `linkFilesAsync` batch so all CPU cores link `@angular/*` bundles in parallel
+ * without being throttled by Node's 4-thread libuv pool.
+ */
+const pendingLinkerBatches = new Map();
+
+function enqueueLinkFileRayon(filePath, source, opts) {
+  if (typeof linkFilesAsync !== 'function') {
+    return typeof linkFileAsync === 'function'
+      ? linkFileAsync(filePath, source, opts)
+      : Promise.resolve(linkFile(filePath, source, opts));
+  }
+  const optsKey = `${opts?.sourceMapping ? 1 : 0}:${opts?.linkerJitMode ? 1 : 0}:${opts?.unknownDeclarationVersionHandling ?? ''}:${opts?.optimizeForBundling ? 1 : 0}`;
+  let batch = pendingLinkerBatches.get(optsKey);
+  if (!batch) {
+    batch = { opts, items: [] };
+    pendingLinkerBatches.set(optsKey, batch);
+    queueMicrotask(() => {
+      pendingLinkerBatches.delete(optsKey);
+      const items = batch.items;
+      if (items.length === 1) {
+        const single = items[0];
+        const p =
+          typeof linkFileAsync === 'function'
+            ? linkFileAsync(single.path, single.content, batch.opts)
+            : Promise.resolve(linkFile(single.path, single.content, batch.opts));
+        p.then(single.resolve, single.reject);
+        return;
+      }
+      linkFilesAsync(
+        items.map((it) => ({ path: it.path, content: it.content })),
+        batch.opts,
+      ).then(
+        (results) => {
+          for (let i = 0; i < items.length; i++) {
+            items[i].resolve(results[i]);
+          }
+        },
+        (err) => {
+          for (const it of items) {
+            it.reject(err);
+          }
+        },
+      );
+    });
+  }
+  return new Promise((resolve, reject) => {
+    batch.items.push({ path: filePath, content: source, resolve, reject });
+  });
+}
+
+const linkFileAsyncFn = enqueueLinkFileRayon;
 
 /**
  * True when running under Vite 8+ powered by native Rust Rolldown (`'rolldownVersion' in vite`).

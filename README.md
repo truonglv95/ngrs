@@ -23,15 +23,15 @@ Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmar
 
 | Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **97.28 ms** (`min 87.65 ms`) | 1,161.01 ms | **`11.93x`** | **90.1 MiB** vs 426.0 MiB (**`4.73x` lower**) |
-| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **300.51 ms** (`min 295.42 ms`) | 2,682.78 ms | **`8.93x`** | **253.4 MiB** vs 556.7 MiB (**`2.20x` lower**) |
-| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **859.83 ms** (`min 840.98 ms`) | 6,329.66 ms | **`7.36x`** | **604.0 MiB** vs 805.3 MiB (**`1.33x` lower**; **`348.7 MiB`** JS-only) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.92 ms** (`min 39.17 ms`) | 391.88 ms | **`9.82x`** | **120.3 MiB** vs 410.2 MiB (**`3.41x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **97.25 ms** (`min 96.57 ms`) | 374.25 ms | **`3.85x`** | **120.3 MiB** vs 410.2 MiB (**`3.41x` lower**) |
-| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **279.53 ms** | 2,274.20 ms | **`8.14x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
-| **Incremental `.html` Template Rebuild (150-Component App)** | **10.14 ms** | 426.39 ms | **`42.05x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
-| **Incremental `.ts` Class Rebuild (150-Component App)** | **50.72 ms** | 432.33 ms | **`8.52x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
-| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **724.34 ms** (`min 710.00 ms`) | 3,840.02 ms | **`5.30x`** | **481.5 MiB** vs 1,453.9 MiB (**`3.02x` lower**) |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **86.20 ms** (`min 83.10 ms`) | 1,139.72 ms | **`13.22x`** | **89.9 MiB** vs 427.1 MiB (**`4.75x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **298.08 ms** (`min 290.62 ms`) | 2,586.53 ms | **`8.68x`** | **251.9 MiB** vs 591.4 MiB (**`2.35x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **864.53 ms** (`min 858.41 ms`) | 6,105.85 ms | **`7.06x`** | **603.5 MiB** vs 882.3 MiB (**`1.46x` lower**; **`348.7 MiB`** JS-only) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **14.20 ms** (`min 13.00 ms`; `23.29 ms` 1-core) | 314.80 ms | **`22.17x`** | **111.3 MiB** vs 381.3 MiB (**`3.43x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **18.74 ms** (`min 17.07 ms`; `38.87 ms` 1-core) | 375.73 ms | **`20.05x`** | **111.3 MiB** vs 381.3 MiB (**`3.43x` lower**) |
+| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **269.16 ms** | 2,242.72 ms | **`8.33x`** | **305.8 MiB** vs 661.8 MiB (**`2.16x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **9.78 ms** | 415.72 ms | **`42.51x`** | **305.8 MiB** vs 661.8 MiB (**`2.16x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **47.80 ms** | 414.74 ms | **`8.68x`** | **305.8 MiB** vs 661.8 MiB (**`2.16x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **682.98 ms** (`min 675.55 ms`; `711.73 ms` cold) | 3,383.31 ms | **`4.95x`** | **485.2 MiB** vs 1,520.1 MiB (**`3.13x` lower**) |
 | **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **1,093.66 ms** (`min 1,084.16 ms`) | 5,051.24 ms | **`4.60x`** | **719.6 MiB** vs 1,882.1 MiB (**`2.62x` lower, `-1.14 GiB`**) |
 
 See [`benchmarks/README.md`](./benchmarks/README.md) for instructions to reproduce all suites locally.
@@ -66,7 +66,7 @@ ngrs/
 | **`ngrs_compiler`** | HTML/XML/ICU lexer & AST (`ml_parser`), Angular expression parser & validator (`expression_parser`), `ShadowCss` & CSS keyframes/variable scoping, `ConstantPool`, `SelectorMatcher`, XLIFF 1.2 / XLIFF 2.0 / XMB `i18n` pipeline, `@if`/`@for`/`@switch`/`@let`/`@defer` R3 AST, `TemplatePipeline` (70+ compilation phases with boxed 32-byte `OpNode` & zero-alloc IR visitors), partial linker declarations (`ɵɵngDeclare*`), and JS emitter with source maps. |
 | **`ngrs_ngtsc`** | Virtual & OS file systems (`tsrs_vfs`), TypeScript reflection (`TypeScriptReflectionHost`), static `PartialEvaluator`, cached `.d.ts` + local metadata & standalone/`NgModule` scope registries, all 6 Angular decorator handlers (`@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, service DI), parallel Type Check Block (`TCB`) synthesis & `TemplateTypeChecker`, 19 extended template diagnostics (`NG8101`–`NG8119`), HMR codegen, incremental dependency graph, Angular Ivy Linker (`linker`), `perform_compile`, `perform_watch`, `extract_i18n`, and `cli`. |
 | **`ngrs` (`bins/ngrs`)** | Unified native CLI executable supporting `ngrs build`, `ngrs serve`, `ngrs compile`, `ngrs watch`, `ngrs xi18n`, `ngrs link`, and drop-in `ngc` flags. |
-| **`@ngrs/compiler` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NgrsProgram`, single-pass inline & external `grass_compiler` Sass compilation, `i18n` extraction, and native Angular Ivy linking (`needsLinking` / `linkFile` / `linkFileAsync`). Prebuilt binaries install automatically via `optionalDependencies` (`@ngrs/darwin-arm64`, `@ngrs/darwin-x64`, `@ngrs/linux-x64-gnu`, `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-gnu`, `@ngrs/linux-arm64-musl`, `@ngrs/win32-x64`, `@ngrs/win32-arm64`). |
+| **`@ngrs/compiler` (`napi/`)** | Zero-IPC Node.js N-API bindings exposing stateful incremental `NgrsProgram`, single-pass inline & external `grass_compiler` Sass compilation, `i18n` extraction, and multi-core native Angular Ivy linking (`needsLinking` / `linkFile` / `linkFileAsync` / `linkFiles` / `linkFilesAsync`). Prebuilt binaries install automatically via `optionalDependencies` (`@ngrs/darwin-arm64`, `@ngrs/darwin-x64`, `@ngrs/linux-x64-gnu`, `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-gnu`, `@ngrs/linux-arm64-musl`, `@ngrs/win32-x64`, `@ngrs/win32-arm64`). |
 | **`@ngrs/vite` (`packages/vite/`)** | Vite 8 (Rolldown) plugin suite (`ngrs:angular-compiler` + `ngrs:ivy-linker` with `.angular/cache/ngrs-linker` caching) plus `@ngrs/vite/testing` (`happy-dom` Vitest integration). |
 | **`@ngrs/build` (`packages/build/`)** | 1:1 `angular.json` Application Builder (`build.rolldownOptions` + Oxc + LightningCSS), Vite 8 Dev-Server (`serveApplication`), Vitest `happy-dom` unit-test runner (`unit-test`), `ng add @ngrs/build` schematic, and `@angular-devkit/architect` builders (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`). |
 | **`@ngrs/nx` (`packages/nx/`)** | First-class Nx Monorepo plugin (`createNodesV2` computation caching), executors (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`), and `npx nx add @ngrs/nx` generator. |
@@ -264,6 +264,8 @@ const {
   needsLinking,
   linkFile,
   linkFileAsync,
+  linkFiles,
+  linkFilesAsync,
   version,
 } = require('@ngrs/compiler');
 

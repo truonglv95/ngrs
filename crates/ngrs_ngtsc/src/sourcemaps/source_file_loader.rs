@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use super::content_origin::ContentOrigin;
 use super::raw_source_map::{
@@ -27,6 +28,7 @@ pub struct SourceFileLoader {
     logger: Arc<dyn Logger>,
     scheme_map: IndexMap<String, AbsoluteFsPath>,
     current_paths: RefCell<Vec<AbsoluteFsPath>>,
+    raw_map_json_cache: RefCell<FxHashMap<AbsoluteFsPath, String>>,
 }
 
 impl SourceFileLoader {
@@ -45,7 +47,49 @@ impl SourceFileLoader {
             logger,
             scheme_map: normalized_schemes,
             current_paths: RefCell::new(Vec::new()),
+            raw_map_json_cache: RefCell::new(FxHashMap::default()),
         }
+    }
+
+    /// Attempts to read an external `//# sourceMappingURL=<file>` or implied `<source_path>.map`
+    /// JSON payload from disk (using the per-loader in-memory cache), returning `(map_path, json)`
+    /// when present and no inline `data:` source map comment is used.
+    pub fn try_load_external_or_implied_map_json(
+        &self,
+        source_path: &AbsoluteFsPath,
+        source_contents: &str,
+    ) -> Option<(AbsoluteFsPath, String)> {
+        if !self.scheme_map.is_empty() {
+            return None;
+        }
+        let last_line = get_last_non_empty_line(source_contents);
+        if matches!(parse_inline_source_map_comment(last_line), Ok(Some(_)) | Err(_)) {
+            return None;
+        }
+        if let Some(file_name) = parse_external_source_map_comment(last_line) {
+            let dir = self.fs.dirname_str(source_path.as_str());
+            let external_map_path = self.fs.resolve(&[&dir, file_name]);
+            let json = self.read_cached_map_json(&external_map_path).ok()?;
+            return Some((external_map_path, json));
+        }
+        let implied_map_str = format!("{source_path}.map");
+        let implied_map_path = self.fs.resolve(&[&implied_map_str]);
+        if self.fs.exists(&implied_map_path) {
+            let json = self.read_cached_map_json(&implied_map_path).ok()?;
+            return Some((implied_map_path, json));
+        }
+        None
+    }
+
+    fn read_cached_map_json(&self, map_path: &AbsoluteFsPath) -> Result<String, String> {
+        if let Some(cached) = self.raw_map_json_cache.borrow().get(map_path) {
+            return Ok(cached.clone());
+        }
+        let json = self.fs.read_file(map_path).map_err(|e| e.to_string())?;
+        self.raw_map_json_cache
+            .borrow_mut()
+            .insert(map_path.clone(), json.clone());
+        Ok(json)
     }
 
     /// Loads `source_path` with optional pre-loaded `contents` and optional pre-loaded `map_and_path`,
@@ -255,7 +299,7 @@ impl SourceFileLoader {
 
     fn read_raw_source_map(&self, map_path: &AbsoluteFsPath) -> Result<RawSourceMap, String> {
         self.track_path(map_path)?;
-        let json = self.fs.read_file(map_path).map_err(|e| e.to_string())?;
+        let json = self.read_cached_map_json(map_path)?;
         RawSourceMap::from_json(&json).map_err(|e| e.to_string())
     }
 

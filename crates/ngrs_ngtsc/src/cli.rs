@@ -1110,6 +1110,7 @@ fn link_directory_tree(
                 js_files
                     .par_iter()
                     .map(|(src_file, dst_file)| {
+                        let _id_guard = tsrs_ast::use_id_blocks();
                         let mut buf = Vec::new();
                         let res = link_one_file(
                             fs,

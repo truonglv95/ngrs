@@ -909,13 +909,11 @@ async function executeWorkerMode(mode) {
   if (mode === 'link-rust') {
     const napi = reqRoot('@ngrs/compiler');
     const bundles = loadAngularFesmBundles();
-    let linked = 0;
-    for (const b of bundles) {
-      if (napi.needsLinking(b.fullPath, b.source)) {
-        const res = napi.linkFile(b.fullPath, b.source, { sourceMapping: true });
-        if (res.linked) linked += 1;
-      }
-    }
+    const candidates = bundles
+      .filter((b) => napi.needsLinking(b.fullPath, b.source))
+      .map((b) => ({ path: b.fullPath, content: b.source }));
+    const results = napi.linkFiles(candidates, { sourceMapping: true });
+    const linked = results.filter((r) => r.linked).length;
     assert.ok(linked > 0);
     return;
   }
@@ -1217,24 +1215,48 @@ async function runSuite2() {
     console.log(`\n-> Benchmarking ${c.label}...`);
 
     const runRustPass = (verify = false) => {
+      const candidates = [];
+      for (const b of bundles) {
+        if (napi.needsLinking(b.fullPath, b.source)) {
+          candidates.push({ path: b.fullPath, content: b.source });
+        }
+      }
+      const outs = napi.linkFiles(candidates, {
+        sourceMapping: c.sourceMapping,
+      });
+      let linkedFiles = 0;
+      for (let idx = 0; idx < outs.length; idx++) {
+        const out = outs[idx];
+        const bPath = candidates[idx].path;
+        if (verify) {
+          const errs = (out.diagnostics || []).filter((d) => d.category === 'error');
+          assert.equal(errs.length, 0, `Rust linker error in ${bPath}: ${JSON.stringify(errs)}`);
+          assert.equal(
+            /\.\s*ɵɵngDeclare\w+\s*\(/.test(out.code),
+            false,
+            `Unlinked ɵɵngDeclare call remaining in Rust output for ${bPath}`,
+          );
+          if (c.sourceMapping && out.linked) {
+            assert.ok(out.sourceMap, `Expected sourceMap for linked ${bPath}`);
+            const parsedMap = JSON.parse(out.sourceMap);
+            assert.ok(
+              Array.isArray(parsedMap.sources) && parsedMap.sources.length > 0,
+              `Expected flattened TypeScript sources in sourceMap for ${bPath}`,
+            );
+          }
+        }
+        if (out.linked) linkedFiles += 1;
+      }
+      return linkedFiles;
+    };
+
+    const runRustSingleCorePass = () => {
       let linkedFiles = 0;
       for (const b of bundles) {
         if (napi.needsLinking(b.fullPath, b.source)) {
           const out = napi.linkFile(b.fullPath, b.source, {
             sourceMapping: c.sourceMapping,
           });
-          if (verify) {
-            const errs = (out.diagnostics || []).filter((d) => d.category === 'error');
-            assert.equal(errs.length, 0, `Rust linker error in ${b.fullPath}: ${JSON.stringify(errs)}`);
-            assert.equal(
-              /\.\s*ɵɵngDeclare\w+\s*\(/.test(out.code),
-              false,
-              `Unlinked ɵɵngDeclare call remaining in Rust output for ${b.fullPath}`,
-            );
-            if (c.sourceMapping && out.linked) {
-              assert.ok(out.sourceMap, `Expected sourceMap for linked ${b.fullPath}`);
-            }
-          }
           if (out.linked) linkedFiles += 1;
         }
       }
@@ -1293,6 +1315,15 @@ async function runSuite2() {
       rustTimes.push(performance.now() - t0);
     }
 
+    runRustSingleCorePass();
+    const rustSingleTimes = [];
+    const singleIters = QUICK_MODE ? 1 : 5;
+    for (let i = 0; i < singleIters; i++) {
+      const t0 = performance.now();
+      runRustSingleCorePass();
+      rustSingleTimes.push(performance.now() - t0);
+    }
+
     for (let i = 0; i < babelWarmup; i++) runBabelPass(false);
     const babelTimes = [];
     for (let i = 0; i < babelIters; i++) {
@@ -1305,21 +1336,23 @@ async function runSuite2() {
       rustTimes,
       rustRssSub.peakRssMiB !== null ? [rustRssSub.peakRssMiB] : [],
     );
+    const rustSingleCoreStats = computeStats(rustSingleTimes, []);
     const babelStats = computeStats(
       babelTimes,
       babelRssSub.peakRssMiB !== null ? [babelRssSub.peakRssMiB] : [],
     );
     const speedup = round2(babelStats.medianMs / rustStats.medianMs);
+    const singleCoreSpeedup = round2(babelStats.medianMs / rustSingleCoreStats.medianMs);
     const memoryReduction =
       rustStats.peakRssMiB && babelStats.peakRssMiB
         ? round2(babelStats.peakRssMiB / rustStats.peakRssMiB)
         : null;
 
     console.log(
-      `   [@ngrs/compiler]  median=${rustStats.medianMs} ms (min=${rustStats.minMs}, max=${rustStats.maxMs}) | Subprocess RSS=${rustStats.peakRssMiB} MiB`,
+      `   [@ngrs/compiler multi-core] median=${rustStats.medianMs} ms (min=${rustStats.minMs}, max=${rustStats.maxMs}) | 1-core=${rustSingleCoreStats.medianMs} ms (${singleCoreSpeedup}x) | Subprocess RSS=${rustStats.peakRssMiB} MiB`,
     );
     console.log(
-      `   [@babel/core] median=${babelStats.medianMs} ms (min=${babelStats.minMs}, max=${babelStats.maxMs}) | Subprocess RSS=${babelStats.peakRssMiB} MiB`,
+      `   [@babel/core]               median=${babelStats.medianMs} ms (min=${babelStats.minMs}, max=${babelStats.maxMs}) | Subprocess RSS=${babelStats.peakRssMiB} MiB`,
     );
     console.log(`   => Speedup: ${speedup}x faster | Memory: ${memoryReduction}x lower RSS`);
 
@@ -1331,6 +1364,8 @@ async function runSuite2() {
       linkedFiles: rustLinkedCount,
       totalBundleMiB: round2(totalBytes / (1024 * 1024)),
       ngrs: rustStats,
+      ngrsSingleCore: rustSingleCoreStats,
+      singleCoreSpeedup,
       babel: babelStats,
       speedup,
       memoryReduction,

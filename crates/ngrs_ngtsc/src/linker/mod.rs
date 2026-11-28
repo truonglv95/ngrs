@@ -25,8 +25,9 @@ pub use ast::{
     TypeScriptAstHost, assert, is_ts_source_path,
 };
 pub use es2015_linker::{
-    Es2015LinkerHooks, Es2015LinkerPlugin, LinkFileResult, LinkerPluginOptions,
-    create_es2015_linker_plugin, default_linker_plugin, link_file, link_file_with_hooks,
+    Es2015LinkerHooks, Es2015LinkerPlugin, LinkFileJsonResult, LinkFileResult,
+    LinkerPluginOptions, create_es2015_linker_plugin, default_linker_plugin, link_file,
+    link_file_to_json, link_file_with_hooks,
 };
 pub use fatal_linker_error::{FatalLinkerError, LinkerError, is_fatal_linker_error};
 pub use file_linker::{

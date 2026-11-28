@@ -207,6 +207,15 @@ export declare function linkFile(path: string, source: string, options?: LinkerO
 /** Asynchronous worker-pool variant of [`link_file`] returning `Promise<LinkResult>`. */
 export declare function linkFileAsync(path: string, source: string, options?: LinkerOptions | undefined | null): Promise<LinkResult>
 
+/**
+ * Links a batch of `.js`/`.mjs` files in parallel across all CPU cores via Rayon using
+ * Longest-Processing-Time-First (`LPT`) work-stealing (`with_max_len(1)`) while preserving input order.
+ */
+export declare function linkFiles(files: Array<VirtualFile>, options?: LinkerOptions | undefined | null): Array<LinkResult>
+
+/** Asynchronous multi-core Rayon variant of [`link_files`] returning `Promise<LinkResult[]>`. */
+export declare function linkFilesAsync(files: Array<VirtualFile>, options?: LinkerOptions | undefined | null): Promise<Array<LinkResult>>
+
 /** Output of [`link_file`]. */
 export interface LinkResult {
   code: string
