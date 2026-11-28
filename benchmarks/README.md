@@ -1,6 +1,6 @@
 # `ngrs` Real-World Performance Benchmark Suite
 
-Head-to-head, apples-to-apples performance benchmarks comparing **`ngrs`** (100% Rust Angular compiler + `tsrs` + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS) against the **official TypeScript Angular toolchain** (`@angular/compiler-cli` + `typescript` + `@babel/core` Linker + `@angular/build`).
+Head-to-head, apples-to-apples performance benchmarks comparing **`ngrs`** (100% Rust Angular compiler + `tsrs` + pure-Rust `grass_compiler` Sass + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS) against the **official TypeScript Angular toolchain** (`@angular/compiler-cli` + `typescript` + `@babel/core` Linker + `sass` + `@angular/build`).
 
 All official Angular baseline packages (`@angular/core`, `@angular/common`, `@angular/router`, `@angular/forms`, `@angular/platform-browser`, `@angular/compiler`, `@angular/compiler-cli`, `@angular/build`, `@babel/core`, `typescript`, `rxjs`, `zone.js`, `sass`) are isolated inside `benchmarks/package.json` (`private: true`, outside root npm workspaces) so the root workspace remains dependency-free of `@babel/core` and TypeScript compiler toolchains.
 
@@ -8,13 +8,13 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
 
 ## Benchmark Suites
 
-[`run-benchmarks.mjs`](file:///Users/truong/Documents/product/ngrs/benchmarks/run-benchmarks.mjs) runs four end-to-end suites on identical generated inputs with `strict: true`, `strictTemplates: true`, `strictInjectionParameters: true`, and `strictInputAccessModifiers: true`:
+[`run-benchmarks.mjs`](./run-benchmarks.mjs) runs four end-to-end suites on identical generated inputs with `strict: true`, `strictTemplates: true`, `strictInjectionParameters: true`, and `strictInputAccessModifiers: true`:
 
 1. **Suite 1 — Full AOT Compilation + Strict Template Type-Checking (`ngrs -p` vs `ngc -p`)**
    - Compiles realistic standalone Angular 21 applications importing published `@angular/core` & `@angular/common` `.d.ts` files (`input()`, `output()`, `signal()`, `computed()`, `inject()`, `@if`, `@for`, `@switch`, `@defer (on viewport)`, custom pipes, host-bound attribute directives, external `.html` templates, and `.css` component styles), emitting both `.js` and `.d.ts` files:
-     - **Small App**: 25 components (~3,100+ lines of `.ts` / `.html` / `.css`)
-     - **Medium App**: 150 components across 15 feature areas (~18,000+ lines)
-     - **Large Enterprise App**: 500 components across 50 feature areas (~60,000+ lines)
+     - **Small App**: 25 components (~3,255 lines of `.ts` / `.html` / `.css`)
+     - **Medium App**: 150 components across 15 feature areas (~19,469 lines)
+     - **Large Enterprise App**: 500 components across 50 feature areas (~64,864 lines)
    - Measures clean subprocess wall-clock time (ms) and kernel-reported Peak RSS (MiB via `/usr/bin/time -l` on macOS).
 
 2. **Suite 2 — Partial Ivy Library Linking (`@ngrs/compiler` vs `@babel/core` + `@angular/compiler-cli/linker/babel`)**
@@ -30,8 +30,8 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
 
 4. **Suite 4 — Full Production Application Build (`@ngrs/build` vs `@angular/build`)**
    - Builds a realistic **100-component Angular CLI (`angular.json`) application** (`bootstrapApplication`, `provideRouter` with 10 lazy-loaded feature routes, global `styles.scss`, component CSS encapsulation, asset copying, production tree-shaking, code-splitting, and JS/CSS minification):
-     - **`@ngrs/build`**: Rust `ngrs` AOT + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS
-     - **`@angular/build`**: TypeScript `ngtsc` AOT + `@babel/core` Linker + `esbuild`
+     - **`@ngrs/build` (Cold & Warm `.angular/cache/ngrs-linker`)**: Rust `ngrs` AOT + `grass_compiler` Sass + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS
+     - **`@angular/build`**: TypeScript `ngtsc` AOT + `sass` + `@babel/core` Linker + `esbuild`
    - Measures clean subprocess wall-clock build time (ms), Peak RSS memory (MiB), and emitted `dist/.../browser` JS/CSS raw & gzipped bundle sizes (kB).
 
 ---
@@ -44,8 +44,8 @@ From the repository root:
 
 ```bash
 npm install
-cargo build --release -p ngrs -p ngrs_napi
-cp -f target/release/libngrs_napi.dylib napi/ngrs.node   # macOS (.so on Linux, .dll on Windows)
+cargo build --release -p ngrs
+npm run build:napi
 ```
 
 ### 2. Install Isolated Angular Baseline Dependencies
@@ -64,4 +64,4 @@ node benchmarks/run-benchmarks.mjs --quick
 node benchmarks/run-benchmarks.mjs
 ```
 
-Machine-readable results (system specs, tool versions, per-iteration samples, median/min/max latencies, Peak RSS MiB, and bundle sizes) are written to [`results.json`](file:///Users/truong/Documents/product/ngrs/benchmarks/results.json).
+Machine-readable results (system specs, tool versions, per-iteration samples, median/min/max latencies, Peak RSS MiB, and bundle sizes) are written to [`results.json`](./results.json).
