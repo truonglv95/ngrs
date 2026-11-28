@@ -498,9 +498,21 @@ fn link_file_internal(
     if linked_count == 0 && hooks.post_passes.is_empty() {
         if options.optimize_for_bundling {
             let is_safe_angular_pkg = source_url.as_str().contains("/node_modules/@angular/");
-            let optimized_sf =
+            let (optimized_sf, pure_annotated_stmts) =
                 optimize_linked_sf_for_bundling(sf, emit_context, is_safe_angular_pkg);
             if optimized_sf != sf {
+                if !source_mapping_enabled
+                    && !has_any_hooks
+                    && let Some(spliced_opt_js) = emit_spliced_bundling_statements(
+                        optimized_sf,
+                        sf,
+                        code,
+                        emit_context,
+                        &pure_annotated_stmts,
+                    )
+                {
+                    return Ok((spliced_opt_js, None, None, true));
+                }
                 let (printed_code, generated_map, generated_map_json) = emit_linked_output(
                     optimized_sf,
                     sf,
@@ -590,7 +602,22 @@ fn link_file_internal(
 
     if options.optimize_for_bundling {
         let is_safe_angular_pkg = source_url.as_str().contains("/node_modules/@angular/");
-        final_sf = optimize_linked_sf_for_bundling(final_sf, emit_context, is_safe_angular_pkg);
+        let (opt_sf, annotated) =
+            optimize_linked_sf_for_bundling(final_sf, emit_context, is_safe_angular_pkg);
+        final_sf = opt_sf;
+        if !source_mapping_enabled
+            && !has_any_hooks
+            && external_sources.is_empty()
+            && let Some(spliced_opt_js) = emit_spliced_bundling_statements(
+                final_sf,
+                sf,
+                code,
+                emit_context,
+                &annotated,
+            )
+        {
+            return Ok((spliced_opt_js, None, None, linked_count > 0));
+        }
     }
 
     let (printed_code, generated_map, generated_map_json) = emit_linked_output(
@@ -1141,7 +1168,7 @@ fn optimize_linked_sf_for_bundling(
     sf: P<SourceFile>,
     emit_context: P<EmitContext>,
     is_safe_angular_pkg: bool,
-) -> P<SourceFile> {
+) -> (P<SourceFile>, rustc_hash::FxHashSet<P<Node>>) {
     use rustc_hash::FxHashSet;
     use tsrs_ast::{ModifierFlags, NodeFlags};
 
@@ -1828,27 +1855,85 @@ fn optimize_linked_sf_for_bundling(
         idx += 1;
     }
 
+    let mut pure_annotated_stmts: FxHashSet<P<Node>> = FxHashSet::default();
     for &stmt in &out_stmts {
+        let mut stmt_changed = false;
         annotate_top_level_pure_rec(
             stmt,
             is_safe_angular_pkg,
             sf_text,
             emit_context,
             &mut pure_nodes,
-            &mut changed,
+            &mut stmt_changed,
         );
+        if stmt_changed {
+            changed = true;
+            pure_annotated_stmts.insert(stmt);
+        }
     }
 
     if !changed {
-        return sf;
+        return (sf, pure_annotated_stmts);
     }
 
-    f.update_source_file(
-        sf.as_node(),
-        f.new_node_list(out_stmts),
-        sf.end_of_file_token,
-    )
-    .as_source_file_p()
+    let updated = f
+        .update_source_file(
+            sf.as_node(),
+            f.new_node_list(out_stmts),
+            sf.end_of_file_token,
+        )
+        .as_source_file_p();
+    (updated, pure_annotated_stmts)
+}
+
+fn emit_spliced_bundling_statements(
+    final_sf: P<SourceFile>,
+    original_sf: P<SourceFile>,
+    code: &str,
+    emit_context: P<EmitContext>,
+    pure_annotated_stmts: &rustc_hash::FxHashSet<P<Node>>,
+) -> Option<String> {
+    let mut orig_spans: FxHashMap<P<Node>, (usize, usize)> =
+        FxHashMap::with_capacity_and_hasher(original_sf.statements().nodes().len(), Default::default());
+    for &orig_stmt in original_sf.statements().nodes() {
+        if let (Some(start), Some(end)) = (
+            node_start(orig_stmt, Some(original_sf)),
+            orig_stmt.end().source_offset(),
+        ) && (start as usize) <= (end as usize)
+            && (end as usize) <= code.len()
+        {
+            orig_spans.insert(orig_stmt, (start as usize, end as usize));
+        }
+    }
+
+    let printer_opts = PrinterOptions {
+        never_ascii_escape: true,
+        terminate_unterminated_literals: true,
+        target: ScriptTarget::ES2022,
+        ..PrinterOptions::default()
+    };
+    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_context));
+    let raw_overrides = take_raw_template_overrides();
+    let mut out = String::with_capacity(code.len() + 2048);
+
+    for &stmt in final_sf.statements().nodes() {
+        if !pure_annotated_stmts.contains(&stmt)
+            && let Some(&(start, end)) = orig_spans.get(&stmt)
+            && let Some(slice) = code.get(start..end)
+        {
+            out.push_str(slice);
+            out.push('\n');
+            continue;
+        }
+        let mut writer = new_text_writer("\n", 0);
+        printer.write(stmt, Some(final_sf), &mut *writer, None);
+        let raw = apply_raw_template_overrides_list(writer.string(), &raw_overrides);
+        let (esc, _) = escape_replacement_and_astral_chars_with_map(raw, None);
+        out.push_str(esc.trim_end_matches(['\n', '\r']));
+        out.push('\n');
+    }
+
+    Some(out)
 }
 
 #[derive(Clone)]

@@ -291,10 +291,18 @@ function generateAngularApp({
   featureCount,
   totalComponents,
   withAngularCli = false,
+  useScssComponents = false,
 }) {
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(path.join(dir, 'src', 'app', 'shared'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'public'), { recursive: true });
+  if (useScssComponents) {
+    fs.mkdirSync(path.join(dir, 'src', 'styles'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'src', 'styles', '_tokens.scss'),
+      `$brand-accent: #0b57d0;\n$card-radius: 8px;\n@mixin card-surface {\n  border: 1px solid #d0d7de;\n  border-radius: $card-radius;\n  background: #ffffff;\n}\n`,
+    );
+  }
 
   // Symlink `benchmarks/node_modules` so real `@angular/*` packages resolve identically
   fs.symlinkSync(
@@ -532,7 +540,32 @@ ${childTemplateSnippet}
 </section>
 `;
 
-      const cssContent = `:host {
+      const styleExt = useScssComponents ? 'scss' : 'css';
+      const styleContent = useScssComponents
+        ? `@use 'tokens' as *;
+:host {
+  display: block;
+  margin-bottom: 12px;
+}
+.widget-card {
+  @include card-surface;
+  padding: 12px 16px;
+  &:hover { border-color: $brand-accent; }
+}
+.widget-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.badge-healthy { color: #1a7f37; font-weight: 600; }
+.badge-degraded { color: #9a6700; font-weight: 600; }
+.badge-critical { color: #cf222e; font-weight: 700; }
+@media (max-width: 768px) {
+  .widget-header { flex-direction: column; align-items: flex-start; }
+}
+`
+        : `:host {
   display: block;
   margin-bottom: 12px;
 }
@@ -574,7 +607,7 @@ ${childImportLine}
     StatusLabelPipe${childImportsEntry},
   ],
   templateUrl: './${compSlug}.component.html',
-  styleUrl: './${compSlug}.component.css',
+  styleUrl: './${compSlug}.component.${styleExt}',
 })
 export class ${compClass} {
   private readonly metrics = inject(MetricsService);
@@ -614,7 +647,7 @@ export class ${compClass} {
 `;
 
       fs.writeFileSync(path.join(featDir, `${compSlug}.component.html`), htmlContent);
-      fs.writeFileSync(path.join(featDir, `${compSlug}.component.css`), cssContent);
+      fs.writeFileSync(path.join(featDir, `${compSlug}.component.${styleExt}`), styleContent);
       fs.writeFileSync(path.join(featDir, `${compSlug}.component.ts`), tsContent);
 
       if (c === 0) {
@@ -787,6 +820,9 @@ a { color: $brand-primary; text-decoration: none; }
                     polyfills: ['zone.js'],
                     tsConfig: 'tsconfig.app.json',
                     inlineStyleLanguage: 'scss',
+                    ...(useScssComponents
+                      ? { stylePreprocessorOptions: { includePaths: ['src/styles'] } }
+                      : {}),
                     assets: [{ glob: '**/*', input: 'public' }],
                     styles: ['src/styles.scss'],
                     scripts: [],
@@ -1684,20 +1720,18 @@ async function runSuite3() {
 // Suite 4: Full Production Application Build (`@ngrs/build` vs `@angular/build`)
 // ============================================================================
 
-function runSuite4() {
-  console.log('\n======================================================================');
-  console.log('Suite 4: Full Production Application Build (100-Component CLI App)');
-  console.log('======================================================================');
-
-  const appDir = path.join(TMP_DIR, 'suite4-prod-100');
+function runSingleProdBuildCase({ id, dirName, label, featureCount, totalComponents, useScssComponents }) {
+  console.log(`\n-> Benchmarking ${label}...`);
+  const appDir = path.join(TMP_DIR, dirName);
   const sourceStats = generateAngularApp({
     dir: appDir,
-    featureCount: 10,
-    totalComponents: 100,
+    featureCount,
+    totalComponents,
     withAngularCli: true,
+    useScssComponents,
   });
   console.log(
-    `   Generated 100-component Angular CLI app: ${sourceStats.ts} .ts, ${sourceStats.html} .html, ${sourceStats.css} .css, ${sourceStats.scss} .scss (${sourceStats.totalLines.toLocaleString()} lines)`,
+    `   Generated ${totalComponents}-component Angular CLI app: ${sourceStats.ts} .ts, ${sourceStats.html} .html, ${sourceStats.css} .css, ${sourceStats.scss} .scss (${sourceStats.totalLines.toLocaleString()} lines)`,
   );
 
   const ngrsOutDir = path.join(appDir, 'dist', 'ngrs-prod');
@@ -1805,8 +1839,10 @@ function runSuite4() {
   );
 
   return {
-    label: '100-Component Production Application Build (AOT + Linker + Bundler + Minify)',
-    components: 100,
+    id,
+    label,
+    components: totalComponents,
+    useScssComponents,
     sourceStats,
     ngrsBuild: {
       ...ngrsStats,
@@ -1823,6 +1859,35 @@ function runSuite4() {
     speedup,
     warmCacheSpeedup,
     memoryReduction,
+  };
+}
+
+function runSuite4() {
+  console.log('\n======================================================================');
+  console.log('Suite 4: Full Production Application Build (@ngrs/build vs @angular/build)');
+  console.log('======================================================================');
+
+  const case100 = runSingleProdBuildCase({
+    id: 'prod-100-css',
+    dirName: 'suite4-prod-100',
+    label: '100-Component Production Application Build (10 lazy routes)',
+    featureCount: 10,
+    totalComponents: 100,
+    useScssComponents: false,
+  });
+
+  const case250Scss = runSingleProdBuildCase({
+    id: 'prod-250-scss',
+    dirName: 'suite4-prod-250-scss',
+    label: '250-.scss Component Production Application Build (@use partials + 25 lazy routes)',
+    featureCount: 25,
+    totalComponents: 250,
+    useScssComponents: true,
+  });
+
+  return {
+    ...case100,
+    cases: [case100, case250Scss],
   };
 }
 

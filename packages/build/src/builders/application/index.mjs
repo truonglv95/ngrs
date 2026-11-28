@@ -369,6 +369,9 @@ export async function executeApplicationBuild(
 
         /** @type {Array<{ file: string, css: string, size: number }>} */
         let collectedComponentStyles = [];
+        const hasComponentStyleBudget =
+          Array.isArray(appOptions.budgets) &&
+          appOptions.budgets.some((b) => b?.type === 'anyComponentStyle');
 
         const entryInputs = {
           ...(appOptions.polyfills.length > 0 ? { polyfills: VIRTUAL_POLYFILLS_ID } : {}),
@@ -461,10 +464,15 @@ export async function executeApplicationBuild(
               stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
               jit: !appOptions.aot,
               suppressViteDiagnosticsLog: true,
+              _skipBuildTransform: !appOptions.watch,
               onDiagnostics: recordDiagnostics,
-              onComponentStylesCollected(styles) {
-                collectedComponentStyles = styles;
-              },
+              ...(hasComponentStyleBudget
+                ? {
+                    onComponentStylesCollected(styles) {
+                      collectedComponentStyles = styles;
+                    },
+                  }
+                : {}),
             }),
             ...(extensions?.plugins || []),
           ],

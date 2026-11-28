@@ -4,19 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildApplication,
   createConsoleLogger,
   createWorkspaceBuilderContext,
-  executeExtractI18nBuilder,
-  executeUnitTestBuilder,
-  initWorkspaceWithNgrsBuild,
+} from '../src/architect-compat.mjs';
+import {
   loadWorkspace,
   normalizeApplicationOptions,
   normalizeDevServerOptions,
   resolveProjectName,
   resolveTargetOptions,
-  startDevServer,
-} from '../src/index.mjs';
+} from '../src/workspace.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgJson = JSON.parse(
@@ -418,6 +415,7 @@ async function main() {
   const logger = createConsoleLogger(Boolean(parsed.overrides.verbose));
 
   if (parsed.command === 'init') {
+    const { initWorkspaceWithNgrsBuild } = await import('../src/ng-add.mjs');
     await initWorkspaceWithNgrsBuild({
       workspaceRoot: process.cwd(),
       project: parsed.project,
@@ -431,6 +429,7 @@ async function main() {
   const projectName = resolveProjectName(loaded.workspace, parsed.project);
 
   if (parsed.command === 'build') {
+    const { buildApplication } = await import('../src/builders/application/index.mjs');
     const targetSpec = {
       project: projectName,
       target: 'build',
@@ -523,6 +522,7 @@ async function main() {
       normalizedServe.buildTarget.project,
     );
 
+    const { startDevServer } = await import('../src/builders/dev-server/index.mjs');
     const started = await startDevServer(normalizedServe, normalizedApp, logger);
 
     const shutdown = async () => {
@@ -563,6 +563,7 @@ async function main() {
       logger,
     });
 
+    const { executeUnitTestBuilder } = await import('../src/builders/unit-test/index.mjs');
     let lastSuccess = true;
     for await (const output of executeUnitTestBuilder(mergedTestOpts, context)) {
       lastSuccess = Boolean(output?.success);
@@ -575,6 +576,7 @@ async function main() {
   }
 
   if (parsed.command === 'extract-i18n') {
+    const { executeExtractI18nBuilder } = await import('../src/builders/extract-i18n/index.mjs');
     const context = createWorkspaceBuilderContext({
       workspaceRoot: loaded.workspaceRoot,
       workspace: loaded.workspace,

@@ -1,8 +1,14 @@
 import path from 'node:path';
 import { WriteStream } from 'node:tty';
 import { stripVTControlCharacters } from 'node:util';
-import { brotliCompress } from 'node:zlib';
+import { brotliCompress, constants as zlibConstants } from 'node:zlib';
 import { formatSize } from './budgets.mjs';
+
+const FAST_BROTLI_OPTIONS = {
+  params: {
+    [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+  },
+};
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -135,7 +141,7 @@ export async function calculateEstimatedTransferSizes(outputFiles) {
         continue;
       }
 
-      brotliCompress(buf, (error, result) => {
+      brotliCompress(buf, FAST_BROTLI_OPTIONS, (error, result) => {
         if (error) {
           reject(error);
           return;

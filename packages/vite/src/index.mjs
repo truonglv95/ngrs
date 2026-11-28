@@ -626,6 +626,13 @@ export function angularCompilerPlugin(options = {}) {
   /** @type {Map<string, string>} normalizedAbsFilePath -> last compiled disk contents */
   const fileContentSnapshots = new Map();
 
+  const initialIsTestMode = Boolean(options.test || process.env.VITEST);
+  const initialSkipResolveId =
+    Boolean(options._skipBuildTransform) &&
+    loadTsconfigPathMappings(
+      resolveDefaultTsconfig(workspaceRoot, options.tsconfig, initialIsTestMode),
+    ).length === 0;
+
   /** @type {Set<string>} clean paths already served via `load` during one-shot build */
   const servedViaLoad = new Set();
   let pendingDeferredTypecheck = false;
@@ -805,19 +812,26 @@ export function angularCompilerPlugin(options = {}) {
         continue;
       }
       const norm = toPosixPath(path.resolve(workspaceRoot, resPath));
-      let cssText = compiledComponentStyleCss.get(norm);
-      if (cssText === undefined) {
+      const cssText = compiledComponentStyleCss.get(norm);
+      if (cssText !== undefined) {
+        collected.push({
+          file: norm,
+          css: cssText,
+          size: Buffer.byteLength(cssText, 'utf8'),
+        });
+      } else {
+        let size = 0;
         try {
-          cssText = fs.readFileSync(norm, 'utf8');
+          size = fs.statSync(norm).size;
         } catch {
-          cssText = '';
+          size = 0;
         }
+        collected.push({
+          file: norm,
+          css: '',
+          size,
+        });
       }
-      collected.push({
-        file: norm,
-        css: cssText,
-        size: Buffer.byteLength(cssText, 'utf8'),
-      });
     }
     options.onComponentStylesCollected(collected);
   }
@@ -1135,32 +1149,34 @@ export function angularCompilerPlugin(options = {}) {
       }
 
       if (canUseNativeExternalSass) {
-        for (const rawRes of allResources) {
-          if (!SASS_FILE_RE.test(rawRes)) continue;
-          const absRes = path.resolve(workspaceRoot, rawRes);
-          const normStylePath = toPosixPath(absRes);
-          const compiledCss = compiler.getCompiledStyleCss(absRes);
-          if (compiledCss !== null && compiledCss !== undefined) {
-            compiledComponentStyleCss.set(normStylePath, compiledCss);
-          }
-          const partials = compiler.getSassPartialsForStyle(absRes) || [];
-          const nextPartials = new Set();
-          for (const loaded of partials) {
-            const normLoaded = toPosixPath(loaded);
-            if (normLoaded !== normStylePath) {
-              nextPartials.add(normLoaded);
-              if (!oneShot) {
-                recordSnapshot(normLoaded);
+        if (!oneShot || typeof options.onComponentStylesCollected === 'function') {
+          for (const rawRes of allResources) {
+            if (!SASS_FILE_RE.test(rawRes)) continue;
+            const absRes = path.resolve(workspaceRoot, rawRes);
+            const normStylePath = toPosixPath(absRes);
+            const compiledCss = compiler.getCompiledStyleCss(absRes);
+            if (compiledCss !== null && compiledCss !== undefined) {
+              compiledComponentStyleCss.set(normStylePath, compiledCss);
+            }
+            if (!oneShot) {
+              const partials = compiler.getSassPartialsForStyle(absRes) || [];
+              const nextPartials = new Set();
+              for (const loaded of partials) {
+                const normLoaded = toPosixPath(loaded);
+                if (normLoaded !== normStylePath) {
+                  nextPartials.add(normLoaded);
+                  recordSnapshot(normLoaded);
+                  let dependents = partialToComponentStyles.get(normLoaded);
+                  if (!dependents) {
+                    dependents = new Set();
+                    partialToComponentStyles.set(normLoaded, dependents);
+                  }
+                  dependents.add(normStylePath);
+                }
               }
-              let dependents = partialToComponentStyles.get(normLoaded);
-              if (!dependents) {
-                dependents = new Set();
-                partialToComponentStyles.set(normLoaded, dependents);
-              }
-              dependents.add(normStylePath);
+              componentStyleToPartials.set(normStylePath, nextPartials);
             }
           }
-          componentStyleToPartials.set(normStylePath, nextPartials);
         }
 
         const fallbackScss = compiler.getUncompiledExternalSassFiles();
@@ -1204,36 +1220,47 @@ export function angularCompilerPlugin(options = {}) {
       }
     },
 
-    resolveId(source) {
-      if (
-        !tsconfigPathMappings.length ||
-        !source ||
-        source.startsWith('.') ||
-        source.startsWith('/') ||
-        source.startsWith('\0')
-      ) {
-        return null;
-      }
-      if (tsconfigResolveCache.has(source)) {
-        return tsconfigResolveCache.get(source);
-      }
-      let mayMatch = tsconfigExactPatterns.has(source);
-      if (!mayMatch) {
-        for (let i = 0; i < tsconfigWildcardPrefixes.length; i++) {
-          if (source.startsWith(tsconfigWildcardPrefixes[i])) {
-            mayMatch = true;
-            break;
-          }
-        }
-      }
-      if (!mayMatch) {
-        tsconfigResolveCache.set(source, null);
-        return null;
-      }
-      const resolved = resolveViaTsconfigPaths(source, tsconfigPathMappings);
-      tsconfigResolveCache.set(source, resolved);
-      return resolved;
-    },
+    ...(initialSkipResolveId
+      ? {}
+      : {
+          resolveId: {
+            filter: {
+              id: {
+                exclude: /^(?:\.\.?\/|\/|\0)/,
+              },
+            },
+            handler(source) {
+              if (
+                !tsconfigPathMappings.length ||
+                !source ||
+                source.startsWith('.') ||
+                source.startsWith('/') ||
+                source.startsWith('\0')
+              ) {
+                return null;
+              }
+              if (tsconfigResolveCache.has(source)) {
+                return tsconfigResolveCache.get(source);
+              }
+              let mayMatch = tsconfigExactPatterns.has(source);
+              if (!mayMatch) {
+                for (let i = 0; i < tsconfigWildcardPrefixes.length; i++) {
+                  if (source.startsWith(tsconfigWildcardPrefixes[i])) {
+                    mayMatch = true;
+                    break;
+                  }
+                }
+              }
+              if (!mayMatch) {
+                tsconfigResolveCache.set(source, null);
+                return null;
+              }
+              const resolved = resolveViaTsconfigPaths(source, tsconfigPathMappings);
+              tsconfigResolveCache.set(source, resolved);
+              return resolved;
+            },
+          },
+        }),
 
     load: {
       filter: {
@@ -1268,63 +1295,67 @@ export function angularCompilerPlugin(options = {}) {
       },
     },
 
-    transform: {
-      filter: {
-        id: {
-          include: TS_FILE_RE,
-          exclude: [/\/node_modules\//, DTS_FILE_RE],
-        },
-      },
-      async handler(_code, id) {
-        if (!compiler || id.startsWith('\0')) {
-          return null;
-        }
-        const query = getQueryString(id);
-        if (query && VITE_SPECIAL_QUERY_RE.test(query)) {
-          return null;
-        }
-        const cleanId = stripQueryAndHash(id);
-        if (servedViaLoad.has(cleanId)) {
-          return null;
-        }
-        const posixId = toPosixPath(cleanId);
-        if (
-          posixId.includes('/node_modules/') ||
-          DTS_FILE_RE.test(posixId) ||
-          !TS_FILE_RE.test(posixId)
-        ) {
-          return null;
-        }
-
-        if (resolvedConfig?.command === 'serve') {
-          await syncOnDiskChangesForTs(cleanId, null);
-        }
-
-        const modOut = loadEmittedModuleFromCompiler(compiler, cleanId, enableSourceMap);
-        if (!modOut) {
-          return null;
-        }
-
-        if (!isOneShotBuild()) {
-          recordSnapshot(cleanId);
-          const resourceDeps = compiler.getResourceDependencies(cleanId);
-          for (const dep of resourceDeps) {
-            recordSnapshot(dep);
-            this.addWatchFile(dep);
-            const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
-            const partials = componentStyleToPartials.get(normDep);
-            if (partials) {
-              for (const partialPath of partials) {
-                recordSnapshot(partialPath);
-                this.addWatchFile(partialPath);
+    ...(options._skipBuildTransform
+      ? {}
+      : {
+          transform: {
+            filter: {
+              id: {
+                include: TS_FILE_RE,
+                exclude: [/\/node_modules\//, DTS_FILE_RE],
+              },
+            },
+            async handler(_code, id) {
+              if (!compiler || id.startsWith('\0')) {
+                return null;
               }
-            }
-          }
-        }
+              const query = getQueryString(id);
+              if (query && VITE_SPECIAL_QUERY_RE.test(query)) {
+                return null;
+              }
+              const cleanId = stripQueryAndHash(id);
+              if (servedViaLoad.has(cleanId)) {
+                return null;
+              }
+              const posixId = toPosixPath(cleanId);
+              if (
+                posixId.includes('/node_modules/') ||
+                DTS_FILE_RE.test(posixId) ||
+                !TS_FILE_RE.test(posixId)
+              ) {
+                return null;
+              }
 
-        return modOut;
-      },
-    },
+              if (resolvedConfig?.command === 'serve') {
+                await syncOnDiskChangesForTs(cleanId, null);
+              }
+
+              const modOut = loadEmittedModuleFromCompiler(compiler, cleanId, enableSourceMap);
+              if (!modOut) {
+                return null;
+              }
+
+              if (!isOneShotBuild()) {
+                recordSnapshot(cleanId);
+                const resourceDeps = compiler.getResourceDependencies(cleanId);
+                for (const dep of resourceDeps) {
+                  recordSnapshot(dep);
+                  this.addWatchFile(dep);
+                  const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
+                  const partials = componentStyleToPartials.get(normDep);
+                  if (partials) {
+                    for (const partialPath of partials) {
+                      recordSnapshot(partialPath);
+                      this.addWatchFile(partialPath);
+                    }
+                  }
+                }
+              }
+
+              return modOut;
+            },
+          },
+        }),
 
     async handleHotUpdate(ctx) {
       if (!compiler) {
@@ -1615,6 +1646,11 @@ export function angularLinkerPlugin(options = {}) {
     transform: {
       filter: {
         id: /\.[cm]?js(?:$|\?)/,
+        ...(isRolldownVite
+          ? {
+              code: /(?:ngDeclare|setClassMetadata|setClassDebugInfo|static\s+ɵ|InjectionToken|\\u0275)/,
+            }
+          : {}),
       },
       async handler(code, id) {
         if (id.startsWith('\0')) {

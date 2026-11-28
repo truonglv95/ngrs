@@ -29,8 +29,10 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
      - **Case 3B**: Single component `.ts` class edit
 
 4. **Suite 4 — Full Production Application Build (`@ngrs/build` vs `@angular/build`)**
-   - Builds a realistic **100-component Angular CLI (`angular.json`) application** (`bootstrapApplication`, `provideRouter` with 10 lazy-loaded feature routes, global `styles.scss`, component CSS encapsulation, asset copying, production tree-shaking, code-splitting, and JS/CSS minification):
-     - **`@ngrs/build` (Cold & Warm `.angular/cache/ngrs-linker`)**: Rust `ngrs` AOT + `grass_compiler` Sass + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS
+   - Builds two realistic Angular CLI (`angular.json`) production applications (`bootstrapApplication`, `provideRouter` with lazy-loaded feature routes, global `styles.scss`, component style encapsulation, asset copying, production tree-shaking, code-splitting, JS/CSS minification, and Brotli estimated transfer size calculation):
+     - **Case 4A (`prod-100-css`)**: 100-component Angular CLI app (`13,029` lines across 10 lazy routes with `.css` component styles)
+     - **Case 4B (`prod-250-scss`)**: 250-`.scss` component Angular CLI app (`32,492` lines across 25 lazy routes with shared `src/styles/_tokens.scss` `@use` partials and `@mixin`s)
+     - **`@ngrs/build` (Cold & Warm `.angular/cache/ngrs-linker`)**: Rust `ngrs` AOT + `grass_compiler` Sass (with shared thread-safe FS cache) + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS
      - **`@angular/build`**: TypeScript `ngtsc` AOT + `sass` + `@babel/core` Linker + `esbuild`
    - Measures clean subprocess wall-clock build time (ms), Peak RSS memory (MiB), and emitted `dist/.../browser` JS/CSS raw & gzipped bundle sizes (kB).
 

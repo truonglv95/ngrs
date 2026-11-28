@@ -23,16 +23,16 @@ Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmar
 
 | Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **86.20 ms** (`min 83.10 ms`) | 1,139.72 ms | **`13.22x`** | **89.9 MiB** vs 427.1 MiB (**`4.75x` lower**) |
-| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **298.08 ms** (`min 290.62 ms`) | 2,586.53 ms | **`8.68x`** | **251.9 MiB** vs 591.4 MiB (**`2.35x` lower**) |
-| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **864.53 ms** (`min 858.41 ms`) | 6,105.85 ms | **`7.06x`** | **603.5 MiB** vs 882.3 MiB (**`1.46x` lower**; **`348.7 MiB`** JS-only) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **14.20 ms** (`min 13.00 ms`; `23.29 ms` 1-core) | 314.80 ms | **`22.17x`** | **111.3 MiB** vs 381.3 MiB (**`3.43x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **18.74 ms** (`min 17.07 ms`; `38.87 ms` 1-core) | 375.73 ms | **`20.05x`** | **111.3 MiB** vs 381.3 MiB (**`3.43x` lower**) |
-| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **269.16 ms** | 2,242.72 ms | **`8.33x`** | **305.8 MiB** vs 661.8 MiB (**`2.16x` lower**) |
-| **Incremental `.html` Template Rebuild (150-Component App)** | **9.78 ms** | 415.72 ms | **`42.51x`** | **305.8 MiB** vs 661.8 MiB (**`2.16x` lower**) |
-| **Incremental `.ts` Class Rebuild (150-Component App)** | **47.80 ms** | 414.74 ms | **`8.68x`** | **305.8 MiB** vs 661.8 MiB (**`2.16x` lower**) |
-| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **682.98 ms** (`min 675.55 ms`; `711.73 ms` cold) | 3,383.31 ms | **`4.95x`** | **485.2 MiB** vs 1,520.1 MiB (**`3.13x` lower**) |
-| **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **1,093.66 ms** (`min 1,084.16 ms`) | 5,051.24 ms | **`4.60x`** | **719.6 MiB** vs 1,882.1 MiB (**`2.62x` lower, `-1.14 GiB`**) |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **92.64 ms** (`min 83.46 ms`) | 1,129.89 ms | **`12.20x`** | **90.1 MiB** vs 426.1 MiB (**`4.73x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **293.28 ms** (`min 291.50 ms`) | 2,596.08 ms | **`8.85x`** | **254.6 MiB** vs 590.6 MiB (**`2.32x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **865.39 ms** (`min 845.70 ms`) | 6,098.24 ms | **`7.05x`** | **604.7 MiB** vs 887.8 MiB (**`1.47x` lower**; **`348.7 MiB`** JS-only) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **13.79 ms** (`min 13.12 ms`; `23.13 ms` 1-core) | 306.79 ms | **`22.25x`** | **113.5 MiB** vs 414.8 MiB (**`3.65x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **17.62 ms** (`min 16.88 ms`; `38.75 ms` 1-core) | 367.51 ms | **`20.86x`** | **113.5 MiB** vs 414.8 MiB (**`3.65x` lower**) |
+| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **279.68 ms** | 2,251.90 ms | **`8.05x`** | **306.7 MiB** vs 662.0 MiB (**`2.16x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **9.80 ms** | 414.99 ms | **`42.35x`** | **306.7 MiB** vs 662.0 MiB (**`2.16x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **48.15 ms** | 418.70 ms | **`8.70x`** | **306.7 MiB** vs 662.0 MiB (**`2.16x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **454.66 ms** (`min 452.68 ms`; `480.40 ms` cold) | 3,393.13 ms | **`7.46x`** (`7.06x` cold) | **454.3 MiB** vs 1,533.3 MiB (**`3.38x` lower**) |
+| **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **717.37 ms** (`min 703.77 ms`; `737.64 ms` cold) | 5,353.96 ms | **`7.46x`** (`7.26x` cold) | **679.5 MiB** vs 1,897.4 MiB (**`2.79x` lower, `-1.19 GiB`**) |
 
 See [`benchmarks/README.md`](./benchmarks/README.md) for instructions to reproduce all suites locally.
 

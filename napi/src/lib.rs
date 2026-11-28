@@ -11,8 +11,8 @@
 //! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use indexmap::{IndexMap, IndexSet};
 use napi_derive::napi;
@@ -1001,28 +1001,114 @@ pub fn version() -> String {
 }
 
 #[derive(Debug, Default)]
+struct SharedSassFsCache {
+    files: RwLock<FxHashMap<PathBuf, Arc<[u8]>>>,
+    is_file: RwLock<FxHashMap<PathBuf, bool>>,
+    is_dir: RwLock<FxHashMap<PathBuf, bool>>,
+    canon: RwLock<FxHashMap<PathBuf, PathBuf>>,
+}
+
+impl SharedSassFsCache {
+    fn check_is_dir(&self, path: &Path) -> bool {
+        if let Some(&hit) = self.is_dir.read().unwrap().get(path) {
+            return hit;
+        }
+        let val = path.is_dir();
+        self.is_dir.write().unwrap().insert(path.to_path_buf(), val);
+        val
+    }
+
+    fn check_is_file(&self, path: &Path) -> bool {
+        if let Some(&hit) = self.is_file.read().unwrap().get(path) {
+            return hit;
+        }
+        let val = path.is_file();
+        self.is_file.write().unwrap().insert(path.to_path_buf(), val);
+        val
+    }
+
+    fn read_bytes(&self, path: &Path) -> std::io::Result<Arc<[u8]>> {
+        if let Some(hit) = self.files.read().unwrap().get(path) {
+            return Ok(Arc::clone(hit));
+        }
+        let bytes: Arc<[u8]> = Arc::from(std::fs::read(path)?);
+        self.files
+            .write()
+            .unwrap()
+            .insert(path.to_path_buf(), Arc::clone(&bytes));
+        Ok(bytes)
+    }
+
+    fn canonicalize_cached(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if let Some(hit) = self.canon.read().unwrap().get(path) {
+            return Ok(hit.clone());
+        }
+        let real = std::fs::canonicalize(path)?;
+        self.canon
+            .write()
+            .unwrap()
+            .insert(path.to_path_buf(), real.clone());
+        Ok(real)
+    }
+}
+
+#[derive(Debug, Default)]
 struct TrackingSassFs {
     loaded: Mutex<IndexSet<String>>,
+    shared_cache: Option<Arc<SharedSassFsCache>>,
+    track_partials: bool,
+}
+
+impl TrackingSassFs {
+    fn with_cache(shared_cache: Arc<SharedSassFsCache>, track_partials: bool) -> Self {
+        Self {
+            loaded: Mutex::new(IndexSet::new()),
+            shared_cache: Some(shared_cache),
+            track_partials,
+        }
+    }
 }
 
 impl grass_compiler::Fs for TrackingSassFs {
     fn is_dir(&self, path: &Path) -> bool {
+        if let Some(ref c) = self.shared_cache {
+            return c.check_is_dir(path);
+        }
         path.is_dir()
     }
 
     fn is_file(&self, path: &Path) -> bool {
+        if let Some(ref c) = self.shared_cache {
+            return c.check_is_file(path);
+        }
         path.is_file()
     }
 
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let bytes = std::fs::read(path)?;
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let norm = normalize_forward_slashes(&resolved.to_string_lossy());
-        self.loaded.lock().unwrap().insert(norm);
+        let bytes = if let Some(ref c) = self.shared_cache {
+            c.read_bytes(path)?.to_vec()
+        } else {
+            std::fs::read(path)?
+        };
+        if self.track_partials || self.shared_cache.is_none() {
+            let resolved = if let Some(ref c) = self.shared_cache {
+                c.canonicalize_cached(path).unwrap_or_else(|_| path.to_path_buf())
+            } else {
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            };
+            let norm = normalize_forward_slashes(&resolved.to_string_lossy());
+            self.loaded.lock().unwrap().insert(norm);
+        }
         Ok(bytes)
     }
 
-    fn canonicalize(&self, path: &Path) -> std::io::Result<std::path::PathBuf> {
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if let Some(ref c) = self.shared_cache {
+            if !self.track_partials && path.is_absolute() {
+                return Ok(path.to_path_buf());
+            }
+            return c.canonicalize_cached(path);
+        }
         std::fs::canonicalize(path)
     }
 }
@@ -1941,6 +2027,7 @@ impl NgrsProgram {
                     .unwrap_or(&[]),
                 &self.base_path,
                 self.project_options.disable_native_external_sass == Some(true),
+                self.project_options.hmr != Some(false),
                 Arc::clone(&self.overlay_fs),
                 Arc::clone(&self.compiled_styles),
                 Arc::clone(&self.sass_partials),
@@ -2949,6 +3036,7 @@ fn build_native_sass_resource_transform(
     include_paths: &[String],
     base_path: &AbsoluteFsPath,
     disable_external_sass: bool,
+    track_partials: bool,
     overlay_fs: Arc<ProjectOverlayFileSystem>,
     compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
     sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
@@ -2982,6 +3070,8 @@ fn build_native_sass_resource_transform(
         cursor = dir.parent();
     }
 
+    let shared_sass_cache = Arc::new(SharedSassFsCache::default());
+
     Some(Arc::new(
         move |data: &str, ctx: &ngrs_ngtsc::resource::ResourceHostContext| {
             if ctx.resource_type != ngrs_ngtsc::resource::ComponentResourceType::Style {
@@ -3001,7 +3091,8 @@ fn build_native_sass_resource_transform(
                     return Ok(None);
                 }
 
-                let tracking_fs = TrackingSassFs::default();
+                let tracking_fs =
+                    TrackingSassFs::with_cache(Arc::clone(&shared_sass_cache), track_partials);
                 let mut opts = grass_compiler::Options::default()
                     .fs(&tracking_fs)
                     .style(grass_compiler::OutputStyle::Expanded)
@@ -3016,30 +3107,37 @@ fn build_native_sass_resource_transform(
                 match grass_compiler::from_path(res_file, &opts) {
                     Ok(css) => {
                         let norm_style = normalize_forward_slashes(res_file);
-                        let canon_style = std::fs::canonicalize(res_file)
-                            .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
-                            .unwrap_or_else(|_| norm_style.clone());
-                        let partials: Vec<String> = tracking_fs
-                            .loaded
-                            .into_inner()
-                            .unwrap()
-                            .into_iter()
-                            .filter(|p| p != &norm_style && p != &canon_style)
-                            .collect();
-
-                        {
-                            let mut styles_guard = compiled_styles.lock().unwrap();
-                            styles_guard.insert(norm_style.clone(), css.clone());
-                            if canon_style != norm_style {
-                                styles_guard.insert(canon_style.clone(), css.clone());
+                        if track_partials {
+                            let canon_style = shared_sass_cache
+                                .canonicalize_cached(Path::new(res_file))
+                                .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
+                                .unwrap_or_else(|_| norm_style.clone());
+                            let partials: Vec<String> = tracking_fs
+                                .loaded
+                                .into_inner()
+                                .unwrap()
+                                .into_iter()
+                                .filter(|p| p != &norm_style && p != &canon_style)
+                                .collect();
+                            {
+                                let mut styles_guard = compiled_styles.lock().unwrap();
+                                styles_guard.insert(norm_style.clone(), css.clone());
+                                if canon_style != norm_style {
+                                    styles_guard.insert(canon_style.clone(), css.clone());
+                                }
                             }
-                        }
-                        {
-                            let mut partials_guard = sass_partials.lock().unwrap();
-                            partials_guard.insert(norm_style.clone(), partials.clone());
-                            if canon_style != norm_style {
-                                partials_guard.insert(canon_style, partials);
+                            {
+                                let mut partials_guard = sass_partials.lock().unwrap();
+                                partials_guard.insert(norm_style.clone(), partials.clone());
+                                if canon_style != norm_style {
+                                    partials_guard.insert(canon_style, partials);
+                                }
                             }
+                        } else {
+                            compiled_styles
+                                .lock()
+                                .unwrap()
+                                .insert(norm_style, css.clone());
                         }
                         Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css)))
                     }
