@@ -24,7 +24,6 @@
     "jsonc-parser": "^3.3.1",
     "mrmime": "^2.0.1",
     "picomatch": "^4.0.2",
-    "sass": "^1.85.0",
     "vite": "^8.3.8"
   },
   "engines": {

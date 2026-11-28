@@ -397,8 +397,13 @@ async function compileSassResource(filePath, includePaths, sassOptions, workspac
     if (nativeError) {
       throw nativeError;
     }
+    if (hasJsSassCallbacks) {
+      throw new Error(
+        `Custom JavaScript Sass functions/importers for "${filePath}" require installing the "sass" package (e.g. npm i -D sass).`,
+      );
+    }
     throw new Error(
-      `Component stylesheet "${filePath}" uses Sass/SCSS, but compilation failed and the "sass" package is not installed.`,
+      `Component stylesheet "${filePath}" uses Sass/SCSS, and native compilation is unavailable.`,
     );
   }
   const isIndented = filePath.toLowerCase().endsWith('.sass');

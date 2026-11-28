@@ -90,3 +90,35 @@ if (fs.existsSync(napiIndexJsPath)) {
     console.log(`Updated napi/index.js -> ${newVersion}`);
   }
 }
+
+// 5. Keep root `package-lock.json` workspace entries in sync (and platform optionalDependencies
+//    unpinned as `{ optional: true }` so `npm ci` works before the new version hits npmjs.org)
+const rootLockPath = path.join(REPO_ROOT, 'package-lock.json');
+if (fs.existsSync(rootLockPath)) {
+  const lock = JSON.parse(fs.readFileSync(rootLockPath, 'utf8'));
+  lock.version = newVersion;
+  if (lock.packages && typeof lock.packages === 'object') {
+    for (const wsKey of ['', 'napi', 'packages/build', 'packages/nx', 'packages/vite']) {
+      const entry = lock.packages[wsKey];
+      if (!entry || typeof entry !== 'object') continue;
+      entry.version = newVersion;
+      for (const depSec of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+        if (!entry[depSec] || typeof entry[depSec] !== 'object') continue;
+        for (const depName of Object.keys(entry[depSec])) {
+          if (depName.startsWith('@ngrs/')) {
+            entry[depSec][depName] = newVersion;
+          }
+        }
+      }
+    }
+    for (const t of PLATFORM_TARGETS) {
+      delete lock.packages[`node_modules/${t.pkgName}`];
+      lock.packages[`napi/node_modules/${t.pkgName}`] = {
+        version: newVersion,
+        optional: true,
+      };
+    }
+  }
+  fs.writeFileSync(rootLockPath, JSON.stringify(lock, null, 2) + '\n', 'utf8');
+  console.log(`Updated package-lock.json -> ${newVersion}`);
+}

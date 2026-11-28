@@ -27,14 +27,10 @@
   },
   "peerDependencies": {
     "happy-dom": ">=15.0.0 || ^20.0.0",
-    "sass": ">=1.60.0",
     "vite": ">=6.0.0 || ^8.0.0"
   },
   "peerDependenciesMeta": {
     "happy-dom": {
-      "optional": true
-    },
-    "sass": {
       "optional": true
     }
   },

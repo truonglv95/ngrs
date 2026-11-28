@@ -38,12 +38,33 @@ const VIRTUAL_ENTRY_ID = '/@ngrs/entry.js';
 const RESOLVED_POLYFILLS_ID = '\0ngrs:polyfills.js';
 const RESOLVED_ENTRY_ID = '\0ngrs:entry.js';
 
-let cachedDartSassPromise;
-function loadDartSassFallback() {
-  if (!cachedDartSassPromise) {
-    cachedDartSassPromise = import('sass');
+let cachedDartSassModule;
+async function loadDartSassFallback(workspaceRoot) {
+  if (cachedDartSassModule !== undefined) {
+    return cachedDartSassModule;
   }
-  return cachedDartSassPromise;
+  const loaders = [
+    () => {
+      if (!workspaceRoot) throw new Error('No workspaceRoot');
+      const rootReq = createRequire(path.join(workspaceRoot, 'package.json'));
+      return Promise.resolve(rootReq('sass'));
+    },
+    () => import('sass'),
+  ];
+  for (const load of loaders) {
+    try {
+      const mod = await load();
+      const resolved = typeof mod?.compile === 'function' ? mod : mod?.default;
+      if (resolved && typeof resolved.compile === 'function') {
+        cachedDartSassModule = resolved;
+        return resolved;
+      }
+    } catch {
+      // Optional fallback when user provides custom JS Sass callbacks
+    }
+  }
+  cachedDartSassModule = null;
+  return null;
 }
 
 let cachedLightningCss;
@@ -141,6 +162,7 @@ export async function compileGlobalStyleBundle(bundle, appOptions) {
         sassCustomOpts &&
         (sassCustomOpts.functions !== undefined || sassCustomOpts.importers !== undefined);
       let compiledCss = null;
+      let nativeError = null;
       if (!hasJsSassCallbacks && typeof nativeCompileSass === 'function') {
         try {
           compiledCss = nativeCompileSass(
@@ -148,12 +170,26 @@ export async function compileGlobalStyleBundle(bundle, appOptions) {
             appOptions.stylePreprocessorOptions.includePaths,
             Boolean(appOptions.optimization.styles.minify),
           );
-        } catch {
+        } catch (err) {
+          nativeError = err;
           compiledCss = null;
         }
       }
       if (compiledCss === null) {
-        const sass = await loadDartSassFallback();
+        const sass = await loadDartSassFallback(appOptions.workspaceRoot);
+        if (!sass) {
+          if (nativeError) {
+            throw nativeError;
+          }
+          if (hasJsSassCallbacks) {
+            throw new Error(
+              `Custom JavaScript Sass functions/importers for "${absFile}" require installing the "sass" package (e.g. npm i -D sass).`,
+            );
+          }
+          throw new Error(
+            `Global stylesheet "${absFile}" uses Sass/SCSS, and native compilation is unavailable.`,
+          );
+        }
         const compiled = sass.compile(absFile, {
           loadPaths: appOptions.stylePreprocessorOptions.includePaths,
           syntax: lower.endsWith('.sass') ? 'indented' : 'scss',
@@ -183,8 +219,10 @@ export async function compileGlobalStyleBundle(bundle, appOptions) {
         } else if (typeof nativeCompileSassString === 'function') {
           css = nativeCompileSassString(css, null, true, false);
         } else {
-          const sass = await loadDartSassFallback();
-          css = sass.compileString(css, { style: 'compressed' }).css;
+          const sass = await loadDartSassFallback(appOptions.workspaceRoot);
+          if (sass) {
+            css = sass.compileString(css, { style: 'compressed' }).css;
+          }
         }
       } else if (typeof vite.transformWithEsbuild === 'function') {
         const minified = await vite.transformWithEsbuild(css, `${bundle.name}.css`, {
