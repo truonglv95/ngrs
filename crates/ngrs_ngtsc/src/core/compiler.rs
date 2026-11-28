@@ -1327,6 +1327,7 @@ pub struct NgCompiler {
     ng_file_diagnostics_cache: FxHashMap<String, Vec<NgDiagnostic>>,
     global_ts_diagnostics_cached: Option<Vec<NgDiagnostic>>,
     trait_owner_token: Arc<std::sync::atomic::AtomicU64>,
+    one_shot_mode: bool,
 }
 
 impl Drop for NgCompiler {
@@ -1427,6 +1428,18 @@ impl NgCompiler {
             trait_owner_token: Arc::new(std::sync::atomic::AtomicU64::new(
                 crate::transform::api::current_trait_thread_token(),
             )),
+            one_shot_mode: false,
+        }
+    }
+
+    /// Enables fast one-shot CLI compilation mode: skips deep-cloning incremental analysis/TCB/shim
+    /// snapshots and skips retaining all emitted `.js`/`.d.ts` strings in memory after disk write.
+    pub fn set_one_shot_mode(&mut self, enabled: bool) {
+        self.one_shot_mode = enabled;
+        if let Some(ref mut pipe) = self.pipeline {
+            pipe.layer5
+                .template_type_checker
+                .set_retain_incremental_state(!enabled);
         }
     }
 
@@ -1818,6 +1831,7 @@ impl NgCompiler {
             &raw const *self.incremental;
         let adapter_ptr: *const dyn NgCompilerAdapter = &raw const *self.adapter;
         let can_preprocess_resources = self.adapter.resource_loader().can_preprocess();
+        let one_shot_mode = self.one_shot_mode;
 
         let pipeline = self.ensure_pipeline();
         if pipeline.analyzed {
@@ -1966,31 +1980,43 @@ impl NgCompiler {
         }
 
         // 5. Finalize `IncrementalCompilation` semantic dependency graph & analyzed records!
-        unsafe {
-            let l1 = &*pipeline.layer1;
-            let inc = &*incremental_ptr;
-            let swapped_updater =
-                l1.semantic_dep_graph_updater
-                    .replace(SemanticDepGraphUpdater::new(None));
-            inc.with_semantic_dep_graph_updater(|target| {
-                *target = swapped_updater;
-            });
-            let mut reusable_records = pipeline.l4().trait_compiler.get_analyzed_records();
-            reusable_records.retain(|_, records| {
-                !records.iter().any(|rec| {
-                    rec.meta_diagnostics.as_ref().is_some_and(|ds| {
-                        ds.iter()
-                            .any(|d| d.category == crate::diagnostics::NgDiagnosticCategory::Error)
-                    }) || rec.traits.iter().any(|tr| {
-                        tr.analysis_diagnostics.as_ref().is_some_and(|ds| {
+        if !one_shot_mode {
+            unsafe {
+                let l1 = &*pipeline.layer1;
+                let inc = &*incremental_ptr;
+                let swapped_updater =
+                    l1.semantic_dep_graph_updater
+                        .replace(SemanticDepGraphUpdater::new(None));
+                inc.with_semantic_dep_graph_updater(|target| {
+                    *target = swapped_updater;
+                });
+                let mut reusable_records = pipeline.l4().trait_compiler.get_analyzed_records();
+                reusable_records.retain(|_, records| {
+                    !records.iter().any(|rec| {
+                        rec.meta_diagnostics.as_ref().is_some_and(|ds| {
                             ds.iter().any(|d| {
                                 d.category == crate::diagnostics::NgDiagnosticCategory::Error
                             })
+                        }) || rec.traits.iter().any(|tr| {
+                            tr.analysis_diagnostics.as_ref().is_some_and(|ds| {
+                                ds.iter().any(|d| {
+                                    d.category == crate::diagnostics::NgDiagnosticCategory::Error
+                                })
+                            })
                         })
                     })
-                })
-            });
-            inc.record_successful_analysis(&reusable_records);
+                });
+                inc.record_successful_analysis(&reusable_records);
+            }
+        } else {
+            unsafe {
+                let inc = &*incremental_ptr;
+                inc.record_successful_analysis(&IndexMap::new());
+            }
+            pipeline
+                .layer5
+                .template_type_checker
+                .set_retain_incremental_state(false);
         }
 
         pipeline.analyzed = true;
@@ -2135,14 +2161,20 @@ impl NgCompiler {
                 }
 
                 for (sf, per_file_ng) in uncached_entries {
-                    all.extend(per_file_ng.iter().cloned());
-                    self.ng_file_diagnostics_cache
-                        .insert(sf.file_name().to_owned(), per_file_ng);
+                    if self.one_shot_mode {
+                        all.extend(per_file_ng);
+                    } else {
+                        all.extend(per_file_ng.iter().cloned());
+                        self.ng_file_diagnostics_cache
+                            .insert(sf.file_name().to_owned(), per_file_ng);
+                    }
                 }
             }
         }
 
-        self.sync_type_check_shims_to_incremental();
+        if !self.one_shot_mode {
+            self.sync_type_check_shims_to_incremental();
+        }
         let mut deduped = deduplicate_diagnostics(all);
         deduped.extend(trait_diags);
         deduped
@@ -2331,15 +2363,33 @@ impl NgCompiler {
         };
         let emit_chunk_size =
             if is_parallel && !emit_declaration_only && custom_transformers.is_none() {
-                256
+                1024
             } else {
                 files_to_emit.len().max(1)
             };
 
         for emit_chunk in files_to_emit.chunks(emit_chunk_size) {
+            let can_fuse_parallel_js = is_parallel
+                && !emit_declaration_only
+                && emit_chunk.len() > 1
+                && custom_transformers.is_none()
+                && (!support_jit
+                    || self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|p| p.l1().jit_declaration_registry.is_empty()));
+
+            let stream_components_in_worker = can_fuse_parallel_js
+                && !self.options.enable_hmr
+                && self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(|p| p.l4().trait_compiler.can_stream_components_in_emit());
+
             // Step 1A: Parallel precompilation of `@Component` 75-phase template IR + `ShadowCss`
-            // across all worker threads when emitting multiple JS files in multi-threaded mode.
+            // (skipped when `stream_components_in_worker` fuses compilation directly into `04bc`!).
             let mut precomputed_pools = if is_parallel
+                && !stream_components_in_worker
                 && !emit_declaration_only
                 && emit_chunk.len() > 1
                 && custom_transformers.is_none()
@@ -2366,16 +2416,6 @@ impl NgCompiler {
                 js_out_path: String,
             }
 
-            let can_fuse_parallel_js = is_parallel
-                && !emit_declaration_only
-                && emit_chunk.len() > 1
-                && custom_transformers.is_none()
-                && (!support_jit
-                    || self
-                        .pipeline
-                        .as_ref()
-                        .is_some_and(|p| p.l1().jit_declaration_registry.is_empty()));
-
             if can_fuse_parallel_js {
                 use rayon::prelude::*;
 
@@ -2384,7 +2424,8 @@ impl NgCompiler {
                     Printed {
                         orig_sf: P<SourceFile>,
                         js_out_path: String,
-                        js_text: String,
+                        js_text: Option<String>,
+                        already_written: bool,
                     },
                     NeedsChecker(PendingJsEmit),
                 }
@@ -2420,6 +2461,23 @@ impl NgCompiler {
                 }
                 log_phase("  04b1_prepare_ivy_transforms", &mut emit_t);
 
+                let can_write_in_worker = self.adapter.supports_parallel_prepared_writes();
+                if can_write_in_worker {
+                    let out_paths: Vec<&str> = prepared_jobs
+                        .iter()
+                        .map(|(_, _, p)| p.as_str())
+                        .collect();
+                    let _ = self.adapter.prepare_output_dirs(&out_paths);
+                }
+                let retain_files = !self.one_shot_mode;
+                let fused_adapter_ref: Option<&(dyn NgCompilerAdapter + Sync)> =
+                    can_write_in_worker.then(|| unsafe {
+                        std::mem::transmute::<
+                            &dyn NgCompilerAdapter,
+                            &(dyn NgCompilerAdapter + Sync),
+                        >(&*self.adapter)
+                    });
+
                 let legacy_i18n = self.options.enable_i18n_legacy_message_id_format;
                 let const_enum_names = &prog_const_enum_names;
                 let program = self.program;
@@ -2434,11 +2492,93 @@ impl NgCompiler {
                 let mut slots: Vec<FusedJsSlot> = tsrs_compiler::worker_pool().install(|| {
                     prepared_jobs
                         .into_par_iter()
-                        .map(|(orig_sf, prepared, js_out_path)| {
+                        .map(|(orig_sf, mut prepared, js_out_path)| {
                             tsrs_ast::use_id_blocks();
+                            prepared.materialize_streaming_components();
                             let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
                             crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
                             crate::transform::transform::clear_tracked_synthetic_comments();
+
+                            let emit_ctx = tsrs_printer::new_emit_context();
+
+                            if alias_exports.is_empty()
+                                && !is_closure
+                                && prepared.can_defer_ivy_splice_after_type_erase(const_enum_names)
+                            {
+                                let stripped_user_sf =
+                                    prepared.strip_decorators_and_signals_only(emit_ctx);
+                                if let Some(plan) = can_lower_sf_syntactically(
+                                    stripped_user_sf,
+                                    &ts_options,
+                                    const_enum_names,
+                                ) && plan.fast_es2022_esm
+                                {
+                                    let pre_comments =
+                                        crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
+                                    let lowered_user_sf = lower_user_sf_fast_es2022(
+                                        program,
+                                        stripped_user_sf,
+                                        ts_options,
+                                        emit_ctx,
+                                        plan.needs_es_tx,
+                                        Some(&pre_comments),
+                                    );
+                                    crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
+                                    crate::transform::transform::clear_tracked_synthetic_comments();
+
+                                    let (mut js_sf, used_default_imports, wrapped_ident_names) =
+                                        prepared.splice_ivy_into_lowered_js(lowered_user_sf, emit_ctx);
+                                    if !used_default_imports.is_empty() {
+                                        let mut tracker = DefaultImportTracker::new();
+                                        for decl in used_default_imports {
+                                            tracker.record_used_import(decl);
+                                        }
+                                        js_sf = tracker
+                                            .preserve_used_imports_in_source_file(js_sf, emit_ctx);
+                                    }
+                                    js_sf = elide_unused_imports_syntactic_with_known_ivy_idents(
+                                        js_sf,
+                                        emit_ctx,
+                                        Some(&wrapped_ident_names),
+                                    );
+
+                                    let raw_overrides =
+                                        crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                                    let _ = crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
+                                    crate::transform::transform::clear_tracked_synthetic_comments();
+
+                                    let empty_comments =
+                                        crate::translator::typescript_ast_factory::RecordedSyntheticComments::default();
+                                    let js_text = print_lowered_js_with_comments(
+                                        js_sf,
+                                        js_sf,
+                                        ts_options,
+                                        emit_ctx,
+                                        false,
+                                        legacy_i18n,
+                                        &raw_overrides,
+                                        Some(&empty_comments),
+                                    );
+                                    if let Some(ad) = fused_adapter_ref {
+                                        let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                                        return FusedJsSlot::Printed {
+                                            orig_sf,
+                                            js_out_path,
+                                            js_text: retain_files.then_some(js_text),
+                                            already_written: true,
+                                        };
+                                    }
+                                    return FusedJsSlot::Printed {
+                                        orig_sf,
+                                        js_out_path,
+                                        js_text: Some(js_text),
+                                        already_written: false,
+                                    };
+                                }
+                                let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                                crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
+                                crate::transform::transform::clear_tracked_synthetic_comments();
+                            }
 
                             let emit_ctx = tsrs_printer::new_emit_context();
                             let (mut transformed, used_default_imports) =
@@ -2469,7 +2609,7 @@ impl NgCompiler {
                                 crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
                             crate::transform::transform::clear_tracked_synthetic_comments();
 
-                            if can_lower_sf_syntactically(
+                            if let Some(plan) = can_lower_sf_syntactically(
                                 transformed,
                                 &ts_options,
                                 const_enum_names,
@@ -2479,6 +2619,7 @@ impl NgCompiler {
                                     transformed,
                                     ts_options,
                                     emit_ctx,
+                                    plan,
                                 );
                                 let js_text = print_lowered_js_with_comments(
                                     transformed,
@@ -2490,10 +2631,21 @@ impl NgCompiler {
                                     &raw_overrides,
                                     Some(&drained_comments),
                                 );
-                                FusedJsSlot::Printed {
-                                    orig_sf,
-                                    js_out_path,
-                                    js_text,
+                                if let Some(ad) = fused_adapter_ref {
+                                    let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                                    FusedJsSlot::Printed {
+                                        orig_sf,
+                                        js_out_path,
+                                        js_text: retain_files.then_some(js_text),
+                                        already_written: true,
+                                    }
+                                } else {
+                                    FusedJsSlot::Printed {
+                                        orig_sf,
+                                        js_out_path,
+                                        js_text: Some(js_text),
+                                        already_written: false,
+                                    }
                                 }
                             } else {
                                 FusedJsSlot::NeedsChecker(PendingJsEmit {
@@ -2533,7 +2685,8 @@ impl NgCompiler {
                             FusedJsSlot::Printed {
                                 orig_sf: emit_chunk[0],
                                 js_out_path: String::new(),
-                                js_text: String::new(),
+                                js_text: None,
+                                already_written: true,
                             },
                         ) else {
                             unreachable!()
@@ -2617,32 +2770,45 @@ impl NgCompiler {
                         });
 
                     for (orig_idx, orig_sf, js_out_path, js_text) in printed_checker_items {
-                        slots[orig_idx] = FusedJsSlot::Printed {
-                            orig_sf,
-                            js_out_path,
-                            js_text,
-                        };
+                        if let Some(ad) = fused_adapter_ref {
+                            let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                            slots[orig_idx] = FusedJsSlot::Printed {
+                                orig_sf,
+                                js_out_path,
+                                js_text: retain_files.then_some(js_text),
+                                already_written: true,
+                            };
+                        } else {
+                            slots[orig_idx] = FusedJsSlot::Printed {
+                                orig_sf,
+                                js_out_path,
+                                js_text: Some(js_text),
+                                already_written: false,
+                            };
+                        }
                     }
                 }
 
-                let mut disk_batch: Vec<(String, String)> = Vec::with_capacity(slots.len());
-                let mut completed: Vec<(P<SourceFile>, String, String)> =
-                    Vec::with_capacity(slots.len());
                 for slot in slots {
                     if let FusedJsSlot::Printed {
                         orig_sf,
                         js_out_path,
                         js_text,
+                        already_written,
                     } = slot
                     {
-                        disk_batch.push((js_out_path.clone(), js_text.clone()));
-                        completed.push((orig_sf, js_out_path, js_text));
+                        if !already_written
+                            && let Some(ref text) = js_text
+                        {
+                            let _ = self.adapter.write_file(&js_out_path, text);
+                        }
+                        if !self.one_shot_mode {
+                            if let Some(text) = js_text {
+                                emitted_files.insert(js_out_path, text);
+                            }
+                            self.incremental.record_successful_emit(orig_sf);
+                        }
                     }
-                }
-                let _ = self.adapter.write_files(&disk_batch, true);
-                for (orig_sf, out_path, js_text) in completed {
-                    emitted_files.insert(out_path, js_text);
-                    self.incremental.record_successful_emit(orig_sf);
                 }
                 log_phase("  04c_write_js_files", &mut emit_t);
                 continue;
@@ -2795,41 +2961,38 @@ impl NgCompiler {
                     use rayon::prelude::*;
 
                     let program = self.program;
-                    let lowered_slots: Vec<Mutex<Option<P<SourceFile>>>> =
-                        (0..pending_js_emits.len())
-                            .map(|_| Mutex::new(None))
+                    let can_write_in_worker = self.adapter.supports_parallel_prepared_writes();
+                    if can_write_in_worker {
+                        let out_paths: Vec<&str> = pending_js_emits
+                            .iter()
+                            .map(|p| p.js_out_path.as_str())
                             .collect();
+                        let _ = self.adapter.prepare_output_dirs(&out_paths);
+                    }
 
-                    let mut syntactic_indices: Vec<usize> =
+                    let mut syntactic_plans: Vec<Option<SyntacticLowerPlan>> =
                         Vec::with_capacity(pending_js_emits.len());
                     let mut checker_indices: Vec<usize> = Vec::new();
                     for (idx, p) in pending_js_emits.iter().enumerate() {
-                        if can_lower_sf_syntactically(
+                        let plan = can_lower_sf_syntactically(
                             p.transformed_sf,
                             &ts_options,
                             const_enum_names,
-                        ) {
-                            syntactic_indices.push(idx);
-                        } else {
+                        );
+                        if plan.is_none() {
                             checker_indices.push(idx);
                         }
+                        syntactic_plans.push(plan);
                     }
 
-                    if !syntactic_indices.is_empty() {
-                        tsrs_compiler::worker_pool().install(|| {
-                            syntactic_indices.par_iter().for_each(|&idx| {
-                                tsrs_ast::use_id_blocks();
-                                let p = &pending_js_emits[idx];
-                                let js_sf = lower_transformed_sf_syntactic(
-                                    program,
-                                    p.transformed_sf,
-                                    ts_options,
-                                    p.emit_ctx,
-                                );
-                                *lowered_slots[idx].lock().unwrap() = Some(js_sf);
-                            });
-                        });
-                    }
+                    let checker_lowered_slots: Vec<Mutex<Option<P<SourceFile>>>> =
+                        if checker_indices.is_empty() {
+                            Vec::new()
+                        } else {
+                            (0..pending_js_emits.len())
+                                .map(|_| Mutex::new(None))
+                                .collect()
+                        };
 
                     if !checker_indices.is_empty() {
                         let chosen_prog = warm_tc_prog_opt.filter(|tc_prog| {
@@ -2863,7 +3026,7 @@ impl NgCompiler {
                                     ts_options,
                                     p.emit_ctx,
                                 );
-                                *lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
+                                *checker_lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
                             });
                         } else {
                             let orig_sfs: Vec<P<SourceFile>> = checker_indices
@@ -2882,26 +3045,58 @@ impl NgCompiler {
                                     ts_options,
                                     p.emit_ctx,
                                 );
-                                *lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
+                                *checker_lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
                             });
                         }
                     }
 
-                    let lowered_pairs: Vec<(PendingJsEmit, P<SourceFile>)> = pending_js_emits
-                        .into_iter()
-                        .zip(lowered_slots)
-                        .map(|(p, slot)| {
-                            let js_sf = slot.into_inner().unwrap().unwrap_or(p.transformed_sf);
-                            (p, js_sf)
-                        })
-                        .collect();
+                    let retain_files = !self.one_shot_mode;
+                    let adapter_ref: Option<&(dyn NgCompilerAdapter + Sync)> = can_write_in_worker
+                        .then(|| unsafe {
+                            std::mem::transmute::<
+                                &dyn NgCompilerAdapter,
+                                &(dyn NgCompilerAdapter + Sync),
+                            >(&*self.adapter)
+                        });
 
-                    let js_writes: Vec<(P<SourceFile>, String, String)> =
+                    let work_items: Vec<(
+                        PendingJsEmit,
+                        Option<SyntacticLowerPlan>,
+                        Option<P<SourceFile>>,
+                    )> = if checker_lowered_slots.is_empty() {
+                        pending_js_emits
+                            .into_iter()
+                            .zip(syntactic_plans)
+                            .map(|(p, plan)| (p, plan, None))
+                            .collect()
+                    } else {
+                        pending_js_emits
+                            .into_iter()
+                            .zip(syntactic_plans)
+                            .zip(checker_lowered_slots)
+                            .map(|((p, plan), slot)| {
+                                (p, plan, slot.into_inner().unwrap())
+                            })
+                            .collect()
+                    };
+
+                    let js_writes: Vec<(P<SourceFile>, String, Option<String>)> =
                         tsrs_compiler::worker_pool().install(|| {
-                            lowered_pairs
+                            work_items
                                 .into_par_iter()
-                                .map(|(p, js_sf)| {
+                                .map(|(p, plan, prelowered)| {
                                     tsrs_ast::use_id_blocks();
+                                    let js_sf = match (plan, prelowered) {
+                                        (Some(syntactic_plan), _) => lower_transformed_sf_syntactic(
+                                            program,
+                                            p.transformed_sf,
+                                            ts_options,
+                                            p.emit_ctx,
+                                            syntactic_plan,
+                                        ),
+                                        (None, Some(sf)) => sf,
+                                        (None, None) => p.transformed_sf,
+                                    };
                                     let js_text = print_lowered_js_with_comments(
                                         p.transformed_sf,
                                         js_sf,
@@ -2912,24 +3107,36 @@ impl NgCompiler {
                                         &p.raw_overrides,
                                         p.recorded_comments.as_ref(),
                                     );
-                                    (p.orig_sf, p.js_out_path, js_text)
+                                    if let Some(ad) = adapter_ref {
+                                        let _ = ad.write_file_prepared(&p.js_out_path, &js_text);
+                                        let kept = retain_files.then_some(js_text);
+                                        (p.orig_sf, p.js_out_path, kept)
+                                    } else {
+                                        (p.orig_sf, p.js_out_path, Some(js_text))
+                                    }
                                 })
                                 .collect()
                         });
 
-                    let disk_batch: Vec<(String, String)> = js_writes
-                        .iter()
-                        .map(|(_, path, text)| (path.clone(), text.clone()))
-                        .collect();
-                    let _ = self.adapter.write_files(&disk_batch, true);
+                    if !can_write_in_worker {
+                        for (_, out_path, js_text_opt) in &js_writes {
+                            if let Some(js_text) = js_text_opt {
+                                let _ = self.adapter.write_file(out_path, js_text);
+                            }
+                        }
+                    }
 
-                    for (orig_sf, out_path, js_text) in js_writes {
-                        emitted_files.insert(out_path, js_text);
-                        self.incremental.record_successful_emit(orig_sf);
+                    if !self.one_shot_mode {
+                        for (orig_sf, out_path, js_text_opt) in js_writes {
+                            if let Some(js_text) = js_text_opt {
+                                emitted_files.insert(out_path, js_text);
+                            }
+                            self.incremental.record_successful_emit(orig_sf);
+                        }
                     }
                 } else {
                     for p in pending_js_emits {
-                        let js_text = if can_lower_sf_syntactically(
+                        let js_text = if let Some(plan) = can_lower_sf_syntactically(
                             p.transformed_sf,
                             &ts_options,
                             const_enum_names,
@@ -2939,6 +3146,7 @@ impl NgCompiler {
                                 p.transformed_sf,
                                 ts_options,
                                 p.emit_ctx,
+                                plan,
                             );
                             print_lowered_js_with_comments(
                                 p.transformed_sf,
@@ -2970,8 +3178,10 @@ impl NgCompiler {
                             )
                         };
                         let _ = self.adapter.write_file(&p.js_out_path, &js_text);
-                        emitted_files.insert(p.js_out_path, js_text);
-                        self.incremental.record_successful_emit(p.orig_sf);
+                        if !self.one_shot_mode {
+                            emitted_files.insert(p.js_out_path, js_text);
+                            self.incremental.record_successful_emit(p.orig_sf);
+                        }
                     }
                 }
             }
@@ -3080,78 +3290,196 @@ impl NgCompiler {
                 let l2 = pipeline.l2();
 
                 if is_parallel && dts_entries.len() > 1 {
+                    use crate::transform::declaration::{
+                        ParallelDtsFields, PreparedDtsIvyTransform, dts_lookup_key_for_file,
+                        execute_prepared_dts_ivy_transform, extract_parallel_dts_fields_map,
+                        prepare_dts_ivy_transform, prepare_dts_ivy_transform_parallel,
+                    };
                     use rayon::prelude::*;
 
-                    let parsed_dts: Vec<(String, P<SourceFile>, Option<P<SourceFile>>)> =
-                        tsrs_compiler::worker_pool().install(|| {
-                            dts_entries
-                                .into_par_iter()
-                                .map(|(dts_path, raw_dts_text, orig_sf_opt)| {
-                                    tsrs_ast::use_id_blocks();
-                                    let logical_dts_file_name = orig_sf_opt
-                                        .map_or_else(|| dts_path.clone(), |sf| sf.file_name().to_owned());
-                                    let parse_opts = SourceFileParseOptions {
-                                        file_name: logical_dts_file_name.clone(),
-                                        path: tspath::to_path(
-                                            &logical_dts_file_name,
-                                            &cwd,
-                                            case_sensitive,
-                                        ),
-                                        external_module_indicator_options:
-                                            ExternalModuleIndicatorOptions::default(),
-                                    };
-                                    let dts_sf =
-                                        parse_source_file(parse_opts, &raw_dts_text, ScriptKind::TS);
-                                    dts_sf.is_declaration_file.set(true);
-                                    (dts_path, dts_sf, orig_sf_opt)
-                                })
-                                .collect()
-                        });
+                    let can_write_dts_in_worker = self.adapter.supports_parallel_prepared_writes();
+                    if can_write_dts_in_worker {
+                        let dts_out_paths: Vec<&str> =
+                            dts_entries.iter().map(|(p, _, _)| p.as_str()).collect();
+                        let _ = self.adapter.prepare_output_dirs(&dts_out_paths);
+                    }
 
-                    let mut transformed_dts_entries: Vec<(
-                        String,
-                        P<SourceFile>,
-                        P<tsrs_printer::EmitContext>,
-                        Option<P<SourceFile>>,
-                    )> = Vec::with_capacity(parsed_dts.len());
+                    let parallel_dts_map = extract_parallel_dts_fields_map(&l1.dts_transforms);
 
-                    for (dts_path, dts_sf, orig_sf_opt) in parsed_dts {
-                        let emit_ctx = tsrs_printer::new_emit_context();
-                        if let Some(orig_sf) = orig_sf_opt {
-                            emit_ctx.set_original_ex(dts_sf.as_node(), orig_sf.as_node(), true);
+                    enum DtsPlanItem {
+                        FastParallel {
+                            dts_path: String,
+                            raw_dts_text: String,
+                            orig_sf_opt: Option<P<SourceFile>>,
+                            parallel_fields: Option<ParallelDtsFields>,
+                        },
+                        MainThreadPrepared {
+                            dts_path: String,
+                            dts_sf: P<SourceFile>,
+                            emit_ctx: P<tsrs_printer::EmitContext>,
+                            orig_sf_opt: Option<P<SourceFile>>,
+                            prepared_ivy: Option<PreparedDtsIvyTransform>,
+                        },
+                    }
+
+                    let mut plan_items: Vec<DtsPlanItem> = Vec::with_capacity(dts_entries.len());
+                    for (dts_path, raw_dts_text, orig_sf_opt) in dts_entries {
+                        let logical_name = orig_sf_opt
+                            .map_or_else(|| dts_path.clone(), |sf| sf.file_name().to_owned());
+                        let key = dts_lookup_key_for_file(&logical_name);
+                        match parallel_dts_map.get(&key) {
+                            None => {
+                                plan_items.push(DtsPlanItem::FastParallel {
+                                    dts_path,
+                                    raw_dts_text,
+                                    orig_sf_opt,
+                                    parallel_fields: None,
+                                });
+                            }
+                            Some(Some(fields)) => {
+                                plan_items.push(DtsPlanItem::FastParallel {
+                                    dts_path,
+                                    raw_dts_text,
+                                    orig_sf_opt,
+                                    parallel_fields: Some(Arc::clone(fields)),
+                                });
+                            }
+                            Some(None) => {
+                                let parse_opts = SourceFileParseOptions {
+                                    file_name: logical_name.clone(),
+                                    path: tspath::to_path(&logical_name, &cwd, case_sensitive),
+                                    external_module_indicator_options:
+                                        ExternalModuleIndicatorOptions::default(),
+                                };
+                                let dts_sf =
+                                    parse_source_file(parse_opts, &raw_dts_text, ScriptKind::TS);
+                                dts_sf.is_declaration_file.set(true);
+                                let emit_ctx = tsrs_printer::new_emit_context();
+                                if let Some(orig_sf) = orig_sf_opt {
+                                    emit_ctx.set_original_ex(
+                                        dts_sf.as_node(),
+                                        orig_sf.as_node(),
+                                        true,
+                                    );
+                                }
+                                let prepared_ivy = prepare_dts_ivy_transform(
+                                    dts_sf,
+                                    &l1.dts_transforms,
+                                    &l1.reflector,
+                                    &l2.ref_emitter,
+                                    emit_ctx,
+                                );
+                                plan_items.push(DtsPlanItem::MainThreadPrepared {
+                                    dts_path,
+                                    dts_sf,
+                                    emit_ctx,
+                                    orig_sf_opt,
+                                    prepared_ivy,
+                                });
+                            }
                         }
-                        let mut transformed_dts = transform_dts_source_file(
-                            dts_sf,
-                            &l1.dts_transforms,
-                            &l1.reflector,
-                            &l2.ref_emitter,
-                            None,
-                            Some(emit_ctx),
-                        );
-                        if l2.alias_exports_in_dts {
-                            transformed_dts = alias_transform(
-                                transformed_dts,
-                                pipeline.l4().trait_compiler.export_statements(),
-                                Some(emit_ctx),
-                            );
-                        }
-                        transformed_dts_entries.push((
-                            dts_path,
-                            transformed_dts,
-                            emit_ctx,
-                            orig_sf_opt,
-                        ));
                     }
 
                     let flat_module_id = self.options.flat_module_id.as_deref();
                     let flat_ts_ref = flat_index_ts_path.as_ref();
+                    let alias_exports = l2.alias_exports_in_dts;
+                    let export_stmts = pipeline.l4().trait_compiler.export_statements();
+                    let retain_dts = !self.one_shot_mode;
+                    let dts_adapter_ref: Option<&(dyn NgCompilerAdapter + Sync)> =
+                        can_write_dts_in_worker.then(|| unsafe {
+                            std::mem::transmute::<
+                                &dyn NgCompilerAdapter,
+                                &(dyn NgCompilerAdapter + Sync),
+                            >(&*self.adapter)
+                        });
 
-                    let printed_dts: Vec<(String, String, Option<P<SourceFile>>)> =
+                    let printed_dts: Vec<(String, Option<String>, Option<P<SourceFile>>)> =
                         tsrs_compiler::worker_pool().install(|| {
-                            transformed_dts_entries
+                            plan_items
                                 .into_par_iter()
-                                .map(|(dts_path, transformed_dts, emit_ctx, orig_sf_opt)| {
+                                .map(|item| {
                                     tsrs_ast::use_id_blocks();
+                                    let (dts_path, dts_sf, emit_ctx, orig_sf_opt, prepared_ivy) =
+                                        match item {
+                                            DtsPlanItem::FastParallel {
+                                                dts_path,
+                                                raw_dts_text,
+                                                orig_sf_opt,
+                                                parallel_fields,
+                                            } => {
+                                                let logical_dts_file_name = orig_sf_opt
+                                                    .map_or_else(
+                                                        || dts_path.clone(),
+                                                        |sf| sf.file_name().to_owned(),
+                                                    );
+                                                let parse_opts = SourceFileParseOptions {
+                                                    file_name: logical_dts_file_name.clone(),
+                                                    path: tspath::to_path(
+                                                        &logical_dts_file_name,
+                                                        &cwd,
+                                                        case_sensitive,
+                                                    ),
+                                                    external_module_indicator_options:
+                                                        ExternalModuleIndicatorOptions::default(),
+                                                };
+                                                let dts_sf = parse_source_file(
+                                                    parse_opts,
+                                                    &raw_dts_text,
+                                                    ScriptKind::TS,
+                                                );
+                                                dts_sf.is_declaration_file.set(true);
+                                                let emit_ctx = tsrs_printer::new_emit_context();
+                                                if let Some(orig_sf) = orig_sf_opt {
+                                                    emit_ctx.set_original_ex(
+                                                        dts_sf.as_node(),
+                                                        orig_sf.as_node(),
+                                                        true,
+                                                    );
+                                                }
+                                                let prepared_ivy = parallel_fields.and_then(|f| {
+                                                    prepare_dts_ivy_transform_parallel(
+                                                        dts_sf,
+                                                        &f,
+                                                        emit_ctx,
+                                                    )
+                                                });
+                                                (
+                                                    dts_path,
+                                                    dts_sf,
+                                                    emit_ctx,
+                                                    orig_sf_opt,
+                                                    prepared_ivy,
+                                                )
+                                            }
+                                            DtsPlanItem::MainThreadPrepared {
+                                                dts_path,
+                                                dts_sf,
+                                                emit_ctx,
+                                                orig_sf_opt,
+                                                prepared_ivy,
+                                            } => (
+                                                dts_path,
+                                                dts_sf,
+                                                emit_ctx,
+                                                orig_sf_opt,
+                                                prepared_ivy,
+                                            ),
+                                        };
+                                    let mut transformed_dts = match prepared_ivy {
+                                        Some(prep) => execute_prepared_dts_ivy_transform(
+                                            dts_sf,
+                                            prep,
+                                            emit_ctx,
+                                        ),
+                                        None => dts_sf,
+                                    };
+                                    if alias_exports {
+                                        transformed_dts = alias_transform(
+                                            transformed_dts,
+                                            export_stmts,
+                                            Some(emit_ctx),
+                                        );
+                                    }
                                     let mut final_dts_text =
                                         print_source_file(transformed_dts, Some(emit_ctx));
                                     if let (Some(flat_id), Some(flat_ts)) =
@@ -3164,23 +3492,35 @@ impl NgCompiler {
                                             "/// <amd-module name=\"{flat_id}\" />\n{final_dts_text}"
                                         );
                                     }
-                                    (dts_path, final_dts_text, orig_sf_opt)
+                                    if let Some(ad) = dts_adapter_ref {
+                                        let _ = ad.write_file_prepared(&dts_path, &final_dts_text);
+                                        let kept = retain_dts.then_some(final_dts_text);
+                                        (dts_path, kept, orig_sf_opt)
+                                    } else {
+                                        (dts_path, Some(final_dts_text), orig_sf_opt)
+                                    }
                                 })
                                 .collect()
                         });
 
-                    let dts_disk_batch: Vec<(String, String)> = printed_dts
-                        .iter()
-                        .map(|(p, t, _)| (p.clone(), t.clone()))
-                        .collect();
-                    let _ = self.adapter.write_files(&dts_disk_batch, true);
+                    if !can_write_dts_in_worker {
+                        for (dts_path, dts_text_opt, _) in &printed_dts {
+                            if let Some(dts_text) = dts_text_opt {
+                                let _ = self.adapter.write_file(dts_path, dts_text);
+                            }
+                        }
+                    }
 
-                    for (dts_path, final_dts_text, orig_sf_opt) in printed_dts {
-                        emitted_files.insert(dts_path, final_dts_text);
-                        if let Some(orig_sf) = orig_sf_opt
-                            && !orig_sf.is_declaration_file()
-                        {
-                            self.incremental.record_successful_emit(orig_sf);
+                    if !self.one_shot_mode {
+                        for (dts_path, dts_text_opt, orig_sf_opt) in printed_dts {
+                            if let Some(final_dts_text) = dts_text_opt {
+                                emitted_files.insert(dts_path, final_dts_text);
+                            }
+                            if let Some(orig_sf) = orig_sf_opt
+                                && !orig_sf.is_declaration_file()
+                            {
+                                self.incremental.record_successful_emit(orig_sf);
+                            }
                         }
                     }
                 } else {
@@ -4120,24 +4460,65 @@ fn collect_program_const_enum_names(program: &Program) -> FxHashSet<&'static str
     out
 }
 
+#[derive(Clone, Copy)]
+struct SyntacticLowerPlan {
+    fast_es2022_esm: bool,
+    needs_es_tx: bool,
+}
+
 fn can_lower_sf_syntactically(
     transformed_sf: P<SourceFile>,
     ts_options: &CompilerOptions,
     const_enum_names: &FxHashSet<&'static str>,
-) -> bool {
+) -> Option<SyntacticLowerPlan> {
     use tsrs_ast::{Kind, Node};
-    use tsrs_core::ModuleKind;
+    use tsrs_core::{ModuleKind, ScriptTarget};
 
-    fn has_unsupported_or_shadowed_syntax(
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_node(
         node: P<Node>,
+        parent_kind: Option<Kind>,
         imports: &FxHashSet<&str>,
         const_enum_names: &FxHashSet<&'static str>,
+        has_decorator: &mut bool,
+        has_ctor_param_prop: &mut bool,
+        has_es_next_syntax: &mut bool,
     ) -> bool {
+        let k = node.kind();
         if matches!(
-            node.kind(),
+            k,
             Kind::EnumDeclaration | Kind::ModuleDeclaration | Kind::ImportEqualsDeclaration
         ) {
             return true;
+        }
+        if k == Kind::PrivateIdentifier
+            || (k == Kind::VariableDeclarationList
+                && node.flags().intersects(tsrs_ast::NodeFlags::Using))
+        {
+            *has_es_next_syntax = true;
+        }
+        if k == Kind::Decorator {
+            *has_decorator = true;
+        }
+        if let Some(mods) = node.modifiers() {
+            for &m in mods.nodes() {
+                let mk = m.kind();
+                if mk == Kind::Decorator || mk == Kind::AccessorKeyword {
+                    *has_decorator = true;
+                } else if k == Kind::Parameter
+                    && parent_kind == Some(Kind::Constructor)
+                    && matches!(
+                        mk,
+                        Kind::PublicKeyword
+                            | Kind::PrivateKeyword
+                            | Kind::ProtectedKeyword
+                            | Kind::ReadonlyKeyword
+                            | Kind::OverrideKeyword
+                    )
+                {
+                    *has_ctor_param_prop = true;
+                }
+            }
         }
         if !const_enum_names.is_empty()
             && (tsrs_ast::is_identifier(node) || tsrs_ast::is_string_literal(node))
@@ -4147,7 +4528,7 @@ fn can_lower_sf_syntactically(
         }
         if !imports.is_empty()
             && matches!(
-                node.kind(),
+                k,
                 Kind::Parameter | Kind::VariableDeclaration | Kind::BindingElement
             )
             && let Some(name) = node.name().filter(|&n| tsrs_ast::is_identifier(n))
@@ -4157,7 +4538,15 @@ fn can_lower_sf_syntactically(
         }
         let mut found = false;
         node.for_each_child(&mut |child| {
-            if has_unsupported_or_shadowed_syntax(child, imports, const_enum_names) {
+            if inspect_node(
+                child,
+                Some(k),
+                imports,
+                const_enum_names,
+                has_decorator,
+                has_ctor_param_prop,
+                has_es_next_syntax,
+            ) {
                 found = true;
                 return true;
             }
@@ -4170,21 +4559,23 @@ fn can_lower_sf_syntactically(
         || ts_options.verbatim_module_syntax.is_true()
         || tsrs_ast::is_in_js_file(Some(transformed_sf.as_node()))
     {
-        return false;
+        return None;
     }
 
+    let emit_module_kind = ts_options.get_emit_module_kind();
     if !matches!(
-        ts_options.get_emit_module_kind(),
+        emit_module_kind,
         ModuleKind::ES2015
             | ModuleKind::ES2020
             | ModuleKind::ES2022
             | ModuleKind::ES_NEXT
             | ModuleKind::PRESERVE
     ) {
-        return false;
+        return None;
     }
 
     let mut imported_names: FxHashSet<&str> = FxHashSet::default();
+    let mut has_esm_syntax = false;
     for &stmt in transformed_sf.statements().nodes() {
         if matches!(
             stmt.kind(),
@@ -4193,45 +4584,158 @@ fn can_lower_sf_syntactically(
                 | Kind::ImportEqualsDeclaration
                 | Kind::ModuleDeclaration
         ) {
-            return false;
+            return None;
         }
-        if tsrs_ast::is_import_declaration(stmt)
-            && let Some(clause) = stmt.as_import_declaration().import_clause()
+        if stmt
+            .modifiers()
+            .is_some_and(|m| m.nodes().iter().any(|n| n.kind() == Kind::ExportKeyword))
         {
-            let ic = clause.as_import_clause();
-            if let Some(def) = ic.name() {
-                imported_names.insert(def.text());
-            }
-            if let Some(bindings) = ic.named_bindings() {
-                if tsrs_ast::is_named_imports(bindings) {
-                    for &el in bindings.as_named_imports().elements().nodes() {
-                        let spec = el.as_import_specifier();
-                        let orig_name = spec
-                            .property_name()
-                            .unwrap_or_else(|| spec.name())
-                            .text();
-                        if !const_enum_names.is_empty() && const_enum_names.contains(orig_name) {
-                            return false;
+            has_esm_syntax = true;
+        }
+        if tsrs_ast::is_import_declaration(stmt) {
+            has_esm_syntax = true;
+            if let Some(clause) = stmt.as_import_declaration().import_clause() {
+                let ic = clause.as_import_clause();
+                if let Some(def) = ic.name() {
+                    imported_names.insert(def.text());
+                }
+                if let Some(bindings) = ic.named_bindings() {
+                    if tsrs_ast::is_named_imports(bindings) {
+                        for &el in bindings.as_named_imports().elements().nodes() {
+                            let spec = el.as_import_specifier();
+                            let orig_name = spec
+                                .property_name()
+                                .unwrap_or_else(|| spec.name())
+                                .text();
+                            if !const_enum_names.is_empty() && const_enum_names.contains(orig_name)
+                            {
+                                return None;
+                            }
+                            imported_names.insert(spec.name().text());
                         }
-                        imported_names.insert(spec.name().text());
+                    } else if tsrs_ast::is_namespace_import(bindings) {
+                        imported_names.insert(bindings.as_namespace_import().name().text());
                     }
-                } else if tsrs_ast::is_namespace_import(bindings) {
-                    imported_names.insert(bindings.as_namespace_import().name().text());
                 }
             }
         }
     }
 
+    let mut has_decorator = false;
+    let mut has_ctor_param_prop = false;
+    let mut has_es_next_syntax = false;
     for &stmt in transformed_sf.statements().nodes() {
         if tsrs_ast::is_import_declaration(stmt) {
             continue;
         }
-        if has_unsupported_or_shadowed_syntax(stmt, &imported_names, const_enum_names) {
-            return false;
+        if inspect_node(
+            stmt,
+            None,
+            &imported_names,
+            const_enum_names,
+            &mut has_decorator,
+            &mut has_ctor_param_prop,
+            &mut has_es_next_syntax,
+        ) {
+            return None;
         }
     }
 
-    true
+    let fast_es2022_esm = ts_options.get_emit_script_target() >= ScriptTarget::ES2022
+        && !ts_options.use_define_for_class_fields.is_false()
+        && matches!(
+            emit_module_kind,
+            ModuleKind::ES2015 | ModuleKind::ES2020 | ModuleKind::ES2022 | ModuleKind::ES_NEXT
+        )
+        && has_esm_syntax
+        && !has_decorator
+        && !has_ctor_param_prop;
+    let needs_es_tx = !fast_es2022_esm || has_es_next_syntax;
+
+    Some(SyntacticLowerPlan {
+        fast_es2022_esm,
+        needs_es_tx,
+    })
+}
+
+fn lower_user_sf_fast_es2022(
+    program: &'static Program,
+    stripped_user_sf: P<SourceFile>,
+    ts_options: P<CompilerOptions>,
+    emit_ctx: P<tsrs_printer::EmitContext>,
+    needs_es_tx: bool,
+    pre_comments: Option<
+        &crate::translator::typescript_ast_factory::RecordedSyntheticComments,
+    >,
+) -> P<SourceFile> {
+    use tsrs_ast::Node;
+    use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
+
+    let reference_resolver = ReferenceResolverRef::Plain(tsrs_binder::new_reference_resolver(
+        ts_options,
+        tsrs_binder::ReferenceResolverHooks::<()>::default(),
+    ));
+
+    let tx_opts = TransformOptions {
+        context: emit_ctx,
+        compiler_options: ts_options,
+        resolver: reference_resolver,
+        emit_resolver: None,
+        get_emit_module_format_of_file: Rc::new(move |file| {
+            let orig_file = emit_ctx
+                .most_original(Some(file.as_node()))
+                .filter(|&n| tsrs_ast::is_source_file(n))
+                .map_or(file, |n| n.as_source_file_p());
+            program.get_emit_module_format_of_file(orig_file)
+        }),
+        content_mapper_extension_rewrites:
+            tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
+                program,
+            ),
+        use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
+    };
+
+    let mut current = stripped_user_sf;
+    if let Some(type_eraser) = tstransforms::new_type_eraser_transformer(&tx_opts) {
+        current = type_eraser.transform_source_file(current);
+    }
+    if needs_es_tx
+        && let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts)
+    {
+        current = es_tx.transform_source_file(current);
+    }
+
+    if let Some(recorded) = pre_comments.filter(|r| !r.is_empty()) {
+        fn restore_pre_comments(
+            node: P<Node>,
+            ctx: P<tsrs_printer::EmitContext>,
+            recorded: &crate::translator::typescript_ast_factory::RecordedSyntheticComments,
+        ) {
+            if !recorded.contains_key(&node) {
+                let mut cur = ctx.original(node);
+                while let Some(orig) = cur {
+                    if orig != node
+                        && orig.kind() == node.kind()
+                        && orig.pos() < 0.into()
+                        && let Some(entries) = recorded.get(&orig)
+                    {
+                        for (kind, text, trailing_nl) in entries {
+                            ctx.add_synthetic_leading_comment(node, *kind, text, *trailing_nl);
+                        }
+                        break;
+                    }
+                    cur = ctx.original(orig);
+                }
+            }
+            node.for_each_child(&mut |child| {
+                restore_pre_comments(child, ctx, recorded);
+                false
+            });
+        }
+        restore_pre_comments(current.as_node(), emit_ctx, recorded);
+    }
+
+    current
 }
 
 /// Zero-checker syntactic TypeScript -> JavaScript lowering (`type_eraser` -> `runtime_syntax` ->
@@ -4243,6 +4747,7 @@ fn lower_transformed_sf_syntactic(
     transformed_sf: P<SourceFile>,
     ts_options: P<CompilerOptions>,
     emit_ctx: P<tsrs_printer::EmitContext>,
+    plan: SyntacticLowerPlan,
 ) -> P<SourceFile> {
     use tsrs_core::ModuleKind;
     use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
@@ -4271,23 +4776,29 @@ fn lower_transformed_sf_syntactic(
         use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
     };
 
-    let mut tx: Vec<P<tsrs_transformers::Transformer>> = Vec::new();
+    let mut tx: Vec<P<tsrs_transformers::Transformer>> = Vec::with_capacity(6);
     tx.extend(tstransforms::new_type_eraser_transformer(&tx_opts));
-    tx.extend(tstransforms::new_runtime_syntax_transformer(&tx_opts));
-    if ts_options.experimental_decorators.is_true() {
-        tx.extend(tstransforms::new_legacy_decorators_transformer(&tx_opts));
+    if !plan.fast_es2022_esm {
+        tx.extend(tstransforms::new_runtime_syntax_transformer(&tx_opts));
+        if ts_options.experimental_decorators.is_true() {
+            tx.extend(tstransforms::new_legacy_decorators_transformer(&tx_opts));
+        }
     }
-    if let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts) {
+    if plan.needs_es_tx
+        && let Some(es_tx) = tsrs_transformers::estransforms::get_es_transformer(&tx_opts)
+    {
         tx.push(es_tx);
     }
-    tx.extend(tsrs_transformers::estransforms::new_use_strict_transformer(&tx_opts));
-    let module_tx = match ts_options.get_emit_module_kind() {
-        ModuleKind::PRESERVE => {
-            tsrs_transformers::moduletransforms::new_es_module_transformer(&tx_opts)
-        }
-        _ => tsrs_transformers::moduletransforms::new_implied_module_transformer(&tx_opts),
-    };
-    tx.extend(module_tx);
+    if !plan.fast_es2022_esm {
+        tx.extend(tsrs_transformers::estransforms::new_use_strict_transformer(&tx_opts));
+        let module_tx = match ts_options.get_emit_module_kind() {
+            ModuleKind::PRESERVE => {
+                tsrs_transformers::moduletransforms::new_es_module_transformer(&tx_opts)
+            }
+            _ => tsrs_transformers::moduletransforms::new_implied_module_transformer(&tx_opts),
+        };
+        tx.extend(module_tx);
+    }
 
     let mut current = transformed_sf;
     for transformer in tx {
@@ -4747,6 +5258,9 @@ fn escape_replacement_and_astral_chars(js: &str) -> String {
 /// `static { <Class>_1 = this; }`. When `<Class>_1` was introduced solely for synthetic `static ɵ*`
 /// fields, restore `<Class>` to match TypeScript 5.x emit 1:1.
 fn unalias_synthetic_ivy_class_self_refs(mut js: String) -> String {
+    if !js.contains("_1 = ") {
+        return js;
+    }
     const MARKER: &str = "static { ";
     const SUFFIX: &str = "_1 = this; }";
     let mut search_from = 0;
@@ -5074,47 +5588,218 @@ fn elide_unused_imports_syntactic(
     sf: P<SourceFile>,
     ctx: P<tsrs_printer::EmitContext>,
 ) -> P<SourceFile> {
+    elide_unused_imports_syntactic_with_known_ivy_idents(sf, ctx, None)
+}
+
+fn elide_unused_imports_syntactic_with_known_ivy_idents(
+    sf: P<SourceFile>,
+    ctx: P<tsrs_printer::EmitContext>,
+    known_ivy_wrapped_idents: Option<&FxHashSet<String>>,
+) -> P<SourceFile> {
     use tsrs_ast::{Kind, Node, is_import_declaration};
 
-    fn collect_idents<'a>(node: P<Node>, parent: Option<P<Node>>, out: &mut FxHashSet<&'a str>) {
-        if tsrs_ast::is_not_emitted_statement(node) {
-            return;
-        }
-        if tsrs_ast::is_identifier(node) {
-            let is_non_lexical_name = parent.is_some_and(|p| {
-                (p.kind() == Kind::PropertyAccessExpression
-                    && p.as_property_access_expression().name() == node)
-                    || (p.kind() == Kind::PropertyAssignment
-                        && p.as_property_assignment().name() == node)
-                    || (matches!(
-                        p.kind(),
-                        Kind::PropertyDeclaration
-                            | Kind::MethodDeclaration
-                            | Kind::GetAccessor
-                            | Kind::SetAccessor
-                            | Kind::ClassDeclaration
-                            | Kind::ClassExpression
-                            | Kind::FunctionDeclaration
-                            | Kind::FunctionExpression
-                    ) && p.name() == Some(node))
-            });
-            if !is_non_lexical_name {
-                let text: &'a str = unsafe { std::mem::transmute::<&str, &'a str>(node.text()) };
-                out.insert(text);
-            }
-        }
-        node.for_each_child(&mut |child| {
-            collect_idents(child, Some(node), out);
-            false
-        });
-    }
+    let mut candidate_names: FxHashSet<&str> = FxHashSet::default();
+    let mut has_type_only_imports = false;
 
-    let mut used_identifiers: FxHashSet<&str> = FxHashSet::default();
     for &stmt in sf.statements().nodes() {
-        if is_import_declaration(stmt) || tsrs_ast::is_not_emitted_statement(stmt) {
+        if !is_import_declaration(stmt) || stmt.pos() < 0.into() {
             continue;
         }
-        collect_idents(stmt, None, &mut used_identifiers);
+        let Some(clause) = stmt.as_import_declaration().import_clause() else {
+            continue;
+        };
+        let ic = clause.as_import_clause();
+        if ic.phase_modifier() == Kind::TypeKeyword {
+            has_type_only_imports = true;
+            continue;
+        }
+        if let Some(def) = ic.name() {
+            candidate_names.insert(def.text());
+        }
+        if let Some(bindings) = ic.named_bindings() {
+            if tsrs_ast::is_named_imports(bindings) {
+                for &spec in bindings.as_named_imports().elements().nodes() {
+                    let es = spec.as_import_specifier();
+                    if es.is_type_only() {
+                        has_type_only_imports = true;
+                    } else {
+                        candidate_names.insert(es.name().text());
+                    }
+                }
+            } else if tsrs_ast::is_namespace_import(bindings) {
+                candidate_names.insert(bindings.as_namespace_import().name().text());
+            }
+        }
+    }
+
+    if candidate_names.is_empty() && !has_type_only_imports {
+        return sf;
+    }
+
+    fn collect_candidate_idents<'a>(
+        node: P<Node>,
+        parent: Option<P<Node>>,
+        candidates: &FxHashSet<&'a str>,
+        out: &mut FxHashSet<&'a str>,
+    ) -> bool {
+        if tsrs_ast::is_not_emitted_statement(node) {
+            return false;
+        }
+        if tsrs_ast::is_identifier(node) {
+            let text: &'a str = unsafe { std::mem::transmute::<&str, &'a str>(node.text()) };
+            if candidates.contains(text) && !out.contains(text) {
+                let is_non_lexical_name = parent.is_some_and(|p| {
+                    (p.kind() == Kind::PropertyAccessExpression
+                        && p.as_property_access_expression().name() == node)
+                        || (p.kind() == Kind::PropertyAssignment
+                            && p.as_property_assignment().name() == node)
+                        || (matches!(
+                            p.kind(),
+                            Kind::PropertyDeclaration
+                                | Kind::MethodDeclaration
+                                | Kind::GetAccessor
+                                | Kind::SetAccessor
+                                | Kind::ClassDeclaration
+                                | Kind::ClassExpression
+                                | Kind::FunctionDeclaration
+                                | Kind::FunctionExpression
+                        ) && p.name() == Some(node))
+                });
+                if !is_non_lexical_name {
+                    out.insert(text);
+                    if out.len() == candidates.len() {
+                        return true;
+                    }
+                }
+            }
+        }
+        let mut done = false;
+        node.for_each_child(&mut |child| {
+            if collect_candidate_idents(child, Some(node), candidates, out) {
+                done = true;
+                return true;
+            }
+            false
+        });
+        done
+    }
+
+    let mut used_identifiers: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(
+        candidate_names.len(),
+        rustc_hash::FxBuildHasher,
+    );
+
+    if !candidate_names.is_empty() {
+        if let Some(known_ivy) = known_ivy_wrapped_idents {
+            for &cand in &candidate_names {
+                if known_ivy.contains(cand) {
+                    used_identifiers.insert(cand);
+                }
+            }
+        }
+        // Pass 1: Scan cheap user statements and non-synthetic class members FIRST — when
+        // `known_ivy_wrapped_idents` is provided, ALL synthetic Ivy identifiers (`ConstantPool`,
+        // `static ɵfac`/`ɵcmp`, `ɵsetClassMetadata`) are ALREADY accounted for, so Pass 2 is
+        // completely skipped!
+        let mut all_found = used_identifiers.len() == candidate_names.len();
+        if !all_found {
+            for &stmt in sf.statements().nodes() {
+                if is_import_declaration(stmt) || tsrs_ast::is_not_emitted_statement(stmt) {
+                    continue;
+                }
+                if stmt.pos() < 0.into()
+                    && (stmt.kind() == Kind::VariableStatement || known_ivy_wrapped_idents.is_some())
+                {
+                    continue;
+                }
+                if tsrs_ast::is_class_declaration(stmt) {
+                    let cd = stmt.as_class_declaration();
+                    if let Some(mods) = stmt.modifiers() {
+                        for &m in mods.nodes() {
+                            if collect_candidate_idents(
+                                m,
+                                Some(stmt),
+                                &candidate_names,
+                                &mut used_identifiers,
+                            ) {
+                                all_found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_found && let Some(hc_list) = cd.heritage_clauses() {
+                        for &hc in hc_list.nodes() {
+                            if collect_candidate_idents(
+                                hc,
+                                Some(stmt),
+                                &candidate_names,
+                                &mut used_identifiers,
+                            ) {
+                                all_found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_found {
+                        for &member in stmt.members() {
+                            if member.pos() < 0.into() {
+                                continue;
+                            }
+                            if collect_candidate_idents(
+                                member,
+                                Some(stmt),
+                                &candidate_names,
+                                &mut used_identifiers,
+                            ) {
+                                all_found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if all_found {
+                        break;
+                    }
+                    continue;
+                }
+                if collect_candidate_idents(stmt, None, &candidate_names, &mut used_identifiers) {
+                    all_found = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: Only needed when `known_ivy_wrapped_idents` was NOT recorded (fallback path).
+        if !all_found && known_ivy_wrapped_idents.is_none() {
+            'outer: for &stmt in sf.statements().nodes() {
+                if stmt.pos() < 0.into() && stmt.kind() == Kind::VariableStatement {
+                    if collect_candidate_idents(
+                        stmt,
+                        None,
+                        &candidate_names,
+                        &mut used_identifiers,
+                    ) {
+                        break;
+                    }
+                } else if tsrs_ast::is_class_declaration(stmt) {
+                    for &member in stmt.members() {
+                        if member.pos() < 0.into()
+                            && collect_candidate_idents(
+                                member,
+                                Some(stmt),
+                                &candidate_names,
+                                &mut used_identifiers,
+                            )
+                        {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if used_identifiers.len() == candidate_names.len() && !has_type_only_imports {
+        return sf;
     }
 
     let factory = ctx.factory.as_node_factory();
@@ -5122,7 +5807,7 @@ fn elide_unused_imports_syntactic(
     let mut new_stmts = Vec::with_capacity(sf.statements().nodes().len());
 
     for &stmt in sf.statements().nodes() {
-        if !is_import_declaration(stmt) {
+        if !is_import_declaration(stmt) || stmt.pos() < 0.into() {
             new_stmts.push(stmt);
             continue;
         }

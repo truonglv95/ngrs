@@ -481,7 +481,9 @@ fn main_with_config_internal(
         return code;
     }
 
-    let mut compile_opts = PerformCompilationOptions::from_config(config).with_fs(fs);
+    let mut compile_opts = PerformCompilationOptions::from_config(config)
+        .with_fs(fs)
+        .with_one_shot(forget_on_exit);
     if compile_opts.ts_options.single_threaded == Tristate::Unknown {
         compile_opts.ts_options.single_threaded = Tristate::False;
         compile_opts.ng_options.ts_options = tsrs_core::P::new(compile_opts.ts_options.clone());

@@ -634,6 +634,17 @@ pub trait DecoratorHandler {
     fn prebind_typecheck_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
 }
 
+/// Pre-built factory, class-metadata, and input-transform fields allowing a worker thread to run
+/// `compile_component_from_metadata` and assemble final [`CompileResult`]s on the fly without
+/// retaining all `R3CompiledExpression`s in memory simultaneously.
+pub struct StreamingComponentShell {
+    pub fac: CompileResult,
+    pub class_metadata_stmt: Option<Statement>,
+    pub debug_info_stmt: Option<Statement>,
+    pub input_transform_fields: Vec<CompileResult>,
+    pub deferrable_imports: Option<FxHashSet<P<Node>>>,
+}
+
 /// Thread-safe component compilation inputs extracted on the main thread for parallel 75-phase
 /// template IR + `ShadowCss` compilation across worker threads.
 pub struct PreparedComponentPrecompile {
@@ -641,6 +652,7 @@ pub struct PreparedComponentPrecompile {
     pub meta: R3ComponentMetadata,
     pub per_component_deferred_deps: Option<Vec<R3DeferPerComponentDependency>>,
     pub defer: R3ComponentDeferMetadata,
+    pub streaming_shell: Option<StreamingComponentShell>,
 }
 
 /// Completed parallel component compilation output ready to be consumed during AST transformation.

@@ -12,6 +12,9 @@ use crate::typecheck::api::{OptimizeFor, TemplateDiagnostic, TemplateTypeChecker
 
 use super::api::{ExtendedTemplateChecker, TemplateCheck, TemplateCheckFactory, TemplateContext};
 use super::checks::all_diagnostic_factories;
+use super::checks::interpolated_signal_not_invoked::{
+    ast_has_signal_property_read, bound_attr_has_signal_candidate,
+};
 
 #[derive(Default, Clone, Copy)]
 struct TemplatePresenceSummary {
@@ -26,6 +29,7 @@ struct TemplatePresenceSummary {
     has_bound_text: bool,
     has_nullish_coalescing: bool,
     has_optional_chain: bool,
+    has_uninvoked_signal_candidate: bool,
 }
 
 impl TemplatePresenceSummary {
@@ -148,7 +152,27 @@ impl TemplatePresenceSummary {
         if attr.name == "ngSkipHydration" {
             self.has_skip_hydration_attr = true;
         }
+        if !self.has_uninvoked_signal_candidate && bound_attr_has_signal_candidate(attr) {
+            self.has_uninvoked_signal_candidate = true;
+        }
+        if !self.has_uninvoked_signal_candidate {
+            self.check_interp_signal_candidate(&attr.value.ast);
+        }
         self.visit_ast(&attr.value.ast);
+    }
+
+    fn check_interp_signal_candidate(&mut self, ast: &AST) {
+        if let AST::Interpolation(interp) = ast
+            && interp.expressions.iter().any(|expr| {
+                let unwrapped = match expr {
+                    AST::PrefixNot(p) => p.expression.as_ref(),
+                    other => other,
+                };
+                matches!(unwrapped, AST::PropertyRead(_))
+            })
+        {
+            self.has_uninvoked_signal_candidate = true;
+        }
     }
 
     fn visit_bound_event(&mut self, ev: &r3_ast::BoundEvent) {
@@ -170,6 +194,9 @@ impl TemplatePresenceSummary {
             match node {
                 r3_ast::Node::BoundText(bt) => {
                     self.has_bound_text = true;
+                    if !self.has_uninvoked_signal_candidate {
+                        self.check_interp_signal_candidate(&bt.value.ast);
+                    }
                     self.visit_ast(&bt.value.ast);
                 }
                 r3_ast::Node::Element(el) => {
@@ -241,6 +268,11 @@ impl TemplatePresenceSummary {
                 r3_ast::Node::DeferredBlockLoading(l) => self.visit_slice(&l.children),
                 r3_ast::Node::DeferredBlockError(e) => self.visit_slice(&e.children),
                 r3_ast::Node::SwitchBlock(sw) => {
+                    if !self.has_uninvoked_signal_candidate
+                        && ast_has_signal_property_read(&sw.expression.ast)
+                    {
+                        self.has_uninvoked_signal_candidate = true;
+                    }
                     self.visit_ast(&sw.expression.ast);
                     for g in &sw.groups {
                         for c in &g.cases {
@@ -278,6 +310,11 @@ impl TemplatePresenceSummary {
                 r3_ast::Node::IfBlock(ib) => {
                     for br in &ib.branches {
                         if let Some(exp) = &br.expression {
+                            if !self.has_uninvoked_signal_candidate
+                                && ast_has_signal_property_read(&exp.ast)
+                            {
+                                self.has_uninvoked_signal_candidate = true;
+                            }
                             self.visit_ast(&exp.ast);
                         }
                         self.visit_slice(&br.children);
@@ -285,6 +322,11 @@ impl TemplatePresenceSummary {
                 }
                 r3_ast::Node::IfBlockBranch(br) => {
                     if let Some(exp) = &br.expression {
+                        if !self.has_uninvoked_signal_candidate
+                            && ast_has_signal_property_read(&exp.ast)
+                        {
+                            self.has_uninvoked_signal_candidate = true;
+                        }
                         self.visit_ast(&exp.ast);
                     }
                     self.visit_slice(&br.children);
@@ -296,11 +338,17 @@ impl TemplatePresenceSummary {
                 r3_ast::Node::Icu(icu) => {
                     for bt in icu.vars.values() {
                         self.has_bound_text = true;
+                        if !self.has_uninvoked_signal_candidate {
+                            self.check_interp_signal_candidate(&bt.value.ast);
+                        }
                         self.visit_ast(&bt.value.ast);
                     }
                     for ph in icu.placeholders.values() {
                         if let r3_ast::IcuPlaceholderValue::BoundText(bt) = ph {
                             self.has_bound_text = true;
+                            if !self.has_uninvoked_signal_candidate {
+                                self.check_interp_signal_candidate(&bt.value.ast);
+                            }
                             self.visit_ast(&bt.value.ast);
                         }
                     }
@@ -349,6 +397,7 @@ impl TemplatePresenceSummary {
             ErrorCode::SkipHydrationNotStatic => self.has_skip_hydration_attr,
             ErrorCode::DeferTriggerMisconfiguration => self.has_defer_block,
             ErrorCode::UninvokedFunctionInTextInterpolation => self.has_bound_text,
+            ErrorCode::InterpolatedSignalNotInvoked => self.has_uninvoked_signal_candidate,
             ErrorCode::NullishCoalescingNotNullable => self.has_nullish_coalescing,
             ErrorCode::OptionalChainNotNullable => self.has_optional_chain,
             _ => true,

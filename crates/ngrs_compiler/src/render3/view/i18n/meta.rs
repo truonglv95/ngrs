@@ -180,6 +180,29 @@ impl I18nMetaVisitor {
         &self.errors
     }
 
+    /// Zero-allocation check returning `true` iff any element in `nodes` carries an `i18n` /
+    /// `i18n-*` attribute or contains an ICU `Expansion` node. When `false`,
+    /// [`Self::visit_all_with_errors`] is a guaranteed no-op.
+    pub fn contains_i18n_or_expansion(nodes: &[html::Node]) -> bool {
+        for node in nodes {
+            match node {
+                html::Node::Element(el) => {
+                    if has_i18n_attrs(el) || Self::contains_i18n_or_expansion(&el.children) {
+                        return true;
+                    }
+                }
+                html::Node::Expansion(_) => return true,
+                html::Node::Block(block) => {
+                    if Self::contains_i18n_or_expansion(&block.children) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Visits all `nodes` and returns a [`ParseTreeResult`] with populated i18n metadata and any
     /// security/validation errors.
     pub fn visit_all_with_errors(&mut self, nodes: &[html::Node]) -> ParseTreeResult {

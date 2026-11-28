@@ -82,6 +82,25 @@ pub trait NgCompilerAdapter: SourceFileTypeIdentifier {
         Ok(())
     }
 
+    /// Pre-creates unique parent directories for `file_names` on the main thread so worker threads
+    /// can subsequently call [`Self::write_file_prepared`] without redundant `mkdir` checks.
+    fn prepare_output_dirs(&self, _file_names: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Writes `data` directly to `file_name` assuming [`Self::prepare_output_dirs`] was already
+    /// called on `file_name`. Must be safe to call concurrently from Rayon worker threads when
+    /// [`Self::supports_parallel_prepared_writes`] returns `true`.
+    fn write_file_prepared(&self, file_name: &str, data: &str) -> Result<(), String> {
+        self.write_file(file_name, data)
+    }
+
+    /// Returns `true` if [`Self::write_file_prepared`] can be invoked concurrently from Rayon
+    /// worker threads without synchronization.
+    fn supports_parallel_prepared_writes(&self) -> bool {
+        false
+    }
+
     /// Returns the current working directory.
     fn get_current_directory(&self) -> String;
 
@@ -363,7 +382,9 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
                 files
                     .par_iter()
                     .try_for_each(|(file_name, data)| {
-                        host.write_file(file_name, data).map_err(|e| e.to_string())
+                        let abs_path = fs.resolve(&[file_name.as_str()]);
+                        fs.write_file(&abs_path, data.as_bytes(), false)
+                            .map_err(|e| e.to_string())
                     })
             })
         } else {
@@ -372,6 +393,37 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
             }
             Ok(())
         }
+    }
+
+    fn prepare_output_dirs(&self, file_names: &[&str]) -> Result<(), String> {
+        if self.write_file_observer.is_some() {
+            return Ok(());
+        }
+        let fs = self.host.fs_arc();
+        let mut created_dirs: FxHashSet<String> = FxHashSet::default();
+        for &file_name in file_names {
+            let abs_path = fs.resolve(&[file_name]);
+            let parent_str = fs.dirname_str(abs_path.as_str());
+            if created_dirs.insert(parent_str.clone()) {
+                let parent = AbsoluteFsPath::new_unchecked(parent_str);
+                fs.ensure_dir(&parent).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_file_prepared(&self, file_name: &str, data: &str) -> Result<(), String> {
+        if self.write_file_observer.is_some() {
+            return self.write_file(file_name, data);
+        }
+        let fs = self.host.fs_arc();
+        let abs_path = fs.resolve(&[file_name]);
+        fs.write_file(&abs_path, data.as_bytes(), false)
+            .map_err(|e| e.to_string())
+    }
+
+    fn supports_parallel_prepared_writes(&self) -> bool {
+        self.write_file_observer.is_none()
     }
 
     fn get_current_directory(&self) -> String {

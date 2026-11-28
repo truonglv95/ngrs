@@ -127,6 +127,87 @@ pub trait CompilationUnit {
     }
 }
 
+/// Feature presence flags recorded during template/host ingestion so [`super::emit::TransformJob`]
+/// can skip provably no-op IR phases without scanning empty/irrelevant op lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct TemplateJobFeatures {
+    pub has_i18n: bool,
+    pub has_defer: bool,
+    pub has_let: bool,
+    pub has_boundary: bool,
+    pub has_foreign_component: bool,
+    pub has_ng_content: bool,
+    pub has_non_html_namespace: bool,
+    pub has_animations: bool,
+    pub has_non_bindable: bool,
+    pub has_two_way: bool,
+    pub has_pipes: bool,
+    pub has_variadic_pipes: bool,
+    pub has_regex: bool,
+    pub has_arrow_fn: bool,
+    pub has_any_cast: bool,
+    pub has_safe_nav_migration: bool,
+    pub has_safe_reads: bool,
+}
+
+impl TemplateJobFeatures {
+    /// Conservative default enabling all pipeline phases (for synthetic unit tests that construct
+    /// `ComponentCompilationJob` / `HostBindingCompilationJob` directly without `ingest`).
+    #[inline]
+    pub const fn all_enabled() -> Self {
+        Self {
+            has_i18n: true,
+            has_defer: true,
+            has_let: true,
+            has_boundary: true,
+            has_foreign_component: true,
+            has_ng_content: true,
+            has_non_html_namespace: true,
+            has_animations: true,
+            has_non_bindable: true,
+            has_two_way: true,
+            has_pipes: true,
+            has_variadic_pipes: true,
+            has_regex: true,
+            has_arrow_fn: true,
+            has_any_cast: true,
+            has_safe_nav_migration: true,
+            has_safe_reads: true,
+        }
+    }
+
+    /// Empty feature set initialized at the start of `ingest_component` / `ingest_host_binding`.
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            has_i18n: false,
+            has_defer: false,
+            has_let: false,
+            has_boundary: false,
+            has_foreign_component: false,
+            has_ng_content: false,
+            has_non_html_namespace: false,
+            has_animations: false,
+            has_non_bindable: false,
+            has_two_way: false,
+            has_pipes: false,
+            has_variadic_pipes: false,
+            has_regex: false,
+            has_arrow_fn: false,
+            has_any_cast: false,
+            has_safe_nav_migration: false,
+            has_safe_reads: false,
+        }
+    }
+}
+
+impl Default for TemplateJobFeatures {
+    fn default() -> Self {
+        Self::all_enabled()
+    }
+}
+
 /// Trait shared by [`ComponentCompilationJob`] and [`HostBindingCompilationJob`].
 pub trait CompilationJob {
     fn component_name(&self) -> &str;
@@ -142,6 +223,8 @@ pub trait CompilationJob {
     fn allocate_xref_id(&mut self) -> ir::XrefId;
     fn units(&self) -> Box<dyn Iterator<Item = &dyn CompilationUnit> + '_>;
     fn units_mut(&mut self) -> Box<dyn Iterator<Item = &mut dyn CompilationUnit> + '_>;
+    fn features(&self) -> &TemplateJobFeatures;
+    fn features_mut(&mut self) -> &mut TemplateJobFeatures;
 }
 
 /// Compilation-in-progress of an individual view (root or embedded) within a component template.
@@ -234,6 +317,7 @@ pub struct ComponentCompilationJob<'a> {
     pub content_selectors: Option<o::Expression>,
     pub consts: Vec<o::Expression>,
     pub consts_initializers: Vec<o::Statement>,
+    pub features: TemplateJobFeatures,
 }
 
 impl<'a> ComponentCompilationJob<'a> {
@@ -286,6 +370,7 @@ impl<'a> ComponentCompilationJob<'a> {
             content_selectors: None,
             consts: Vec::new(),
             consts_initializers: Vec::new(),
+            features: TemplateJobFeatures::all_enabled(),
         }
     }
 
@@ -399,6 +484,12 @@ impl CompilationJob for ComponentCompilationJob<'_> {
                 .map(|v| v as &mut dyn CompilationUnit),
         )
     }
+    fn features(&self) -> &TemplateJobFeatures {
+        &self.features
+    }
+    fn features_mut(&mut self) -> &mut TemplateJobFeatures {
+        &mut self.features
+    }
 }
 
 /// Compilation unit for a directive or component's host bindings.
@@ -478,6 +569,7 @@ pub struct HostBindingCompilationJob<'a> {
     pub legacy_optional_chaining: bool,
     next_xref_id: u32,
     pub root: HostBindingCompilationUnit,
+    pub features: TemplateJobFeatures,
 }
 
 impl<'a> HostBindingCompilationJob<'a> {
@@ -494,6 +586,7 @@ impl<'a> HostBindingCompilationJob<'a> {
             legacy_optional_chaining,
             next_xref_id: 0,
             root: HostBindingCompilationUnit::new(),
+            features: TemplateJobFeatures::all_enabled(),
         }
     }
 
@@ -543,5 +636,11 @@ impl CompilationJob for HostBindingCompilationJob<'_> {
     }
     fn units_mut(&mut self) -> Box<dyn Iterator<Item = &mut dyn CompilationUnit> + '_> {
         Box::new(std::iter::once(&mut self.root as &mut dyn CompilationUnit))
+    }
+    fn features(&self) -> &TemplateJobFeatures {
+        &self.features
+    }
+    fn features_mut(&mut self) -> &mut TemplateJobFeatures {
+        &mut self.features
     }
 }

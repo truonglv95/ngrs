@@ -128,33 +128,44 @@ pub fn parse_template(
     let preserve_sig_ws = options.preserve_significant_whitespace.unwrap_or(true);
     let retain_empty_tokens = !preserve_sig_ws;
 
-    // Process i18n meta information before whitespace removal so message IDs match raw content.
-    let mut i18n_meta_visitor = I18nMetaVisitor::new(
-        !keep_whitespaces,
-        enable_i18n_legacy,
-        preserve_sig_ws,
-        Some(retain_empty_tokens),
-    );
-    let i18n_meta_result = i18n_meta_visitor.visit_all_with_errors(&root_nodes);
+    // Fast-skip `I18nMetaVisitor` (avoiding a full HTML AST clone) when no `i18n`/`i18n-*`
+    // attributes or ICU expansion nodes exist anywhere in `root_nodes`.
+    let needs_i18n_pass = (template.contains("i18n") || template.contains('{'))
+        && I18nMetaVisitor::contains_i18n_or_expansion(&root_nodes);
 
-    if !always_attempt && !i18n_meta_result.errors.is_empty() {
-        return ParsedTemplate {
-            preserve_whitespaces,
-            errors: Some(i18n_meta_result.errors),
-            nodes: Vec::new(),
-            style_urls: Vec::new(),
-            styles: Vec::new(),
-            ng_content_selectors: Vec::new(),
-            comment_nodes: collect_comments.then_some(Vec::new()),
-        };
+    let (mut has_i18n_meta, i18n_errors) = (false, Vec::new());
+    let mut i18n_errors = i18n_errors;
+    if needs_i18n_pass {
+        // Process i18n meta information before whitespace removal so message IDs match raw content.
+        let mut i18n_meta_visitor = I18nMetaVisitor::new(
+            !keep_whitespaces,
+            enable_i18n_legacy,
+            preserve_sig_ws,
+            Some(retain_empty_tokens),
+        );
+        let i18n_meta_result = i18n_meta_visitor.visit_all_with_errors(&root_nodes);
+
+        if !always_attempt && !i18n_meta_result.errors.is_empty() {
+            return ParsedTemplate {
+                preserve_whitespaces,
+                errors: Some(i18n_meta_result.errors),
+                nodes: Vec::new(),
+                style_urls: Vec::new(),
+                styles: Vec::new(),
+                ng_content_selectors: Vec::new(),
+                comment_nodes: collect_comments.then_some(Vec::new()),
+            };
+        }
+
+        root_nodes = i18n_meta_result.root_nodes;
+        has_i18n_meta = i18n_meta_visitor.has_i18n_meta;
+        i18n_errors = i18n_meta_result.errors;
     }
-
-    root_nodes = i18n_meta_result.root_nodes;
 
     if !keep_whitespaces {
         root_nodes = remove_whitespace_nodes_without_root_context(&root_nodes, true);
 
-        if i18n_meta_visitor.has_i18n_meta {
+        if has_i18n_meta {
             let mut second_i18n_visitor =
                 I18nMetaVisitor::new(false, false, true, Some(retain_empty_tokens));
             root_nodes = second_i18n_visitor
@@ -173,7 +184,7 @@ pub fn parse_template(
 
     let mut errors = r3_result.errors;
     errors.extend(parse_result.errors);
-    errors.extend(i18n_meta_result.errors);
+    errors.extend(i18n_errors);
 
     ParsedTemplate {
         preserve_whitespaces,

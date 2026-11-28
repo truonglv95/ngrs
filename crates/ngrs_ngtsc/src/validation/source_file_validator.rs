@@ -12,6 +12,7 @@ use crate::imports::ImportedSymbolsTracker;
 use crate::reflection::ReflectionHost;
 use crate::util::typescript::is_dts_path;
 
+use super::rules::api::RuleNodeFilter;
 use super::rules::{
     ForbiddenRequiredInitializerInvocationRule, InitializerApiUsageRule,
     SourceFileValidationRule, StandaloneImportUsageTracker, UnusedStandaloneImportsRule,
@@ -74,20 +75,34 @@ impl<'a> SourceFileValidator<'a> {
             return None;
         }
 
-        let active_rules: Vec<&dyn SourceFileValidationRule> = self
-            .rules
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|rule| rule.should_check(source_file))
-            .collect();
+        let mut any_rules: Vec<&dyn SourceFileValidationRule> = Vec::new();
+        let mut class_rules: Vec<&dyn SourceFileValidationRule> = Vec::new();
+        let mut call_rules: Vec<&dyn SourceFileValidationRule> = Vec::new();
 
-        if active_rules.is_empty() {
+        for rule in &self.rules {
+            let r = rule.as_ref();
+            if r.should_check(source_file) {
+                match r.node_filter() {
+                    RuleNodeFilter::Any => any_rules.push(r),
+                    RuleNodeFilter::ClassDeclarationOnly => class_rules.push(r),
+                    RuleNodeFilter::CallExpressionOnly => call_rules.push(r),
+                }
+            }
+        }
+
+        if any_rules.is_empty() && class_rules.is_empty() && call_rules.is_empty() {
             return None;
         }
 
         let mut file_diagnostics = Vec::new();
         source_file.as_node().for_each_child(&mut |child| {
-            walk_children(child, &active_rules, &mut file_diagnostics);
+            walk_children(
+                child,
+                &any_rules,
+                &class_rules,
+                &call_rules,
+                &mut file_diagnostics,
+            );
             false
         });
 
@@ -97,17 +112,53 @@ impl<'a> SourceFileValidator<'a> {
 
 fn walk_children(
     node: P<Node>,
-    active_rules: &[&dyn SourceFileValidationRule],
+    any_rules: &[&dyn SourceFileValidationRule],
+    class_rules: &[&dyn SourceFileValidationRule],
+    call_rules: &[&dyn SourceFileValidationRule],
     file_diagnostics: &mut Vec<NgDiagnostic>,
 ) {
-    for &rule in active_rules {
+    for &rule in any_rules {
         let diags = rule.check_node(node);
         if !diags.is_empty() {
             file_diagnostics.extend(diags);
         }
     }
+    match node.kind() {
+        tsrs_ast::Kind::ClassDeclaration => {
+            for &rule in class_rules {
+                let diags = rule.check_node(node);
+                if !diags.is_empty() {
+                    file_diagnostics.extend(diags);
+                }
+            }
+        }
+        tsrs_ast::Kind::CallExpression => {
+            for &rule in call_rules {
+                let diags = rule.check_node(node);
+                if !diags.is_empty() {
+                    file_diagnostics.extend(diags);
+                }
+            }
+        }
+        _ => {}
+    }
+    if any_rules.is_empty() && call_rules.is_empty() {
+        // Only `ClassDeclarationOnly` rules are active: skip walking inside types, expressions,
+        // and non-block/non-function statements where `ClassDeclaration` cannot appear!
+        if matches!(
+            node.kind(),
+            tsrs_ast::Kind::ImportDeclaration
+                | tsrs_ast::Kind::InterfaceDeclaration
+                | tsrs_ast::Kind::TypeAliasDeclaration
+                | tsrs_ast::Kind::EnumDeclaration
+                | tsrs_ast::Kind::PropertyDeclaration
+                | tsrs_ast::Kind::Decorator
+        ) {
+            return;
+        }
+    }
     node.for_each_child(&mut |child| {
-        walk_children(child, active_rules, file_diagnostics);
+        walk_children(child, any_rules, class_rules, call_rules, file_diagnostics);
         false
     });
 }

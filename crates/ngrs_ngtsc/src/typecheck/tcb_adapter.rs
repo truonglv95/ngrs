@@ -723,6 +723,17 @@ impl PreparedTcbBlockBundle {
     }
 }
 
+/// Cross-component cache shared across a whole [`super::context::TypeCheckContextImpl`] pass so
+/// shared directives (`HighlightDirective`, `RouterOutlet`, etc.) and pipes (`UpperCasePipe`,
+/// `DecimalPipe`, etc.) imported from the same directory aren't re-emitted and re-adapted
+/// hundreds of times on the main thread.
+#[derive(Default)]
+pub struct SharedTcbAdapterCache {
+    pub can_ref_cache: FxHashMap<(NodeId, String), bool>,
+    pub ref_cache: FxHashMap<(NodeId, String), TcbReferenceMetadata>,
+    pub dir_cache: FxHashMap<(NodeId, String), TcbDirectiveMetadata>,
+}
+
 /// Fast main-thread preparation for parallel shim rendering: converts only the unique directives in
 /// `used_directives` and defers the full template [`TargetPrepopulator`] walk to Rayon workers
 /// whenever no host bindings or `hostDirectives` alias remappings are present.
@@ -732,6 +743,8 @@ pub fn prepare_deferred_tcb_block_metadata(
     env: &mut Environment<'_>,
     reflector: &dyn ReflectionHost,
     generic_context_behavior: TcbGenericContextBehavior,
+    shim_dir: &str,
+    shared_cache: &mut SharedTcbAdapterCache,
 ) -> DeferredAdaptedTcbBundle {
     let orig_target = meta.bound_target.target();
     let used_raw = meta.bound_target.get_used_directives();
@@ -750,7 +763,18 @@ pub fn prepare_deferred_tcb_block_metadata(
         )));
     }
 
-    let component_tcb_ref = extract_reference_metadata(ref_, env);
+    let comp_ref_key = (ref_.node.id, shim_dir.to_owned());
+    let component_tcb_ref = if let Some(cached) = shared_cache.ref_cache.get(&comp_ref_key) {
+        cached.clone()
+    } else {
+        let r = extract_reference_metadata(ref_, env);
+        if env.emit_env.fatal_errors.is_empty() {
+            shared_cache.ref_cache.insert(comp_ref_key, r.clone());
+        }
+        r
+    };
+    let core_supports_signal_brand = env.core_supports_signal_brand;
+
     let mut ctx = AdapterCtx {
         component_ref_key: component_tcb_ref.key.clone(),
         env,
@@ -760,11 +784,41 @@ pub fn prepare_deferred_tcb_block_metadata(
         dir_cache: FxHashMap::default(),
     };
 
+    let convert_with_shared = |d: &TypeCheckableDirectiveMeta,
+                               ctx: &mut AdapterCtx<'_, '_>,
+                               shared: &mut SharedTcbAdapterCache|
+     -> TcbDirectiveMetadata {
+        let shareable = core_supports_signal_brand
+            && d.r#ref.node.id != ref_.node.id
+            && d.match_source == ngrs_compiler::render3::view::t2_api::MatchSource::Selector
+            && d.inputs.iter().all(|i| i.transform.is_none());
+        if shareable {
+            let key = (d.r#ref.node.id, shim_dir.to_owned());
+            if let Some(cached) = shared.dir_cache.get(&key) {
+                return cached.clone();
+            }
+            if let Some(cached_ref) = shared.ref_cache.get(&key) {
+                ctx.ref_cache.insert(d.r#ref.node.id, cached_ref.clone());
+            }
+            let converted = ctx.convert_dir(d);
+            if ctx.env.emit_env.fatal_errors.is_empty() {
+                shared
+                    .ref_cache
+                    .entry(key.clone())
+                    .or_insert_with(|| converted.r#ref.clone());
+                shared.dir_cache.insert(key, converted.clone());
+            }
+            converted
+        } else {
+            ctx.convert_dir(d)
+        }
+    };
+
     let mut dir_by_node_id =
         FxHashMap::with_capacity_and_hasher(used_raw.len(), rustc_hash::FxBuildHasher);
     let mut used_directives = Vec::with_capacity(used_raw.len());
     for d in &used_raw {
-        let converted = ctx.convert_dir(d);
+        let converted = convert_with_shared(d, &mut ctx, shared_cache);
         dir_by_node_id.insert(d.r#ref.node.id, converted.clone());
         used_directives.push(converted);
     }
@@ -772,7 +826,7 @@ pub fn prepare_deferred_tcb_block_metadata(
         .bound_target
         .get_eagerly_used_directives()
         .iter()
-        .map(|d| ctx.convert_dir(d))
+        .map(|d| convert_with_shared(d, &mut ctx, shared_cache))
         .collect();
 
     let pipes = meta.pipes.as_ref().map(|pipe_map| {
@@ -784,11 +838,21 @@ pub fn prepare_deferred_tcb_block_metadata(
             if let Some(pipe) = pipe_map.get(&pipe_name)
                 && let Some(name) = &pipe.name
             {
+                let p_key = (pipe.r#ref.node.id, shim_dir.to_owned());
+                let pipe_ref = if let Some(cached) = shared_cache.ref_cache.get(&p_key) {
+                    cached.clone()
+                } else {
+                    let extracted = ctx.extract_ref(&pipe.r#ref);
+                    if ctx.env.emit_env.fatal_errors.is_empty() {
+                        shared_cache.ref_cache.insert(p_key, extracted.clone());
+                    }
+                    extracted
+                };
                 out.insert(
                     pipe_name,
                     TcbPipeMetadata {
                         name: name.clone(),
-                        r#ref: ctx.extract_ref(&pipe.r#ref),
+                        r#ref: pipe_ref,
                         is_explicitly_deferred: pipe.is_explicitly_deferred,
                         deferred_blocks: pipe.deferred_blocks.clone(),
                     },

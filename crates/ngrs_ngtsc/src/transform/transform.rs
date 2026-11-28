@@ -535,6 +535,7 @@ pub struct PreparedIvyTransform {
     pub file: P<SourceFile>,
     pub constant_pool: ConstantPool,
     pub class_compilation_map: FxHashMap<P<Node>, Vec<super::api::CompileResult>>,
+    pub streaming_components: Vec<(P<Node>, super::api::PreparedComponentPrecompile)>,
     pub deferrable_imports: FxHashSet<P<Node>>,
     pub class_decorators_to_remove: FxHashMap<P<Node>, Vec<P<Node>>>,
     pub core_decorators_by_decl: FxHashMap<P<Node>, FxHashSet<P<Node>>>,
@@ -579,39 +580,34 @@ pub fn prepare_ivy_source_file_transform(
     is_closure_compiler_enabled: bool,
     target: ScriptTarget,
 ) -> PreparedIvyTransform {
+    let has_precomputed_pool = precomputed_constant_pool.is_some();
     let mut constant_pool =
         precomputed_constant_pool.unwrap_or_else(|| ConstantPool::new(is_closure_compiler_enabled));
     let mut class_compilation_map = FxHashMap::default();
+    let mut streaming_components = Vec::new();
     let mut deferrable_imports = FxHashSet::default();
     let mut class_decorators_to_remove = FxHashMap::default();
     let mut core_decorators_by_decl = FxHashMap::default();
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_classes(
-        node: P<Node>,
-        compilation: &mut TraitCompiler<'_>,
-        reflector: &dyn ReflectionHost,
-        constant_pool: &mut ConstantPool,
-        is_core: bool,
-        class_compilation_map: &mut FxHashMap<P<Node>, Vec<super::api::CompileResult>>,
-        deferrable_imports: &mut FxHashSet<P<Node>>,
-        class_decorators_to_remove: &mut FxHashMap<P<Node>, Vec<P<Node>>>,
-        core_decorators_by_decl: &mut FxHashMap<P<Node>, FxHashSet<P<Node>>>,
-    ) {
-        if tsrs_ast::is_class_declaration(node)
-            && let Some(results) = compilation.compile_with_context(node, constant_pool, None)
-        {
-            for class_res in &results {
-                if let Some(deferrable) = &class_res.deferrable_imports {
-                    deferrable_imports.extend(deferrable.iter().copied());
-                }
+    if !has_precomputed_pool
+        && let Some(streamed) = compilation.try_prepare_streaming_file_components(file)
+    {
+        for (class_node, prep, to_remove) in streamed {
+            if let Some(shell) = &prep.streaming_shell
+                && let Some(def_imps) = &shell.deferrable_imports
+            {
+                deferrable_imports.extend(def_imps.iter().copied());
             }
-            let to_remove = compilation.decorators_for(node, None);
             if !to_remove.is_empty() {
-                class_decorators_to_remove.insert(node, to_remove);
+                class_decorators_to_remove.insert(class_node, to_remove);
             }
-            for &member in node.members() {
-                collect_core_decorators_of_decl(member, reflector, is_core, core_decorators_by_decl);
+            for &member in class_node.members() {
+                collect_core_decorators_of_decl(
+                    member,
+                    reflector,
+                    is_core,
+                    &mut core_decorators_by_decl,
+                );
                 if is_constructor_declaration(member)
                     && let Some(params) = member.as_constructor_declaration().parameters()
                 {
@@ -620,41 +616,89 @@ pub fn prepare_ivy_source_file_transform(
                             param,
                             reflector,
                             is_core,
-                            core_decorators_by_decl,
+                            &mut core_decorators_by_decl,
                         );
                     }
                 }
             }
-            class_compilation_map.insert(node, results);
+            streaming_components.push((class_node, prep));
+        }
+    } else {
+        #[allow(clippy::too_many_arguments)]
+        fn walk_classes(
+            node: P<Node>,
+            compilation: &mut TraitCompiler<'_>,
+            reflector: &dyn ReflectionHost,
+            constant_pool: &mut ConstantPool,
+            is_core: bool,
+            class_compilation_map: &mut FxHashMap<P<Node>, Vec<super::api::CompileResult>>,
+            deferrable_imports: &mut FxHashSet<P<Node>>,
+            class_decorators_to_remove: &mut FxHashMap<P<Node>, Vec<P<Node>>>,
+            core_decorators_by_decl: &mut FxHashMap<P<Node>, FxHashSet<P<Node>>>,
+        ) {
+            if tsrs_ast::is_class_declaration(node)
+                && let Some(results) = compilation.compile_with_context(node, constant_pool, None)
+            {
+                for class_res in &results {
+                    if let Some(deferrable) = &class_res.deferrable_imports {
+                        deferrable_imports.extend(deferrable.iter().copied());
+                    }
+                }
+                let to_remove = compilation.decorators_for(node, None);
+                if !to_remove.is_empty() {
+                    class_decorators_to_remove.insert(node, to_remove);
+                }
+                for &member in node.members() {
+                    collect_core_decorators_of_decl(
+                        member,
+                        reflector,
+                        is_core,
+                        core_decorators_by_decl,
+                    );
+                    if is_constructor_declaration(member)
+                        && let Some(params) = member.as_constructor_declaration().parameters()
+                    {
+                        for &param in params.nodes() {
+                            collect_core_decorators_of_decl(
+                                param,
+                                reflector,
+                                is_core,
+                                core_decorators_by_decl,
+                            );
+                        }
+                    }
+                }
+                class_compilation_map.insert(node, results);
+            }
+
+            node.for_each_child(&mut |child| {
+                walk_classes(
+                    child,
+                    compilation,
+                    reflector,
+                    constant_pool,
+                    is_core,
+                    class_compilation_map,
+                    deferrable_imports,
+                    class_decorators_to_remove,
+                    core_decorators_by_decl,
+                );
+                false
+            });
         }
 
-        node.for_each_child(&mut |child| {
-            walk_classes(
-                child,
-                compilation,
-                reflector,
-                constant_pool,
-                is_core,
-                class_compilation_map,
-                deferrable_imports,
-                class_decorators_to_remove,
-                core_decorators_by_decl,
-            );
-            false
-        });
+        walk_classes(
+            file.as_node(),
+            compilation,
+            reflector,
+            &mut constant_pool,
+            is_core,
+            &mut class_compilation_map,
+            &mut deferrable_imports,
+            &mut class_decorators_to_remove,
+            &mut core_decorators_by_decl,
+        );
     }
-
-    walk_classes(
-        file.as_node(),
-        compilation,
-        reflector,
-        &mut constant_pool,
-        is_core,
-        &mut class_compilation_map,
-        &mut deferrable_imports,
-        &mut class_decorators_to_remove,
-        &mut core_decorators_by_decl,
-    );
 
     let verified_signal_calls =
         super::implicit_signal_debug_name_transform::collect_verified_angular_signal_calls(
@@ -669,6 +713,7 @@ pub fn prepare_ivy_source_file_transform(
         file,
         constant_pool,
         class_compilation_map,
+        streaming_components,
         deferrable_imports,
         class_decorators_to_remove,
         core_decorators_by_decl,
@@ -890,13 +935,15 @@ impl Visitor for PreparedIvyTransformationVisitor<'_> {
 /// `ImportManager` splicing, and `signal_metadata_transform_preverified` on a worker thread,
 /// returning `(transformed_sf, used_default_imports)`.
 pub fn execute_prepared_ivy_source_file_transform(
-    prepared: PreparedIvyTransform,
+    mut prepared: PreparedIvyTransform,
     ctx: P<EmitContext>,
 ) -> (P<SourceFile>, Vec<P<Node>>) {
+    prepared.materialize_streaming_components();
     let PreparedIvyTransform {
         file,
         constant_pool,
         class_compilation_map,
+        streaming_components: _,
         deferrable_imports,
         class_decorators_to_remove,
         core_decorators_by_decl,
@@ -916,6 +963,13 @@ pub fn execute_prepared_ivy_source_file_transform(
         return (out, Vec::new());
     }
 
+    let pre_signal_sf =
+        super::implicit_signal_debug_name_transform::signal_metadata_transform_preverified(
+            file,
+            &verified_signal_calls,
+            Some(ctx),
+        );
+
     let factory = ctx.factory.as_node_factory().clone();
     let im_config = preset_import_manager_force_namespace_imports();
     let mut import_manager = ImportManager::with_factory(im_config, factory.clone());
@@ -931,7 +985,7 @@ pub fn execute_prepared_ivy_source_file_transform(
         deferrable_imports: &deferrable_imports,
         emit_context: ctx,
     };
-    let mut sf = visit_with_emit_context(file.as_node(), &mut transformation_visitor, ctx)
+    let mut sf = visit_with_emit_context(pre_signal_sf.as_node(), &mut transformation_visitor, ctx)
         .as_source_file_p();
 
     if !deferrable_imports.is_empty() {
@@ -989,13 +1043,675 @@ pub fn execute_prepared_ivy_source_file_transform(
         Some(ctx),
     );
 
-    sf = super::implicit_signal_debug_name_transform::signal_metadata_transform_preverified(
-        sf,
-        &verified_signal_calls,
-        Some(ctx),
-    );
-
     (sf, used_default_imports.into_inner())
+}
+
+fn wrapped_ts_node_needs_lowering(
+    node: P<Node>,
+    const_enum_names: &FxHashSet<&'static str>,
+) -> bool {
+    if tsrs_ast::is_identifier(node) {
+        return !const_enum_names.is_empty() && const_enum_names.contains(node.text());
+    }
+    if tsrs_ast::is_type_node(node) {
+        return true;
+    }
+    let k = node.kind();
+    if matches!(
+        k,
+        Kind::AsExpression
+            | Kind::TypeAssertionExpression
+            | Kind::SatisfiesExpression
+            | Kind::NonNullExpression
+            | Kind::TypeParameter
+            | Kind::Decorator
+            | Kind::EnumDeclaration
+            | Kind::ModuleDeclaration
+            | Kind::ImportEqualsDeclaration
+            | Kind::AccessorKeyword
+            | Kind::ClassExpression
+            | Kind::ClassDeclaration
+    ) {
+        return true;
+    }
+    if k == Kind::VariableDeclarationList && node.flags().intersects(tsrs_ast::NodeFlags::Using) {
+        return true;
+    }
+    if matches!(
+        k,
+        Kind::CallExpression | Kind::NewExpression | Kind::TaggedTemplateExpression
+    ) && !node.type_arguments().is_empty()
+    {
+        return true;
+    }
+    if matches!(
+        k,
+        Kind::ArrowFunction
+            | Kind::FunctionExpression
+            | Kind::FunctionDeclaration
+            | Kind::MethodDeclaration
+            | Kind::GetAccessor
+            | Kind::SetAccessor
+    ) && !node.type_parameters().is_empty()
+    {
+        return true;
+    }
+    if k == Kind::Parameter
+        && (node.as_parameter_declaration().question_token().is_some()
+            || node.modifiers().is_some())
+    {
+        return true;
+    }
+    if !const_enum_names.is_empty()
+        && tsrs_ast::is_string_literal(node)
+        && const_enum_names.contains(node.text())
+    {
+        return true;
+    }
+    let mut found = false;
+    node.for_each_child(&mut |child| {
+        if wrapped_ts_node_needs_lowering(child, const_enum_names) {
+            found = true;
+            return true;
+        }
+        false
+    });
+    found
+}
+
+fn output_expr_wrapped_needs_lowering(
+    expr: &ngrs_compiler::output::output_ast::Expression,
+    const_enum_names: &FxHashSet<&'static str>,
+) -> bool {
+    use ngrs_compiler::output::output_ast::{Expression as E, LiteralMapEntry};
+    match expr {
+        E::WrappedNode(w) => crate::translator::typescript_ast_factory::unwrap_node_from_wrapped(&w.node)
+            .is_none_or(|n| wrapped_ts_node_needs_lowering(n, const_enum_names)),
+        E::Fixup(f) => output_expr_wrapped_needs_lowering(&f.resolved(), const_enum_names),
+        E::Literal(_) | E::ReadVar(_) | E::External(_) | E::RegularExpressionLiteral(_) => false,
+        E::LiteralArray(a) => a
+            .entries
+            .iter()
+            .any(|e| output_expr_wrapped_needs_lowering(e, const_enum_names)),
+        E::LiteralMap(m) => m.entries.iter().any(|e| match e {
+            LiteralMapEntry::Property(p) => {
+                output_expr_wrapped_needs_lowering(&p.value, const_enum_names)
+            }
+            LiteralMapEntry::Spread(s) => {
+                output_expr_wrapped_needs_lowering(&s.expression, const_enum_names)
+            }
+        }),
+        E::InvokeFunction(c) => {
+            output_expr_wrapped_needs_lowering(&c.fn_expr, const_enum_names)
+                || c.args
+                    .iter()
+                    .any(|a| output_expr_wrapped_needs_lowering(a, const_enum_names))
+        }
+        E::Instantiate(i) => {
+            output_expr_wrapped_needs_lowering(&i.class_expr, const_enum_names)
+                || i.args
+                    .iter()
+                    .any(|a| output_expr_wrapped_needs_lowering(a, const_enum_names))
+        }
+        E::Function(f) => f
+            .statements
+            .iter()
+            .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names)),
+        E::ArrowFunction(f) => match &f.body {
+            ngrs_compiler::output::output_ast::ArrowFunctionBody::Expr(e) => {
+                output_expr_wrapped_needs_lowering(e, const_enum_names)
+            }
+            ngrs_compiler::output::output_ast::ArrowFunctionBody::Statements(stmts) => stmts
+                .iter()
+                .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names)),
+        },
+        E::ReadProp(p) => output_expr_wrapped_needs_lowering(&p.receiver, const_enum_names),
+        E::ReadKey(k) => {
+            output_expr_wrapped_needs_lowering(&k.receiver, const_enum_names)
+                || output_expr_wrapped_needs_lowering(&k.index, const_enum_names)
+        }
+        E::WriteVar(w) => output_expr_wrapped_needs_lowering(&w.value, const_enum_names),
+        E::WriteProp(w) => {
+            output_expr_wrapped_needs_lowering(&w.receiver, const_enum_names)
+                || output_expr_wrapped_needs_lowering(&w.value, const_enum_names)
+        }
+        E::WriteKey(w) => {
+            output_expr_wrapped_needs_lowering(&w.receiver, const_enum_names)
+                || output_expr_wrapped_needs_lowering(&w.index, const_enum_names)
+                || output_expr_wrapped_needs_lowering(&w.value, const_enum_names)
+        }
+        E::Conditional(c) => {
+            output_expr_wrapped_needs_lowering(&c.condition, const_enum_names)
+                || output_expr_wrapped_needs_lowering(&c.true_case, const_enum_names)
+                || c.false_case
+                    .as_deref()
+                    .is_some_and(|fc| output_expr_wrapped_needs_lowering(fc, const_enum_names))
+        }
+        E::BinaryOperator(b) => {
+            output_expr_wrapped_needs_lowering(&b.lhs, const_enum_names)
+                || output_expr_wrapped_needs_lowering(&b.rhs, const_enum_names)
+        }
+        E::UnaryOperator(u) => output_expr_wrapped_needs_lowering(&u.expr, const_enum_names),
+        E::Not(n) => output_expr_wrapped_needs_lowering(&n.condition, const_enum_names),
+        E::Parenthesized(p) => output_expr_wrapped_needs_lowering(&p.expr, const_enum_names),
+        E::Typeof(t) => output_expr_wrapped_needs_lowering(&t.expr, const_enum_names),
+        E::Void(v) => output_expr_wrapped_needs_lowering(&v.expr, const_enum_names),
+        E::SpreadElement(s) => output_expr_wrapped_needs_lowering(&s.expression, const_enum_names),
+        E::Comma(c) => c
+            .parts
+            .iter()
+            .any(|p| output_expr_wrapped_needs_lowering(p, const_enum_names)),
+        E::DynamicImport(d) => match &d.url {
+            ngrs_compiler::output::output_ast::DynamicImportUrl::String(_) => false,
+            ngrs_compiler::output::output_ast::DynamicImportUrl::Expr(e) => {
+                output_expr_wrapped_needs_lowering(e, const_enum_names)
+            }
+        },
+        E::Localized(l) => l
+            .expressions
+            .iter()
+            .any(|e| output_expr_wrapped_needs_lowering(e, const_enum_names)),
+        E::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .any(|e| output_expr_wrapped_needs_lowering(e, const_enum_names)),
+        E::TaggedTemplateLiteral(t) => {
+            output_expr_wrapped_needs_lowering(&t.tag, const_enum_names)
+                || t.template
+                    .expressions
+                    .iter()
+                    .any(|e| output_expr_wrapped_needs_lowering(e, const_enum_names))
+        }
+        E::TemplateLiteralElement(_) => false,
+    }
+}
+
+fn output_stmt_wrapped_needs_lowering(
+    stmt: &ngrs_compiler::output::output_ast::Statement,
+    const_enum_names: &FxHashSet<&'static str>,
+) -> bool {
+    use ngrs_compiler::output::output_ast::Statement as S;
+    match stmt {
+        S::DeclareVar(d) => d
+            .value
+            .as_ref()
+            .is_some_and(|v| output_expr_wrapped_needs_lowering(v, const_enum_names)),
+        S::DeclareFunction(f) => f
+            .statements
+            .iter()
+            .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names)),
+        S::Expression(e) => output_expr_wrapped_needs_lowering(&e.expr, const_enum_names),
+        S::Return(r) => output_expr_wrapped_needs_lowering(&r.value, const_enum_names),
+        S::If(i) => {
+            output_expr_wrapped_needs_lowering(&i.condition, const_enum_names)
+                || i.true_case
+                    .iter()
+                    .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names))
+                || i.false_case
+                    .iter()
+                    .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names))
+        }
+    }
+}
+
+struct StripOnlyVisitor<'a> {
+    class_compilation_map: &'a FxHashMap<P<Node>, Vec<super::api::CompileResult>>,
+    class_decorators_to_remove: &'a FxHashMap<P<Node>, Vec<P<Node>>>,
+    core_decorators_by_decl: &'a FxHashMap<P<Node>, FxHashSet<P<Node>>>,
+    deferrable_imports: &'a FxHashSet<P<Node>>,
+    emit_context: P<EmitContext>,
+}
+
+impl StripOnlyVisitor<'_> {
+    fn strip_member_decorators(&self, node: P<Node>, factory: &NodeFactory) -> P<Node> {
+        let mut current = node;
+        if is_constructor_declaration(current) {
+            let cd = current.as_constructor_declaration();
+            if let Some(params_list) = cd.parameters() {
+                let updated_params: Vec<P<Node>> = params_list
+                    .nodes()
+                    .iter()
+                    .map(|&param| self.strip_member_decorators(param, factory))
+                    .collect();
+                current = factory.update_constructor_declaration(
+                    current,
+                    current.modifiers(),
+                    cd.type_parameters(),
+                    Some(factory.new_node_list(updated_params)),
+                    cd.type_(),
+                    None,
+                    cd.body(),
+                );
+            }
+        }
+        let all_modifiers = current.modifier_nodes();
+        if all_modifiers.is_empty() || !all_modifiers.iter().any(|&m| is_decorator(m)) {
+            return current;
+        }
+        let orig = self.emit_context.most_original(Some(node)).unwrap_or(node);
+        let Some(core_decorators) = self
+            .core_decorators_by_decl
+            .get(&node)
+            .or_else(|| self.core_decorators_by_decl.get(&orig))
+        else {
+            return current;
+        };
+        let mut kept_modifiers = Vec::with_capacity(all_modifiers.len());
+        for &m in all_modifiers {
+            if is_decorator(m) {
+                let orig_m = self.emit_context.most_original(Some(m)).unwrap_or(m);
+                if core_decorators.contains(&m) || core_decorators.contains(&orig_m) {
+                    continue;
+                }
+            }
+            kept_modifiers.push(m);
+        }
+        replace_node_modifiers(current, kept_modifiers, factory, self.emit_context)
+    }
+}
+
+impl Visitor for StripOnlyVisitor<'_> {
+    fn visit_class_declaration(
+        &mut self,
+        node: P<Node>,
+        factory: &NodeFactory,
+    ) -> VisitListEntryResult {
+        let original = self
+            .emit_context
+            .most_original(Some(node))
+            .filter(|&n| tsrs_ast::is_class_declaration(n))
+            .unwrap_or(node);
+        if !self.class_compilation_map.contains_key(&node)
+            && !self.class_compilation_map.contains_key(&original)
+        {
+            return VisitListEntryResult::unchanged(node);
+        }
+        let to_remove = self
+            .class_decorators_to_remove
+            .get(&node)
+            .or_else(|| self.class_decorators_to_remove.get(&original))
+            .map_or(&[][..], Vec::as_slice);
+        let mut updated_modifiers = Vec::new();
+        for &m in node.modifier_nodes() {
+            if is_decorator(m) {
+                let orig_m = self.emit_context.most_original(Some(m)).unwrap_or(m);
+                if to_remove.iter().any(|&rem| rem == m || rem == orig_m) {
+                    continue;
+                }
+            }
+            updated_modifiers.push(m);
+        }
+        let stripped_members: Vec<P<Node>> = node
+            .members()
+            .iter()
+            .map(|&member| self.strip_member_decorators(member, factory))
+            .collect();
+        let cd = node.as_class_declaration();
+        let modifiers_list =
+            (!updated_modifiers.is_empty()).then(|| factory.new_modifier_list(updated_modifiers));
+        let updated_class = factory.update_class_declaration(
+            node,
+            modifiers_list,
+            cd.name(),
+            cd.type_parameters(),
+            cd.heritage_clauses(),
+            factory.new_node_list(stripped_members),
+        );
+        VisitListEntryResult::unchanged(updated_class)
+    }
+
+    fn visit_other_node(&mut self, node: P<Node>, _factory: &NodeFactory) -> P<Node> {
+        if !self.deferrable_imports.is_empty() && is_import_declaration(node) {
+            let orig = self.emit_context.most_original(Some(node)).unwrap_or(node);
+            if self.deferrable_imports.contains(&node) || self.deferrable_imports.contains(&orig) {
+                return self.emit_context.new_not_emitted_statement(node);
+            }
+        }
+        node
+    }
+}
+
+fn collect_lexical_idents_in_wrapped(
+    node: P<Node>,
+    parent: Option<P<Node>>,
+    out: &mut FxHashSet<String>,
+) {
+    if tsrs_ast::is_identifier(node) {
+        let is_non_lexical = parent.is_some_and(|p| {
+            (p.kind() == Kind::PropertyAccessExpression
+                && p.as_property_access_expression().name() == node)
+                || (p.kind() == Kind::PropertyAssignment
+                    && p.as_property_assignment().name() == node)
+        });
+        if !is_non_lexical {
+            out.insert(node.text().to_owned());
+        }
+    }
+    node.for_each_child(&mut |child| {
+        collect_lexical_idents_in_wrapped(child, Some(node), out);
+        false
+    });
+}
+
+struct PostLowerIvySpliceVisitor<'a> {
+    orig_file: P<SourceFile>,
+    class_compilation_map: &'a FxHashMap<P<Node>, Vec<super::api::CompileResult>>,
+    import_manager: &'a mut ImportManager,
+    used_default_imports: &'a RefCell<Vec<P<Node>>>,
+    wrapped_ident_names: &'a RefCell<FxHashSet<String>>,
+    emit_context: P<EmitContext>,
+}
+
+impl Visitor for PostLowerIvySpliceVisitor<'_> {
+    fn visit_class_declaration(
+        &mut self,
+        node: P<Node>,
+        factory: &NodeFactory,
+    ) -> VisitListEntryResult {
+        let original = self
+            .emit_context
+            .most_original(Some(node))
+            .filter(|&n| tsrs_ast::is_class_declaration(n))
+            .unwrap_or(node);
+        let Some(compile_results) = self
+            .class_compilation_map
+            .get(&node)
+            .or_else(|| self.class_compilation_map.get(&original))
+        else {
+            return VisitListEntryResult::unchanged(node);
+        };
+
+        let mut after_statements = Vec::new();
+        let mut members = node.members().to_vec();
+
+        for field in compile_results {
+            let Some(initializer) = field.initializer.as_ref() else {
+                continue;
+            };
+            let used_imports = self.used_default_imports;
+            let wrapped_idents = self.wrapped_ident_names;
+            let expr_opts = TranslatorOptions {
+                record_wrapped_node: Some(Box::new(move |wrapped| {
+                    if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                        used_imports.borrow_mut().push(import_decl);
+                    }
+                    if let Some(wn) =
+                        crate::translator::typescript_ast_factory::unwrap_node_from_wrapped(
+                            &wrapped.node,
+                        )
+                    {
+                        collect_lexical_idents_in_wrapped(
+                            wn,
+                            None,
+                            &mut wrapped_idents.borrow_mut(),
+                        );
+                    }
+                })),
+                annotate_for_closure_compiler: false,
+                emit_context: Some(self.emit_context),
+                ..TranslatorOptions::default()
+            };
+            let expr_node = translate_expression(
+                self.orig_file,
+                initializer,
+                &mut *self.import_manager,
+                expr_opts,
+            );
+            let prop_name = if is_unsafe_object_key(&field.name) {
+                factory.new_string_literal(factory.alloc_text(&field.name), TokenFlags::None)
+            } else {
+                factory.new_identifier(factory.alloc_text(&field.name))
+            };
+            let property = factory.new_property_declaration(
+                Some(factory.new_modifier_list(vec![factory.new_modifier(Kind::StaticKeyword)])),
+                prop_name,
+                None,
+                None,
+                Some(expr_node),
+            );
+            for stmt in &field.statements {
+                let stmt_opts = TranslatorOptions {
+                    record_wrapped_node: Some(Box::new(move |wrapped| {
+                        if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                            used_imports.borrow_mut().push(import_decl);
+                        }
+                        if let Some(wn) =
+                            crate::translator::typescript_ast_factory::unwrap_node_from_wrapped(
+                                &wrapped.node,
+                            )
+                        {
+                            collect_lexical_idents_in_wrapped(
+                                wn,
+                                None,
+                                &mut wrapped_idents.borrow_mut(),
+                            );
+                        }
+                    })),
+                    annotate_for_closure_compiler: false,
+                    emit_context: Some(self.emit_context),
+                    ..TranslatorOptions::default()
+                };
+                after_statements.push(translate_statement(
+                    self.orig_file,
+                    stmt,
+                    &mut *self.import_manager,
+                    stmt_opts,
+                ));
+            }
+            members.push(property);
+        }
+
+        let cd = node.as_class_declaration();
+        let updated_class = factory.update_class_declaration(
+            node,
+            node.modifiers(),
+            cd.name(),
+            cd.type_parameters(),
+            cd.heritage_clauses(),
+            factory.new_node_list(members),
+        );
+        VisitListEntryResult::with_after(updated_class, after_statements)
+    }
+}
+
+impl PreparedIvyTransform {
+    /// Compiles any deferred [`super::api::PreparedComponentPrecompile`]s on the current worker
+    /// thread right before AST translation so `ConstantPool` and `R3CompiledExpression` stay
+    /// thread-local and L1-cache-hot.
+    pub fn materialize_streaming_components(&mut self) {
+        if self.streaming_components.is_empty() {
+            return;
+        }
+        use ngrs_compiler::render3::view::compiler::compile_component_from_metadata;
+        use ngrs_compiler::render3::view::template::make_binding_parser;
+
+        let streamed = std::mem::take(&mut self.streaming_components);
+        for (class_node, mut prep) in streamed {
+            let shell = prep
+                .streaming_shell
+                .take()
+                .expect("streaming_shell present");
+            let mut binding_parser = make_binding_parser();
+            let def = compile_component_from_metadata(
+                &prep.meta,
+                &mut self.constant_pool,
+                &mut binding_parser,
+            );
+            let results = crate::annotations::common::compile_results(
+                shell.fac,
+                def,
+                shell.class_metadata_stmt,
+                "ɵcmp",
+                Some(shell.input_transform_fields),
+                shell.deferrable_imports,
+                shell.debug_info_stmt,
+                None,
+            );
+            self.class_compilation_map.insert(class_node, results);
+        }
+    }
+
+    /// Returns `true` when all `ConstantPool` and `CompileResult` Output AST expressions contain
+    /// pure ES2022+ JavaScript `WrappedNodeExpr`s, allowing TypeScript type erasure + ES transforms
+    /// to run on the small user `.ts` AST BEFORE splicing synthetic Ivy declarations.
+    pub fn can_defer_ivy_splice_after_type_erase(
+        &self,
+        const_enum_names: &FxHashSet<&'static str>,
+    ) -> bool {
+        if self.class_compilation_map.is_empty()
+            || self.is_closure_compiler_enabled
+            || self.target < ScriptTarget::ES2022
+        {
+            return false;
+        }
+        if self
+            .constant_pool
+            .statements
+            .iter()
+            .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names))
+        {
+            return false;
+        }
+        for results in self.class_compilation_map.values() {
+            for res in results {
+                if res
+                    .initializer
+                    .as_ref()
+                    .is_some_and(|e| output_expr_wrapped_needs_lowering(e, const_enum_names))
+                {
+                    return false;
+                }
+                if res
+                    .statements
+                    .iter()
+                    .any(|s| output_stmt_wrapped_needs_lowering(s, const_enum_names))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Runs `signal_metadata_transform_preverified`, strips Angular class/member decorators, and
+    /// drops `deferrable_imports` on `self.file` WITHOUT translating or splicing synthetic Ivy fields.
+    pub fn strip_decorators_and_signals_only(&self, ctx: P<EmitContext>) -> P<SourceFile> {
+        let pre_signal_sf =
+            super::implicit_signal_debug_name_transform::signal_metadata_transform_preverified(
+                self.file,
+                &self.verified_signal_calls,
+                Some(ctx),
+            );
+        let mut visitor = StripOnlyVisitor {
+            class_compilation_map: &self.class_compilation_map,
+            class_decorators_to_remove: &self.class_decorators_to_remove,
+            core_decorators_by_decl: &self.core_decorators_by_decl,
+            deferrable_imports: &self.deferrable_imports,
+            emit_context: ctx,
+        };
+        let mut sf =
+            visit_with_emit_context(pre_signal_sf.as_node(), &mut visitor, ctx).as_source_file_p();
+        if !self.deferrable_imports.is_empty() {
+            let factory = ctx.factory.as_node_factory();
+            let orig_len = sf.statements().nodes().len();
+            let kept_stmts: Vec<P<Node>> = sf
+                .statements()
+                .nodes()
+                .iter()
+                .copied()
+                .filter(|&stmt| !tsrs_ast::is_not_emitted_statement(stmt))
+                .collect();
+            if kept_stmts.len() != orig_len {
+                sf = factory
+                    .update_source_file(
+                        sf.as_node(),
+                        factory.new_node_list(kept_stmts),
+                        sf.end_of_file_token,
+                    )
+                    .as_source_file_p();
+            }
+        }
+        sf
+    }
+
+    /// Translates and splices `ConstantPool`, `static ɵfac` / `static ɵcmp`, `ɵsetClassMetadata`,
+    /// and namespace imports directly onto an already-type-erased JavaScript `SourceFile`, also
+    /// returning the exact set of user lexical identifier names referenced via `WrappedNodeExpr`s.
+    pub fn splice_ivy_into_lowered_js(
+        self,
+        lowered_sf: P<SourceFile>,
+        ctx: P<EmitContext>,
+    ) -> (P<SourceFile>, Vec<P<Node>>, FxHashSet<String>) {
+        let factory = ctx.factory.as_node_factory().clone();
+        let im_config = preset_import_manager_force_namespace_imports();
+        let mut import_manager = ImportManager::with_factory(im_config, factory);
+        let used_default_imports: RefCell<Vec<P<Node>>> = RefCell::new(Vec::new());
+        let wrapped_ident_names: RefCell<FxHashSet<String>> =
+            RefCell::new(FxHashSet::default());
+
+        let mut splice_visitor = PostLowerIvySpliceVisitor {
+            orig_file: self.file,
+            class_compilation_map: &self.class_compilation_map,
+            import_manager: &mut import_manager,
+            used_default_imports: &used_default_imports,
+            wrapped_ident_names: &wrapped_ident_names,
+            emit_context: ctx,
+        };
+        let mut sf =
+            visit_with_emit_context(lowered_sf.as_node(), &mut splice_visitor, ctx).as_source_file_p();
+
+        let mut constants = Vec::with_capacity(self.constant_pool.statements.len());
+        for stmt in &self.constant_pool.statements {
+            let used_ref = &used_default_imports;
+            let wrapped_ref = &wrapped_ident_names;
+            let const_opts = TranslatorOptions {
+                record_wrapped_node: Some(Box::new(move |wrapped| {
+                    if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                        used_ref.borrow_mut().push(import_decl);
+                    }
+                    if let Some(wn) =
+                        crate::translator::typescript_ast_factory::unwrap_node_from_wrapped(
+                            &wrapped.node,
+                        )
+                    {
+                        collect_lexical_idents_in_wrapped(
+                            wn,
+                            None,
+                            &mut wrapped_ref.borrow_mut(),
+                        );
+                    }
+                })),
+                downlevel_tagged_templates: false,
+                downlevel_variable_declarations: false,
+                annotate_for_closure_compiler: false,
+                emit_context: Some(ctx),
+            };
+            constants.push(translate_statement(
+                self.file,
+                stmt,
+                &mut import_manager,
+                const_opts,
+            ));
+        }
+
+        for module_name in &self.extra_side_effect_imports {
+            import_manager.add_side_effect_import(sf, module_name);
+        }
+
+        let mut referenced_aliases = ReferencedAliasDeclarations::new();
+        sf = import_manager.transform_ts_file_with_aliases(
+            sf,
+            &constants,
+            &mut referenced_aliases,
+            Some(ctx),
+        );
+
+        (
+            sf,
+            used_default_imports.into_inner(),
+            wrapped_ident_names.into_inner(),
+        )
+    }
 }
 
 /// Erases TypeScript type annotations and lowers TypeScript runtime syntax (parameter properties,

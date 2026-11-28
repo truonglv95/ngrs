@@ -17,7 +17,7 @@ use crate::imports::ImportedSymbolsTracker;
 use crate::reflection::ReflectionHost;
 use crate::util::typescript::{get_source_file, node_start_and_width};
 
-use super::api::SourceFileValidationRule;
+use super::api::{RuleNodeFilter, SourceFileValidationRule};
 use super::initializer_api::{REQUIRED_INITIALIZER_FNS, try_parse_initializer_api};
 
 struct RequiredPropEntry {
@@ -94,6 +94,11 @@ impl SourceFileValidationRule for ForbiddenRequiredInitializerInvocationRule<'_>
                 .imported_symbols_tracker
                 .has_namespace_import(source_file, api.owning_module)
         })
+    }
+
+    #[inline]
+    fn node_filter(&self) -> RuleNodeFilter {
+        RuleNodeFilter::ClassDeclarationOnly
     }
 
     fn check_node(&self, node: P<Node>) -> Vec<NgDiagnostic> {

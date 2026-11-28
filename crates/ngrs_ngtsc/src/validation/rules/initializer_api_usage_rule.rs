@@ -14,7 +14,7 @@ use crate::diagnostics::{ErrorCode, NgDiagnostic, make_diagnostic};
 use crate::imports::ImportedSymbolsTracker;
 use crate::reflection::ReflectionHost;
 
-use super::api::SourceFileValidationRule;
+use super::api::{RuleNodeFilter, SourceFileValidationRule};
 use super::initializer_api::{ALL_INITIALIZER_FNS, try_parse_initializer_api};
 
 /// Flags Angular initializer APIs (`input`, `output`, `outputFromObservable`, `model`,
@@ -52,6 +52,11 @@ impl SourceFileValidationRule for InitializerApiUsageRule<'_> {
                 .imported_symbols_tracker
                 .has_namespace_import(source_file, api.owning_module)
         })
+    }
+
+    #[inline]
+    fn node_filter(&self) -> RuleNodeFilter {
+        RuleNodeFilter::CallExpressionOnly
     }
 
     fn check_node(&self, node: P<Node>) -> Vec<NgDiagnostic> {

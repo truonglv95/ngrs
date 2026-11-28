@@ -22,7 +22,7 @@ use crate::metadata::{DirectiveMeta, MetadataReader, PipeMeta};
 use crate::reflection::ClassDeclaration;
 use crate::util::typescript::{get_source_file, has_export_modifier};
 
-use super::api::SourceFileValidationRule;
+use super::api::{RuleNodeFilter, SourceFileValidationRule};
 
 /// Provides metadata and bound template usage queries required by [`UnusedStandaloneImportsRule`]
 /// (matching the subset of `TemplateTypeChecker` used by Angular's rule).
@@ -230,6 +230,11 @@ impl<T: StandaloneImportUsageTracker> SourceFileValidationRule
             ) || self
                 .imported_symbols_tracker
                 .has_namespace_import(source_file, "@angular/core"))
+    }
+
+    #[inline]
+    fn node_filter(&self) -> RuleNodeFilter {
+        RuleNodeFilter::ClassDeclarationOnly
     }
 
     fn check_node(&self, node: P<Node>) -> Vec<NgDiagnostic> {

@@ -2,6 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/shadow_css.ts`
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::util::namespace_css_variable;
@@ -100,13 +101,23 @@ impl ShadowCss {
     /// Shim `css_text` with the given `selector` (content attribute) and `host_selector` (host attribute).
     pub fn shim_css_text(&self, css_text: &str, selector: &str, host_selector: &str) -> String {
         let mut comments: Vec<String> = Vec::new();
-        let css_without_comments = extract_comments_with_placeholders(css_text, &mut comments);
+        let has_comment_syntax =
+            css_text.contains("/*") || css_text.contains(COMMENT_PLACEHOLDER);
+        let css_without_comments: Cow<'_, str> = if has_comment_syntax {
+            Cow::Owned(extract_comments_with_placeholders(css_text, &mut comments))
+        } else {
+            Cow::Borrowed(css_text)
+        };
 
         let mut state = ScopeState::default();
         let scoped_css_text =
             self.scope_css_text(&css_without_comments, selector, host_selector, &mut state);
 
-        restore_comment_placeholders(&scoped_css_text, &comments)
+        if has_comment_syntax {
+            restore_comment_placeholders(&scoped_css_text, &comments)
+        } else {
+            scoped_css_text
+        }
     }
 
     fn scope_css_text(
@@ -116,12 +127,26 @@ impl ShadowCss {
         host_selector: &str,
         state: &mut ScopeState,
     ) -> String {
-        let mut css = self.insert_polyfill_host_in_css_text(css_text);
-        css = self.convert_colon_host(&css);
-        css = self.convert_colon_host_context(&css);
+        let has_host_syntax = find_ascii_ci(css_text, ":host").is_some()
+            || find_ascii_ci(css_text, POLYFILL_HOST).is_some()
+            || find_ascii_ci(css_text, POLYFILL_HOST_CONTEXT).is_some();
+        let mut css: Cow<'_, str> = if has_host_syntax {
+            let mut host_css = self.insert_polyfill_host_in_css_text(css_text);
+            if find_ascii_ci(&host_css, POLYFILL_HOST).is_some() {
+                host_css = self.convert_colon_host(&host_css);
+            }
+            if find_ascii_ci(&host_css, POLYFILL_HOST_CONTEXT).is_some() {
+                host_css = self.convert_colon_host_context(&host_css);
+            }
+            Cow::Owned(host_css)
+        } else {
+            Cow::Borrowed(css_text)
+        };
         if !scope_selector.is_empty() {
-            css = self.scope_keyframes_related_css(&css, scope_selector);
-            css = self.scope_selectors(&css, scope_selector, host_selector, state);
+            if find_ascii_ci(&css, "keyframes").is_some() {
+                css = Cow::Owned(self.scope_keyframes_related_css(&css, scope_selector));
+            }
+            css = Cow::Owned(self.scope_selectors(&css, scope_selector, host_selector, state));
         }
         js_trim(&css).to_string()
     }
@@ -131,6 +156,9 @@ impl ShadowCss {
         let scoped_keyframes_css_text = process_rules(css_text, |rule| {
             self.scope_local_keyframe_declarations(rule, scope_selector, &mut unscoped_keyframes_set)
         });
+        if unscoped_keyframes_set.is_empty() {
+            return scoped_keyframes_css_text;
+        }
         process_rules(&scoped_keyframes_css_text, |rule| {
             self.scope_animation_rule(rule, scope_selector, &unscoped_keyframes_set)
         })
@@ -529,9 +557,14 @@ impl ShadowCss {
         let selector_owned: String;
         let working_selector: &str = if is_parent_selector {
             let safe = SafeSelector::new(selector);
-            selector_owned = safe.content().to_string();
-            state.safe_selector = Some(safe);
-            &selector_owned
+            if safe.has_placeholders() {
+                selector_owned = safe.content().to_string();
+                state.safe_selector = Some(safe);
+                &selector_owned
+            } else {
+                state.safe_selector = None;
+                selector
+            }
         } else {
             selector
         };
@@ -550,7 +583,8 @@ impl ShadowCss {
                 let part = &working_selector[start_index..scan_pos];
 
                 // Escaped hex value followed by space and another hex char (e.g. `.\fc ber`)
-                if contains_esc_placeholder(part)
+                if state.safe_selector.is_some()
+                    && contains_esc_placeholder(part)
                     && working_selector
                         .as_bytes()
                         .get(scan_pos + 1)
@@ -591,7 +625,7 @@ impl ShadowCss {
         ));
 
         match &state.safe_selector {
-            Some(safe) => safe.restore(&scoped_selector),
+            Some(safe) => safe.restore_owned(scoped_selector),
             None => scoped_selector,
         }
     }
@@ -604,51 +638,52 @@ impl ShadowCss {
         attr_name: &str,
         state: &mut ScopeState,
     ) -> String {
-        let pseudo_parts = collect_outer_where_is_parts(selector_part);
+        if !selector_part.is_empty() && match_where_or_is_prefix(selector_part).is_some() {
+            let pseudo_parts = collect_outer_where_is_parts(selector_part);
+            let joined_len: usize = pseudo_parts.iter().map(|s| s.len()).sum();
+            if joined_len == selector_part.len()
+                && pseudo_parts
+                    .iter()
+                    .copied()
+                    .collect::<String>()
+                    == selector_part
+            {
+                let mut out = String::with_capacity(selector_part.len());
+                for part in pseudo_parts {
+                    let prefix_len = match_where_or_is_prefix(part).unwrap_or(0);
+                    let css_pseudo_fn = &part[..prefix_len];
+                    let inner_end = part.len().saturating_sub(1);
+                    let selector_to_scope = if inner_end >= prefix_len {
+                        &part[prefix_len..inner_end]
+                    } else {
+                        ""
+                    };
 
-        let joined_len: usize = pseudo_parts.iter().map(|s| s.len()).sum();
-        if joined_len == selector_part.len()
-            && pseudo_parts
-                .iter()
-                .copied()
-                .collect::<String>()
-                == selector_part
-        {
-            let mut out = String::with_capacity(selector_part.len());
-            for part in pseudo_parts {
-                let prefix_len = match_where_or_is_prefix(part).unwrap_or(0);
-                let css_pseudo_fn = &part[..prefix_len];
-                let inner_end = part.len().saturating_sub(1);
-                let selector_to_scope = if inner_end >= prefix_len {
-                    &part[prefix_len..inner_end]
-                } else {
-                    ""
-                };
+                    if selector_to_scope.contains(POLYFILL_HOST_NO_COMBINATOR) {
+                        state.should_scope_indicator = true;
+                    }
 
-                if selector_to_scope.contains(POLYFILL_HOST_NO_COMBINATOR) {
-                    state.should_scope_indicator = true;
+                    let scoped_inner = self.scope_selector(
+                        selector_to_scope,
+                        scope_selector,
+                        host_selector,
+                        false,
+                        state,
+                    );
+                    out.push_str(css_pseudo_fn);
+                    out.push_str(&scoped_inner);
+                    out.push(')');
                 }
+                return out;
+            }
+        }
 
-                let scoped_inner = self.scope_selector(
-                    selector_to_scope,
-                    scope_selector,
-                    host_selector,
-                    false,
-                    state,
-                );
-                out.push_str(css_pseudo_fn);
-                out.push_str(&scoped_inner);
-                out.push(')');
-            }
-            out
+        state.should_scope_indicator =
+            state.should_scope_indicator || selector_part.contains(POLYFILL_HOST_NO_COMBINATOR);
+        if state.should_scope_indicator {
+            self.scope_selector_part(selector_part, scope_selector, host_selector, attr_name)
         } else {
-            state.should_scope_indicator =
-                state.should_scope_indicator || selector_part.contains(POLYFILL_HOST_NO_COMBINATOR);
-            if state.should_scope_indicator {
-                self.scope_selector_part(selector_part, scope_selector, host_selector, attr_name)
-            } else {
-                selector_part.to_string()
-            }
+            selector_part.to_string()
         }
     }
 
@@ -729,83 +764,108 @@ struct SafeSelector {
 
 impl SafeSelector {
     fn new(selector: &str) -> Self {
+        let has_attr = selector.contains('[');
+        let has_esc = selector.contains('\\');
+        let has_nth = selector.contains(":nth-");
+        if !has_attr && !has_esc && !has_nth {
+            return Self {
+                placeholders: Vec::new(),
+                content: String::new(),
+            };
+        }
+
         let mut placeholders = Vec::new();
 
         // 1. Replace attribute selectors `(\[[^\]]*\])`
-        let mut s1 = String::with_capacity(selector.len());
-        let mut pos = 0;
-        while pos < selector.len() {
-            if selector.as_bytes()[pos] == b'['
-                && let Some(rel_end) = selector[pos + 1..].find(']')
-            {
-                let end = pos + 1 + rel_end + 1;
-                let idx = placeholders.len();
-                placeholders.push(selector[pos..end].to_string());
-                s1.push_str("__ph-");
-                s1.push_str(&idx.to_string());
-                s1.push_str("__");
-                pos = end;
-                continue;
-            }
-            let ch = selector[pos..].chars().next().unwrap();
-            s1.push(ch);
-            pos += ch.len_utf8();
-        }
-
-        // 2. Replace escape sequences `(\\.)` (where `.` does not match JS LineTerminators)
-        let mut s2 = String::with_capacity(s1.len());
-        let mut pos = 0;
-        while pos < s1.len() {
-            if s1.as_bytes()[pos] == b'\\'
-                && let Some(next_ch) = s1[pos + 1..].chars().next()
-                && !is_js_line_terminator(next_ch)
-            {
-                let end = pos + 1 + next_ch.len_utf8();
-                let idx = placeholders.len();
-                placeholders.push(s1[pos..end].to_string());
-                s2.push_str("__esc-ph-");
-                s2.push_str(&idx.to_string());
-                s2.push_str("__");
-                pos = end;
-                continue;
-            }
-            let ch = s1[pos..].chars().next().unwrap();
-            s2.push(ch);
-            pos += ch.len_utf8();
-        }
-
-        // 3. Replace `:nth-[-\w]+(...)`
-        let mut s3 = String::with_capacity(s2.len());
-        let mut pos = 0;
-        while pos < s2.len() {
-            if s2[pos..].starts_with(":nth-") {
-                let name_start = pos + 5;
-                let bytes = s2.as_bytes();
-                let mut name_end = name_start;
-                while name_end < bytes.len()
-                    && (bytes[name_end].is_ascii_alphanumeric()
-                        || bytes[name_end] == b'-'
-                        || bytes[name_end] == b'_')
+        let s1: Cow<'_, str> = if has_attr {
+            let mut out = String::with_capacity(selector.len());
+            let mut pos = 0;
+            while pos < selector.len() {
+                if selector.as_bytes()[pos] == b'['
+                    && let Some(rel_end) = selector[pos + 1..].find(']')
                 {
-                    name_end += 1;
-                }
-                if name_end > name_start
-                    && let Some((exp, consumed)) = match_paren_suffix(&s2[name_end..])
-                {
+                    let end = pos + 1 + rel_end + 1;
                     let idx = placeholders.len();
-                    placeholders.push(format!("({exp})"));
-                    s3.push_str(&s2[pos..name_end]);
-                    s3.push_str("__ph-");
-                    s3.push_str(&idx.to_string());
-                    s3.push_str("__");
-                    pos = name_end + consumed;
+                    placeholders.push(selector[pos..end].to_string());
+                    out.push_str("__ph-");
+                    out.push_str(&idx.to_string());
+                    out.push_str("__");
+                    pos = end;
                     continue;
                 }
+                let ch = selector[pos..].chars().next().unwrap();
+                out.push(ch);
+                pos += ch.len_utf8();
             }
-            let ch = s2[pos..].chars().next().unwrap();
-            s3.push(ch);
-            pos += ch.len_utf8();
-        }
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(selector)
+        };
+
+        // 2. Replace escape sequences `(\\.)` (where `.` does not match JS LineTerminators)
+        let s2: Cow<'_, str> = if s1.contains('\\') {
+            let mut out = String::with_capacity(s1.len());
+            let mut pos = 0;
+            while pos < s1.len() {
+                if s1.as_bytes()[pos] == b'\\'
+                    && let Some(next_ch) = s1[pos + 1..].chars().next()
+                    && !is_js_line_terminator(next_ch)
+                {
+                    let end = pos + 1 + next_ch.len_utf8();
+                    let idx = placeholders.len();
+                    placeholders.push(s1[pos..end].to_string());
+                    out.push_str("__esc-ph-");
+                    out.push_str(&idx.to_string());
+                    out.push_str("__");
+                    pos = end;
+                    continue;
+                }
+                let ch = s1[pos..].chars().next().unwrap();
+                out.push(ch);
+                pos += ch.len_utf8();
+            }
+            Cow::Owned(out)
+        } else {
+            s1
+        };
+
+        // 3. Replace `:nth-[-\w]+(...)`
+        let s3: String = if s2.contains(":nth-") {
+            let mut out = String::with_capacity(s2.len());
+            let mut pos = 0;
+            while pos < s2.len() {
+                if s2[pos..].starts_with(":nth-") {
+                    let name_start = pos + 5;
+                    let bytes = s2.as_bytes();
+                    let mut name_end = name_start;
+                    while name_end < bytes.len()
+                        && (bytes[name_end].is_ascii_alphanumeric()
+                            || bytes[name_end] == b'-'
+                            || bytes[name_end] == b'_')
+                    {
+                        name_end += 1;
+                    }
+                    if name_end > name_start
+                        && let Some((exp, consumed)) = match_paren_suffix(&s2[name_end..])
+                    {
+                        let idx = placeholders.len();
+                        placeholders.push(format!("({exp})"));
+                        out.push_str(&s2[pos..name_end]);
+                        out.push_str("__ph-");
+                        out.push_str(&idx.to_string());
+                        out.push_str("__");
+                        pos = name_end + consumed;
+                        continue;
+                    }
+                }
+                let ch = s2[pos..].chars().next().unwrap();
+                out.push(ch);
+                pos += ch.len_utf8();
+            }
+            out
+        } else {
+            s2.into_owned()
+        };
 
         Self {
             placeholders,
@@ -813,12 +873,20 @@ impl SafeSelector {
         }
     }
 
+    #[inline]
+    fn has_placeholders(&self) -> bool {
+        !self.placeholders.is_empty()
+    }
+
     fn content(&self) -> &str {
         &self.content
     }
 
-    fn restore(&self, content: &str) -> String {
-        restore_safe_placeholders_once(content, &self.placeholders)
+    fn restore_owned(&self, content: String) -> String {
+        if self.placeholders.is_empty() {
+            return content;
+        }
+        restore_safe_placeholders_once(&content, &self.placeholders)
     }
 }
 
@@ -877,10 +945,23 @@ fn contains_esc_placeholder(s: &str) -> bool {
 
 /// Transforms CSS variables within a stylesheet to include a `%NS%` namespace placeholder.
 pub fn namespace_css_variables(css_text: &str) -> String {
+    if !css_text.contains("--") {
+        return css_text.to_string();
+    }
     // Matches: /(var\(\s*|@property\s+)?(--(?:[a-zA-Z0-9_-]|[^\x00-\x7F])+)(\s*:)?/g
+    let bytes = css_text.as_bytes();
     let mut out = String::with_capacity(css_text.len());
     let mut pos = 0;
-    while pos < css_text.len() {
+    while pos < bytes.len() {
+        if !matches!(bytes[pos], b'v' | b'@' | b'-') {
+            let start = pos;
+            pos += 1;
+            while pos < bytes.len() && !matches!(bytes[pos], b'v' | b'@' | b'-') {
+                pos += 1;
+            }
+            out.push_str(&css_text[start..pos]);
+            continue;
+        }
         if let Some((prefix, var_name, trailing_colon, next_pos)) =
             match_css_variable_at(css_text, pos)
         {
@@ -1162,7 +1243,10 @@ fn escape_blocks(input: &str) -> (String, Vec<String>) {
     (result, escaped_blocks)
 }
 
-fn escape_in_strings(input: &str) -> String {
+fn escape_in_strings(input: &str) -> Cow<'_, str> {
+    if !input.contains(['\'', '"']) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut current_quote: Option<char> = None;
     let mut chars = input.chars();
@@ -1193,7 +1277,7 @@ fn escape_in_strings(input: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn unescape_in_strings(input: &str) -> String {
@@ -1670,7 +1754,10 @@ fn matches_scope_matcher(selector: &str, scope_selector: &str) -> bool {
     false
 }
 
-fn replace_is_attr(scope_selector: &str) -> String {
+fn replace_is_attr(scope_selector: &str) -> Cow<'_, str> {
+    if !scope_selector.contains("[is=") {
+        return Cow::Borrowed(scope_selector);
+    }
     // Replaces `/\[is=([^\]]*)\]/g` with `$1`
     let mut out = String::with_capacity(scope_selector.len());
     let mut pos = 0;
@@ -1686,7 +1773,7 @@ fn replace_is_attr(scope_selector: &str) -> String {
         out.push(ch);
         pos += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 fn insert_before_first_colon(s: &str, attr_name: &str) -> String {

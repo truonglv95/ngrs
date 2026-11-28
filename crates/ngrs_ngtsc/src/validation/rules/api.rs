@@ -7,6 +7,15 @@ use tsrs_core::P;
 
 use crate::diagnostics::NgDiagnostic;
 
+/// Node-kind filter declared by a [`SourceFileValidationRule`] so [`crate::validation::SourceFileValidator`]
+/// avoids invoking `check_node` on irrelevant AST token/expression kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleNodeFilter {
+    Any,
+    ClassDeclarationOnly,
+    CallExpressionOnly,
+}
+
 /// Rule that checks a TypeScript [`SourceFile`] for a specific Angular semantic issue.
 ///
 /// Mirrors `SourceFileValidatorRule` in
@@ -18,6 +27,13 @@ pub trait SourceFileValidationRule {
 
     /// Inspects `node` and returns any diagnostics detected for it.
     fn check_node(&self, node: P<Node>) -> Vec<NgDiagnostic>;
+
+    /// Optional node-kind filter allowing the validator walker to dispatch `check_node` only on
+    /// matching `Kind`s.
+    #[inline]
+    fn node_filter(&self) -> RuleNodeFilter {
+        RuleNodeFilter::Any
+    }
 }
 
 impl<T: SourceFileValidationRule + ?Sized> SourceFileValidationRule for &T {
@@ -28,6 +44,10 @@ impl<T: SourceFileValidationRule + ?Sized> SourceFileValidationRule for &T {
     fn check_node(&self, node: P<Node>) -> Vec<NgDiagnostic> {
         (**self).check_node(node)
     }
+
+    fn node_filter(&self) -> RuleNodeFilter {
+        (**self).node_filter()
+    }
 }
 
 impl<T: SourceFileValidationRule + ?Sized> SourceFileValidationRule for Box<T> {
@@ -37,6 +57,10 @@ impl<T: SourceFileValidationRule + ?Sized> SourceFileValidationRule for Box<T> {
 
     fn check_node(&self, node: P<Node>) -> Vec<NgDiagnostic> {
         (**self).check_node(node)
+    }
+
+    fn node_filter(&self) -> RuleNodeFilter {
+        (**self).node_filter()
     }
 }
 

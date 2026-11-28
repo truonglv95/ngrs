@@ -55,6 +55,13 @@ impl TemplateCheckWithVisitor for InterpolatedSignalNotInvokedCheck {
                 .collect(),
 
             TemplateCheckNode::Element(el) if !el.inputs.is_empty() => {
+                if !el
+                    .inputs
+                    .iter()
+                    .any(|inp| bound_attr_has_signal_candidate(inp))
+                {
+                    return Vec::new();
+                }
                 if ctx
                     .template_type_checker
                     .get_foreign_component(component, el)
@@ -77,6 +84,17 @@ impl TemplateCheckWithVisitor for InterpolatedSignalNotInvokedCheck {
             TemplateCheckNode::Template(tpl)
                 if tpl.tag_name.as_deref().is_some_and(is_ng_template) =>
             {
+                let any_candidate = tpl
+                    .inputs
+                    .iter()
+                    .any(|inp| bound_attr_has_signal_candidate(inp))
+                    || tpl.template_attrs.iter().any(|attr| match attr {
+                        TemplateAttr::Bound(b) => bound_attr_has_signal_candidate(b),
+                        TemplateAttr::Text(_) => false,
+                    });
+                if !any_candidate {
+                    return Vec::new();
+                }
                 let owner = DirectiveOwner::Template(tpl.clone());
                 let directives = ctx
                     .template_type_checker
@@ -179,6 +197,34 @@ fn check_bound_attribute(
         .into_iter()
         .flat_map(|pr| build_diagnostic_for_signal(ctx, pr, component))
         .collect()
+}
+
+#[inline]
+pub(crate) fn bound_attr_has_signal_candidate(node: &BoundAttribute) -> bool {
+    matches!(
+        node.r#type,
+        BindingType::Property
+            | BindingType::Class
+            | BindingType::Style
+            | BindingType::Attribute
+            | BindingType::Animation
+            | BindingType::LegacyAnimation
+    ) && ast_has_signal_property_read(&node.value.ast)
+}
+
+pub(crate) fn ast_has_signal_property_read(ast: &AST) -> bool {
+    match ast {
+        AST::PrefixNot(p) => matches!(p.expression.as_ref(), AST::PropertyRead(_)),
+        AST::PropertyRead(_) => true,
+        AST::Conditional(c) => {
+            ast_has_signal_property_read(&c.condition)
+                || ast_has_signal_property_read(&c.true_exp)
+                || ast_has_signal_property_read(&c.false_exp)
+        }
+        AST::ParenthesizedExpression(p) => ast_has_signal_property_read(&p.expression),
+        AST::NonNullAssert(n) => ast_has_signal_property_read(&n.expression),
+        _ => false,
+    }
 }
 
 fn collect_property_reads<'a>(ast: &'a AST, out: &mut Vec<&'a PropertyRead>) {

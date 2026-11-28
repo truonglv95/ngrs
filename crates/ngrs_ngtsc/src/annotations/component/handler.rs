@@ -1972,7 +1972,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             self.options.enable_hmr,
             analysis.raw_deferred_imports,
             analysis.foreign_imports.as_deref(),
-            &analysis.meta.template.nodes,
+            analysis.meta.template.nodes.clone(),
             scope,
         );
         if let Some(diag) = overlap_diag {
@@ -2781,7 +2781,7 @@ fn compute_component_dependencies_pure(
     enable_hmr: bool,
     raw_deferred_imports: Option<P<Node>>,
     foreign_imports: Option<&[crate::metadata::ForeignComponentMeta]>,
-    template_nodes: &[ngrs_compiler::render3::r3_ast::Node],
+    template_nodes: Vec<ngrs_compiler::render3::r3_ast::Node>,
     scope: &ComponentScope,
 ) -> (ResolvedComponentDeps, Option<NgDiagnostic>) {
     let mut pipes: IndexMap<String, PipeMeta> = IndexMap::new();
@@ -2847,16 +2847,15 @@ fn compute_component_dependencies_pure(
     let t2_foreign_matcher = create_t2_foreign_component_matcher(foreign_imports);
     let binder = R3TargetBinder::new(Some(&scope_matcher), t2_foreign_matcher.as_ref());
 
-    let mut all_dependencies = dependencies.clone();
     let mut defer_matcher_opt: Option<SelectorMatcher<Vec<DirectiveMeta>>> = None;
+    let mut deferred_combined: Option<Vec<AnyScopeDep>> = None;
 
     if !explicitly_deferred.is_empty() {
         let mut combined = explicitly_deferred;
-        combined.extend(dependencies.clone());
-        all_dependencies = combined;
+        combined.extend(dependencies.iter().cloned());
 
         let mut defer_matcher: SelectorMatcher<Vec<DirectiveMeta>> = SelectorMatcher::new();
-        for dep in &all_dependencies {
+        for dep in &combined {
             match dep {
                 AnyScopeDep::Pipe(p) => {
                     if let Some(name) = &p.name {
@@ -2874,9 +2873,10 @@ fn compute_component_dependencies_pure(
             }
         }
         defer_matcher_opt = Some(defer_matcher);
+        deferred_combined = Some(combined);
     }
 
-    let bound = binder.bind(Target::from_template(template_nodes.to_vec()));
+    let bound = binder.bind(Target::from_template(template_nodes));
 
     let defer_block_binder = match &defer_matcher_opt {
         Some(dm) => R3TargetBinder::new(Some(dm), None),
@@ -2925,6 +2925,8 @@ fn compute_component_dependencies_pure(
             }
         }
     }
+
+    let all_dependencies = deferred_combined.unwrap_or(dependencies);
 
     (
         ResolvedComponentDeps {
@@ -3381,11 +3383,47 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 meta.defer = defer.clone();
                 meta.foreign_imports = foreign_imports;
 
+                let streaming_shell = (!self.options.enable_hmr).then(|| {
+                    let fac = compile_ng_factory_def_field(&to_factory_metadata(
+                        &analysis.meta.directive,
+                        FactoryTarget::Component,
+                    ));
+                    let mut class_meta_data = analysis.class_metadata.clone();
+                    if let (Some(cm), Some(def_deps)) =
+                        (&mut class_meta_data, &per_component_deferred_deps)
+                    {
+                        remove_deferrable_types_from_class_metadata(cm, def_deps);
+                    }
+                    let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
+                    let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
+                        compile_component_class_metadata(cm, per_component_deferred_deps.as_deref())
+                            .to_stmt()
+                    });
+                    let debug_info_stmt = analysis
+                        .class_debug_info
+                        .as_ref()
+                        .map(|di| compile_class_debug_info(di).to_stmt());
+                    let deferrable_imports = if self.can_defer_deps() {
+                        self.deferred_symbol_tracker
+                            .map(|t| t.borrow().get_deferrable_import_decls())
+                    } else {
+                        None
+                    };
+                    crate::transform::api::StreamingComponentShell {
+                        fac,
+                        class_metadata_stmt,
+                        debug_info_stmt,
+                        input_transform_fields,
+                        deferrable_imports: deferrable_imports.map(|s| s.into_iter().collect()),
+                    }
+                });
+
                 Some(crate::transform::api::PreparedComponentPrecompile {
                     class_decl: node.clone(),
                     meta,
                     per_component_deferred_deps,
                     defer,
+                    streaming_shell,
                 })
             }
             CompilationMode::Local => {
@@ -3404,11 +3442,47 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 meta.defer = defer.clone();
                 meta.foreign_imports = foreign_imports;
 
+                let streaming_shell = (!self.options.enable_hmr).then(|| {
+                    let fac = compile_ng_factory_def_field(&to_factory_metadata(
+                        &analysis.meta.directive,
+                        FactoryTarget::Component,
+                    ));
+                    let mut class_meta_data = analysis.class_metadata.clone();
+                    if let (Some(cm), Some(def_types)) =
+                        (&mut class_meta_data, &per_component_deferred_deps)
+                    {
+                        remove_deferrable_types_from_class_metadata(cm, def_types);
+                    }
+                    let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
+                    let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
+                        compile_component_class_metadata(cm, per_component_deferred_deps.as_deref())
+                            .to_stmt()
+                    });
+                    let debug_info_stmt = analysis
+                        .class_debug_info
+                        .as_ref()
+                        .map(|di| compile_class_debug_info(di).to_stmt());
+                    let deferrable_imports = if self.can_defer_deps() {
+                        self.deferred_symbol_tracker
+                            .map(|t| t.borrow().get_deferrable_import_decls())
+                    } else {
+                        None
+                    };
+                    crate::transform::api::StreamingComponentShell {
+                        fac,
+                        class_metadata_stmt,
+                        debug_info_stmt,
+                        input_transform_fields,
+                        deferrable_imports: deferrable_imports.map(|s| s.into_iter().collect()),
+                    }
+                });
+
                 Some(crate::transform::api::PreparedComponentPrecompile {
                     class_decl: node.clone(),
                     meta,
                     per_component_deferred_deps,
                     defer,
+                    streaming_shell,
                 })
             }
         }
@@ -3880,7 +3954,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                             job.enable_hmr,
                             job.raw_deferred_imports,
                             job.foreign_imports.as_deref(),
-                            &job.template_nodes,
+                            job.template_nodes,
                             &job.scope,
                         );
                         (job.clazz, out)

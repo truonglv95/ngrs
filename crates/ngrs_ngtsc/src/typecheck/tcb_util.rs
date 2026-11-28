@@ -68,6 +68,38 @@ pub fn requires_inline_type_check_block(
     }
 }
 
+/// Cached variant of [`requires_inline_type_check_block`] reusing `(dep.node.id, shim_dir)`
+/// reachability across all components sharing the same directory.
+pub fn requires_inline_type_check_block_cached(
+    ref_: &Reference<ClassDeclaration>,
+    env: &ReferenceEmitEnvironment<'_>,
+    used_dependencies: &[Reference<ClassDeclaration>],
+    reflector: &dyn ReflectionHost,
+    shim_dir: &str,
+    can_ref_cache: &mut rustc_hash::FxHashMap<(tsrs_ast::NodeId, String), bool>,
+) -> TcbInliningRequirement {
+    let mut check_dep = |dep: &Reference<ClassDeclaration>| -> bool {
+        let key = (dep.node.id, shim_dir.to_owned());
+        if let Some(&cached) = can_ref_cache.get(&key) {
+            return cached;
+        }
+        let ok = env.can_reference_type(dep);
+        can_ref_cache.insert(key, ok);
+        ok
+    };
+    if !check_dep(ref_) {
+        TcbInliningRequirement::MustInline
+    } else if !check_if_generic_type_bounds_can_be_emitted(&ref_.node, reflector, |r| {
+        env.can_reference_type(r)
+    }) {
+        TcbInliningRequirement::ShouldInlineForGenericBounds
+    } else if used_dependencies.iter().any(|dep| !check_dep(dep)) {
+        TcbInliningRequirement::MustInline
+    } else {
+        TcbInliningRequirement::None
+    }
+}
+
 /// Maps a byte `position` in `shim_sf` back to its [`FullTemplateMapping`] (`SourceLocation` +
 /// `TemplateSourceMapping` + `ParseSourceSpan`).
 ///

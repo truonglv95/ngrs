@@ -23,7 +23,7 @@ use crate::util::{ParseError, ParseLocation, ParseSourceFile, ParseSourceSpan};
 use super::super::ir;
 use super::compilation::{
     CompilationJob, ComponentCompilationJob, ContextVariableValue, HostBindingCompilationJob,
-    TemplateCompilationMode,
+    TemplateCompilationMode, TemplateJobFeatures,
 };
 use super::conversion::{
     binary_operator_for_str, namespace_for_key, prefix_with_namespace, unary_operator_for_str,
@@ -85,6 +85,7 @@ pub fn ingest_component<'a>(
         legacy_optional_chaining,
         foreign_imports,
     );
+    job.features = TemplateJobFeatures::none();
     let root_xref = job.root_xref;
     ingest_nodes(&mut job, root_xref, template);
     job
@@ -114,6 +115,7 @@ pub fn ingest_host_binding<'a>(
         TemplateCompilationMode::DomOnly,
         input.legacy_optional_chaining,
     );
+    job.features = TemplateJobFeatures::none();
 
     for mut property in input.properties.unwrap_or_default() {
         let mut binding_kind = ir::BindingKind::Property;
@@ -123,9 +125,14 @@ pub fn ingest_host_binding<'a>(
         }
         if property.is_legacy_animation {
             binding_kind = ir::BindingKind::LegacyAnimation;
+            job.features.has_animations = true;
         }
         if property.is_animation {
             binding_kind = ir::BindingKind::Animation;
+            job.features.has_animations = true;
+        }
+        if binding_kind == ir::BindingKind::Attribute && property.name.starts_with(ANIMATE_PREFIX) {
+            job.features.has_animations = true;
         }
 
         if binding_kind == ir::BindingKind::Attribute {
@@ -164,6 +171,12 @@ pub fn ingest_host_binding<'a>(
     }
 
     for (name, expr) in input.attributes {
+        if name.starts_with(ANIMATE_PREFIX) {
+            job.features.has_animations = true;
+        }
+        if name == "ngNonBindable" {
+            job.features.has_non_bindable = true;
+        }
         let security_contexts = calc_host_binding_security_contexts(
             binding_parser,
             &dom_schema,
@@ -175,6 +188,12 @@ pub fn ingest_host_binding<'a>(
     }
 
     for event in input.events.unwrap_or_default() {
+        if matches!(
+            event.event_type,
+            e::ParsedEventType::Animation | e::ParsedEventType::LegacyAnimation
+        ) {
+            job.features.has_animations = true;
+        }
         ingest_host_event(&mut job, &event);
     }
 
@@ -376,6 +395,9 @@ fn ingest_element(
     view_xref: ir::XrefId,
     element: &t::Element,
 ) {
+    if element.i18n.is_some() {
+        job.features.has_i18n = true;
+    }
     let i18n_tag_placeholder = match &element.i18n {
         None | Some(i18n::I18nMeta::Message(_)) => None,
         Some(i18n::I18nMeta::Node(i18n::Node::TagPlaceholder(tp))) => Some(tp.clone()),
@@ -387,12 +409,16 @@ fn ingest_element(
     let id = job.allocate_xref_id();
 
     if let Some(foreign_comp) = job.get_foreign_component(element).cloned() {
+        job.features.has_foreign_component = true;
         ingest_foreign_component(job, view_xref, id, element, &foreign_comp);
         return;
     }
 
     let (namespace_key, element_name) = split_ns_name(&element.name, true);
     let namespace = namespace_for_key(namespace_key);
+    if namespace != ir::Namespace::HTML {
+        job.features.has_non_html_namespace = true;
+    }
     let mut start_op = ir::create_element_start_op(
         element_name,
         id,
@@ -535,6 +561,9 @@ fn ingest_template(
     view_xref: ir::XrefId,
     tmpl: &t::Template,
 ) {
+    if tmpl.i18n.is_some() {
+        job.features.has_i18n = true;
+    }
     let i18n_placeholder = match &tmpl.i18n {
         None | Some(i18n::I18nMeta::Message(_)) => None,
         Some(i18n::I18nMeta::Node(i18n::Node::TagPlaceholder(tp))) => {
@@ -641,6 +670,10 @@ fn ingest_content(
     view_xref: ir::XrefId,
     content: &t::Content,
 ) {
+    job.features.has_ng_content = true;
+    if content.i18n.is_some() {
+        job.features.has_i18n = true;
+    }
     let i18n_placeholder = match &content.i18n {
         None => None,
         Some(i18n::I18nMeta::Node(i18n::Node::TagPlaceholder(tp))) => Some(tp.clone()),
@@ -673,6 +706,17 @@ fn ingest_content(
     );
 
     let dom_schema = DomElementSchemaRegistry::new();
+    for attr in &content.attributes {
+        if attr.i18n.is_some() {
+            job.features.has_i18n = true;
+        }
+        if attr.name.starts_with(ANIMATE_PREFIX) {
+            job.features.has_animations = true;
+        }
+        if attr.name == "ngNonBindable" {
+            job.features.has_non_bindable = true;
+        }
+    }
     let view = job.view_mut(view_xref).expect("view must exist");
     for attr in &content.attributes {
         let security_context = dom_schema.security_context(&content.name, &attr.name, true);
@@ -724,6 +768,9 @@ fn ingest_bound_text(
         );
     };
 
+    if text.i18n.is_some() {
+        job.features.has_i18n = true;
+    }
     let i18n_placeholders: Vec<String> = match &text.i18n {
         None => Vec::new(),
         Some(i18n::I18nMeta::Node(i18n::Node::Container(container))) => container
@@ -790,6 +837,9 @@ fn ingest_if_block(
                 );
         }
 
+        if if_case.i18n.is_some() {
+            job.features.has_i18n = true;
+        }
         let if_case_i18n_meta = match &if_case.i18n {
             None => None,
             Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => {
@@ -872,6 +922,7 @@ fn ingest_boundary_block(
     view_xref: ir::XrefId,
     boundary_block: &t::BoundaryBlock,
 ) {
+    job.features.has_boundary = true;
     let primary_view_xref = job.allocate_view(view_xref);
     let primary_tag_name = ingest_control_flow_insertion_point(
         job,
@@ -1004,6 +1055,9 @@ fn ingest_switch_block(
             c_view_xref,
             &switch_case_group.children,
         );
+        if switch_case_group.i18n.is_some() {
+            job.features.has_i18n = true;
+        }
         let switch_case_i18n_meta = match &switch_case_group.i18n {
             None => None,
             Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => {
@@ -1093,6 +1147,9 @@ fn ingest_defer_view(
     children: Option<&[t::Node]>,
     source_span: Option<&ParseSourceSpan>,
 ) -> Option<(ir::XrefId, ir::SlotHandle)> {
+    if i18n_meta.is_some() {
+        job.features.has_i18n = true;
+    }
     let i18n_block = match i18n_meta {
         None => None,
         Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => {
@@ -1128,6 +1185,7 @@ fn ingest_defer_block(
     view_xref: ir::XrefId,
     defer_block: &t::DeferredBlock,
 ) {
+    job.features.has_defer = true;
     let own_resolver_fn = match &job.defer_meta {
         R3ComponentDeferMetadata::PerBlock { blocks } => {
             let found = blocks
@@ -1368,6 +1426,7 @@ fn ingest_defer_triggers(
 }
 
 fn ingest_icu(job: &mut ComponentCompilationJob<'_>, view_xref: ir::XrefId, icu: &t::Icu) {
+    job.features.has_i18n = true;
     let Some(msg) = is_single_i18n_icu(icu.i18n.as_ref()).cloned() else {
         panic!("Unhandled i18n metadata type for ICU: {:?}", icu.i18n);
     };
@@ -1481,6 +1540,11 @@ fn ingest_for_block(
         dollar_implicit: for_block.item.name.clone(),
     };
 
+    if for_block.i18n.is_some()
+        || for_block.empty.as_ref().is_some_and(|e| e.i18n.is_some())
+    {
+        job.features.has_i18n = true;
+    }
     let i18n_placeholder = match &for_block.i18n {
         None => None,
         Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => Some(bp.clone()),
@@ -1560,6 +1624,7 @@ fn ingest_let_declaration(
     view_xref: ir::XrefId,
     node: &t::LetDeclaration,
 ) {
+    job.features.has_let = true;
     let target = job.allocate_xref_id();
     let value_expr = convert_ast(&node.value.ast, job, Some(&node.value_span));
     let view = job.view_mut(view_xref).expect("view must exist");
@@ -1588,6 +1653,13 @@ fn convert_ast(
     match ast {
         e::AST::PropertyRead(prop) => {
             if matches!(*prop.receiver, e::AST::ImplicitReceiver(_)) {
+                if prop.name == "$any" {
+                    job.features_mut().has_any_cast = true;
+                } else if prop.name == "$safeNavigationMigration" {
+                    let f = job.features_mut();
+                    f.has_safe_nav_migration = true;
+                    f.has_safe_reads = true;
+                }
                 ir::LexicalReadExpr::new(prop.name.clone()).into_expr()
             } else {
                 o::Expression::ReadProp(o::ReadPropExpr::new(
@@ -1703,6 +1775,13 @@ fn convert_ast(
         )),
         e::AST::NonNullAssert(nna) => convert_ast(&nna.expression, job, base_source_span),
         e::AST::BindingPipe(pipe) => {
+            {
+                let f = job.features_mut();
+                f.has_pipes = true;
+                if pipe.args.len() + 1 > 4 {
+                    f.has_variadic_pipes = true;
+                }
+            }
             let pipe_xref = job.allocate_xref_id();
             let mut pipe_args = Vec::with_capacity(pipe.args.len() + 1);
             pipe_args.push(convert_ast(&pipe.exp, job, base_source_span));
@@ -1717,18 +1796,25 @@ fn convert_ast(
             )
             .into_expr()
         }
-        e::AST::SafeKeyedRead(skr) => ir::SafeKeyedReadExpr::new(
-            convert_ast(&skr.receiver, job, base_source_span),
-            convert_ast(&skr.key, job, base_source_span),
-            convert_source_span(skr.span, base_source_span),
-        )
-        .into_expr(),
-        e::AST::SafePropertyRead(spr) => ir::SafePropertyReadExpr::new(
-            convert_ast(&spr.receiver, job, base_source_span),
-            spr.name.clone(),
-        )
-        .into_expr(),
+        e::AST::SafeKeyedRead(skr) => {
+            job.features_mut().has_safe_reads = true;
+            ir::SafeKeyedReadExpr::new(
+                convert_ast(&skr.receiver, job, base_source_span),
+                convert_ast(&skr.key, job, base_source_span),
+                convert_source_span(skr.span, base_source_span),
+            )
+            .into_expr()
+        }
+        e::AST::SafePropertyRead(spr) => {
+            job.features_mut().has_safe_reads = true;
+            ir::SafePropertyReadExpr::new(
+                convert_ast(&spr.receiver, job, base_source_span),
+                spr.name.clone(),
+            )
+            .into_expr()
+        }
         e::AST::SafeCall(sc) => {
+            job.features_mut().has_safe_reads = true;
             let fn_expr = convert_ast(&sc.receiver, job, base_source_span);
             let args = sc
                 .args
@@ -1777,18 +1863,20 @@ fn convert_ast(
             p.source_span = convert_source_span(paren.span, base_source_span);
             o::Expression::Parenthesized(p)
         }
-        e::AST::RegularExpressionLiteral(re) => o::Expression::RegularExpressionLiteral(
-            o::RegularExpressionLiteralExpr::new(
+        e::AST::RegularExpressionLiteral(re) => {
+            job.features_mut().has_regex = true;
+            o::Expression::RegularExpressionLiteral(o::RegularExpressionLiteralExpr::new(
                 re.body.clone(),
                 re.flags.clone(),
                 base_source_span.cloned(),
-            ),
-        ),
+            ))
+        }
         e::AST::SpreadElement(spread) => o::Expression::SpreadElement(o::SpreadElementExpr::new(
             convert_ast(&spread.expression, job, base_source_span),
             None,
         )),
         e::AST::ArrowFunction(arrow) => {
+            job.features_mut().has_arrow_fn = true;
             let params: Vec<o::FnParam> = arrow
                 .parameters
                 .iter()
@@ -1915,7 +2003,15 @@ fn ingest_element_bindings(
     let mut bindings: Vec<IngestedBinding> = Vec::new();
     let mut i18n_attribute_binding_names: HashSet<String> = HashSet::new();
 
+    let mut has_any_i18n_binding = false;
+
     for attr in &element.attributes {
+        if attr.name.starts_with(ANIMATE_PREFIX) {
+            job.features.has_animations = true;
+        }
+        if attr.name == "ngNonBindable" {
+            job.features.has_non_bindable = true;
+        }
         let (ns, element_name) = split_ns_name(&element.name, true);
         let namespace = ns.or(match op_namespace {
             ir::Namespace::SVG => Some(SVG_NAMESPACE),
@@ -1928,6 +2024,10 @@ fn ingest_element_bindings(
         };
         let security_context = dom_schema.security_context(&schema_el_name, &attr.name, true);
         let i18n_msg = as_message(attr.i18n.as_ref());
+        if i18n_msg.is_some() {
+            job.features.has_i18n = true;
+            has_any_i18n_binding = true;
+        }
         let expr =
             convert_ast_with_interpolation(job, AstOrString::Str(&attr.value), i18n_msg.as_ref(), None);
         bindings.push(IngestedBinding::Binding(ir::create_binding_op(
@@ -1949,8 +2049,22 @@ fn ingest_element_bindings(
     }
 
     for input in &element.inputs {
+        if matches!(
+            input.r#type,
+            e::BindingType::Animation | e::BindingType::LegacyAnimation
+        ) || (input.r#type == e::BindingType::Attribute && input.name.starts_with(ANIMATE_PREFIX))
+        {
+            job.features.has_animations = true;
+        }
+        if input.r#type == e::BindingType::Attribute && input.name == "ngNonBindable" {
+            job.features.has_non_bindable = true;
+        }
         let _ = i18n_attribute_binding_names.contains(&input.name);
         let i18n_msg = as_message(input.i18n.as_ref());
+        if i18n_msg.is_some() {
+            job.features.has_i18n = true;
+            has_any_i18n_binding = true;
+        }
         let expr = convert_ast_with_interpolation(
             job,
             AstOrString::Ast(&input.value.ast),
@@ -1988,6 +2102,12 @@ fn ingest_element_bindings(
 
     for output in &element.outputs {
         assert!(!(output.r#type == e::ParsedEventType::LegacyAnimation && output.phase.is_none()), "Animation listener should have a phase");
+        if matches!(
+            output.r#type,
+            e::ParsedEventType::Animation | e::ParsedEventType::LegacyAnimation
+        ) {
+            job.features.has_animations = true;
+        }
 
         let listener_create_op: ir::CreateOp = match output.r#type {
             e::ParsedEventType::TwoWay => {
@@ -2049,14 +2169,16 @@ fn ingest_element_bindings(
     // which unconditionally allocates an `I18nAttributesOp` XrefId (later pruned if unused by
     // `remove_unused_i18n_attributes_ops`), keeping downstream XrefIds 1:1 with Angular.
     let i18n_attrs_xref = job.allocate_xref_id();
-    job.view_mut(view_xref)
-        .expect("view must exist")
-        .create
-        .push(ir::create_i18n_attributes_op(
-            i18n_attrs_xref,
-            ir::SlotHandle::new(),
-            op_xref,
-        ));
+    if has_any_i18n_binding {
+        job.view_mut(view_xref)
+            .expect("view must exist")
+            .create
+            .push(ir::create_i18n_attributes_op(
+                i18n_attrs_xref,
+                ir::SlotHandle::new(),
+                op_xref,
+            ));
+    }
 }
 
 fn ingest_template_bindings(
@@ -2165,6 +2287,12 @@ fn ingest_template_bindings(
 
     for output in &template.outputs {
         assert!(!(output.r#type == e::ParsedEventType::LegacyAnimation && output.phase.is_none()), "Animation listener should have a phase");
+        if matches!(
+            output.r#type,
+            e::ParsedEventType::Animation | e::ParsedEventType::LegacyAnimation
+        ) {
+            job.features.has_animations = true;
+        }
 
         if template_kind == Some(ir::TemplateKind::NgTemplate) {
             let create_op: ir::CreateOp = if output.r#type == e::ParsedEventType::TwoWay {
@@ -2222,14 +2350,16 @@ fn ingest_template_bindings(
 
     // Mirrors Angular's `if (bindings.some((b) => b?.i18nMessage) !== null)` in `ingest.ts:1833`.
     let i18n_attrs_xref = job.allocate_xref_id();
-    job.view_mut(view_xref)
-        .expect("view must exist")
-        .create
-        .push(ir::create_i18n_attributes_op(
-            i18n_attrs_xref,
-            ir::SlotHandle::new(),
-            op_xref,
-        ));
+    if job.features.has_i18n {
+        job.view_mut(view_xref)
+            .expect("view must exist")
+            .create
+            .push(ir::create_i18n_attributes_op(
+                i18n_attrs_xref,
+                ir::SlotHandle::new(),
+                op_xref,
+            ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2246,6 +2376,19 @@ fn create_template_binding(
     i18n_message: Option<i18n::Message>,
     source_span: &ParseSourceSpan,
 ) -> Option<IngestedBinding> {
+    if i18n_message.is_some() {
+        job.features.has_i18n = true;
+    }
+    if matches!(
+        binding_type,
+        e::BindingType::Animation | e::BindingType::LegacyAnimation
+    ) || (binding_type == e::BindingType::Attribute && name.starts_with(ANIMATE_PREFIX))
+    {
+        job.features.has_animations = true;
+    }
+    if binding_type == e::BindingType::Attribute && name == "ngNonBindable" {
+        job.features.has_non_bindable = true;
+    }
     let is_text_binding = matches!(value, AstOrString::Str(_));
 
     if template_kind == Some(ir::TemplateKind::Structural) {
@@ -2355,6 +2498,7 @@ fn make_two_way_listener_handler_ops(
     handler: &e::AST,
     handler_span: &ParseSourceSpan,
 ) -> Vec<ir::UpdateOp> {
+    job.features_mut().has_two_way = true;
     let single_handler = match handler {
         e::AST::Chain(chain) => {
             assert_eq!(
@@ -2448,6 +2592,14 @@ fn ingest_control_flow_insertion_point(
     };
 
     let dom_schema = DomElementSchemaRegistry::new();
+    for attr in attributes {
+        if attr.i18n.is_some() {
+            job.features.has_i18n = true;
+        }
+        if attr.name == "ngNonBindable" {
+            job.features.has_non_bindable = true;
+        }
+    }
     let view = job.view_mut(view_xref).expect("view must exist");
 
     for attr in attributes {

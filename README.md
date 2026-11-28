@@ -23,16 +23,16 @@ Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmar
 
 | Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **80.85 ms** (`min 79.44 ms`) | 1,144.44 ms | **`14.16x`** | **85.5 MiB** vs 426.4 MiB (**`4.99x` lower**) |
-| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **244.04 ms** (`min 236.46 ms`) | 2,634.65 ms | **`10.80x`** | **230.0 MiB** vs 589.2 MiB (**`2.56x` lower**) |
-| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **707.50 ms** (`min 694.91 ms`) | 6,366.90 ms | **`9.00x`** | **538.5 MiB** vs 884.4 MiB (**`1.64x` lower**; **`348.7 MiB`** JS-only) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **13.59 ms** (`min 13.09 ms`; `23.37 ms` 1-core) | 305.23 ms | **`22.46x`** | **114.6 MiB** vs 416.7 MiB (**`3.64x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **17.22 ms** (`min 16.91 ms`; `39.56 ms` 1-core) | 370.21 ms | **`21.50x`** | **114.6 MiB** vs 416.7 MiB (**`3.64x` lower**) |
-| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **220.43 ms** | 2,246.43 ms | **`10.19x`** | **278.0 MiB** vs 662.3 MiB (**`2.38x` lower**) |
-| **Incremental `.html` Template Rebuild (150-Component App)** | **4.75 ms** (`min 4.68 ms`) | 416.02 ms | **`87.58x`** | **278.0 MiB** vs 662.3 MiB (**`2.38x` lower**) |
-| **Incremental `.ts` Class Rebuild (150-Component App)** | **18.82 ms** (`min 18.53 ms`) | 415.71 ms | **`22.09x`** | **278.0 MiB** vs 662.3 MiB (**`2.38x` lower**) |
-| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **426.17 ms** (`min 425.97 ms`; `444.21 ms` cold) | 3,405.83 ms | **`7.99x`** (`7.67x` cold) | **427.6 MiB** vs 1,518.5 MiB (**`3.55x` lower**) |
-| **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **629.23 ms** (`min 621.47 ms`; `671.51 ms` cold) | 5,442.11 ms | **`8.65x`** (`8.10x` cold) | **667.7 MiB** vs 1,854.1 MiB (**`2.78x` lower, `-1.16 GiB`**) |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **71.10 ms** (`min 66.78 ms`) | 1,164.67 ms | **`16.38x`** | **76.3 MiB** vs 426.0 MiB (**`5.58x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **211.70 ms** (`min 204.39 ms`) | 2,601.47 ms | **`12.29x`** | **176.9 MiB** vs 590.4 MiB (**`3.34x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **579.97 ms** (`min 557.46 ms`) | 6,116.61 ms | **`10.55x`** | **456.1 MiB** vs 884.7 MiB (**`1.94x` lower, `-428.6 MiB`**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **13.85 ms** (`min 13.08 ms`; `22.98 ms` 1-core) | 309.20 ms | **`22.32x`** | **113.0 MiB** vs 415.6 MiB (**`3.68x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **18.07 ms** (`min 16.82 ms`; `38.69 ms` 1-core) | 391.33 ms | **`21.66x`** | **113.0 MiB** vs 415.6 MiB (**`3.68x` lower**) |
+| **Dev Cold Open — 150-Component App (`NgrsProgram`)** | **192.07 ms** | 2,289.70 ms | **`11.92x`** | **285.9 MiB** vs 660.2 MiB (**`2.31x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **4.32 ms** (`min 4.22 ms`) | 420.62 ms | **`97.37x`** | **285.9 MiB** vs 660.2 MiB (**`2.31x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **18.64 ms** (`min 17.82 ms`) | 423.81 ms | **`22.74x`** | **285.9 MiB** vs 660.2 MiB (**`2.31x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **409.41 ms** (`min 402.46 ms`; `420.25 ms` cold) | 3,406.44 ms | **`8.32x`** (`8.11x` cold) | **400.9 MiB** vs 1,507.6 MiB (**`3.76x` lower; `3.45x` cold**) |
+| **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **579.72 ms** (`min 574.34 ms`; `581.64 ms` cold) | 5,371.12 ms | **`9.27x`** (`9.23x` cold) | **589.6 MiB** vs 1,901.1 MiB (**`3.22x` lower, `-1.28 GiB`**) |
 
 See [`benchmarks/README.md`](./benchmarks/README.md) for instructions to reproduce all suites locally.
 

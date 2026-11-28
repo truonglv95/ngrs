@@ -229,6 +229,7 @@ where
     element_tag_cache: FxHashMap<NodeId, IndexMap<String, Option<PotentialDirective>>>,
     is_complete: bool,
     prior_results_adopted: bool,
+    retain_incremental_state: bool,
 }
 
 impl<'a, D, A, IB, MR, LMR, NMI, CSR, S, M, H>
@@ -288,6 +289,7 @@ where
             element_tag_cache: FxHashMap::default(),
             is_complete: false,
             prior_results_adopted: false,
+            retain_incremental_state: true,
         }
     }
 
@@ -557,8 +559,10 @@ where
             // SAFETY RULE 2: No `CheckerHandle` is held across `ProgramDriver::update_files`!
             self.program_driver
                 .update_files(updates, UpdateMode::Incremental);
-            self.prior_build
-                .record_successful_type_check(self.state.clone());
+            if self.retain_incremental_state {
+                self.prior_build
+                    .record_successful_type_check(self.state.clone());
+            }
             self.perf.memory(PerfCheckpoint::TtcUpdateProgram);
         });
     }
@@ -644,13 +648,16 @@ where
 
             let mut module_map = FxHashMap::default();
             for dir in data.bound_target.get_used_directives() {
-                let ng_mod = self
-                    .component_scope_reader
-                    .get_scope_for_component(&dir.r#ref.node)
-                    .and_then(|s| match s {
-                        ComponentScope::NgModule(m) => Some(m.ng_module),
-                        ComponentScope::Standalone(_) => None,
-                    });
+                let ng_mod = if dir.is_standalone {
+                    None
+                } else {
+                    self.component_scope_reader
+                        .get_scope_for_component(&dir.r#ref.node)
+                        .and_then(|s| match s {
+                            ComponentScope::NgModule(m) => Some(m.ng_module),
+                            ComponentScope::Standalone(_) => None,
+                        })
+                };
                 module_map.insert(dir.r#ref.node.id, ng_mod);
             }
 
@@ -674,6 +681,14 @@ where
         &self,
         shim_path: &AbsoluteFsPath,
     ) -> Option<(&FileTypeCheckingData, &ShimTypeCheckingData)> {
+        if let Some(stem) = shim_path.as_str().strip_suffix(".ngtypecheck.ts") {
+            let ts_candidate = AbsoluteFsPath::new_unchecked(format!("{stem}.ts"));
+            if let Some(file_record) = self.state.get(&ts_candidate)
+                && let Some(shim_record) = file_record.shim_data.get(shim_path)
+            {
+                return Some((file_record, shim_record));
+            }
+        }
         for file_record in self.state.values() {
             if let Some(shim_record) = file_record.shim_data.get(shim_path) {
                 return Some((file_record, shim_record));
@@ -1707,6 +1722,10 @@ where
 
     fn get_type_check_program(&self) -> &'static Program {
         self.program_driver.get_program()
+    }
+
+    fn set_retain_incremental_state(&mut self, retain: bool) {
+        self.retain_incremental_state = retain;
     }
 
     fn make_template_diagnostic(

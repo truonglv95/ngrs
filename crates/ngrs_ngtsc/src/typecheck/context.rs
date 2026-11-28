@@ -49,10 +49,10 @@ use super::oob::{OutOfBandDiagnosticRecorderImpl, SourceFileLookupFn};
 use super::reference_emit_environment::ReferenceEmitEnvironment;
 use super::shim::TypeCheckShimGenerator;
 use super::source::{TemplateSourceManager, TypeCheckSourceResolver};
-use super::tcb_adapter::adapt_type_check_block_metadata;
+use super::tcb_adapter::{SharedTcbAdapterCache, adapt_type_check_block_metadata};
 use super::tcb_util::{
     TcbInliningRequirement, ensure_type_check_file_preparation_imports,
-    requires_inline_type_check_block,
+    requires_inline_type_check_block_cached,
 };
 use super::type_check_file::{TCB_FUNCTION_PREFIX, TypeCheckFile};
 use super::type_constructor::{generate_inline_type_ctor, requires_inline_type_ctor};
@@ -228,6 +228,7 @@ pub struct TypeCheckContextImpl<'a, 'h> {
     file_map: IndexMap<AbsoluteFsPath, PendingFileTypeCheckingData<'a>>,
     op_map: IndexMap<P<SourceFile>, Vec<InlineOp>>,
     type_ctor_pending: FxHashSet<NodeId>,
+    shared_adapter_cache: SharedTcbAdapterCache,
 }
 
 fn create_tcb_import_manager() -> ImportManager {
@@ -272,6 +273,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             file_map: IndexMap::new(),
             op_map: IndexMap::new(),
             type_ctor_pending: FxHashSet::default(),
+            shared_adapter_cache: SharedTcbAdapterCache::default(),
         }
     }
 
@@ -870,13 +872,20 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
             }
         }
 
+        let shim_dir: &str = match shim_path.as_str().rfind('/') {
+            Some(idx) => &shim_path.as_str()[..idx],
+            None => "",
+        };
+
         let inlining_requirement = {
             let shim_file = &self.file_map[&sf_path].shim_data[&shim_path].file;
-            requires_inline_type_check_block(
+            requires_inline_type_check_block_cached(
                 &ref_,
                 &shim_file.env.emit_env,
                 &used_dependencies,
                 self.reflector,
+                shim_dir,
+                &mut self.shared_adapter_cache.can_ref_cache,
             )
         };
 
@@ -1002,6 +1011,8 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                     &meta,
                     behavior,
                     self.reflector,
+                    shim_dir,
+                    &mut self.shared_adapter_cache,
                 );
             } else {
                 shim_data.file.add_type_check_block(

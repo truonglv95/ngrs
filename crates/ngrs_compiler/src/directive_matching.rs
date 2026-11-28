@@ -2,12 +2,20 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/directive_matching.ts`
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustc_hash::FxHashMap;
+
 use crate::schema::{ElementSchemaRegistry, MATH_ML_NAMESPACE, SVG_NAMESPACE, SecurityContext};
+
+thread_local! {
+    static CSS_SELECTOR_PARSE_CACHE: RefCell<FxHashMap<String, Result<Vec<CssSelector>, String>>> =
+        RefCell::new(FxHashMap::default());
+}
 
 /// A CSS selector containing an element name, CSS classes, attribute/value pairs,
 /// and `:not(...)` negations for matching directive selectors against template nodes.
@@ -32,6 +40,26 @@ impl CssSelector {
     /// Matches Angular's `_SELECTOR_REGEXP`:
     /// `(\:not\()|(([.#]?)[-\w]+)|(?:\[([-.\w*\\$]+)(?:=(["']?)([^\]"']*)\5)?\])|(\))|(\s*,\s*)`
     pub fn parse(selector: &str) -> Result<Vec<CssSelector>, String> {
+        if selector.len() <= 256 {
+            if let Some(cached) =
+                CSS_SELECTOR_PARSE_CACHE.with(|cache| cache.borrow().get(selector).cloned())
+            {
+                return cached;
+            }
+            let parsed = Self::parse_uncached(selector);
+            CSS_SELECTOR_PARSE_CACHE.with(|cache| {
+                let mut map = cache.borrow_mut();
+                if map.len() >= 4096 {
+                    map.clear();
+                }
+                map.insert(selector.to_owned(), parsed.clone());
+            });
+            return parsed;
+        }
+        Self::parse_uncached(selector)
+    }
+
+    fn parse_uncached(selector: &str) -> Result<Vec<CssSelector>, String> {
         let mut results: Vec<CssSelector> = Vec::new();
         let add_result = |res: &mut Vec<CssSelector>, mut css_sel: CssSelector| {
             if !css_sel.not_selectors.is_empty()

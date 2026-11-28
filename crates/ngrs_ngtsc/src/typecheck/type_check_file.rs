@@ -461,6 +461,8 @@ impl<'a> TypeCheckFile<'a> {
         meta: &TypeCheckBlockMetadata,
         generic_context_behavior: TcbGenericContextBehavior,
         reflector: &dyn ReflectionHost,
+        shim_dir: &str,
+        shared_cache: &mut super::tcb_adapter::SharedTcbAdapterCache,
     ) {
         let fn_id = format!("{TCB_FUNCTION_PREFIX}{}", self.next_tcb_id);
         self.next_tcb_id += 1;
@@ -471,6 +473,8 @@ impl<'a> TypeCheckFile<'a> {
             &mut self.env,
             reflector,
             generic_context_behavior,
+            shim_dir,
+            shared_cache,
         );
         self.deferred_blocks.push(DeferredTcbBlock {
             fn_id,

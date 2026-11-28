@@ -9,7 +9,7 @@ use crate::render3::view::util::{CONTEXT_NAME, RENDER_FLAGS};
 use super::super::ir::{self, Op};
 use super::compilation::{
     CompilationJobKind as Kind, ComponentCompilationJob, HostBindingCompilationJob,
-    ViewCompilationUnit,
+    TemplateJobFeatures, ViewCompilationUnit,
 };
 use super::phases::{
     any_cast::delete_any_casts,
@@ -100,8 +100,64 @@ enum PhaseRunner {
 }
 
 #[derive(Clone, Copy)]
+enum PhaseGate {
+    Always,
+    I18n,
+    Defer,
+    Let,
+    Boundary,
+    ForeignComponent,
+    NgContent,
+    NonHtmlNamespace,
+    Animations,
+    NonBindable,
+    TwoWay,
+    Pipes,
+    VariadicPipes,
+    Regex,
+    ArrowFn,
+    AnyCast,
+    SafeNavMigration,
+    SafeReads,
+    DebugLocations,
+}
+
+impl PhaseGate {
+    #[inline]
+    fn enabled_for_component(self, f: &TemplateJobFeatures, enable_debug_locations: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::I18n => f.has_i18n,
+            Self::Defer => f.has_defer,
+            Self::Let => f.has_let,
+            Self::Boundary => f.has_boundary,
+            Self::ForeignComponent => f.has_foreign_component,
+            Self::NgContent => f.has_ng_content,
+            Self::NonHtmlNamespace => f.has_non_html_namespace,
+            Self::Animations => f.has_animations,
+            Self::NonBindable => f.has_non_bindable,
+            Self::TwoWay => f.has_two_way,
+            Self::Pipes => f.has_pipes,
+            Self::VariadicPipes => f.has_variadic_pipes,
+            Self::Regex => f.has_regex,
+            Self::ArrowFn => f.has_arrow_fn,
+            Self::AnyCast => f.has_any_cast,
+            Self::SafeNavMigration => f.has_safe_nav_migration,
+            Self::SafeReads => f.has_safe_reads,
+            Self::DebugLocations => enable_debug_locations,
+        }
+    }
+
+    #[inline]
+    fn enabled_for_host(self, f: &TemplateJobFeatures) -> bool {
+        self.enabled_for_component(f, false)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Phase {
     kind: Kind,
+    gate: PhaseGate,
     runner: PhaseRunner,
 }
 
@@ -109,6 +165,17 @@ macro_rules! phase_both {
     ($fn_name:ident) => {
         Phase {
             kind: Kind::Both,
+            gate: PhaseGate::Always,
+            runner: PhaseRunner::Both {
+                comp: |job| $fn_name(job),
+                host: |job| $fn_name(job),
+            },
+        }
+    };
+    ($gate:ident : $fn_name:ident) => {
+        Phase {
+            kind: Kind::Both,
+            gate: PhaseGate::$gate,
             runner: PhaseRunner::Both {
                 comp: |job| $fn_name(job),
                 host: |job| $fn_name(job),
@@ -118,6 +185,7 @@ macro_rules! phase_both {
     ($comp_fn:ident, $host_fn:ident) => {
         Phase {
             kind: Kind::Both,
+            gate: PhaseGate::Always,
             runner: PhaseRunner::Both {
                 comp: |job| $comp_fn(job),
                 host: |job| $host_fn(job),
@@ -130,6 +198,14 @@ macro_rules! phase_tmpl {
     ($fn_name:ident) => {
         Phase {
             kind: Kind::Tmpl,
+            gate: PhaseGate::Always,
+            runner: PhaseRunner::Tmpl(|job| $fn_name(job)),
+        }
+    };
+    ($gate:ident : $fn_name:ident) => {
+        Phase {
+            kind: Kind::Tmpl,
+            gate: PhaseGate::$gate,
             runner: PhaseRunner::Tmpl(|job| $fn_name(job)),
         }
     };
@@ -139,6 +215,7 @@ macro_rules! phase_host {
     ($fn_name:ident) => {
         Phase {
             kind: Kind::Host,
+            gate: PhaseGate::Always,
             runner: PhaseRunner::Host(|job| $fn_name(job)),
         }
     };
@@ -146,81 +223,81 @@ macro_rules! phase_host {
 
 /// Ordered 75-phase transformation pipeline matching `emit.ts` lines 113-189.
 const PHASES: &[Phase; 75] = &[
-    phase_tmpl!(resolve_foreign_content),
-    phase_tmpl!(remove_content_selectors),
-    phase_both!(optimize_regular_expressions),
+    phase_tmpl!(ForeignComponent: resolve_foreign_content),
+    phase_tmpl!(NgContent: remove_content_selectors),
+    phase_both!(Regex: optimize_regular_expressions),
     phase_host!(parse_host_style_properties),
-    phase_tmpl!(emit_namespace_changes),
-    phase_tmpl!(propagate_i18n_blocks),
-    phase_tmpl!(wrap_i18n_icus),
+    phase_tmpl!(NonHtmlNamespace: emit_namespace_changes),
+    phase_tmpl!(I18n: propagate_i18n_blocks),
+    phase_tmpl!(I18n: wrap_i18n_icus),
     phase_both!(deduplicate_text_bindings),
     phase_both!(specialize_style_bindings),
     phase_both!(specialize_bindings),
     phase_tmpl!(specialize_control_properties),
-    phase_both!(convert_animations),
+    phase_both!(Animations: convert_animations),
     phase_both!(extract_attributes),
-    phase_tmpl!(create_i18n_contexts),
+    phase_tmpl!(I18n: create_i18n_contexts),
     phase_both!(parse_extracted_styles),
     phase_tmpl!(remove_empty_bindings),
     phase_both!(collapse_singleton_interpolations),
     phase_both!(order_ops),
     phase_tmpl!(generate_conditional_expressions),
-    phase_tmpl!(generate_boundary_conditions),
-    phase_tmpl!(create_pipes),
-    phase_tmpl!(configure_defer_instructions),
-    phase_tmpl!(insert_incremental_hydration_runtime),
-    phase_tmpl!(create_variadic_pipes),
-    phase_both!(generate_arrow_functions),
+    phase_tmpl!(Boundary: generate_boundary_conditions),
+    phase_tmpl!(Pipes: create_pipes),
+    phase_tmpl!(Defer: configure_defer_instructions),
+    phase_tmpl!(Defer: insert_incremental_hydration_runtime),
+    phase_tmpl!(VariadicPipes: create_variadic_pipes),
+    phase_both!(ArrowFn: generate_arrow_functions),
     phase_both!(generate_pure_literal_structures),
-    phase_tmpl!(generate_projection_defs),
-    phase_tmpl!(generate_local_let_references),
+    phase_tmpl!(NgContent: generate_projection_defs),
+    phase_tmpl!(Let: generate_local_let_references),
     phase_tmpl!(generate_variables),
-    phase_tmpl!(resolve_boundaries),
+    phase_tmpl!(Boundary: resolve_boundaries),
     phase_tmpl!(save_and_restore_view),
-    phase_both!(delete_any_casts),
-    phase_both!(remove_safe_navigation_migration),
+    phase_both!(AnyCast: delete_any_casts),
+    phase_both!(SafeNavMigration: remove_safe_navigation_migration),
     phase_both!(resolve_dollar_event),
     phase_tmpl!(generate_track_variables),
-    phase_tmpl!(remove_illegal_let_references),
+    phase_tmpl!(Let: remove_illegal_let_references),
     phase_both!(resolve_names),
     phase_tmpl!(remove_illegal_track_references),
-    phase_tmpl!(resolve_defer_target_names),
-    phase_tmpl!(transform_two_way_binding_set),
+    phase_tmpl!(Defer: resolve_defer_target_names),
+    phase_tmpl!(TwoWay: transform_two_way_binding_set),
     phase_tmpl!(optimize_track_fns),
     phase_both!(resolve_contexts),
     phase_both!(resolve_sanitizers),
     phase_tmpl!(lift_local_refs),
-    phase_both!(expand_safe_reads),
+    phase_both!(SafeReads: expand_safe_reads),
     phase_both!(strip_nonrequired_parentheses),
     phase_both!(generate_temporary_variables),
     phase_both!(optimize_variables),
-    phase_both!(optimize_store_let),
-    phase_tmpl!(convert_i18n_text),
-    phase_tmpl!(convert_i18n_bindings),
-    phase_tmpl!(remove_unused_i18n_attributes_ops),
-    phase_tmpl!(assign_i18n_slot_dependencies),
-    phase_tmpl!(apply_i18n_expressions),
+    phase_both!(Let: optimize_store_let),
+    phase_tmpl!(I18n: convert_i18n_text),
+    phase_tmpl!(I18n: convert_i18n_bindings),
+    phase_tmpl!(I18n: remove_unused_i18n_attributes_ops),
+    phase_tmpl!(I18n: assign_i18n_slot_dependencies),
+    phase_tmpl!(I18n: apply_i18n_expressions),
     phase_tmpl!(allocate_slots),
-    phase_tmpl!(resolve_i18n_element_placeholders),
-    phase_tmpl!(resolve_i18n_expression_placeholders),
-    phase_tmpl!(extract_i18n_messages),
-    phase_tmpl!(collect_i18n_consts),
-    phase_tmpl!(resolve_i18n_attr_sanitizers),
+    phase_tmpl!(I18n: resolve_i18n_element_placeholders),
+    phase_tmpl!(I18n: resolve_i18n_expression_placeholders),
+    phase_tmpl!(I18n: extract_i18n_messages),
+    phase_tmpl!(I18n: collect_i18n_consts),
+    phase_tmpl!(I18n: resolve_i18n_attr_sanitizers),
     phase_tmpl!(collect_const_expressions),
     phase_both!(
         collect_element_consts_for_component,
         collect_element_consts_for_host
     ),
-    phase_tmpl!(remove_i18n_contexts),
+    phase_tmpl!(I18n: remove_i18n_contexts),
     phase_both!(count_variables),
     phase_tmpl!(generate_advance),
     phase_both!(name_functions_and_variables),
-    phase_tmpl!(resolve_defer_deps_fns),
+    phase_tmpl!(Defer: resolve_defer_deps_fns),
     phase_tmpl!(merge_next_context_expressions),
     phase_tmpl!(generate_ng_container_ops),
     phase_tmpl!(collapse_empty_instructions),
-    phase_tmpl!(attach_source_locations),
-    phase_tmpl!(disable_bindings),
+    phase_tmpl!(DebugLocations: attach_source_locations),
+    phase_tmpl!(NonBindable: disable_bindings),
     phase_both!(extract_pure_functions),
     phase_both!(reify_component, reify_host),
     phase_both!(chain),
@@ -234,7 +311,11 @@ pub trait TransformJob {
 impl TransformJob for ComponentCompilationJob<'_> {
     fn run_phases(&mut self, kind: Kind) {
         for phase in PHASES {
-            if phase.kind == kind || phase.kind == Kind::Both {
+            if (phase.kind == kind || phase.kind == Kind::Both)
+                && phase
+                    .gate
+                    .enabled_for_component(&self.features, self.enable_debug_locations)
+            {
                 match phase.runner {
                     PhaseRunner::Both { comp, .. } | PhaseRunner::Tmpl(comp) => comp(self),
                     PhaseRunner::Host(_) => {
@@ -249,7 +330,9 @@ impl TransformJob for ComponentCompilationJob<'_> {
 impl TransformJob for HostBindingCompilationJob<'_> {
     fn run_phases(&mut self, kind: Kind) {
         for phase in PHASES {
-            if phase.kind == kind || phase.kind == Kind::Both {
+            if (phase.kind == kind || phase.kind == Kind::Both)
+                && phase.gate.enabled_for_host(&self.features)
+            {
                 match phase.runner {
                     PhaseRunner::Both { host, .. } | PhaseRunner::Host(host) => host(self),
                     PhaseRunner::Tmpl(_) => {

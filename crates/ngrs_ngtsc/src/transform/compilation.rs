@@ -1046,6 +1046,97 @@ impl<'a> TraitCompiler<'a> {
         pools
     }
 
+    /// Returns `true` when `@Component` compilation can stream inside the fused JS Rayon worker
+    /// instead of running a separate bulk `precompile_components_parallel` barrier.
+    pub fn can_stream_components_in_emit(&self) -> bool {
+        self.compilation_mode != CompilationMode::Partial
+            && !self.emit_declaration_only
+            && self.handlers_by_name.contains_key("ComponentDecoratorHandler")
+    }
+
+    /// Extracts streaming `@Component` compilation inputs for `sf` (and registers `.d.ts`
+    /// [`IvyDeclarationField`]s immediately on the main thread) when every matched class in `sf`
+    /// is a top-level error-free `@Component` with `streaming_shell.is_some()`.
+    pub fn try_prepare_streaming_file_components(
+        &self,
+        sf: P<SourceFile>,
+    ) -> Option<Vec<(P<Node>, PreparedComponentPrecompile, Vec<P<Node>>)>> {
+        if !self.can_stream_components_in_emit() {
+            return None;
+        }
+        let comp_handler_idx = *self.handlers_by_name.get("ComponentDecoratorHandler")?;
+        let class_set = self.file_to_classes.get(&sf)?;
+        if class_set.is_empty() {
+            return None;
+        }
+
+        let mut top_level_classes: Vec<ClassDeclaration> = Vec::with_capacity(class_set.len());
+        for &stmt in sf.statements().nodes() {
+            if let Some(cls) = self.reflector.as_class_declaration(stmt)
+                && class_set.contains(&cls)
+            {
+                top_level_classes.push(cls);
+            }
+        }
+        if top_level_classes.len() != class_set.len() {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(top_level_classes.len());
+        for cls in &top_level_classes {
+            let record = self.classes.get(cls)?;
+            let mut active_comp: Option<PreparedComponentPrecompile> = None;
+            for tr in &record.traits {
+                if tr.state != TraitState::Resolved
+                    || contains_errors(tr.analysis_diagnostics.as_deref())
+                    || contains_errors(tr.resolve_diagnostics.as_deref())
+                {
+                    continue;
+                }
+                if tr.handler_name != "ComponentDecoratorHandler" {
+                    return None;
+                }
+                let analysis = tr.analysis.as_ref()?;
+                let prep = self.handlers[comp_handler_idx].prepare_component_precompile_erased(
+                    cls,
+                    analysis,
+                    tr.resolution.as_ref(),
+                    self.compilation_mode,
+                )?;
+                if prep.streaming_shell.is_none() || active_comp.is_some() {
+                    return None;
+                }
+                active_comp = Some(prep);
+            }
+            let prep = active_comp?;
+            let decs_to_remove = self.decorators_for(cls.node, None);
+            out.push((cls.node, prep, decs_to_remove));
+        }
+
+        let dts_tx = self.dts_transforms.get_ivy_declaration_transform(sf);
+        for (_, prep, _) in &out {
+            let shell = prep
+                .streaming_shell
+                .as_ref()
+                .expect("checked streaming_shell.is_some()");
+            let mut dts_fields = Vec::with_capacity(2 + shell.input_transform_fields.len());
+            dts_fields.push(IvyDeclarationField::from(&shell.fac));
+            dts_fields.push(IvyDeclarationField::new(
+                "ɵcmp",
+                ngrs_compiler::render3::view::compiler::create_component_type(&prep.meta),
+            ));
+            dts_fields.extend(
+                shell
+                    .input_transform_fields
+                    .iter()
+                    .map(IvyDeclarationField::from),
+            );
+            dts_tx.add_fields(prep.class_decl.clone(), dts_fields);
+        }
+
+        Some(out)
+    }
+
     /// Compiles all resolved, error-free traits on `clazz` into static Ivy [`CompileResult`]s and
     /// registers their `.d.ts` declaration types in [`DtsTransformRegistry`].
     pub fn compile(

@@ -1606,6 +1606,10 @@ pub trait TemplateTypeChecker {
         self.get_diagnostics_for_file(sf, optimize_for)
     }
 
+    /// Configures whether internal `FileTypeCheckingData` snapshots should be cloned into
+    /// `IncrementalBuild` after updating the type-check program (disabled in one-shot CLI mode).
+    fn set_retain_incremental_state(&mut self, _retain: bool) {}
+
     /// Constructs a [`TemplateDiagnostic`] for `source_span` in `clazz`'s template.
     fn make_template_diagnostic(
         &self,

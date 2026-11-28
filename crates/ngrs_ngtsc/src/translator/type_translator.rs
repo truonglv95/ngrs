@@ -793,3 +793,169 @@ fn expression_to_entity_name(factory: &NodeFactory, expr: P<Node>) -> Option<P<N
     }
     None
 }
+
+fn can_translate_wrapped_type_node_parallel(node: P<Node>) -> bool {
+    if is_type_reference_node(node) {
+        let tr = node.as_type_reference_node();
+        let name = tr.type_name();
+        if !is_identifier(name)
+            || !crate::reflection::typescript::can_resolve_bound_identifier_parallel(name)
+        {
+            return false;
+        }
+        return tr.type_arguments().is_none_or(|args| {
+            args.nodes()
+                .iter()
+                .all(|&arg| can_translate_wrapped_type_node_parallel(arg))
+        });
+    }
+    if is_type_query_node(node) {
+        let tq = node.as_type_query_node();
+        let expr_name = tq.expr_name();
+        if !is_identifier(expr_name)
+            || !crate::reflection::typescript::can_resolve_bound_identifier_parallel(expr_name)
+        {
+            return false;
+        }
+        return tq.type_arguments().is_none_or(|args| {
+            args.nodes()
+                .iter()
+                .all(|&arg| can_translate_wrapped_type_node_parallel(arg))
+        });
+    }
+    if tsrs_ast::is_literal_type_node(node) {
+        let lit = node.as_literal_type_node().literal();
+        return is_literal_expression(lit) || matches!(lit.kind(), Kind::NullKeyword | Kind::TrueKeyword | Kind::FalseKeyword);
+    }
+    matches!(
+        node.kind(),
+        Kind::AnyKeyword
+            | Kind::UnknownKeyword
+            | Kind::StringKeyword
+            | Kind::NumberKeyword
+            | Kind::BooleanKeyword
+            | Kind::NeverKeyword
+            | Kind::VoidKeyword
+            | Kind::UndefinedKeyword
+            | Kind::NullKeyword
+            | Kind::ObjectKeyword
+    )
+}
+
+fn can_translate_type_expr_parallel(expr: &Expression) -> bool {
+    match expr {
+        Expression::ReadVar(_) | Expression::Literal(_) => true,
+        Expression::External(ext) => ext
+            .type_params
+            .as_deref()
+            .is_none_or(|ps| ps.iter().all(can_translate_output_type_parallel)),
+        Expression::LiteralArray(arr) => arr.entries.iter().all(can_translate_type_expr_parallel),
+        Expression::LiteralMap(map) => map.entries.iter().all(|entry| match entry {
+            LiteralMapEntry::Property(prop) => can_translate_type_expr_parallel(&prop.value),
+            LiteralMapEntry::Spread(_) => false,
+        }),
+        Expression::Typeof(t) => can_translate_type_expr_parallel(&t.expr),
+        Expression::SpreadElement(s) => can_translate_type_expr_parallel(&s.expression),
+        Expression::WrappedNode(w) => {
+            let Some(node) = unwrap_node_from_wrapped(&w.node) else {
+                return false;
+            };
+            if is_identifier(node) {
+                crate::reflection::typescript::can_resolve_bound_identifier_parallel(node)
+            } else if is_type_node(node) {
+                can_translate_wrapped_type_node_parallel(node)
+            } else {
+                is_literal_expression(node) || is_type_parameter_declaration(node)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `r#type` can be translated to a `.d.ts` `TypeNode` on any Rayon worker thread
+/// via [`translate_type_parallel`] without touching `ReflectionHost` or `ReferenceEmitter`.
+pub fn can_translate_output_type_parallel(r#type: &Type) -> bool {
+    match r#type {
+        Type::Builtin(b) => b.name != BuiltinTypeName::Inferred,
+        Type::Array(a) => can_translate_output_type_parallel(&a.of),
+        Type::Map(m) => m
+            .value_type
+            .as_deref()
+            .is_none_or(can_translate_output_type_parallel),
+        Type::Expression(e) => {
+            can_translate_type_expr_parallel(&e.value)
+                && e.type_params
+                    .as_deref()
+                    .is_none_or(|ps| ps.iter().all(can_translate_output_type_parallel))
+        }
+        Type::Transplanted(_) => false,
+    }
+}
+
+struct ParallelBoundReflectionHost;
+
+impl ReflectionHost for ParallelBoundReflectionHost {
+    fn get_decorators_of_declaration(&self, _decl: P<Node>) -> Option<Vec<crate::reflection::Decorator>> {
+        None
+    }
+    fn get_members_of_class(
+        &self,
+        _clazz: &crate::reflection::ClassDeclaration,
+    ) -> Vec<crate::reflection::ClassMember> {
+        Vec::new()
+    }
+    fn get_constructor_parameters(
+        &self,
+        _clazz: &crate::reflection::ClassDeclaration,
+    ) -> Option<Vec<crate::reflection::CtorParameter>> {
+        None
+    }
+    fn get_definition_of_function(&self, _fn_node: P<Node>) -> Option<crate::reflection::FunctionDefinition> {
+        None
+    }
+    fn get_import_of_identifier(&self, id: P<Node>) -> Option<crate::reflection::Import> {
+        crate::reflection::typescript::try_bound_direct_import_lookup(id, false).flatten()
+    }
+    fn get_declaration_of_identifier(&self, _id: P<Node>) -> Option<crate::reflection::Declaration> {
+        unreachable!("TransplantedType excluded by can_translate_output_type_parallel")
+    }
+    fn get_exports_of_module(
+        &self,
+        _module: P<Node>,
+    ) -> Option<indexmap::IndexMap<String, crate::reflection::Declaration>> {
+        None
+    }
+    fn is_class(&self, node: P<Node>) -> bool {
+        tsrs_ast::is_class_declaration(node)
+    }
+    fn has_base_class(&self, _clazz: &crate::reflection::ClassDeclaration) -> bool {
+        false
+    }
+    fn get_base_class_expression(&self, _clazz: &crate::reflection::ClassDeclaration) -> Option<P<Node>> {
+        None
+    }
+    fn get_generic_arity_of_class(&self, _clazz: &crate::reflection::ClassDeclaration) -> Option<usize> {
+        None
+    }
+    fn get_variable_value(&self, _declaration: P<Node>) -> Option<P<Node>> {
+        None
+    }
+    fn is_statically_exported(&self, _decl: P<Node>) -> bool {
+        false
+    }
+    fn get_adjacent_name_of_class(&self, clazz: &crate::reflection::ClassDeclaration) -> P<Node> {
+        clazz.name_node
+    }
+}
+
+/// Thread-safe parallel counterpart of [`translate_type`] for Output AST [`Type`]s verified by
+/// [`can_translate_output_type_parallel`].
+pub fn translate_type_parallel(
+    r#type: &Type,
+    context_file: P<SourceFile>,
+    imports: &mut ImportManager,
+) -> P<Node> {
+    let host = ParallelBoundReflectionHost;
+    let empty_emitter = ReferenceEmitter::new(Vec::new());
+    translate_type(r#type, context_file, &host, &empty_emitter, imports)
+}

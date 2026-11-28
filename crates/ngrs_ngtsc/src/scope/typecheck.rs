@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ngrs_compiler::core::SchemaMetadata;
@@ -102,11 +103,14 @@ struct CachedScopeCore {
 /// checking.
 ///
 /// Mirrors `TypeCheckScopeRegistry` in `@angular/compiler-cli/src/ngtsc/scope/src/typecheck.ts`.
+type CachedMatcherEntry = Option<(Arc<Vec<CssSelector>>, Vec<DirectiveMeta>)>;
+
 pub struct TypeCheckScopeRegistry<S, M, H> {
     scope_reader: S,
     meta_reader: M,
     host_directives_resolver: H,
     flattened_directive_meta_cache: RefCell<FxHashMap<ClassDeclaration, DirectiveMeta>>,
+    directive_matcher_entry_cache: RefCell<FxHashMap<ClassDeclaration, CachedMatcherEntry>>,
     scope_cache: RefCell<FxHashMap<ClassDeclaration, CachedScopeCore>>,
 }
 
@@ -125,6 +129,7 @@ where
             host_directives_resolver: meta_reader.clone(),
             meta_reader,
             flattened_directive_meta_cache: RefCell::new(FxHashMap::default()),
+            directive_matcher_entry_cache: RefCell::new(FxHashMap::default()),
             scope_cache: RefCell::new(FxHashMap::default()),
         }
     }
@@ -167,6 +172,7 @@ where
             meta_reader,
             host_directives_resolver,
             flattened_directive_meta_cache: RefCell::new(FxHashMap::default()),
+            directive_matcher_entry_cache: RefCell::new(FxHashMap::default()),
             scope_cache: RefCell::new(FxHashMap::default()),
         }
     }
@@ -316,6 +322,53 @@ where
         Some(meta)
     }
 
+    fn get_cached_matcher_entry(&self, meta: &DirectiveMeta) -> CachedMatcherEntry {
+        if !meta.is_explicitly_deferred {
+            if let Some(cached) = self
+                .directive_matcher_entry_cache
+                .borrow()
+                .get(&meta.r#ref.node)
+            {
+                let mut entry = cached.clone();
+                if let Some((_, selectables)) = &mut entry
+                    && let Some(self_dir) = selectables.last_mut()
+                {
+                    self_dir.r#ref = meta.r#ref.clone();
+                }
+                return entry;
+            }
+            let computed = (|| {
+                let selector = meta.selector.as_deref()?;
+                let ext_meta = self.get_type_check_directive_metadata(&meta.r#ref)?;
+                let directive_meta =
+                    apply_explicitly_deferred_directive(ext_meta, meta.r#ref.clone(), false, None);
+                let parsed = CssSelector::parse(selector).ok()?;
+                Some((
+                    Arc::new(parsed),
+                    self.combine_with_host_directives(&directive_meta),
+                ))
+            })();
+            self.directive_matcher_entry_cache
+                .borrow_mut()
+                .insert(meta.r#ref.node.clone(), computed.clone());
+            return computed;
+        }
+
+        let selector = meta.selector.as_deref()?;
+        let ext_meta = self.get_type_check_directive_metadata(&meta.r#ref)?;
+        let directive_meta = apply_explicitly_deferred_directive(
+            ext_meta,
+            meta.r#ref.clone(),
+            meta.is_explicitly_deferred,
+            meta.deferred_blocks.clone(),
+        );
+        let parsed = CssSelector::parse(selector).ok()?;
+        Some((
+            Arc::new(parsed),
+            self.combine_with_host_directives(&directive_meta),
+        ))
+    }
+
     fn get_selector_matcher(
         &self,
         all_dependencies: &[StandaloneScopeDependency],
@@ -326,23 +379,8 @@ where
             let StandaloneScopeDependency::Directive(meta) = dep else {
                 continue;
             };
-            let Some(selector) = meta.selector.as_deref() else {
-                continue;
-            };
-            let Some(ext_meta) = self.get_type_check_directive_metadata(&meta.r#ref) else {
-                continue;
-            };
-            let directive_meta = apply_explicitly_deferred_directive(
-                ext_meta,
-                meta.r#ref.clone(),
-                meta.is_explicitly_deferred,
-                meta.deferred_blocks.clone(),
-            );
-            if let Ok(parsed) = CssSelector::parse(selector) {
-                matcher.add_selectables(
-                    &parsed,
-                    self.combine_with_host_directives(&directive_meta),
-                );
+            if let Some((parsed, selectables)) = self.get_cached_matcher_entry(meta) {
+                matcher.add_selectables(&parsed, selectables);
             }
         }
 
@@ -360,8 +398,8 @@ where
 /// threads without touching [`TypeCheckScopeRegistry`]'s `RefCell` caches.
 #[derive(Debug, Clone)]
 pub struct PreparedTypeCheckScope {
-    /// `(selector, combined_directives_with_host_directives)` pairs for [`SelectorMatcher`].
-    pub matcher_entries: Vec<(String, Vec<DirectiveMeta>)>,
+    /// `(parsed_selectors, combined_directives_with_host_directives)` pairs for [`SelectorMatcher`].
+    pub matcher_entries: Vec<(Arc<Vec<CssSelector>>, Vec<DirectiveMeta>)>,
     /// [`SelectorlessMatcher`] projected to `ngrs_compiler`'s [`T2ForeignComponentMeta`].
     pub t2_foreign_matcher: Option<SelectorlessMatcher<T2ForeignComponentMeta>>,
     /// Available pipes keyed by pipe template name (`@Pipe({ name })`).
@@ -383,10 +421,8 @@ impl PreparedTypeCheckScope {
             return None;
         }
         let mut matcher = SelectorMatcher::new();
-        for (selector, selectables) in &self.matcher_entries {
-            if let Ok(parsed) = CssSelector::parse(selector) {
-                matcher.add_selectables(&parsed, selectables.clone());
-            }
+        for (parsed, selectables) in &self.matcher_entries {
+            matcher.add_selectables(parsed, selectables.clone());
         }
         Some(matcher)
     }
@@ -469,19 +505,8 @@ where
         for dep in all_dependencies {
             match dep {
                 StandaloneScopeDependency::Directive(meta) => {
-                    if let Some(selector) = meta.selector.as_deref()
-                        && let Some(ext_meta) = self.get_type_check_directive_metadata(&meta.r#ref)
-                    {
-                        let directive_meta = apply_explicitly_deferred_directive(
-                            ext_meta,
-                            meta.r#ref.clone(),
-                            meta.is_explicitly_deferred,
-                            meta.deferred_blocks.clone(),
-                        );
-                        matcher_entries.push((
-                            selector.to_owned(),
-                            self.combine_with_host_directives(&directive_meta),
-                        ));
+                    if let Some(entry) = self.get_cached_matcher_entry(&meta) {
+                        matcher_entries.push(entry);
                     }
                 }
                 StandaloneScopeDependency::Pipe(pipe) => {

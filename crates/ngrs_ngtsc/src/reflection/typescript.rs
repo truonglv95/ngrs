@@ -616,47 +616,8 @@ impl<'a> TypeScriptReflectionHost<'a> {
     }
 
     fn get_direct_import_of_identifier(&self, id: P<Node>) -> Option<Import> {
-        // Fast zero-checker binder lookup for standard `.ts` files without `declare module`:
-        // every ES `ImportDeclaration` is top-level and bound into `sf.locals()`, avoiding spinning
-        // up `CheckerPool` or locking checkers across thousands of identifier inspections!
-        if let Some(sf) = tsrs_ast::get_source_file_of_node(id)
-            && !sf.is_declaration_file()
-            && !sf
-                .statements()
-                .nodes()
-                .iter()
-                .any(|&s| s.kind() == Kind::ModuleDeclaration)
-        {
-            if sf.symbol().is_none() {
-                tsrs_binder::bind_source_file(sf);
-            }
-            if let Some(locals) = sf.locals() {
-                let top_sym = (*locals).get(id.text())?;
-                if top_sym.declarations().len() != 1 {
-                    return None;
-                }
-                let decl = top_sym.declarations()[0];
-                let import_decl = get_containing_import_declaration(decl)?;
-                let is_member_rhs = id.parent().is_some_and(|p| {
-                    (p.kind() == Kind::PropertyAccessExpression
-                        && p.as_property_access_expression().name() == id)
-                        || (p.kind() == Kind::QualifiedName && p.as_qualified_name().right() == id)
-                        || (p.kind() == Kind::PropertyAssignment
-                            && p.as_property_assignment().name() == id)
-                });
-                if is_member_rhs {
-                    return None;
-                }
-                if !is_shadowed_locally(id, id.text()) {
-                    let spec = import_decl.as_import_declaration().module_specifier();
-                    return tsrs_ast::is_string_literal(spec).then(|| Import {
-                        name: get_exported_name(decl, id),
-                        from: spec.text().to_string(),
-                        node: import_decl,
-                    });
-                }
-                return None;
-            }
+        if let Some(res) = try_bound_direct_import_lookup(id, true) {
+            return res;
         }
 
         if let Some(symbol) = self.checker_symbol_at_location(id) {
@@ -1976,4 +1937,86 @@ fn collect_syntactic_exports_of_source_file(
     }
 
     exports
+}
+
+/// Pure read-only lookup of a direct ES import on an already-bound non-`.d.ts` `SourceFile`
+/// (`Some(Some(imp))` = imported, `Some(None)` = definitely local/unimported, `None` = requires
+/// `ReflectionHost` / `Checker`).
+pub(crate) fn try_bound_direct_import_lookup(
+    id: P<Node>,
+    allow_bind_if_needed: bool,
+) -> Option<Option<Import>> {
+    let sf = tsrs_ast::get_source_file_of_node(id)?;
+    if sf.is_declaration_file()
+        || sf
+            .statements()
+            .nodes()
+            .iter()
+            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+    {
+        return None;
+    }
+    let is_member_rhs = id.parent().is_some_and(|p| {
+        (p.kind() == Kind::PropertyAccessExpression
+            && p.as_property_access_expression().name() == id)
+            || (p.kind() == Kind::QualifiedName && p.as_qualified_name().right() == id)
+            || (p.kind() == Kind::PropertyAssignment && p.as_property_assignment().name() == id)
+    });
+    if is_member_rhs || is_shadowed_locally(id, id.text()) {
+        return Some(None);
+    }
+    if sf.symbol().is_none() {
+        if !allow_bind_if_needed {
+            let Some(binding) =
+                crate::reflection::type_to_value::find_syntactic_import_binding(sf, id.text())
+            else {
+                return Some(None);
+            };
+            let Some(import_decl) = get_containing_import_declaration(binding) else {
+                return Some(None);
+            };
+            let spec = import_decl.as_import_declaration().module_specifier();
+            return Some(tsrs_ast::is_string_literal(spec).then(|| Import {
+                name: get_exported_name(binding, id),
+                from: spec.text().to_string(),
+                node: import_decl,
+            }));
+        }
+        tsrs_binder::bind_source_file(sf);
+    }
+    let locals = sf.locals()?;
+    let Some(top_sym) = (*locals).get(id.text()) else {
+        return Some(None);
+    };
+    if top_sym.declarations().len() != 1 {
+        return Some(None);
+    }
+    let decl = top_sym.declarations()[0];
+    let Some(import_decl) = get_containing_import_declaration(decl) else {
+        return Some(None);
+    };
+    let spec = import_decl.as_import_declaration().module_specifier();
+    Some(tsrs_ast::is_string_literal(spec).then(|| Import {
+        name: get_exported_name(decl, id),
+        from: spec.text().to_string(),
+        node: import_decl,
+    }))
+}
+
+pub(crate) fn can_resolve_bound_identifier_parallel(id: P<Node>) -> bool {
+    if !tsrs_ast::is_identifier(id) {
+        return false;
+    }
+    if id.parent().is_none() {
+        return true;
+    }
+    let is_namespaced_rhs = id.parent().is_some_and(|p| {
+        (tsrs_ast::is_qualified_name(p) && p.as_qualified_name().right() == id)
+            || (tsrs_ast::is_property_access_expression(p)
+                && p.as_property_access_expression().name() == id)
+    });
+    if is_namespaced_rhs {
+        return false;
+    }
+    try_bound_direct_import_lookup(id, false).is_some()
 }

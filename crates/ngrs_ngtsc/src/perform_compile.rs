@@ -2067,6 +2067,7 @@ pub struct PerformCompilationOptions {
     pub versions: Option<IndexMap<AbsoluteFsPath, String>>,
     pub gather_diagnostics: Option<fn(&mut NgCompiler) -> Vec<NgDiagnostic>>,
     pub custom_transformers: Option<NgCustomTransformers>,
+    pub one_shot: bool,
 }
 
 impl PerformCompilationOptions {
@@ -2085,7 +2086,14 @@ impl PerformCompilationOptions {
             versions: None,
             gather_diagnostics: None,
             custom_transformers: None,
+            one_shot: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_one_shot(mut self, one_shot: bool) -> Self {
+        self.one_shot = one_shot;
+        self
     }
 
     #[must_use]
@@ -2273,6 +2281,9 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
 
         let _ = program;
         let mut compiler = NgCompiler::from_ticket(ticket, opts.ng_options.clone());
+        if opts.one_shot {
+            compiler.set_one_shot_mode(true);
+        }
         crate::core::compiler::log_phase("02_ng_compiler_init", &mut phase_t);
 
         let before_diags = Instant::now();
