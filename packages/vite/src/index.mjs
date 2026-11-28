@@ -643,6 +643,7 @@ export function angularCompilerPlugin(options = {}) {
   const servedViaLoad = new Set();
   let pendingDeferredTypecheck = false;
   let pendingHandledComponentHtmlCount = 0;
+  let hasSeenHotUpdate = false;
 
   function resolveWorkspaceFileCandidates(rawFilePath) {
     const abs = path.resolve(rawFilePath);
@@ -674,6 +675,20 @@ export function angularCompilerPlugin(options = {}) {
 
   function isOneShotBuild() {
     return resolvedConfig?.command === 'build' && !resolvedConfig?.build?.watch;
+  }
+
+  function isTestEnvironment() {
+    return Boolean(
+      options.test || process.env.VITEST || resolvedConfig?.mode === 'test' || resolvedConfig?.test,
+    );
+  }
+
+  function isOneShotTestRun() {
+    return isTestEnvironment() && resolvedConfig?.test?.watch === false;
+  }
+
+  function isOneShotExecution() {
+    return isOneShotBuild() || isOneShotTestRun();
   }
 
   function readDiskTextSafe(absPath) {
@@ -1056,21 +1071,6 @@ export function angularCompilerPlugin(options = {}) {
         };
       }
 
-      const isVitest = Boolean(
-        options.test || process.env.VITEST || env.mode === 'test' || userConfig?.test,
-      );
-      if (isVitest) {
-        patch.test = {
-          server: {
-            deps: {
-              inline: [
-                /^(?!vitest(?:\/|$)|@vitest\/|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
-              ],
-            },
-          },
-        };
-      }
-
       return patch;
     },
 
@@ -1151,16 +1151,15 @@ export function angularCompilerPlugin(options = {}) {
       servedViaLoad.clear();
       pendingDeferredTypecheck = false;
       pendingHandledComponentHtmlCount = 0;
+      hasSeenHotUpdate = false;
 
       const oneShot = isOneShotBuild();
-      const isTestMode = Boolean(
-        options.test || process.env.VITEST || resolvedConfig?.mode === 'test' || resolvedConfig?.test,
-      );
+      const oneShotExec = isOneShotExecution();
+      const isTestMode = isTestEnvironment();
       const modeName = options.compilationMode ?? 'full';
       const isProdOptimized = oneShot && !isTestMode && resolvedConfig?.define?.ngDevMode === 'false';
       const useDeferredTypecheck =
-        oneShot &&
-        !isTestMode &&
+        oneShotExec &&
         modeName !== 'experimental-local' &&
         (options.deferTypecheck ?? true) &&
         typeof NgrsProgram.prototype.finishDeferredTypecheckAsync === 'function';
@@ -1197,14 +1196,14 @@ export function angularCompilerPlugin(options = {}) {
       });
 
       const allResources = compiler.getAllResources();
-      if (!oneShot) {
+      if (!oneShotExec) {
         for (const res of allResources) {
           recordSnapshot(res);
         }
       }
 
       if (canUseNativeExternalSass) {
-        if (!oneShot || typeof options.onComponentStylesCollected === 'function') {
+        if (!oneShotExec || typeof options.onComponentStylesCollected === 'function') {
           for (const rawRes of allResources) {
             if (!SASS_FILE_RE.test(rawRes)) continue;
             const absRes = path.resolve(workspaceRoot, rawRes);
@@ -1213,7 +1212,7 @@ export function angularCompilerPlugin(options = {}) {
             if (compiledCss !== null && compiledCss !== undefined) {
               compiledComponentStyleCss.set(normStylePath, compiledCss);
             }
-            if (!oneShot) {
+            if (!oneShotExec) {
               const partials = compiler.getSassPartialsForStyle(absRes) || [];
               const nextPartials = new Set();
               for (const loaded of partials) {
@@ -1254,6 +1253,14 @@ export function angularCompilerPlugin(options = {}) {
       if (useDeferredTypecheck) {
         compiler.startDeferredTypecheck();
         pendingDeferredTypecheck = true;
+        options.onDeferredTypecheckReady?.(async () => {
+          if (!compiler || !pendingDeferredTypecheck) {
+            return { warnings: [], errors: [] };
+          }
+          pendingDeferredTypecheck = false;
+          const diags = await compiler.finishDeferredTypecheckAsync();
+          return surfaceDiagnostics(diags, null, null);
+        });
       } else {
         surfaceDiagnostics(compiler.getDiagnostics(), this, null);
       }
@@ -1269,9 +1276,15 @@ export function angularCompilerPlugin(options = {}) {
     },
 
     async buildEnd(err) {
-      if (err && compiler && pendingDeferredTypecheck) {
-        pendingDeferredTypecheck = false;
-        await compiler.finishDeferredTypecheckAsync().catch(() => {});
+      if (compiler && pendingDeferredTypecheck) {
+        if (err) {
+          pendingDeferredTypecheck = false;
+          await compiler.finishDeferredTypecheckAsync().catch(() => {});
+        } else if (isOneShotTestRun()) {
+          pendingDeferredTypecheck = false;
+          const diags = await compiler.finishDeferredTypecheckAsync();
+          surfaceDiagnostics(diags, this, null);
+        }
       }
     },
 
@@ -1325,7 +1338,7 @@ export function angularCompilerPlugin(options = {}) {
         },
       },
       handler(id) {
-        if (!compiler || !isOneShotBuild() || id.startsWith('\0')) {
+        if (!compiler || !isOneShotExecution() || id.startsWith('\0')) {
           return null;
         }
         const query = getQueryString(id);
@@ -1381,7 +1394,7 @@ export function angularCompilerPlugin(options = {}) {
                 return null;
               }
 
-              if (resolvedConfig?.command === 'serve') {
+              if (resolvedConfig?.command === 'serve' && (!isTestEnvironment() || hasSeenHotUpdate)) {
                 await syncOnDiskChangesForTs(cleanId, null);
               }
 
@@ -1390,7 +1403,7 @@ export function angularCompilerPlugin(options = {}) {
                 return null;
               }
 
-              if (!isOneShotBuild()) {
+              if (!isOneShotExecution()) {
                 recordSnapshot(cleanId);
                 const resourceDeps = compiler.getResourceDependencies(cleanId);
                 for (const dep of resourceDeps) {
@@ -1407,7 +1420,7 @@ export function angularCompilerPlugin(options = {}) {
                 }
               }
 
-              return modOut;
+              return isRolldownVite ? { ...modOut, moduleType: 'js' } : modOut;
             },
           },
         }),
@@ -1432,6 +1445,7 @@ export function angularCompilerPlugin(options = {}) {
     if (!compiler || ctx.type === 'delete') {
       return undefined;
     }
+    hasSeenHotUpdate = true;
     const cleanFile = stripQueryAndHash(ctx.file);
     const candidates = resolveWorkspaceFileCandidates(cleanFile);
     const normFile = toPosixPath(path.resolve(cleanFile));
@@ -1907,7 +1921,11 @@ export function angularLinkerPlugin(options = {}) {
  * @returns {import('vite').Plugin[]}
  */
 export function angular(options = {}) {
-  return [angularCompilerPlugin(options), angularLinkerPlugin(options)];
+  const linkerOpts =
+    options.linkerSourceMap !== undefined
+      ? { ...options, sourceMap: options.linkerSourceMap }
+      : options;
+  return [angularCompilerPlugin(options), angularLinkerPlugin(linkerOpts)];
 }
 
 export default angular;

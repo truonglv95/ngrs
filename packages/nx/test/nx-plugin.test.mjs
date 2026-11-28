@@ -288,10 +288,12 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
   assert.equal(migratedPkgJson.devDependencies['happy-dom'], '^20.0.0');
   assert.match(migratedPkgJson.devDependencies['@ngrs/nx'], /^\^\d+\.\d+\.\d+/);
 
-  // Verify `angularTesting()` hardcodes `happy-dom` exclusively
+  // Verify `angularTesting()` hardcodes `happy-dom`, disables optimizeDeps crawling, and externalizes node_modules
   const testingPlugins = angularTesting({ workspaceRoot: dir });
   const setupCfg = testingPlugins[0].config({});
   assert.equal(setupCfg.test.environment, 'happy-dom');
+  assert.deepEqual(setupCfg.optimizeDeps, { noDiscovery: true, include: [] });
+  assert.equal(setupCfg.test?.server?.deps?.inline, undefined);
 
   const migratedNxJsonText = await readFile(path.join(dir, 'nx.json'), 'utf8');
   assert.match(migratedNxJsonText, /\/\/ Nx Monorepo configuration comment/);

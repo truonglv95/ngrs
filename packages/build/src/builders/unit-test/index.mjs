@@ -302,6 +302,9 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     }))
     .filter((r) => r.replace && r.with);
 
+  /** @type {(() => Promise<{ warnings: string[], errors: string[] }>) | null} */
+  let flushDeferredTypecheck = null;
+
   const testingPlugins = angularTesting({
     workspaceRoot,
     projectRoot: path.relative(workspaceRoot, projectRoot) || '.',
@@ -317,6 +320,11 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     teardown: !options.debug,
     include: relativeDiscovered,
     exclude: excludePatterns,
+    deferTypecheck: !watch,
+    suppressViteDiagnosticsLog: !watch,
+    onDeferredTypecheckReady(fn) {
+      flushDeferredTypecheck = fn;
+    },
   });
 
   const normalizedReporters = normalizeNonEmptyReporters(options.reporters);
@@ -371,6 +379,19 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       process.exitCode = 0;
     }
 
+    if (flushDeferredTypecheck) {
+      const fn = flushDeferredTypecheck;
+      flushDeferredTypecheck = null;
+      const tcRes = await fn();
+      if (tcRes?.warnings?.length) {
+        for (const w of tcRes.warnings) logger.warn(w);
+      }
+      if (tcRes?.errors?.length) {
+        for (const e of tcRes.errors) logger.error(e);
+        success = false;
+      }
+    }
+
     if (!watch) {
       await vitest.close();
       yield { success };
@@ -382,6 +403,11 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       vitest.onClose(resolve);
     });
   } finally {
+    if (flushDeferredTypecheck) {
+      const fn = flushDeferredTypecheck;
+      flushDeferredTypecheck = null;
+      await fn().catch(() => {});
+    }
     if (!watch) {
       await vitest.close().catch(() => {});
     }

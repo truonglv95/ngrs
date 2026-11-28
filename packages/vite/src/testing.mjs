@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -194,6 +195,9 @@ export function angularTesting(options = {}) {
     hasLocalize,
   });
 
+  /** @type {any} */
+  let activeCompiler = null;
+
   /** @type {import('vite').Plugin} */
   const setupPlugin = {
     name: 'ngrs:vitest-setup',
@@ -201,6 +205,7 @@ export function angularTesting(options = {}) {
 
     config(userConfig) {
       const existingTest = userConfig?.test || {};
+      const isBrowserMode = Boolean(existingTest?.browser?.enabled || options.browsers?.length);
       const userSetupRaw = existingTest.setupFiles;
       const userSetupList = Array.isArray(userSetupRaw)
         ? userSetupRaw
@@ -222,9 +227,17 @@ export function angularTesting(options = {}) {
             ];
 
       return {
+        ...(!isBrowserMode
+          ? {
+              optimizeDeps: {
+                noDiscovery: true,
+                include: [],
+              },
+            }
+          : {}),
         resolve: {
           mainFields: ['es2020', 'module', 'main'],
-          conditions: ['es2015', 'es2020', 'module'],
+          conditions: ['es2015', 'es2020', 'module', ...(isBrowserMode ? ['browser'] : [])],
         },
         test: {
           globals: existingTest.globals ?? true,
@@ -241,15 +254,41 @@ export function angularTesting(options = {}) {
           setupFiles: mergedSetup,
           ...(options.include ? { include: options.include } : {}),
           ...(options.exclude ? { exclude: options.exclude } : {}),
-          server: {
-            deps: {
-              inline: [
-                /^(?!vitest(?:\/|$)|@vitest\/|happy-dom(?:\/|$)|playwright(?:\/|$)|@playwright\/).*/,
-              ],
-            },
-          },
         },
       };
+    },
+
+    configResolved: {
+      order: 'post',
+      handler(config) {
+        if (config.test?.watch === false && config.server) {
+          config.server.watch = null;
+        }
+      },
+    },
+
+    configureVitest(context) {
+      const defineCacheKeyGenerator =
+        context?.defineCacheKeyGenerator ?? context?.experimental_defineCacheKeyGenerator;
+      defineCacheKeyGenerator?.(({ id }) => {
+        if (!activeCompiler || !id || id.startsWith('\0')) {
+          return undefined;
+        }
+        const cleanId = id.split('?')[0].split('#')[0];
+        const posixId = toPosixPath(cleanId);
+        if (
+          posixId.includes('/node_modules/') ||
+          /\.d\.[cm]?ts$/i.test(posixId) ||
+          !/\.[cm]?tsx?$/i.test(posixId)
+        ) {
+          return undefined;
+        }
+        const emittedJs = activeCompiler.getEmittedJs?.(cleanId);
+        if (typeof emittedJs !== 'string') {
+          return undefined;
+        }
+        return createHash('sha1').update(emittedJs).digest('hex');
+      });
     },
 
     resolveId(id) {
@@ -277,6 +316,8 @@ export function angularTesting(options = {}) {
     },
   };
 
+  const userOnCompilerReady = options.onCompilerReady;
+
   return [
     setupPlugin,
     ...angular({
@@ -285,9 +326,14 @@ export function angularTesting(options = {}) {
       workspaceRoot,
       test: true,
       hmr: false,
-      deferTypecheck: false,
+      deferTypecheck: options.deferTypecheck ?? true,
+      linkerSourceMap: false,
       supportTestBed: true,
       supportJitMode: true,
+      onCompilerReady(compilerInstance) {
+        activeCompiler = compilerInstance;
+        userOnCompilerReady?.(compilerInstance);
+      },
     }),
   ];
 }
