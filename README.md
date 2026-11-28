@@ -23,16 +23,16 @@ Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmar
 
 | Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **95.60 ms** (`min 86.97 ms`) | 1,146.00 ms | **`11.99x`** | **90.9 MiB** vs 426.1 MiB (**`4.69x` lower**) |
-| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **302.43 ms** (`min 300.91 ms`) | 2,644.68 ms | **`8.74x`** | **254.6 MiB** vs 588.7 MiB (**`2.31x` lower**) |
-| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **874.59 ms** (`min 867.67 ms`) | 6,216.20 ms | **`7.11x`** | **605.4 MiB** vs 883.7 MiB (**`1.46x` lower**; **`348.7 MiB`** JS-only) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **38.57 ms** (`min 38.40 ms`) | 310.65 ms | **`8.05x`** | **124.7 MiB** vs 418.5 MiB (**`3.36x` lower**) |
-| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`)** | **144.06 ms** (`min 142.67 ms`) | 369.02 ms | **`2.56x`** | **124.7 MiB** vs 418.5 MiB (**`3.36x` lower**) |
-| **Dev Cold Open — 150-Component App (`NapiProjectCompiler`)** | **680.07 ms** | 2,255.05 ms | **`3.32x`** | **367.4 MiB** vs 660.0 MiB (**`1.80x` lower**) |
-| **Incremental `.html` Template Rebuild (150-Component App)** | **10.88 ms** | 428.89 ms | **`39.42x`** | **367.4 MiB** vs 660.0 MiB (**`1.80x` lower**) |
-| **Incremental `.ts` Class Rebuild (150-Component App)** | **51.66 ms** | 430.80 ms | **`8.34x`** | **367.4 MiB** vs 660.0 MiB (**`1.80x` lower**) |
-| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **699.82 ms** warm (`715.13 ms` cold) | 3,511.62 ms | **`4.91x–5.02x`** | **481.0 MiB** vs 1,414.4 MiB (**`2.94x` lower**) |
-| **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **1,093.66 ms** warm (`1,097.72 ms` cold) | 5,051.24 ms | **`4.60x`** | **719.6 MiB** vs 1,882.1 MiB (**`2.62x` lower, `-1.14 GiB`**) |
+| **AOT + Strict Typecheck — Small App (25 Cmp, 3.3k LOC)** | **97.28 ms** (`min 87.65 ms`) | 1,161.01 ms | **`11.93x`** | **90.1 MiB** vs 426.0 MiB (**`4.73x` lower**) |
+| **AOT + Strict Typecheck — Medium App (150 Cmp, 19.5k LOC)** | **300.51 ms** (`min 295.42 ms`) | 2,682.78 ms | **`8.93x`** | **253.4 MiB** vs 556.7 MiB (**`2.20x` lower**) |
+| **AOT + Strict Typecheck — Large App (500 Cmp, 64.9k LOC)** | **859.83 ms** (`min 840.98 ms`) | 6,329.66 ms | **`7.36x`** | **604.0 MiB** vs 805.3 MiB (**`1.33x` lower**; **`348.7 MiB`** JS-only) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **39.92 ms** (`min 39.17 ms`) | 391.88 ms | **`9.82x`** | **120.3 MiB** vs 410.2 MiB (**`3.41x` lower**) |
+| **Partial Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: true`, 2-hop `.ts` flattened)** | **97.25 ms** (`min 96.57 ms`) | 374.25 ms | **`3.85x`** | **120.3 MiB** vs 410.2 MiB (**`3.41x` lower**) |
+| **Dev Cold Open — 150-Component App (`NapiProjectCompiler`)** | **279.53 ms** | 2,274.20 ms | **`8.14x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
+| **Incremental `.html` Template Rebuild (150-Component App)** | **10.14 ms** | 426.39 ms | **`42.05x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
+| **Incremental `.ts` Class Rebuild (150-Component App)** | **50.72 ms** | 432.33 ms | **`8.52x`** | **305.9 MiB** vs 645.6 MiB (**`2.11x` lower**) |
+| **Production CLI Build — 100-Cmp App (`@ngrs/build` vs `@angular/build`)** | **724.34 ms** (`min 710.00 ms`) | 3,840.02 ms | **`5.30x`** | **481.5 MiB** vs 1,453.9 MiB (**`3.02x` lower**) |
+| **Production CLI Build — 250 `.scss` Cmp App (`@use` + 25 lazy routes)** | **1,093.66 ms** (`min 1,084.16 ms`) | 5,051.24 ms | **`4.60x`** | **719.6 MiB** vs 1,882.1 MiB (**`2.62x` lower, `-1.14 GiB`**) |
 
 See [`benchmarks/README.md`](./benchmarks/README.md) for instructions to reproduce all suites locally.
 

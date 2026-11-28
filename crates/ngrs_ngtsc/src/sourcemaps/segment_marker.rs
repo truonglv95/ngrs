@@ -85,19 +85,21 @@ pub fn offset_segment(
         return marker.clone();
     }
 
-    let mut line = marker.line.min(start_of_line_positions.len().saturating_sub(1));
     let position = (marker.position as isize + offset).max(0) as usize;
+    let line = if start_of_line_positions.is_empty() {
+        0
+    } else {
+        start_of_line_positions
+            .partition_point(|&start| start <= position)
+            .saturating_sub(1)
+    };
 
-    while line + 1 < start_of_line_positions.len()
-        && start_of_line_positions[line + 1] <= position
-    {
-        line += 1;
-    }
-    while line > 0 && start_of_line_positions[line] > position {
-        line -= 1;
-    }
-
-    let column = position.saturating_sub(start_of_line_positions[line]);
+    let column = position.saturating_sub(
+        start_of_line_positions
+            .get(line)
+            .copied()
+            .unwrap_or(0),
+    );
     SegmentMarker {
         line,
         column,

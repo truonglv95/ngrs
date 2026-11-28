@@ -4,12 +4,22 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/sourcemaps/src/raw_source_map.ts` plus VLQ & comment
 //! codecs matching `@jridgewell/sourcemap-codec` and `convert-source-map`.
 
-use std::fmt::Write as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::content_origin::ContentOrigin;
 use crate::file_system::AbsoluteFsPath;
 
 const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+const B64_DECODE_TABLE: [u8; 256] = {
+    let mut table = [255u8; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        table[B64_CHARS[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
 
 /// Error returned when decoding VLQ mappings, Base64 payloads, or JSON source maps.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -122,156 +132,44 @@ impl RawSourceMap {
 
     /// Parses a [`RawSourceMap`] from a JSON string.
     pub fn from_json(json: &str) -> Result<Self, SourceMapParseError> {
-        let mut parser = JsonParser::new(json);
-        let value = parser.parse_value()?;
-        parser.skip_ws();
-        if !parser.is_eof() {
-            return Err(SourceMapParseError::InvalidJson(
-                "trailing characters after JSON root".to_owned(),
-            ));
-        }
-
-        let JsonVal::Object(entries) = value else {
-            return Err(SourceMapParseError::InvalidJson(
-                "expected JSON object for RawSourceMap".to_owned(),
-            ));
-        };
-
-        let mut version: u32 = 3;
-        let mut file: Option<String> = None;
-        let mut source_root: Option<String> = None;
-        let mut sources: Vec<String> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        let mut sources_content: Option<Vec<Option<String>>> = None;
-        let mut mappings = String::new();
-
-        for (key, val) in entries {
-            match key.as_str() {
-                "version" => match val {
-                    JsonVal::Number(n) => version = n as u32,
-                    JsonVal::String(s) => {
-                        version = s.parse::<u32>().map_err(|_| {
-                            SourceMapParseError::InvalidJson(format!("invalid version `{s}`"))
-                        })?;
-                    }
-                    _ => {}
-                },
-                "file" => {
-                    if let JsonVal::String(s) = val {
-                        file = Some(s);
-                    }
-                }
-                "sourceRoot" => {
-                    if let JsonVal::String(s) = val {
-                        source_root = Some(s);
-                    }
-                }
-                "sources" => {
-                    if let JsonVal::Array(arr) = val {
-                        sources = arr
-                            .into_iter()
-                            .map(|v| match v {
-                                JsonVal::String(s) => Ok(s),
-                                JsonVal::Null => Ok(String::new()),
-                                _ => Err(SourceMapParseError::InvalidJson(
-                                    "`sources` elements must be strings".to_owned(),
-                                )),
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                    }
-                }
-                "names" => {
-                    if let JsonVal::Array(arr) = val {
-                        names = arr
-                            .into_iter()
-                            .map(|v| match v {
-                                JsonVal::String(s) => Ok(s),
-                                _ => Err(SourceMapParseError::InvalidJson(
-                                    "`names` elements must be strings".to_owned(),
-                                )),
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                    }
-                }
-                "sourcesContent" => {
-                    if let JsonVal::Array(arr) = val {
-                        let parsed = arr
-                            .into_iter()
-                            .map(|v| match v {
-                                JsonVal::String(s) => Ok(Some(s)),
-                                JsonVal::Null => Ok(None),
-                                _ => Err(SourceMapParseError::InvalidJson(
-                                    "`sourcesContent` elements must be string or null".to_owned(),
-                                )),
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        sources_content = Some(parsed);
-                    }
-                }
-                "mappings" => {
-                    if let JsonVal::String(s) = val {
-                        mappings = s;
-                    }
-                }
-                _ => {}
-            }
-        }
-
+        let wire: RawSourceMapDe = serde_json::from_str(json)
+            .map_err(|e| SourceMapParseError::InvalidJson(e.to_string()))?;
         Ok(Self {
-            version,
-            file,
-            source_root,
-            sources,
-            names,
-            sources_content,
-            mappings,
+            version: wire.version,
+            file: wire.file,
+            source_root: wire.source_root,
+            sources: wire.sources,
+            names: wire.names,
+            sources_content: wire.sources_content,
+            mappings: wire.mappings,
         })
     }
 
     /// Serializes this [`RawSourceMap`] to compact JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{");
-        let _ = write!(out, "\"version\":{}", self.version);
-        if let Some(file) = &self.file {
-            out.push_str(",\"file\":");
-            write_json_str(&mut out, file);
-        }
-        if let Some(root) = &self.source_root {
-            out.push_str(",\"sourceRoot\":");
-            write_json_str(&mut out, root);
-        }
-        out.push_str(",\"sources\":[");
-        for (i, s) in self.sources.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_json_str(&mut out, s);
-        }
-        out.push_str("],\"names\":[");
-        for (i, n) in self.names.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_json_str(&mut out, n);
-        }
-        out.push(']');
-        if let Some(sc) = &self.sources_content {
-            out.push_str(",\"sourcesContent\":[");
-            for (i, item) in sc.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                match item {
-                    Some(s) => write_json_str(&mut out, s),
-                    None => out.push_str("null"),
-                }
-            }
-            out.push(']');
-        }
-        out.push_str(",\"mappings\":");
-        write_json_str(&mut out, &self.mappings);
-        out.push('}');
-        out
+        let sc_bytes: usize = self.sources_content.as_ref().map_or(0, |sc| {
+            sc.iter()
+                .map(|opt| opt.as_ref().map_or(5, |s| s.len() + 16))
+                .sum()
+        });
+        let est_cap = 128
+            + self.mappings.len()
+            + sc_bytes
+            + self.sources.iter().map(|s| s.len() + 4).sum::<usize>()
+            + self.names.iter().map(|n| n.len() + 4).sum::<usize>();
+        let mut buf = Vec::with_capacity(est_cap);
+        let ser = RawSourceMapSer {
+            version: self.version,
+            file: self.file.as_deref(),
+            source_root: self.source_root.as_deref(),
+            sources: &self.sources,
+            names: &self.names,
+            sources_content: self.sources_content.as_deref(),
+            mappings: &self.mappings,
+        };
+        serde_json::to_writer(&mut buf, &ser).expect("RawSourceMap JSON serialization cannot fail");
+        // SAFETY: `serde_json::to_writer` always writes valid UTF-8 bytes.
+        unsafe { String::from_utf8_unchecked(buf) }
     }
 
     /// Formats this [`RawSourceMap`] as an inline `//# sourceMappingURL=data:application/json;charset=utf-8;base64,...` comment.
@@ -303,7 +201,8 @@ pub struct SourceMapInfo {
 /// Encodes [`SourceMapMappings`] into a Source Map v3 Base64 VLQ `mappings` string, matching
 /// `@jridgewell/sourcemap-codec`'s `encode()`.
 pub fn encode_vlq_mappings(mappings: &[Vec<SourceMapSegment>]) -> String {
-    let mut out = String::new();
+    let total_segs: usize = mappings.iter().map(Vec::len).sum();
+    let mut out = String::with_capacity(mappings.len() + total_segs * 5);
     let mut prev_source_idx: i64 = 0;
     let mut prev_source_line: i64 = 0;
     let mut prev_source_col: i64 = 0;
@@ -363,7 +262,8 @@ pub fn decode_vlq_mappings(mappings: &str) -> Result<SourceMapMappings, SourceMa
     let len = bytes.len();
     let mut pos = 0;
 
-    let mut lines: SourceMapMappings = Vec::new();
+    let est_lines = bytes.iter().filter(|&&b| b == b';').count() + 1;
+    let mut lines: SourceMapMappings = Vec::with_capacity(est_lines);
     let mut current_line: Vec<SourceMapSegment> = Vec::new();
 
     let mut gen_col: i64 = 0;
@@ -463,15 +363,10 @@ fn decode_vlq_value(bytes: &[u8], pos: &mut usize) -> Result<i64, SourceMapParse
     Ok(if is_neg { -mag } else { mag })
 }
 
+#[inline]
 fn decode_b64_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    let v = B64_DECODE_TABLE[byte as usize];
+    (v != 255).then_some(v)
 }
 
 /// Encodes bytes as standard padded Base64.
@@ -603,269 +498,82 @@ fn extract_source_mapping_url_value(trimmed: &str) -> Option<&str> {
     None
 }
 
-fn write_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 // ============================================================================
-// Minimal RFC 8259 JSON parser for RawSourceMap
+// Serde Wire Types for Fast RawSourceMap JSON Parsing & Serialization
 // ============================================================================
 
-enum JsonVal {
-    Null,
-    Bool,
-    Number(f64),
-    String(String),
-    Array(Vec<JsonVal>),
-    Object(Vec<(String, JsonVal)>),
+const fn default_sourcemap_version() -> u32 {
+    3
 }
 
-struct JsonParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+fn deserialize_sourcemap_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum VersionRepr {
+        U32(u32),
+        F64(f64),
+        Str(String),
+        Other(serde::de::IgnoredAny),
+    }
+
+    match Option::<VersionRepr>::deserialize(deserializer)? {
+        None => Ok(3),
+        Some(VersionRepr::Other(ignored)) => {
+            let _ = ignored;
+            Ok(3)
+        }
+        Some(VersionRepr::U32(v)) => Ok(v),
+        Some(VersionRepr::F64(n)) => Ok(n as u32),
+        Some(VersionRepr::Str(s)) => s
+            .parse::<u32>()
+            .map_err(|_| serde::de::Error::custom(format!("invalid version `{s}`"))),
+    }
 }
 
-impl<'a> JsonParser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-        }
-    }
+fn deserialize_nullable_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
+    Ok(opt.map_or_else(Vec::new, |arr| {
+        arr.into_iter().map(Option::unwrap_or_default).collect()
+    }))
+}
 
-    fn is_eof(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
+#[derive(Deserialize)]
+struct RawSourceMapDe {
+    #[serde(
+        default = "default_sourcemap_version",
+        deserialize_with = "deserialize_sourcemap_version"
+    )]
+    version: u32,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default, rename = "sourceRoot")]
+    source_root: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string_vec")]
+    sources: Vec<String>,
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default, rename = "sourcesContent")]
+    sources_content: Option<Vec<Option<String>>>,
+    #[serde(default)]
+    mappings: String,
+}
 
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonVal, SourceMapParseError> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonVal::String),
-            Some(b't') => self.expect_literal(b"true", JsonVal::Bool),
-            Some(b'f') => self.expect_literal(b"false", JsonVal::Bool),
-            Some(b'n') => self.expect_literal(b"null", JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(SourceMapParseError::InvalidJson(format!(
-                "unexpected character `{}` at byte {}",
-                c as char, self.pos
-            ))),
-            None => Err(SourceMapParseError::InvalidJson(
-                "unexpected EOF".to_owned(),
-            )),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, SourceMapParseError> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(SourceMapParseError::InvalidJson(format!(
-                "invalid literal at byte {}",
-                self.pos
-            )))
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, SourceMapParseError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while let Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') = self.peek() {
-            self.pos += 1;
-        }
-        let num_str = &self.src[start..self.pos];
-        let parsed = num_str.parse::<f64>().map_err(|_| {
-            SourceMapParseError::InvalidJson(format!("invalid number `{num_str}`"))
-        })?;
-        Ok(JsonVal::Number(parsed))
-    }
-
-    fn parse_string(&mut self) -> Result<String, SourceMapParseError> {
-        if self.peek() != Some(b'"') {
-            return Err(SourceMapParseError::InvalidJson(
-                "expected `\"`".to_owned(),
-            ));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                if self.pos >= self.bytes.len() {
-                    return Err(SourceMapParseError::InvalidJson(
-                        "unterminated string escape".to_owned(),
-                    ));
-                }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code_unit = self.read_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code_unit) {
-                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
-                                self.pos += 2;
-                                let low = self.read_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined = 0x10000
-                                        + ((u32::from(code_unit - 0xD800)) << 10)
-                                        + u32::from(low - 0xDC00);
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
-                                        continue;
-                                    }
-                                }
-                            }
-                            out.push(char::REPLACEMENT_CHARACTER);
-                        } else if let Some(ch) = char::from_u32(u32::from(code_unit)) {
-                            out.push(ch);
-                        } else {
-                            out.push(char::REPLACEMENT_CHARACTER);
-                        }
-                    }
-                    other => {
-                        return Err(SourceMapParseError::InvalidJson(format!(
-                            "invalid escape `\\{}`",
-                            other as char
-                        )));
-                    }
-                }
-            } else {
-                let ch = self.src[self.pos..]
-                    .chars()
-                    .next()
-                    .ok_or_else(|| SourceMapParseError::InvalidJson("invalid UTF-8".to_owned()))?;
-                self.pos += ch.len_utf8();
-                out.push(ch);
-            }
-        }
-        Err(SourceMapParseError::InvalidJson(
-            "unterminated string literal".to_owned(),
-        ))
-    }
-
-    fn read_hex4(&mut self) -> Result<u16, SourceMapParseError> {
-        let Some(slice) = self.src.get(self.pos..self.pos + 4) else {
-            return Err(SourceMapParseError::InvalidJson(
-                "incomplete \\uXXXX escape".to_owned(),
-            ));
-        };
-        let val = u16::from_str_radix(slice, 16).map_err(|_| {
-            SourceMapParseError::InvalidJson(format!("invalid \\u{slice} escape"))
-        })?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_array(&mut self) -> Result<JsonVal, SourceMapParseError> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Array(items));
-                }
-                _ => {
-                    return Err(SourceMapParseError::InvalidJson(
-                        "expected `,` or `]` in array".to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonVal, SourceMapParseError> {
-        self.pos += 1; // '{'
-        let mut entries = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(SourceMapParseError::InvalidJson(
-                    "expected `:` after object key".to_owned(),
-                ));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            entries.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Object(entries));
-                }
-                _ => {
-                    return Err(SourceMapParseError::InvalidJson(
-                        "expected `,` or `}` in object".to_owned(),
-                    ));
-                }
-            }
-        }
-    }
+#[derive(Serialize)]
+struct RawSourceMapSer<'a> {
+    version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<&'a str>,
+    #[serde(rename = "sourceRoot", skip_serializing_if = "Option::is_none")]
+    source_root: Option<&'a str>,
+    sources: &'a [String],
+    names: &'a [String],
+    #[serde(rename = "sourcesContent", skip_serializing_if = "Option::is_none")]
+    sources_content: Option<&'a [Option<String>]>,
+    mappings: &'a str,
 }

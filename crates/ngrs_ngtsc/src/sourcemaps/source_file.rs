@@ -22,10 +22,31 @@ use crate::file_system::{AbsoluteFsPath, PathManipulation};
 /// Mirrors `removeSourceMapComments` in
 /// `@angular/compiler-cli/src/ngtsc/sourcemaps/src/source_file.ts`.
 pub fn remove_source_map_comments(contents: &str) -> String {
-    let mut out = String::with_capacity(contents.len());
-    let lines: Vec<&str> = contents.split('\n').collect();
+    if !contents.contains("sourceMappingURL=") {
+        if contents.ends_with("\n\n") {
+            let mut out = contents[..contents.len() - 1].to_owned();
+            let _ = &mut out;
+            return out;
+        }
+        return contents.to_owned();
+    }
+    remove_source_map_comments_slow(contents)
+}
 
-    for (idx, raw_line) in lines.iter().enumerate() {
+fn remove_source_map_comments_owned(mut contents: String) -> String {
+    if !contents.contains("sourceMappingURL=") {
+        if contents.ends_with("\n\n") {
+            contents.pop();
+        }
+        return contents;
+    }
+    remove_source_map_comments_slow(&contents)
+}
+
+fn remove_source_map_comments_slow(contents: &str) -> String {
+    let mut out = String::with_capacity(contents.len());
+
+    for (idx, raw_line) in contents.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -93,11 +114,11 @@ impl SourceFile {
     /// upstream source maps from `sources`.
     pub fn new(
         source_path: AbsoluteFsPath,
-        raw_contents: impl AsRef<str>,
+        raw_contents: impl Into<String>,
         raw_map: Option<SourceMapInfo>,
         sources: Vec<Option<Arc<SourceFile>>>,
     ) -> Arc<Self> {
-        let contents = remove_source_map_comments(raw_contents.as_ref());
+        let contents = remove_source_map_comments_owned(raw_contents.into());
         let start_of_line_positions = compute_start_of_line_positions(&contents);
         let flattened_mappings =
             flatten_mappings_internal(raw_map.as_ref(), &sources, &start_of_line_positions);
@@ -117,28 +138,47 @@ impl SourceFile {
     ///
     /// Mirrors `SourceFile.renderFlattenedSourceMap`.
     pub fn render_flattened_source_map(&self, fs: &dyn PathManipulation) -> RawSourceMap {
-        let mut sources_map: IndexMap<String, String> = IndexMap::new();
+        let mut sources: Vec<String> = Vec::new();
+        let mut sources_content: Vec<Option<String>> = Vec::new();
+        let mut source_idx_by_path: IndexMap<String, usize> = IndexMap::new();
+        let mut source_idx_by_ptr: FxHashMap<usize, usize> = FxHashMap::default();
         let mut names_set: IndexSet<String> = IndexSet::new();
-        let mut mappings: Vec<Vec<SourceMapSegment>> = Vec::new();
+        let max_line = self
+            .flattened_mappings
+            .last()
+            .map_or(0, |m| m.generated_segment.line + 1);
+        let mut mappings: Vec<Vec<SourceMapSegment>> = Vec::with_capacity(max_line);
 
         let source_path_dir = fs.dirname_str(self.source_path.as_str());
-        let mut rel_cache: FxHashMap<AbsoluteFsPath, String> = FxHashMap::default();
 
         for mapping in &self.flattened_mappings {
-            let rel_path = rel_cache
-                .entry(mapping.original_source.source_path.clone())
-                .or_insert_with(|| {
-                    fs.relative_str(&source_path_dir, mapping.original_source.source_path.as_str())
-                        .into_string()
-                })
-                .clone();
-
-            let source_index =
-                sources_map.get_or_insert_index(rel_path, &mapping.original_source.contents);
+            let src_ptr = Arc::as_ptr(&mapping.original_source) as usize;
+            let source_index = if let Some(&cached_idx) = source_idx_by_ptr.get(&src_ptr) {
+                cached_idx
+            } else {
+                let rel_path = fs
+                    .relative_str(&source_path_dir, mapping.original_source.source_path.as_str())
+                    .into_string();
+                let idx = if let Some(&existing_idx) = source_idx_by_path.get(&rel_path) {
+                    existing_idx
+                } else {
+                    let new_idx = sources.len();
+                    source_idx_by_path.insert(rel_path.clone(), new_idx);
+                    sources.push(rel_path);
+                    sources_content.push(Some(mapping.original_source.contents.clone()));
+                    new_idx
+                };
+                source_idx_by_ptr.insert(src_ptr, idx);
+                idx
+            };
 
             let name_index = mapping.name.as_ref().map(|n| {
-                let (idx, _) = names_set.insert_full(n.clone());
-                idx
+                if let Some((idx, _)) = names_set.get_full(n.as_str()) {
+                    idx
+                } else {
+                    let (idx, _) = names_set.insert_full(n.clone());
+                    idx
+                }
             });
 
             let seg = SourceMapSegment {
@@ -150,14 +190,12 @@ impl SourceFile {
             };
 
             let line = mapping.generated_segment.line;
-            while mappings.len() <= line {
-                mappings.push(Vec::new());
+            if mappings.len() <= line {
+                mappings.resize_with(line + 1, Vec::new);
             }
             mappings[line].push(seg);
         }
 
-        let sources: Vec<String> = sources_map.keys().cloned().collect();
-        let sources_content: Vec<Option<String>> = sources_map.into_values().map(Some).collect();
         let names: Vec<String> = names_set.into_iter().collect();
 
         RawSourceMap {
@@ -214,36 +252,52 @@ impl SourceFile {
     }
 }
 
-trait IndexedSourceLookup {
-    fn get_or_insert_index(&mut self, key: String, value: &str) -> usize;
-}
-
-impl IndexedSourceLookup for IndexMap<String, String> {
-    fn get_or_insert_index(&mut self, key: String, value: &str) -> usize {
-        if let Some((idx, _, _)) = self.get_full(&key) {
-            idx
-        } else {
-            let (idx, _) = self.insert_full(key, value.to_owned());
-            idx
-        }
-    }
-}
-
 fn flatten_mappings_internal(
     raw_map: Option<&SourceMapInfo>,
     sources: &[Option<Arc<SourceFile>>],
     start_of_line_positions: &[usize],
 ) -> Vec<Mapping> {
-    let mut mappings = parse_mappings(
+    if raw_map.is_none() {
+        return Vec::new();
+    }
+    let mappings = parse_mappings(
         raw_map.map(|m| &m.map),
         sources,
         start_of_line_positions,
     );
-    ensure_original_segment_links(&mut mappings);
+    if mappings.is_empty() {
+        return mappings;
+    }
+
+    // Fast path for 1-level source maps (e.g. `.mjs.map -> .ts` where all upstream sources have
+    // empty `flattened_mappings`): zero `Arc<SegmentMarker>` allocations, zero sorting, and zero
+    // `Mapping::clone()` calls!
+    if sources
+        .iter()
+        .all(|s| s.as_ref().is_none_or(|sf| sf.flattened_mappings.is_empty()))
+    {
+        return mappings;
+    }
+
+    // Build flat `next_in_source` index links without allocating `Arc<SegmentMarker>` chains.
+    let mut next_in_source: Vec<Option<usize>> = vec![None; mappings.len()];
+    {
+        let mut indices_by_source: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for (idx, mapping) in mappings.iter().enumerate() {
+            let key = Arc::as_ptr(&mapping.original_source) as usize;
+            indices_by_source.entry(key).or_default().push(idx);
+        }
+        for mut indices in indices_by_source.into_values() {
+            indices.sort_by_key(|&i| mappings[i].original_segment.position);
+            for pair in indices.windows(2) {
+                next_in_source[pair[0]] = Some(pair[1]);
+            }
+        }
+    }
 
     let mut flattened = Vec::with_capacity(mappings.len());
 
-    for a_to_b in &mappings {
+    for (idx, a_to_b) in mappings.iter().enumerate() {
         let b_source = &a_to_b.original_source;
         if b_source.flattened_mappings.is_empty() {
             flattened.push(a_to_b.clone());
@@ -251,7 +305,7 @@ fn flatten_mappings_internal(
         }
 
         let incoming_start = &a_to_b.original_segment;
-        let incoming_end = incoming_start.next.as_deref();
+        let incoming_end = next_in_source[idx].map(|next_idx| &mappings[next_idx].original_segment);
 
         let outgoing_start_idx = find_last_mapping_index_before(
             &b_source.flattened_mappings,
@@ -520,11 +574,31 @@ pub fn ensure_original_segment_links(mappings: &mut [Mapping]) {
 /// `@angular/compiler-cli/src/ngtsc/sourcemaps/src/source_file.ts`.
 pub fn compute_start_of_line_positions(s: &str) -> Vec<usize> {
     const NEWLINE_MARKER_OFFSET: usize = 1;
-    let line_lengths: Vec<usize> = s.split('\n').map(|line| line.encode_utf16().count()).collect();
-    let mut start_positions = Vec::with_capacity(line_lengths.len());
+    let est_lines = s.len() / 36 + 2;
+    let mut start_positions = Vec::with_capacity(est_lines);
     start_positions.push(0);
-    for i in 0..line_lengths.len().saturating_sub(1) {
-        start_positions.push(start_positions[i] + line_lengths[i] + NEWLINE_MARKER_OFFSET);
+
+    if s.is_ascii() {
+        for (idx, &b) in s.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                start_positions.push(idx + NEWLINE_MARKER_OFFSET);
+            }
+        }
+        return start_positions;
+    }
+
+    let mut cur = 0usize;
+    let mut iter = s.split('\n').peekable();
+    while let Some(line) = iter.next() {
+        if iter.peek().is_some() {
+            let len_u16 = if line.is_ascii() {
+                line.len()
+            } else {
+                line.encode_utf16().count()
+            };
+            cur += len_u16 + NEWLINE_MARKER_OFFSET;
+            start_positions.push(cur);
+        }
     }
     start_positions
 }

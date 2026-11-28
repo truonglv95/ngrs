@@ -1806,18 +1806,24 @@ fn emit_linked_output(
 
     // Flatten with any upstream `.js.map` / inline source maps when `SourceFileLoader` is active,
     // mirroring `linked_compile_spec.ts` (`loader.loadSourceFile` + `renderFlattenedSourceMap`).
-    if let Some(loader) = source_file_loader
-        && let Some(loaded_sf) = loader.load_source_file(
-            source_url,
-            Some(printed_js.clone()),
-            Some(MapAndPath {
-                map: immediate_map.clone(),
-                map_path: None,
-            }),
-        )
-        && !loaded_sf.flattened_mappings.is_empty()
-    {
-        return (printed_js, Some(loaded_sf.render_flattened_source_map(fs)));
+    if let Some(loader) = source_file_loader {
+        let orig_text = original_sf.text();
+        let may_have_upstream_map = !immediate_map.sources.iter().all(|s| s == source_url.as_str())
+            || orig_text.contains("sourceMappingURL=")
+            || fs.exists(&fs.resolve(&[&format!("{source_url}.map")]));
+        if may_have_upstream_map {
+            if let Some(loaded_sf) = loader.load_source_file(
+                source_url,
+                Some(printed_js.clone()),
+                Some(MapAndPath {
+                    map: immediate_map.clone(),
+                    map_path: None,
+                }),
+            ) && !loaded_sf.flattened_mappings.is_empty()
+            {
+                return (printed_js, Some(loaded_sf.render_flattened_source_map(fs)));
+            }
+        }
     }
 
     (printed_js, Some(immediate_map))
@@ -1832,7 +1838,12 @@ fn escape_replacement_and_astral_chars_with_map(
     map: Option<RawSourceMap>,
 ) -> (String, Option<RawSourceMap>) {
     use std::fmt::Write as _;
-    if !js.chars().any(|ch| ch == '\u{FFFD}' || ch > '\u{FFFF}') {
+    // Fast byte scan: `U+FFFD` is `[0xEF, 0xBF, 0xBD]` and supplementary-plane chars `> U+FFFF`
+    // are 4-byte UTF-8 sequences starting with `>= 0xF0` (whereas ASCII and `ɵ` `[0xC9, 0xB5]`
+    // are all `< 0xEF`).
+    if !js.as_bytes().iter().any(|&b| b >= 0xEF)
+        || !js.chars().any(|ch| ch == '\u{FFFD}' || ch > '\u{FFFF}')
+    {
         return (js, map);
     }
     let mut out = String::with_capacity(js.len() + 32);

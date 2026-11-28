@@ -1150,6 +1150,7 @@ pub struct NapiProjectCompiler {
     ts_to_resources: HashMap<String, Vec<String>>,
     resource_to_owners: HashMap<String, Vec<String>>,
     hmr_updates: HashMap<String, String>,
+    hmr_id_to_class: HashMap<String, ClassDeclaration>,
     file_to_hmr_ids: HashMap<String, Vec<String>>,
     defer_active: bool,
     deferred_handle: DeferredTypecheckHandleSlot,
@@ -1230,6 +1231,7 @@ impl NapiProjectCompiler {
             ts_to_resources: HashMap::new(),
             resource_to_owners: HashMap::new(),
             hmr_updates: HashMap::new(),
+            hmr_id_to_class: HashMap::new(),
             file_to_hmr_ids: HashMap::new(),
             defer_active,
             deferred_handle: Arc::new(Mutex::new(None)),
@@ -1492,8 +1494,31 @@ impl NapiProjectCompiler {
     /// enabled.
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn get_hmr_update_module(&self, hmr_id: String) -> Option<String> {
-        self.hmr_updates.get(&hmr_id).cloned()
+    pub fn get_hmr_update_module(&mut self, hmr_id: String) -> Option<String> {
+        if let Some(cached) = self.hmr_updates.get(&hmr_id) {
+            return Some(cached.clone());
+        }
+        let class_decl = self.hmr_id_to_class.get(&hmr_id).cloned()?;
+        let _ = self.reclaim_deferred_compiler();
+        set_file_system(Arc::clone(&self.fs_dyn));
+        let update_js = self
+            .live_compiler
+            .as_mut()?
+            .emit_hmr_update_module(&class_decl)?;
+        let decoded = percent_decode_str(&hmr_id);
+        let encoded = if decoded == hmr_id {
+            self.file_to_hmr_ids
+                .values()
+                .flatten()
+                .find(|enc| percent_decode_str(enc) == decoded)
+                .cloned()
+                .unwrap_or_else(|| hmr_id.clone())
+        } else {
+            hmr_id
+        };
+        self.hmr_updates.insert(encoded, update_js.clone());
+        self.hmr_updates.insert(decoded, update_js.clone());
+        Some(update_js)
     }
 
     /// Returns the encoded Angular HMR component IDs (`file%40ClassName`) declared in `file_path`
@@ -1950,10 +1975,13 @@ impl NapiProjectCompiler {
             }
         };
 
-        let emit_dts = self
-            .project_options
-            .emit_dts
-            .unwrap_or_else(|| config.ts_options.get_emit_declarations());
+        let emit_dts = self.project_options.emit_dts.unwrap_or_else(|| {
+            if self.project_options.hmr == Some(true) {
+                false
+            } else {
+                config.ts_options.get_emit_declarations()
+            }
+        });
 
         if self.defer_active {
             compiler.analyze_sync();
@@ -2107,8 +2135,11 @@ impl NapiProjectCompiler {
 
         if filter_sf_names.is_none() {
             self.hmr_updates.clear();
+            self.hmr_id_to_class.clear();
             self.file_to_hmr_ids.clear();
         }
+
+        let eager_emit = filter_sf_names.is_some();
 
         for (sf_name, classes) in sf_classes {
             let sf_keys = self.lookup_keys_for_path(&sf_name);
@@ -2119,6 +2150,8 @@ impl NapiProjectCompiler {
                             let decoded = percent_decode_str(&old_id);
                             self.hmr_updates.remove(&old_id);
                             self.hmr_updates.remove(&decoded);
+                            self.hmr_id_to_class.remove(&old_id);
+                            self.hmr_id_to_class.remove(&decoded);
                         }
                     }
                 }
@@ -2131,15 +2164,22 @@ impl NapiProjectCompiler {
 
             let mut ids_for_sf = Vec::new();
             for (class_name, class_decl) in classes {
-                let Some(update_js) = compiler.emit_hmr_update_module(&class_decl) else {
+                let Some(encoded_id) = extract_hmr_id_from_emitted_js(emitted_js, &class_name)
+                else {
                     continue;
                 };
-                if let Some(encoded_id) = extract_hmr_id_from_emitted_js(&emitted_js, &class_name) {
-                    let decoded_id = percent_decode_str(&encoded_id);
+                let decoded_id = percent_decode_str(&encoded_id);
+                self.hmr_id_to_class
+                    .insert(encoded_id.clone(), class_decl.clone());
+                self.hmr_id_to_class.insert(decoded_id.clone(), class_decl.clone());
+
+                if eager_emit
+                    && let Some(update_js) = compiler.emit_hmr_update_module(&class_decl)
+                {
                     self.hmr_updates.insert(encoded_id.clone(), update_js.clone());
                     self.hmr_updates.insert(decoded_id, update_js);
-                    push_unique_string(&mut ids_for_sf, encoded_id);
                 }
+                push_unique_string(&mut ids_for_sf, encoded_id);
             }
 
             if !ids_for_sf.is_empty() {
@@ -2815,7 +2855,9 @@ fn load_project_configuration(
     if let Some(sm) = project_options.source_map {
         config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
     }
-    if project_options.emit_dts == Some(false) {
+    if project_options.emit_dts == Some(false)
+        || (project_options.emit_dts.is_none() && project_options.hmr == Some(true))
+    {
         config.ts_options.declaration = Tristate::False;
         config.ts_options.declaration_map = Tristate::False;
     }
