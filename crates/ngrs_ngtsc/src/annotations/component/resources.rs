@@ -579,7 +579,8 @@ impl Default for ExtractTemplateOptions {
 #[derive(Debug, Clone)]
 pub struct ParsedComponentTemplate {
     pub parsed: ParsedTemplate,
-    pub diag_nodes: Vec<t::Node>,
+    pub nodes_arc: Arc<[t::Node]>,
+    pub diag_nodes: Arc<[t::Node]>,
     pub file: Arc<ParseSourceFile>,
 }
 
@@ -589,7 +590,8 @@ pub struct ParsedComponentTemplate {
 #[derive(Debug, Clone)]
 pub struct ParsedTemplateWithSource {
     pub parsed: ParsedTemplate,
-    pub diag_nodes: Vec<t::Node>,
+    pub nodes_arc: Arc<[t::Node]>,
+    pub diag_nodes: Arc<[t::Node]>,
     pub file: Arc<ParseSourceFile>,
     pub content: String,
     pub source_mapping: SourceMapping,
@@ -599,7 +601,7 @@ pub struct ParsedTemplateWithSource {
 impl ParsedTemplateWithSource {
     #[inline]
     pub fn nodes(&self) -> &[t::Node] {
-        &self.parsed.nodes
+        &self.nodes_arc
     }
 
     #[inline]
@@ -630,7 +632,7 @@ impl ParsedTemplateWithSource {
     /// Projects this parsed template into [`R3ComponentTemplateMetadata`].
     pub fn to_r3_template_metadata(&self) -> R3ComponentTemplateMetadata {
         R3ComponentTemplateMetadata {
-            nodes: self.parsed.nodes.clone(),
+            nodes: Arc::clone(&self.nodes_arc),
             ng_content_selectors: self.parsed.ng_content_selectors.clone(),
             preserve_whitespaces: self.parsed.preserve_whitespaces,
         }
@@ -905,16 +907,20 @@ pub fn parse_extracted_template(
         enable_block_syntax: Some(options.enable_block_syntax),
         enable_let_syntax: Some(options.enable_let_syntax),
     };
-    let parsed = parse_template(source_str, url, primary_options);
+    let mut parsed = parse_template(source_str, url, primary_options);
+    let nodes_arc: Arc<[t::Node]> = Arc::from(std::mem::take(&mut parsed.nodes));
 
     let can_derive_diag_nodes = !escaped_string
         && !source_str.contains('\r')
         && !source_str.contains("i18n")
         && parsed.errors.is_none();
 
-    let diag_nodes = if can_derive_diag_nodes {
+    let diag_nodes: Arc<[t::Node]> = if can_derive_diag_nodes {
         let mut bp = None;
-        untrim_r3_slice(&parsed.nodes, source_str, &mut bp).unwrap_or_else(|| parsed.nodes.clone())
+        match untrim_r3_slice(&nodes_arc, source_str, &mut bp) {
+            Some(untrimmed) => Arc::from(untrimmed),
+            None => Arc::clone(&nodes_arc),
+        }
     } else {
         let diag_options = ParseTemplateOptions {
             preserve_whitespaces: Some(true),
@@ -930,11 +936,12 @@ pub fn parse_extracted_template(
             enable_block_syntax: Some(options.enable_block_syntax),
             enable_let_syntax: Some(options.enable_let_syntax),
         };
-        parse_template(source_str, url, diag_options).nodes
+        Arc::from(parse_template(source_str, url, diag_options).nodes)
     };
 
     ParsedComponentTemplate {
         parsed,
+        nodes_arc,
         diag_nodes,
         file: Arc::new(ParseSourceFile::new(source_str, url)),
     }
@@ -1006,6 +1013,7 @@ pub fn extract_template<H: ReflectionHost + ?Sized>(
 
             Ok(ParsedTemplateWithSource {
                 parsed: parsed_cmp.parsed,
+                nodes_arc: parsed_cmp.nodes_arc,
                 diag_nodes: parsed_cmp.diag_nodes,
                 file: parsed_cmp.file,
                 content: template_content,
@@ -1044,6 +1052,7 @@ pub fn extract_template<H: ReflectionHost + ?Sized>(
             let url_expr = ext.template_url_expression;
             Ok(ParsedTemplateWithSource {
                 parsed: parsed_cmp.parsed,
+                nodes_arc: parsed_cmp.nodes_arc,
                 diag_nodes: parsed_cmp.diag_nodes,
                 file: parsed_cmp.file,
                 content: template_content.clone(),
@@ -1303,6 +1312,7 @@ pub fn create_empty_template(
         )
     };
 
+    let empty_arc: Arc<[t::Node]> = Arc::from([]);
     ParsedTemplateWithSource {
         parsed: ParsedTemplate {
             preserve_whitespaces: Some(false),
@@ -1313,7 +1323,8 @@ pub fn create_empty_template(
             ng_content_selectors: Vec::new(),
             comment_nodes: None,
         },
-        diag_nodes: Vec::new(),
+        nodes_arc: Arc::clone(&empty_arc),
+        diag_nodes: empty_arc,
         file: Arc::new(ParseSourceFile::new("", "")),
         content: String::new(),
         source_mapping,

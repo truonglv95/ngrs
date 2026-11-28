@@ -539,7 +539,7 @@ pub struct PreparedIvyTransform {
     pub deferrable_imports: FxHashSet<P<Node>>,
     pub class_decorators_to_remove: FxHashMap<P<Node>, Vec<P<Node>>>,
     pub core_decorators_by_decl: FxHashMap<P<Node>, FxHashSet<P<Node>>>,
-    pub verified_signal_calls: FxHashSet<P<Node>>,
+    pub verified_signal_calls: Option<FxHashSet<P<Node>>>,
     pub extra_side_effect_imports: Vec<String>,
     pub is_closure_compiler_enabled: bool,
     pub is_core: bool,
@@ -700,10 +700,25 @@ pub fn prepare_ivy_source_file_transform(
         );
     }
 
-    let verified_signal_calls =
-        super::implicit_signal_debug_name_transform::collect_verified_angular_signal_calls(
-            file, reflector,
-        );
+    let verified_signal_calls = if !super::implicit_signal_debug_name_transform::may_contain_angular_signal_call(file.text()) {
+        Some(FxHashSet::default())
+    } else if !file.is_declaration_file()
+        && file.symbol().is_some()
+        && !file
+            .statements()
+            .nodes()
+            .iter()
+            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+    {
+        // Defer signal call AST walk to the parallel Rayon worker in `materialize_streaming_components`!
+        None
+    } else {
+        Some(
+            super::implicit_signal_debug_name_transform::collect_verified_angular_signal_calls(
+                file, reflector,
+            ),
+        )
+    };
 
     let extra_side_effect_imports = local_extra_imports_tracker
         .map(|tracker| tracker.get_imports_for_file(file))
@@ -954,6 +969,7 @@ pub fn execute_prepared_ivy_source_file_transform(
         target,
     } = prepared;
 
+    let verified_signal_calls = verified_signal_calls.unwrap_or_default();
     if class_compilation_map.is_empty() && deferrable_imports.is_empty() {
         let out = super::implicit_signal_debug_name_transform::signal_metadata_transform_preverified(
             file,
@@ -1371,7 +1387,7 @@ impl Visitor for StripOnlyVisitor<'_> {
     }
 }
 
-fn collect_lexical_idents_in_wrapped(
+pub(crate) fn collect_lexical_idents_in_wrapped(
     node: P<Node>,
     parent: Option<P<Node>>,
     out: &mut FxHashSet<String>,
@@ -1517,8 +1533,16 @@ impl Visitor for PostLowerIvySpliceVisitor<'_> {
 impl PreparedIvyTransform {
     /// Compiles any deferred [`super::api::PreparedComponentPrecompile`]s on the current worker
     /// thread right before AST translation so `ConstantPool` and `R3CompiledExpression` stay
-    /// thread-local and L1-cache-hot.
+    /// thread-local and L1-cache-hot, and resolves deferred `verified_signal_calls`.
     pub fn materialize_streaming_components(&mut self) {
+        if self.verified_signal_calls.is_none() {
+            self.verified_signal_calls = Some(
+                super::implicit_signal_debug_name_transform::try_collect_verified_angular_signal_calls_parallel(
+                    self.file,
+                )
+                .unwrap_or_default(),
+            );
+        }
         if self.streaming_components.is_empty() {
             return;
         }
@@ -1596,10 +1620,15 @@ impl PreparedIvyTransform {
     /// Runs `signal_metadata_transform_preverified`, strips Angular class/member decorators, and
     /// drops `deferrable_imports` on `self.file` WITHOUT translating or splicing synthetic Ivy fields.
     pub fn strip_decorators_and_signals_only(&self, ctx: P<EmitContext>) -> P<SourceFile> {
+        let empty_signals = FxHashSet::default();
+        let verified_signals = self
+            .verified_signal_calls
+            .as_ref()
+            .unwrap_or(&empty_signals);
         let pre_signal_sf =
             super::implicit_signal_debug_name_transform::signal_metadata_transform_preverified(
                 self.file,
-                &self.verified_signal_calls,
+                verified_signals,
                 Some(ctx),
             );
         let mut visitor = StripOnlyVisitor {

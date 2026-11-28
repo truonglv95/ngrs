@@ -5,9 +5,8 @@
 //! - `@angular/compiler-cli/src/ngtsc/typecheck/src/source.ts`
 //! - `@angular/compiler-cli/src/ngtsc/typecheck/diagnostics/src/id.ts`
 
-use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 use ngrs_compiler::expression_parser::ast::AbsoluteSourceSpan;
@@ -80,6 +79,35 @@ impl<T: TypeCheckSourceResolver + ?Sized> TypeCheckSourceResolver for &T {
     }
 }
 
+impl<T: TypeCheckSourceResolver + ?Sized> TypeCheckSourceResolver for Arc<T> {
+    fn get_type_check_id(&self, node: &ClassDeclaration) -> TemplateId {
+        (**self).get_type_check_id(node)
+    }
+    fn get_template_source_mapping(&self, id: &str) -> Option<TemplateSourceMapping> {
+        (**self).get_template_source_mapping(id)
+    }
+    fn get_template_source_file(&self, id: &str) -> Option<Arc<ParseSourceFile>> {
+        (**self).get_template_source_file(id)
+    }
+    fn to_template_parse_source_span(
+        &self,
+        id: &str,
+        span: AbsoluteSourceSpan,
+    ) -> Option<ParseSourceSpan> {
+        (**self).to_template_parse_source_span(id, span)
+    }
+    fn get_host_bindings_mapping(&self, id: &str) -> Option<TemplateSourceMapping> {
+        (**self).get_host_bindings_mapping(id)
+    }
+    fn to_host_parse_source_span(
+        &self,
+        id: &str,
+        span: AbsoluteSourceSpan,
+    ) -> Option<ParseSourceSpan> {
+        (**self).to_host_parse_source_span(id, span)
+    }
+}
+
 impl<T: TypeCheckSourceResolver + ?Sized> TypeCheckSourceResolver for Rc<T> {
     fn get_type_check_id(&self, node: &ClassDeclaration) -> TemplateId {
         (**self).get_type_check_id(node)
@@ -113,7 +141,7 @@ impl<T: TypeCheckSourceResolver + ?Sized> TypeCheckSourceResolver for Rc<T> {
 struct SourceEntry {
     mapping: TemplateSourceMapping,
     file: Arc<ParseSourceFile>,
-    line_starts: OnceCell<Vec<usize>>,
+    line_starts: OnceLock<Vec<usize>>,
 }
 
 impl SourceEntry {
@@ -121,7 +149,7 @@ impl SourceEntry {
         Self {
             mapping,
             file,
-            line_starts: OnceCell::new(),
+            line_starts: OnceLock::new(),
         }
     }
 
@@ -153,9 +181,22 @@ struct SourceManagerInner {
 /// exact [`ParseSourceSpan`]s (with file, byte offsets, lines, and columns).
 ///
 /// Mirrors `DirectiveSourceManager` in `@angular/compiler-cli/src/ngtsc/typecheck/src/source.ts`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct TemplateSourceManager {
-    inner: RefCell<SourceManagerInner>,
+    inner: RwLock<SourceManagerInner>,
+}
+
+impl Clone for TemplateSourceManager {
+    fn clone(&self) -> Self {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Self {
+            inner: RwLock::new(inner),
+        }
+    }
 }
 
 /// Alias matching Angular's `DirectiveSourceManager` class name.
@@ -172,7 +213,20 @@ impl TemplateSourceManager {
         let sf_id = get_source_file_of_node(node)
             .map_or_else(Default::default, |sf| get_node_id(sf.as_node()));
         let node_id = get_node_id(node);
-        let mut inner = self.inner.borrow_mut();
+        if let Some(existing) = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .class_ids_by_file
+            .get(&sf_id)
+            .and_then(|per_file| per_file.get(&node_id))
+        {
+            return existing.clone();
+        }
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let per_file = inner.class_ids_by_file.entry(sf_id).or_default();
         if let Some(existing) = per_file.get(&node_id) {
             return existing.clone();
@@ -191,7 +245,8 @@ impl TemplateSourceManager {
         file: Arc<ParseSourceFile>,
     ) {
         self.inner
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .template_sources
             .insert(id.into(), SourceEntry::new(mapping, file));
     }
@@ -214,7 +269,8 @@ impl TemplateSourceManager {
         file: Arc<ParseSourceFile>,
     ) {
         self.inner
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .host_binding_sources
             .insert(id.into(), SourceEntry::new(mapping, file));
     }
@@ -227,7 +283,8 @@ impl TypeCheckSourceResolver for TemplateSourceManager {
 
     fn get_template_source_mapping(&self, id: &str) -> Option<TemplateSourceMapping> {
         self.inner
-            .borrow()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .template_sources
             .get(id)
             .map(|s| s.mapping.clone())
@@ -235,7 +292,8 @@ impl TypeCheckSourceResolver for TemplateSourceManager {
 
     fn get_template_source_file(&self, id: &str) -> Option<Arc<ParseSourceFile>> {
         self.inner
-            .borrow()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .template_sources
             .get(id)
             .map(|s| Arc::clone(&s.file))
@@ -247,7 +305,8 @@ impl TypeCheckSourceResolver for TemplateSourceManager {
         span: AbsoluteSourceSpan,
     ) -> Option<ParseSourceSpan> {
         self.inner
-            .borrow()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .template_sources
             .get(id)
             .map(|s| s.to_parse_source_span(span.start, span.end))
@@ -255,7 +314,8 @@ impl TypeCheckSourceResolver for TemplateSourceManager {
 
     fn get_host_bindings_mapping(&self, id: &str) -> Option<TemplateSourceMapping> {
         self.inner
-            .borrow()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .host_binding_sources
             .get(id)
             .map(|s| s.mapping.clone())
@@ -267,7 +327,8 @@ impl TypeCheckSourceResolver for TemplateSourceManager {
         span: AbsoluteSourceSpan,
     ) -> Option<ParseSourceSpan> {
         self.inner
-            .borrow()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .host_binding_sources
             .get(id)
             .map(|s| s.to_parse_source_span(span.start, span.end))

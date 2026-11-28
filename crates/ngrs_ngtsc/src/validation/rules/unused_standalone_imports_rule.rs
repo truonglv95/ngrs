@@ -3,9 +3,8 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/validation/src/rules/unused_standalone_imports_rule.ts`.
 
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use ngrs_compiler::typecheck::api::{TcbDiagnosticBehavior, TypeCheckingConfig};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -31,6 +30,14 @@ pub trait StandaloneImportUsageTracker {
     fn get_pipe_metadata(&self, decl: &ClassDeclaration) -> Option<PipeMeta>;
     fn get_used_directives(&self, component: &ClassDeclaration) -> Option<Vec<DirectiveMeta>>;
     fn get_used_pipes(&self, component: &ClassDeclaration) -> Option<Vec<String>>;
+
+    fn get_used_directive_decls(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        self.get_used_directives(component)
+            .map(|list| list.into_iter().map(|d| d.r#ref.node).collect())
+    }
 }
 
 impl<T: StandaloneImportUsageTracker + ?Sized> StandaloneImportUsageTracker for &T {
@@ -48,6 +55,13 @@ impl<T: StandaloneImportUsageTracker + ?Sized> StandaloneImportUsageTracker for 
 
     fn get_used_pipes(&self, component: &ClassDeclaration) -> Option<Vec<String>> {
         (**self).get_used_pipes(component)
+    }
+
+    fn get_used_directive_decls(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        (**self).get_used_directive_decls(component)
     }
 }
 
@@ -67,6 +81,13 @@ impl<T: StandaloneImportUsageTracker + ?Sized> StandaloneImportUsageTracker for 
     fn get_used_pipes(&self, component: &ClassDeclaration) -> Option<Vec<String>> {
         (**self).get_used_pipes(component)
     }
+
+    fn get_used_directive_decls(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        (**self).get_used_directive_decls(component)
+    }
 }
 
 impl<T: StandaloneImportUsageTracker + ?Sized> StandaloneImportUsageTracker for Rc<T> {
@@ -84,6 +105,13 @@ impl<T: StandaloneImportUsageTracker + ?Sized> StandaloneImportUsageTracker for 
 
     fn get_used_pipes(&self, component: &ClassDeclaration) -> Option<Vec<String>> {
         (**self).get_used_pipes(component)
+    }
+
+    fn get_used_directive_decls(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        (**self).get_used_directive_decls(component)
     }
 }
 
@@ -103,14 +131,52 @@ impl<T: StandaloneImportUsageTracker + ?Sized> StandaloneImportUsageTracker for 
     fn get_used_pipes(&self, component: &ClassDeclaration) -> Option<Vec<String>> {
         (**self).get_used_pipes(component)
     }
+
+    fn get_used_directive_decls(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        (**self).get_used_directive_decls(component)
+    }
 }
 
 /// Ready-to-use [`StandaloneImportUsageTracker`] backed by a [`MetadataReader`] and recorded
 /// template usage sets per component.
 pub struct SimpleTemplateUsageTracker<R> {
     meta_reader: R,
-    used_directives: RefCell<FxHashMap<ClassDeclaration, Vec<DirectiveMeta>>>,
-    used_pipes: RefCell<FxHashMap<ClassDeclaration, Vec<String>>>,
+    used_directive_decls: Arc<RwLock<FxHashMap<ClassDeclaration, FxHashSet<ClassDeclaration>>>>,
+    used_pipes: Arc<RwLock<FxHashMap<ClassDeclaration, Vec<String>>>>,
+}
+
+impl<R> SimpleTemplateUsageTracker<R> {
+    /// Creates a sibling [`SimpleTemplateUsageTracker`] sharing `self`'s recorded usage maps
+    /// (`Arc<RwLock<...>>`) with a thread-safe `meta_reader`.
+    pub fn with_shared_usage<R2>(&self, meta_reader: R2) -> SimpleTemplateUsageTracker<R2> {
+        SimpleTemplateUsageTracker {
+            meta_reader,
+            used_directive_decls: Arc::clone(&self.used_directive_decls),
+            used_pipes: Arc::clone(&self.used_pipes),
+        }
+    }
+
+    /// Returns the recorded used directive declaration set for `component`, if present.
+    #[inline]
+    pub fn used_directive_decls_for(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        self.used_directive_decls
+            .read()
+            .unwrap()
+            .get(component)
+            .cloned()
+    }
+
+    /// Returns the recorded used pipe names for `component`, if present.
+    #[inline]
+    pub fn used_pipes_for(&self, component: &ClassDeclaration) -> Option<Vec<String>> {
+        self.used_pipes.read().unwrap().get(component).cloned()
+    }
 }
 
 impl<R: MetadataReader> SimpleTemplateUsageTracker<R> {
@@ -118,8 +184,8 @@ impl<R: MetadataReader> SimpleTemplateUsageTracker<R> {
     pub fn new(meta_reader: R) -> Self {
         Self {
             meta_reader,
-            used_directives: RefCell::new(FxHashMap::default()),
-            used_pipes: RefCell::new(FxHashMap::default()),
+            used_directive_decls: Arc::new(RwLock::new(FxHashMap::default())),
+            used_pipes: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
 
@@ -130,10 +196,23 @@ impl<R: MetadataReader> SimpleTemplateUsageTracker<R> {
         directives: Vec<DirectiveMeta>,
         pipes: Vec<String>,
     ) {
-        self.used_directives
-            .borrow_mut()
-            .insert(component.clone(), directives);
-        self.used_pipes.borrow_mut().insert(component, pipes);
+        let decls = directives.into_iter().map(|d| d.r#ref.node).collect();
+        self.record_component_usage_decls(component, decls, pipes);
+    }
+
+    /// Records the bound directive declarations and pipe names used in `component`'s template
+    /// directly without cloning [`DirectiveMeta`] payloads.
+    pub fn record_component_usage_decls(
+        &self,
+        component: ClassDeclaration,
+        directive_decls: FxHashSet<ClassDeclaration>,
+        pipes: Vec<String>,
+    ) {
+        self.used_directive_decls
+            .write()
+            .unwrap()
+            .insert(component.clone(), directive_decls);
+        self.used_pipes.write().unwrap().insert(component, pipes);
     }
 }
 
@@ -149,11 +228,27 @@ impl<R: MetadataReader> StandaloneImportUsageTracker for SimpleTemplateUsageTrac
     }
 
     fn get_used_directives(&self, component: &ClassDeclaration) -> Option<Vec<DirectiveMeta>> {
-        self.used_directives.borrow().get(component).cloned()
+        let decls = self.used_directive_decls_for(component)?;
+        Some(
+            decls
+                .into_iter()
+                .filter_map(|decl| {
+                    self.meta_reader
+                        .get_directive_metadata(&Reference::new(decl))
+                })
+                .collect(),
+        )
     }
 
     fn get_used_pipes(&self, component: &ClassDeclaration) -> Option<Vec<String>> {
-        self.used_pipes.borrow().get(component).cloned()
+        self.used_pipes_for(component)
+    }
+
+    fn get_used_directive_decls(
+        &self,
+        component: &ClassDeclaration,
+    ) -> Option<FxHashSet<ClassDeclaration>> {
+        self.used_directive_decls_for(component)
     }
 }
 
@@ -258,7 +353,7 @@ impl<T: StandaloneImportUsageTracker> SourceFileValidationRule
             return Vec::new();
         }
 
-        let Some(used_directives_list) = self.template_type_checker.get_used_directives(&cls)
+        let Some(used_directives) = self.template_type_checker.get_used_directive_decls(&cls)
         else {
             return Vec::new();
         };
@@ -266,10 +361,6 @@ impl<T: StandaloneImportUsageTracker> SourceFileValidationRule
             return Vec::new();
         };
 
-        let used_directives: FxHashSet<ClassDeclaration> = used_directives_list
-            .into_iter()
-            .map(|d| d.r#ref.node)
-            .collect();
         let used_pipes: FxHashSet<String> = used_pipes_list.into_iter().collect();
 
         let Some(unused) = self.get_unused_symbols(&metadata, &used_directives, &used_pipes) else {

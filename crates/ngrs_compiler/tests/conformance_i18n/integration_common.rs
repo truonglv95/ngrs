@@ -316,7 +316,7 @@ fn compile_template_to_js(template_html: &str) -> String {
             legacy_optional_chaining: false,
         },
         template: R3ComponentTemplateMetadata {
-            nodes: parsed.nodes,
+            nodes: parsed.nodes.into(),
             ng_content_selectors: parsed.ng_content_selectors,
             preserve_whitespaces: parsed.preserve_whitespaces,
         },

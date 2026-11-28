@@ -769,7 +769,7 @@ fn end_to_end_component_ts_analysis_scope_resolution_and_ivy_codegen() {
         assert!(parsed_banner_tpl.errors.is_none());
         let banner_binder = banner_tc_scope.create_target_binder();
         let bound_banner = banner_binder.bind(Target {
-            template: Some(parsed_banner_tpl.nodes),
+            template: Some(parsed_banner_tpl.nodes.into()),
             host: None,
         });
         assert_eq!(
@@ -803,7 +803,7 @@ fn end_to_end_component_ts_analysis_scope_resolution_and_ivy_codegen() {
 
         let app_binder: R3TargetBinder<'_, DirectiveMeta> = app_tc_scope.create_target_binder();
         let bound_app = app_binder.bind(Target {
-            template: Some(parsed_app_tpl.nodes.clone()),
+            template: Some(parsed_app_tpl.nodes.clone().into()),
             host: None,
         });
 
@@ -936,7 +936,7 @@ fn end_to_end_component_ts_analysis_scope_resolution_and_ivy_codegen() {
                 legacy_optional_chaining: false,
             },
             template: R3ComponentTemplateMetadata {
-                nodes: parsed_app_tpl.nodes,
+                nodes: parsed_app_tpl.nodes.into(),
                 ng_content_selectors: parsed_app_tpl.ng_content_selectors,
                 preserve_whitespaces: Some(false),
             },

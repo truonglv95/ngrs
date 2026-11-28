@@ -76,7 +76,7 @@ fn compile_component_js(
     let meta = R3ComponentMetadata {
         directive: cmp_dir,
         template: R3ComponentTemplateMetadata {
-            nodes: parsed.nodes,
+            nodes: parsed.nodes.into(),
             ng_content_selectors: parsed.ng_content_selectors,
             preserve_whitespaces: parsed.preserve_whitespaces,
         },

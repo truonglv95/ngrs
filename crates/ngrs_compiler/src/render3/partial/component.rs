@@ -66,7 +66,12 @@ fn create_component_definition_map(
 ) -> DefinitionMap {
     let mut definition_map = create_directive_definition_map(&meta.directive);
     let mut block_visitor = BlockPresenceVisitor::default();
-    walk_nodes(&mut block_visitor, &template.nodes);
+    let nodes_to_walk: &[crate::render3::r3_ast::Node] = if template.nodes.is_empty() {
+        &meta.template.nodes
+    } else {
+        &template.nodes
+    };
+    walk_nodes(&mut block_visitor, nodes_to_walk);
 
     definition_map.set("template", Some(get_template_expression(template_info)));
 

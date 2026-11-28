@@ -13,6 +13,7 @@ pub mod alias;
 pub mod api;
 pub mod compilation;
 pub mod declaration;
+pub mod fast_js_emit;
 pub mod implicit_signal_debug_name_transform;
 pub mod jit;
 pub mod trait_;

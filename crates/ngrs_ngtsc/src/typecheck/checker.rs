@@ -3,7 +3,6 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/src/checker.ts`.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -1019,7 +1018,7 @@ where
         &mut self,
         component: &ClassDeclaration,
         optimize_for: OptimizeFor,
-    ) -> Option<Vec<r3_ast::Node>> {
+    ) -> Option<Arc<[r3_ast::Node]>> {
         self.get_latest_component_state(component, optimize_for)
             .data
             .and_then(|d| d.template)
@@ -1728,6 +1727,81 @@ where
         self.retain_incremental_state = retain;
     }
 
+    fn collect_whole_program_ng_diagnostics_parallel(
+        &mut self,
+        files: &[P<SourceFile>],
+        precomputed_shims: &FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>>,
+        par_scope_reader: &(dyn ComponentScopeReader + Sync),
+        par_tc_scope_reg: &(dyn crate::scope::TypeCheckScopeLookup + Sync),
+        par_validator: &(dyn Fn(P<SourceFile>) -> Option<Vec<crate::diagnostics::NgDiagnostic>>
+              + Sync),
+        extended_check: Option<(
+            &crate::core::NgCompilerOptions,
+            &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration> + Sync),
+        )>,
+    ) -> Option<Vec<Vec<crate::diagnostics::NgDiagnostic>>> {
+        use crate::typecheck::extended::{ExtendedTemplateChecker, ExtendedTemplateCheckerImpl};
+        use rayon::prelude::*;
+
+        self.ensure_all_shims_for_all_files();
+
+        let state_ref = &self.state;
+        let tc_program = self.program_driver.get_program();
+        let inlining_mode = self.program_driver.inlining_mode();
+        let config_ref = &self.config;
+
+        let results: Vec<Vec<crate::diagnostics::NgDiagnostic>> =
+            tsrs_compiler::worker_pool().install(|| {
+                files
+                    .par_iter()
+                    .map_init(
+                        || WorkerReadOnlyTypeChecker {
+                            state: state_ref,
+                            tc_program,
+                            inlining_mode,
+                            config: config_ref,
+                            par_scope_reader,
+                            par_tc_scope_reg,
+                            symbol_builder_cache: FxHashMap::default(),
+                        },
+                        |worker_ttc, &sf| {
+                            tsrs_ast::use_id_blocks();
+                            let mut per_file_ng = Vec::new();
+
+                            if let Some(val_diags) = par_validator(sf) {
+                                per_file_ng.extend(val_diags);
+                            }
+
+                            for tpl_diag in
+                                worker_ttc.collect_file_diagnostics(sf, precomputed_shims)
+                            {
+                                per_file_ng.push(tpl_diag.into_ng_diagnostic());
+                            }
+
+                            if let Some((ext_opts, get_ext_classes)) = extended_check {
+                                let ext_classes = get_ext_classes(sf);
+                                if !ext_classes.is_empty() {
+                                    let mut ext_checker =
+                                        ExtendedTemplateCheckerImpl::new(worker_ttc, ext_opts);
+                                    for cls in &ext_classes {
+                                        for tpl_diag in
+                                            ext_checker.get_diagnostics_for_component(cls)
+                                        {
+                                            per_file_ng.push(tpl_diag.into_ng_diagnostic());
+                                        }
+                                    }
+                                }
+                            }
+
+                            per_file_ng
+                        },
+                    )
+                    .collect()
+            });
+
+        Some(results)
+    }
+
     fn make_template_diagnostic(
         &self,
         clazz: &ClassDeclaration,
@@ -1788,9 +1862,9 @@ struct WholeProgramHost<'a> {
 }
 
 impl TypeCheckingHost for WholeProgramHost<'_> {
-    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Rc<TemplateSourceManager> {
+    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Arc<TemplateSourceManager> {
         let entry = self.state.entry(sf_path.clone()).or_default();
-        Rc::clone(&entry.source_manager)
+        Arc::clone(&entry.source_manager)
     }
 
     fn should_check_class(&mut self, node: &ClassDeclaration) -> bool {
@@ -1825,10 +1899,10 @@ struct SingleFileHost<'a> {
 }
 
 impl TypeCheckingHost for SingleFileHost<'_> {
-    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Rc<TemplateSourceManager> {
+    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Arc<TemplateSourceManager> {
         debug_assert_eq!(&self.sf_path, sf_path);
         let entry = self.state.entry(sf_path.clone()).or_default();
-        Rc::clone(&entry.source_manager)
+        Arc::clone(&entry.source_manager)
     }
 
     fn should_check_class(&mut self, node: &ClassDeclaration) -> bool {
@@ -2184,4 +2258,654 @@ fn core_version_at_least(version: &str, min: (u32, u32, u32)) -> bool {
     let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     (major, minor, patch) >= min
+}
+
+// ============================================================================
+// Worker-Local Read-Only `TemplateTypeChecker` View for Parallel Diagnostics
+// ============================================================================
+
+struct WorkerReadOnlyTypeChecker<'a> {
+    state: &'a IndexMap<AbsoluteFsPath, FileTypeCheckingData>,
+    tc_program: &'static Program,
+    inlining_mode: InliningMode,
+    config: &'a TypeCheckingConfig,
+    par_scope_reader: &'a (dyn ComponentScopeReader + Sync),
+    par_tc_scope_reg: &'a (dyn crate::scope::TypeCheckScopeLookup + Sync),
+    symbol_builder_cache: FxHashMap<NodeId, SymbolBuilder>,
+}
+
+impl WorkerReadOnlyTypeChecker<'_> {
+    fn get_component_state(&self, component: &ClassDeclaration) -> LatestComponentState {
+        let sf_path = get_source_file_of_node(component.node).map_or_else(
+            || {
+                AbsoluteFsPath::try_new(&component.source_file_path)
+                    .unwrap_or_else(|_| AbsoluteFsPath::new_unchecked(&component.source_file_path))
+            },
+            |sf| source_file_to_abs_path(&sf),
+        );
+        let shim_path = TypeCheckShimGenerator::shim_for(&sf_path);
+
+        let Some(file_record) = self.state.get(&sf_path) else {
+            return LatestComponentState {
+                data: None,
+                tcb: None,
+                tcb_path: shim_path,
+                tcb_is_shim: true,
+            };
+        };
+        let Some(shim_record) = file_record.shim_data.get(&shim_path) else {
+            return LatestComponentState {
+                data: None,
+                tcb: None,
+                tcb_path: shim_path,
+                tcb_is_shim: true,
+            };
+        };
+
+        let id = file_record.source_manager.get_type_check_id(component);
+        let data = shim_record.data.get(&id).cloned();
+
+        let mut tcb = self
+            .tc_program
+            .get_source_file(shim_path.as_str())
+            .and_then(|shim_sf| find_type_check_block(shim_sf, &id, false));
+        let mut tcb_path = shim_path.clone();
+
+        if tcb.is_none()
+            && let Some(inline_sf) = self.tc_program.get_source_file(sf_path.as_str())
+            && let Some(inline_tcb) = find_type_check_block(inline_sf, &id, false)
+        {
+            tcb = Some(inline_tcb);
+            tcb_path = sf_path;
+        }
+
+        let tcb_is_shim = tcb_path == shim_path;
+        LatestComponentState {
+            data,
+            tcb,
+            tcb_path,
+            tcb_is_shim,
+        }
+    }
+
+    fn filter_shim_diagnostics(
+        &self,
+        shim_sf: P<SourceFile>,
+        semantic_diagnostics: Vec<P<tsrs_ast::Diagnostic>>,
+    ) -> Vec<P<tsrs_ast::Diagnostic>> {
+        if self.inlining_mode != InliningMode::CopySourceToTcb {
+            return semantic_diagnostics;
+        }
+        let ranges = collect_generated_tcb_ranges(shim_sf);
+        semantic_diagnostics
+            .into_iter()
+            .filter(|&diag| match diag.pos() {
+                None => true,
+                Some(start) => ranges.iter().any(|r| start >= r.pos && start < r.end),
+            })
+            .collect()
+    }
+
+    fn get_file_and_shim_records_for_path(
+        &self,
+        shim_path: &AbsoluteFsPath,
+    ) -> Option<(&FileTypeCheckingData, &ShimTypeCheckingData)> {
+        if let Some(stem) = shim_path.as_str().strip_suffix(".ngtypecheck.ts") {
+            let ts_candidate = AbsoluteFsPath::new_unchecked(format!("{stem}.ts"));
+            if let Some(file_record) = self.state.get(&ts_candidate)
+                && let Some(shim_record) = file_record.shim_data.get(shim_path)
+            {
+                return Some((file_record, shim_record));
+            }
+        }
+        for file_record in self.state.values() {
+            if let Some(shim_record) = file_record.shim_data.get(shim_path) {
+                return Some((file_record, shim_record));
+            }
+        }
+        None
+    }
+
+    fn resolve_node_at_tcb_location(&self, location: &TcbLocation) -> Option<P<Node>> {
+        let sf = self
+            .tc_program
+            .get_source_file(location.tcb_path.as_str())?;
+        let mut node = get_token_at_position(sf, location.position_in_file);
+        let mut best_match = node;
+
+        if let Some(end_in_file) = location.end_in_file {
+            while let Some(n_end) = node.end().source_offset() {
+                if n_end > end_in_file {
+                    break;
+                }
+                if let Some(n_start) = node_start(node, Some(sf))
+                    && n_start >= location.position_in_file
+                {
+                    best_match = node;
+                    if n_start == location.position_in_file && n_end == end_in_file {
+                        break;
+                    }
+                }
+                let Some(parent) = node.parent() else {
+                    break;
+                };
+                node = parent;
+            }
+        }
+        Some(best_match)
+    }
+
+    fn get_ts_symbol_of_reference(&self, sym_ref: &SymbolReference) -> Option<P<TsSymbol>> {
+        let sf = self.tc_program.get_source_file(&sym_ref.file_path)?;
+        let class_decl = find_class_decl_containing(sf.as_node(), sym_ref.position)?;
+        let name_node = class_decl.name().unwrap_or(class_decl);
+        let ctx = TsCompilerContext::default();
+        let mut checker = if let Some(prog_sf) = self.tc_program.get_source_file_by_path(sf.path())
+        {
+            self.tc_program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            self.tc_program.get_type_checker(&ctx)
+        };
+        checker.get_symbol_at_location_exported(name_node)
+    }
+
+    fn ensure_symbol_builder(&mut self, component: &ClassDeclaration) -> Option<&SymbolBuilder> {
+        if !self.symbol_builder_cache.contains_key(&component.id) {
+            let state = self.get_component_state(component);
+            let tcb = state.tcb?;
+            let data = state.data?;
+
+            let mut module_map = FxHashMap::default();
+            for dir in data.bound_target.get_used_directives() {
+                let ng_mod = if dir.is_standalone {
+                    None
+                } else {
+                    self.par_scope_reader
+                        .get_scope_for_component(&dir.r#ref.node)
+                        .and_then(|s| match s {
+                            ComponentScope::NgModule(m) => Some(m.ng_module),
+                            ComponentScope::Standalone(_) => None,
+                        })
+                };
+                module_map.insert(dir.r#ref.node.id, ng_mod);
+            }
+
+            let adapter = BoundTargetSymbolAdapter {
+                delegate: Arc::clone(&data.bound_target),
+                module_map,
+            };
+            let builder = SymbolBuilder::new(
+                state.tcb_path,
+                state.tcb_is_shim,
+                tcb,
+                Box::new(adapter),
+                self.config.clone(),
+            );
+            self.symbol_builder_cache.insert(component.id, builder);
+        }
+        self.symbol_builder_cache.get(&component.id)
+    }
+
+    fn collect_file_diagnostics(
+        &mut self,
+        sf: P<SourceFile>,
+        precomputed_shims: &FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>>,
+    ) -> Vec<TemplateDiagnostic> {
+        let sf_path = source_file_to_abs_path(&sf);
+        let mut diagnostics = if let Some(file_record) = self.state.get(&sf_path) {
+            let ctx = TsCompilerContext::default();
+            let mut out: Vec<TemplateDiagnostic> = Vec::new();
+
+            if file_record.has_inlines
+                && let Some(inline_sf) = self.tc_program.get_source_file(sf_path.as_str())
+            {
+                let ts_diags = self
+                    .tc_program
+                    .get_semantic_diagnostics(&ctx, Some(inline_sf));
+                for diag in ts_diags {
+                    if let Some(converted) =
+                        convert_diagnostic(diag, file_record.source_manager.as_ref())
+                    {
+                        out.push(converted);
+                    }
+                }
+            }
+
+            for (shim_path, shim_record) in &file_record.shim_data {
+                if let Some(shim_sf) = self.tc_program.get_source_file(shim_path.as_str()) {
+                    let semantic_diags = if let Some(pre) = precomputed_shims.get(shim_path) {
+                        pre.clone()
+                    } else {
+                        self.tc_program
+                            .get_semantic_diagnostics(&ctx, Some(shim_sf))
+                    };
+                    let filtered = self.filter_shim_diagnostics(shim_sf, semantic_diags);
+                    for diag in filtered {
+                        if let Some(converted) =
+                            convert_diagnostic(diag, file_record.source_manager.as_ref())
+                        {
+                            out.push(converted);
+                        }
+                    }
+                }
+                out.extend(shim_record.genesis_diagnostics.iter().cloned());
+                for template_data in shim_record.data.values() {
+                    out.extend(template_data.template_parsing_diagnostics.iter().cloned());
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let classes_in_sf = collect_classes_in_source_file(sf);
+        for cls in classes_in_sf {
+            if let Some(tpl) = self.get_template(&cls, OptimizeFor::WholeProgram) {
+                let sem_diags =
+                    TemplateSemanticsCheckerImpl::check_template_nodes(self, &cls, &tpl);
+                diagnostics.extend(sem_diags);
+            }
+        }
+        diagnostics
+    }
+}
+
+impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
+    fn get_template(
+        &mut self,
+        component: &ClassDeclaration,
+        _optimize_for: OptimizeFor,
+    ) -> Option<Arc<[r3_ast::Node]>> {
+        self.get_component_state(component)
+            .data
+            .and_then(|d| d.template)
+    }
+
+    fn get_host_element(
+        &mut self,
+        directive: &ClassDeclaration,
+        _optimize_for: OptimizeFor,
+    ) -> Option<HostElement> {
+        self.get_component_state(directive)
+            .data
+            .and_then(|d| d.host_element)
+    }
+
+    fn get_diagnostics_for_file(
+        &mut self,
+        sf: P<SourceFile>,
+        _optimize_for: OptimizeFor,
+    ) -> Vec<TemplateDiagnostic> {
+        let empty = FxHashMap::default();
+        self.collect_file_diagnostics(sf, &empty)
+    }
+
+    fn get_diagnostics_for_component(
+        &mut self,
+        _component: &ClassDeclaration,
+    ) -> Vec<TemplateDiagnostic> {
+        Vec::new()
+    }
+
+    fn get_source_mapping_at_tcb_location(
+        &self,
+        tcb_location: &TcbLocation,
+    ) -> Option<FullTemplateMapping> {
+        let file_record = if !tcb_location.is_shim_file {
+            self.state.get(&tcb_location.tcb_path)?
+        } else {
+            self.get_file_and_shim_records_for_path(&tcb_location.tcb_path)?
+                .0
+        };
+        let shim_sf = self
+            .tc_program
+            .get_source_file(tcb_location.tcb_path.as_str())?;
+        get_source_mapping(
+            shim_sf,
+            tcb_location.position_in_file,
+            file_record.source_manager.as_ref(),
+            false,
+        )
+    }
+
+    fn generate_all_type_check_blocks(&mut self) {}
+
+    fn is_tracked_type_check_file(&self, file_path: &AbsoluteFsPath) -> bool {
+        self.get_file_and_shim_records_for_path(file_path).is_some()
+    }
+
+    fn get_type_check_block(&mut self, component: &ClassDeclaration) -> Option<P<Node>> {
+        self.get_component_state(component).tcb
+    }
+
+    fn get_symbol_of_node(
+        &mut self,
+        node: SymbolNode,
+        component: &ClassDeclaration,
+    ) -> Option<Symbol> {
+        self.ensure_symbol_builder(component)?.get_symbol(node)
+    }
+
+    fn get_type_of_symbol(&mut self, symbol: &Symbol) -> Option<P<TsType>> {
+        let location = symbol.type_tcb_location()?;
+        self.get_type_at_tcb_location(location)
+    }
+
+    fn get_type_at_tcb_location(&mut self, location: &TcbLocation) -> Option<P<TsType>> {
+        let node = self.resolve_node_at_tcb_location(location)?;
+        let ctx = TsCompilerContext::default();
+        let mut checker = if let Some(prog_sf) = get_source_file_of_node(node)
+            .and_then(|sf| self.tc_program.get_source_file_by_path(sf.path()))
+        {
+            self.tc_program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            self.tc_program.get_type_checker(&ctx)
+        };
+        Some(checker.get_type_at_location(node))
+    }
+
+    fn get_ts_symbol_of_symbol(&mut self, symbol: &Symbol) -> Option<P<TsSymbol>> {
+        let location = symbol.primary_tcb_location()?;
+        let node = self.resolve_node_at_tcb_location(location)?;
+
+        if let Symbol::Directive(dir_sym) = symbol
+            && let Some(ts_sym) = self.get_ts_symbol_of_reference(&dir_sym.r#ref)
+        {
+            return Some(ts_sym);
+        }
+
+        if let Symbol::Reference(ref_sym) = symbol {
+            if let super::api::ReferenceSymbolTarget::Directive(dir_ref) = &ref_sym.target
+                && let Some(ts_sym) = self.get_ts_symbol_of_reference(dir_ref)
+            {
+                return Some(ts_sym);
+            }
+            if is_call_expression(node) {
+                return None;
+            }
+        }
+
+        resolve_ts_symbol_at_node_free(self.tc_program, node, false)
+    }
+
+    fn get_ts_symbol_of_binding(
+        &mut self,
+        binding: &super::api::BindingSymbol,
+    ) -> Option<P<TsSymbol>> {
+        let node = self.resolve_node_at_tcb_location(&binding.tcb_location)?;
+        resolve_ts_symbol_at_node_free(self.tc_program, node, false)
+    }
+
+    fn get_ts_symbol_of_class_symbol(
+        &mut self,
+        class_symbol: &super::api::ClassSymbol,
+    ) -> Option<P<TsSymbol>> {
+        let node = self.resolve_node_at_tcb_location(&class_symbol.tcb_location)?;
+        resolve_ts_symbol_at_node_free(self.tc_program, node, class_symbol.is_pipe_class_symbol)
+    }
+
+    fn get_global_completions(
+        &mut self,
+        _context: Option<&Template>,
+        _component: &ClassDeclaration,
+        _node: Option<SymbolNode>,
+    ) -> Option<GlobalCompletion> {
+        None
+    }
+
+    fn get_global_ts_context(&mut self, _component: &ClassDeclaration) -> Option<TcbLocation> {
+        None
+    }
+
+    fn get_expression_completion_location(
+        &mut self,
+        _expr: ExpressionCompletionTarget,
+        _component: &ClassDeclaration,
+    ) -> Option<TcbLocation> {
+        None
+    }
+
+    fn get_expression_completions(
+        &mut self,
+        _expr: ExpressionCompletionTarget,
+        _component: &ClassDeclaration,
+    ) -> Option<Vec<ExpressionCompletion>> {
+        None
+    }
+
+    fn get_literal_completion_location(
+        &mut self,
+        _node: LiteralCompletionTarget,
+        _component: &ClassDeclaration,
+    ) -> Option<TcbLocation> {
+        None
+    }
+
+    fn get_potential_template_directives(
+        &mut self,
+        _component: &ClassDeclaration,
+        _options: GetPotentialAngularMetaOptions,
+    ) -> Vec<PotentialDirective> {
+        Vec::new()
+    }
+
+    fn get_potential_pipes(&mut self, _component: &ClassDeclaration) -> Vec<PotentialPipe> {
+        Vec::new()
+    }
+
+    fn get_potential_element_tags(
+        &mut self,
+        _component: &ClassDeclaration,
+        _options: GetPotentialAngularMetaOptions,
+    ) -> IndexMap<String, Option<PotentialDirective>> {
+        IndexMap::new()
+    }
+
+    fn get_elements_in_file_scope(
+        &mut self,
+        _component: &ClassDeclaration,
+    ) -> IndexMap<String, Option<PotentialDirective>> {
+        IndexMap::new()
+    }
+
+    fn get_potential_imports_for(
+        &mut self,
+        _to_import: &Reference<ClassDeclaration>,
+        _in_context: P<Node>,
+        _import_mode: PotentialImportMode,
+        _resolver: Option<&dyn PotentialDirectiveModuleSpecifierResolver>,
+    ) -> Vec<PotentialImport> {
+        Vec::new()
+    }
+
+    fn get_primary_angular_decorator(&mut self, _target: &ClassDeclaration) -> Option<P<Node>> {
+        None
+    }
+
+    fn get_owning_ng_module(&self, component: &ClassDeclaration) -> Option<ClassDeclaration> {
+        match self.par_scope_reader.get_scope_for_component(component)? {
+            ComponentScope::NgModule(m) => Some(m.ng_module),
+            ComponentScope::Standalone(_) => None,
+        }
+    }
+
+    fn get_potential_dom_bindings(&self, tag_name: &str) -> Vec<PotentialDomBinding> {
+        DOM_REGISTRY
+            .all_known_attributes_of_element(tag_name)
+            .into_iter()
+            .map(|attr| PotentialDomBinding {
+                attribute: attr.to_owned(),
+                property: DOM_REGISTRY.get_mapped_prop_name(attr).to_owned(),
+            })
+            .collect()
+    }
+
+    fn get_potential_dom_events(&self, tag_name: &str) -> Vec<String> {
+        DOM_REGISTRY
+            .all_known_events_of_element(tag_name)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn get_directive_metadata(
+        &self,
+        dir: &ClassDeclaration,
+    ) -> Option<TypeCheckableDirectiveMeta> {
+        self.par_tc_scope_reg
+            .get_type_check_directive_metadata(&Reference::new(dir.clone()))
+    }
+
+    fn get_ng_module_metadata(&self, _module: &ClassDeclaration) -> Option<NgModuleMeta> {
+        None
+    }
+
+    fn get_pipe_metadata(&self, _pipe: &ClassDeclaration) -> Option<PipeMeta> {
+        None
+    }
+
+    fn get_directives_of_node(
+        &mut self,
+        component: &ClassDeclaration,
+        node: &DirectiveOwner,
+    ) -> Option<Vec<TypeCheckableDirectiveMeta>> {
+        self.get_component_state(component)
+            .data?
+            .bound_target
+            .get_directives_of_node(node)
+            .map(<[TypeCheckableDirectiveMeta]>::to_vec)
+    }
+
+    fn get_foreign_component(
+        &mut self,
+        component: &ClassDeclaration,
+        element: &Element,
+    ) -> Option<T2ForeignComponentMeta> {
+        self.get_component_state(component)
+            .data?
+            .bound_target
+            .get_foreign_component(element)
+            .cloned()
+    }
+
+    fn get_used_directives(
+        &mut self,
+        component: &ClassDeclaration,
+    ) -> Option<Vec<TypeCheckableDirectiveMeta>> {
+        Some(
+            self.get_component_state(component)
+                .data?
+                .bound_target
+                .get_used_directives(),
+        )
+    }
+
+    fn get_used_pipes(&mut self, component: &ClassDeclaration) -> Option<Vec<String>> {
+        Some(
+            self.get_component_state(component)
+                .data?
+                .bound_target
+                .get_used_pipes(),
+        )
+    }
+
+    fn invalidate_class(&mut self, _clazz: &ClassDeclaration) {}
+
+    fn get_expression_target(
+        &mut self,
+        expression: &AST,
+        clazz: &ClassDeclaration,
+    ) -> Option<TemplateEntity> {
+        self.get_component_state(clazz)
+            .data?
+            .bound_target
+            .get_expression_target(expression)
+            .cloned()
+    }
+
+    fn get_type_check_program(&self) -> &'static Program {
+        self.tc_program
+    }
+
+    fn make_template_diagnostic(
+        &self,
+        clazz: &ClassDeclaration,
+        source_span: TemplateSpan,
+        category: NgDiagnosticCategory,
+        error_code: ErrorCode,
+        message: NgDiagnosticMessageText,
+        related_information: Option<Vec<TemplateRelatedMessage>>,
+    ) -> Option<TemplateDiagnostic> {
+        let sf = get_source_file_of_node(clazz.node)?;
+        let sf_path = source_file_to_abs_path(&sf);
+        let file_record = self.state.get(&sf_path)?;
+        let id = file_record.source_manager.get_type_check_id(clazz);
+        let mapping = file_record.source_manager.get_template_source_mapping(&id)?;
+        let span = match source_span {
+            TemplateSpan::Parse(p) => p,
+            TemplateSpan::Absolute(abs) => file_record
+                .source_manager
+                .to_template_parse_source_span(&id, abs)?,
+        };
+
+        let mut diag = make_template_diagnostic(
+            id,
+            &mapping,
+            &span,
+            category,
+            ng_error_code(error_code),
+            message,
+            related_information.as_deref(),
+            None,
+        );
+        diag.error_code = Some(error_code);
+        Some(diag)
+    }
+}
+
+fn resolve_ts_symbol_at_node_free(
+    program: &Program,
+    node: P<Node>,
+    is_pipe_class_symbol: bool,
+) -> Option<P<TsSymbol>> {
+    let ctx = TsCompilerContext::default();
+    let mut checker = if let Some(prog_sf) =
+        get_source_file_of_node(node).and_then(|sf| program.get_source_file_by_path(sf.path()))
+    {
+        program.get_type_checker_for_file(&ctx, prog_sf)
+    } else {
+        program.get_type_checker(&ctx)
+    };
+
+    if is_pipe_class_symbol {
+        let t = checker.get_type_at_location(node);
+        if let Some(sym) = t.symbol() {
+            return Some(sym);
+        }
+    }
+
+    let mut ts_symbol = if is_property_access_expression(node) {
+        checker.get_symbol_at_location_exported(node.as_property_access_expression().name())
+    } else if is_call_expression(node) {
+        checker.get_symbol_at_location_exported(node.as_call_expression().expression)
+    } else if is_element_access_expression(node) {
+        let ea = node.as_element_access_expression();
+        if is_string_literal(ea.argument_expression) {
+            let obj_type = checker.get_type_at_location(ea.expression);
+            checker.get_property_of_type_exported(obj_type, ea.argument_expression.text())
+        } else {
+            checker.get_symbol_at_location_exported(node)
+        }
+    } else {
+        checker.get_symbol_at_location_exported(node)
+    };
+
+    if ts_symbol.is_some_and(|s| s.name().starts_with("_t"))
+        || (ts_symbol.is_none() && is_identifier(node) && node.text().starts_with("_t"))
+    {
+        let t = checker.get_type_at_location(node);
+        ts_symbol = t.alias().and_then(|a| a.symbol()).or_else(|| t.symbol());
+    }
+
+    ts_symbol.or_else(|| checker.get_type_at_location(node).symbol())
 }

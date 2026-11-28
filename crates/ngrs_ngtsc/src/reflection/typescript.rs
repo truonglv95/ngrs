@@ -3,6 +3,8 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/reflection/src/typescript.ts`.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -26,27 +28,145 @@ use crate::reflection::type_to_value::{
 };
 use crate::reflection::util::is_named_class_declaration;
 
-enum CheckerBackend<'a> {
+/// Backend strategy abstracting single-threaded borrowed `Checker` vs thread-safe `'static Program`
+/// (`CheckerPool`) vs syntactic-only reflection.
+pub trait ReflectionBackend {
+    fn has_checker(&self) -> bool;
+    fn as_program(&self) -> Option<&'static Program>;
+    fn with_checker<R>(&self, f: impl FnOnce(&mut Checker) -> R) -> Option<R>;
+    fn with_checker_for_node<R>(
+        &self,
+        node: P<Node>,
+        f: impl FnOnce(&mut Checker) -> R,
+    ) -> Option<R>;
+}
+
+pub enum CheckerBackend<'a> {
     Borrowed(RefCell<&'a mut Checker>),
     Program(&'static Program),
     Syntactic,
 }
 
+impl ReflectionBackend for CheckerBackend<'_> {
+    #[inline]
+    fn has_checker(&self) -> bool {
+        !matches!(self, Self::Syntactic)
+    }
+
+    #[inline]
+    fn as_program(&self) -> Option<&'static Program> {
+        match self {
+            Self::Program(p) => Some(*p),
+            Self::Borrowed(_) | Self::Syntactic => None,
+        }
+    }
+
+    fn with_checker<R>(&self, f: impl FnOnce(&mut Checker) -> R) -> Option<R> {
+        match self {
+            Self::Borrowed(cell) => Some(f(&mut cell.borrow_mut())),
+            Self::Program(program) => {
+                let mut handle = program.get_type_checker(&Context::default());
+                Some(f(&mut handle))
+            }
+            Self::Syntactic => None,
+        }
+    }
+
+    fn with_checker_for_node<R>(
+        &self,
+        node: P<Node>,
+        f: impl FnOnce(&mut Checker) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Borrowed(cell) => Some(f(&mut cell.borrow_mut())),
+            Self::Program(program) => {
+                let ctx = Context::default();
+                if let Some(prog_sf) = tsrs_ast::get_source_file_of_node(node)
+                    .and_then(|sf| program.get_source_file_by_path(sf.path()))
+                {
+                    let mut handle = program.get_type_checker_for_file(&ctx, prog_sf);
+                    Some(f(&mut handle))
+                } else {
+                    let mut handle = program.get_type_checker(&ctx);
+                    Some(f(&mut handle))
+                }
+            }
+            Self::Syntactic => None,
+        }
+    }
+}
+
+/// `Send + Sync` backend backed by `&'static Program`'s multi-slot `CheckerPool`.
+#[derive(Clone, Copy)]
+pub struct ParallelProgramBackend(&'static Program);
+
+impl ReflectionBackend for ParallelProgramBackend {
+    #[inline]
+    fn has_checker(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn as_program(&self) -> Option<&'static Program> {
+        Some(self.0)
+    }
+
+    fn with_checker<R>(&self, f: impl FnOnce(&mut Checker) -> R) -> Option<R> {
+        let mut handle = self.0.get_type_checker(&Context::default());
+        Some(f(&mut handle))
+    }
+
+    fn with_checker_for_node<R>(
+        &self,
+        node: P<Node>,
+        f: impl FnOnce(&mut Checker) -> R,
+    ) -> Option<R> {
+        let ctx = Context::default();
+        if let Some(prog_sf) = tsrs_ast::get_source_file_of_node(node)
+            .and_then(|sf| self.0.get_source_file_by_path(sf.path()))
+        {
+            let mut handle = self.0.get_type_checker_for_file(&ctx, prog_sf);
+            Some(f(&mut handle))
+        } else {
+            let mut handle = self.0.get_type_checker(&ctx);
+            Some(f(&mut handle))
+        }
+    }
+}
+
 /// Cached zero-checker module export resolution entry: `(decl_node, has_runtime_value_decl)`.
 type CachedModuleExport = Option<(P<Node>, bool)>;
 
+/// Multi-thread-safe view of a [`Program`]-backed [`TypeScriptReflectionHost`].
+pub type ParallelProgramReflectionHost = TypeScriptReflectionHost<'static, ParallelProgramBackend>;
+
 /// Static reflection implementation over TypeScript ASTs using `tsrs_checker::Checker`
 /// with syntactic/binder fallback for standalone parsed [`SourceFile`]s.
-pub struct TypeScriptReflectionHost<'a> {
-    backend: CheckerBackend<'a>,
-    source_files: FxHashMap<String, P<SourceFile>>,
+pub struct TypeScriptReflectionHost<'a, B = CheckerBackend<'a>> {
+    backend: B,
+    source_files: Arc<FxHashMap<String, P<SourceFile>>>,
     is_local_compilation: bool,
     skip_private_value_declaration_types: bool,
-    local_exports_cache: RefCell<FxHashMap<NodeId, FxHashSet<P<Node>>>>,
-    module_export_cache: RefCell<FxHashMap<(P<SourceFile>, String), CachedModuleExport>>,
+    local_exports_cache: Arc<RwLock<FxHashMap<NodeId, FxHashSet<P<Node>>>>>,
+    module_export_cache: Arc<RwLock<FxHashMap<(P<SourceFile>, String), CachedModuleExport>>>,
+    _marker: PhantomData<&'a ()>,
 }
 
-impl<'a> TypeScriptReflectionHost<'a> {
+impl Clone for ParallelProgramReflectionHost {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend,
+            source_files: Arc::clone(&self.source_files),
+            is_local_compilation: self.is_local_compilation,
+            skip_private_value_declaration_types: self.skip_private_value_declaration_types,
+            local_exports_cache: Arc::clone(&self.local_exports_cache),
+            module_export_cache: Arc::clone(&self.module_export_cache),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'a> TypeScriptReflectionHost<'a, CheckerBackend<'a>> {
     /// Creates a [`TypeScriptReflectionHost`] backed by a mutable [`Checker`] reference.
     pub fn new(checker: &'a mut Checker) -> Self {
         Self::with_options(checker, false, false)
@@ -63,22 +183,44 @@ impl<'a> TypeScriptReflectionHost<'a> {
     ) -> Self {
         Self {
             backend: CheckerBackend::Borrowed(RefCell::new(checker)),
-            source_files: FxHashMap::default(),
+            source_files: Arc::new(FxHashMap::default()),
             is_local_compilation,
             skip_private_value_declaration_types,
-            local_exports_cache: RefCell::new(FxHashMap::default()),
-            module_export_cache: RefCell::new(FxHashMap::default()),
+            local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            _marker: PhantomData,
         }
     }
 
+    /// Returns a `Send + Sync` [`ParallelProgramReflectionHost`] sharing this host's caches when
+    /// backed by a `'static` [`Program`], or `None` when backed by a single borrowed [`Checker`]
+    /// or syntactic map.
+    pub fn as_parallel_host(&self) -> Option<ParallelProgramReflectionHost> {
+        let CheckerBackend::Program(program) = self.backend else {
+            return None;
+        };
+        Some(TypeScriptReflectionHost {
+            backend: ParallelProgramBackend(program),
+            source_files: Arc::clone(&self.source_files),
+            is_local_compilation: self.is_local_compilation,
+            skip_private_value_declaration_types: self.skip_private_value_declaration_types,
+            local_exports_cache: Arc::clone(&self.local_exports_cache),
+            module_export_cache: Arc::clone(&self.module_export_cache),
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
     /// Registers additional [`SourceFile`]s by file name for syntactic fallback lookups.
     #[must_use]
     pub fn with_source_files(
         mut self,
         files: impl IntoIterator<Item = P<SourceFile>>,
     ) -> Self {
+        let map = Arc::make_mut(&mut self.source_files);
         for sf in files {
-            self.source_files.insert(sf.file_name().to_string(), sf);
+            map.insert(sf.file_name().to_string(), sf);
         }
         self
     }
@@ -89,42 +231,23 @@ impl<'a> TypeScriptReflectionHost<'a> {
         self.is_local_compilation
     }
 
+    #[inline]
     fn has_checker(&self) -> bool {
-        !matches!(self.backend, CheckerBackend::Syntactic)
+        self.backend.has_checker()
     }
 
+    #[inline]
     fn with_checker<R>(&self, f: impl FnOnce(&mut Checker) -> R) -> Option<R> {
-        match &self.backend {
-            CheckerBackend::Borrowed(cell) => Some(f(&mut cell.borrow_mut())),
-            CheckerBackend::Program(program) => {
-                let mut handle = program.get_type_checker(&Context::default());
-                Some(f(&mut handle))
-            }
-            CheckerBackend::Syntactic => None,
-        }
+        self.backend.with_checker(f)
     }
 
+    #[inline]
     fn with_checker_for_node<R>(
         &self,
         node: P<Node>,
         f: impl FnOnce(&mut Checker) -> R,
     ) -> Option<R> {
-        match &self.backend {
-            CheckerBackend::Borrowed(cell) => Some(f(&mut cell.borrow_mut())),
-            CheckerBackend::Program(program) => {
-                let ctx = Context::default();
-                if let Some(prog_sf) = tsrs_ast::get_source_file_of_node(node)
-                    .and_then(|sf| program.get_source_file_by_path(sf.path()))
-                {
-                    let mut handle = program.get_type_checker_for_file(&ctx, prog_sf);
-                    Some(f(&mut handle))
-                } else {
-                    let mut handle = program.get_type_checker(&ctx);
-                    Some(f(&mut handle))
-                }
-            }
-            CheckerBackend::Syntactic => None,
-        }
+        self.backend.with_checker_for_node(node, f)
     }
 
     fn checker_symbol_at_location(&self, node: P<Node>) -> Option<P<Symbol>> {
@@ -220,7 +343,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
             return None;
         }
         let cache_key = (target_sf, exported_name.to_owned());
-        if let Some(&cached) = self.module_export_cache.borrow().get(&cache_key) {
+        if let Some(&cached) = self.module_export_cache.read().unwrap().get(&cache_key) {
             return cached;
         }
 
@@ -369,16 +492,15 @@ impl<'a> TypeScriptReflectionHost<'a> {
 
         if resolved_out.is_some() {
             self.module_export_cache
-                .borrow_mut()
+                .write()
+                .unwrap()
                 .insert(cache_key, resolved_out);
         }
         resolved_out
     }
 
     fn try_get_declaration_zero_checker(&self, id: P<Node>) -> Option<Declaration> {
-        let CheckerBackend::Program(program) = &self.backend else {
-            return None;
-        };
+        let program = self.backend.as_program()?;
         if self.skip_private_value_declaration_types {
             return None;
         }
@@ -482,9 +604,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
         if self.is_local_compilation {
             return None;
         }
-        let CheckerBackend::Program(program) = &self.backend else {
-            return None;
-        };
+        let program = self.backend.as_program()?;
         let sf = tsrs_ast::get_source_file_of_node(tn)?;
         if sf
             .statements()
@@ -876,7 +996,7 @@ impl<'a> TypeScriptReflectionHost<'a> {
         file: P<SourceFile>,
     ) -> FxHashSet<P<Node>> {
         let sf_id = tsrs_ast::get_node_id(file.as_node());
-        if let Some(cached) = self.local_exports_cache.borrow().get(&sf_id) {
+        if let Some(cached) = self.local_exports_cache.read().unwrap().get(&sf_id) {
             return cached.clone();
         }
 
@@ -938,7 +1058,8 @@ impl<'a> TypeScriptReflectionHost<'a> {
         }
         if can_resolve_without_checker {
             self.local_exports_cache
-                .borrow_mut()
+                .write()
+                .unwrap()
                 .insert(sf_id, export_set.clone());
             return export_set;
         }
@@ -993,13 +1114,14 @@ impl<'a> TypeScriptReflectionHost<'a> {
         }
 
         self.local_exports_cache
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(sf_id, export_set.clone());
         export_set
     }
 }
 
-impl TypeScriptReflectionHost<'static> {
+impl TypeScriptReflectionHost<'static, CheckerBackend<'static>> {
     /// Creates a [`TypeScriptReflectionHost`] directly from a `'static` [`Program`],
     /// acquiring a [`CheckerHandle`] and indexing the program's [`SourceFile`]s.
     pub fn from_program(program: &'static Program) -> Self {
@@ -1018,11 +1140,12 @@ impl TypeScriptReflectionHost<'static> {
         }
         Self {
             backend: CheckerBackend::Program(program),
-            source_files,
+            source_files: Arc::new(source_files),
             is_local_compilation,
             skip_private_value_declaration_types,
-            local_exports_cache: RefCell::new(FxHashMap::default()),
-            module_export_cache: RefCell::new(FxHashMap::default()),
+            local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            _marker: PhantomData,
         }
     }
 
@@ -1044,11 +1167,12 @@ impl TypeScriptReflectionHost<'static> {
         }
         Self {
             backend: CheckerBackend::Syntactic,
-            source_files,
+            source_files: Arc::new(source_files),
             is_local_compilation,
             skip_private_value_declaration_types: false,
-            local_exports_cache: RefCell::new(FxHashMap::default()),
-            module_export_cache: RefCell::new(FxHashMap::default()),
+            local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            _marker: PhantomData,
         }
     }
 
@@ -1058,7 +1182,7 @@ impl TypeScriptReflectionHost<'static> {
     }
 }
 
-impl ReflectionHost for TypeScriptReflectionHost<'_> {
+impl<B: ReflectionBackend> ReflectionHost for TypeScriptReflectionHost<'_, B> {
     fn get_decorators_of_declaration(&self, declaration: DeclarationNode) -> Option<Vec<Decorator>> {
         let mut raw_decorators = declaration.decorators();
         if raw_decorators.is_empty() && declaration.kind() == Kind::VariableDeclaration

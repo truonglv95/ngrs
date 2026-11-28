@@ -1264,7 +1264,7 @@ pub fn tcb(
     );
     let binder = R3TargetBinder::new(Some(&matcher), Some(&foreign_matcher));
     let bound_target = Arc::new(binder.bind(Target {
-        template: Some(parsed.nodes),
+        template: Some(parsed.nodes.into()),
         host: None,
     }));
 
@@ -1679,7 +1679,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>, overrides: SetupOverrides) -> Set
                 };
 
                 let template_context = TemplateContext {
-                    nodes: parsed.nodes,
+                    nodes: parsed.nodes.into(),
                     pipes: pipes.clone(),
                     source_mapping,
                     file: Arc::new(ParseSourceFile::new(template, &template_url)),
@@ -1820,6 +1820,7 @@ pub fn template_ast_nodes(
     checker
         .get_template(component, OptimizeFor::WholeProgram)
         .expect("expected template AST nodes")
+        .to_vec()
 }
 
 pub fn create_ng_compiler_for_file(

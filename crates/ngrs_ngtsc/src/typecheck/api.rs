@@ -1000,7 +1000,7 @@ pub struct ExpressionCompletion {
 /// Contextual data for type-checking the template of a component.
 #[derive(Debug, Clone)]
 pub struct TemplateContext {
-    pub nodes: Vec<r3_ast::Node>,
+    pub nodes: Arc<[r3_ast::Node]>,
     pub source_mapping: TemplateSourceMapping,
     pub file: Arc<ParseSourceFile>,
     pub parse_errors: Option<Vec<ParseError>>,
@@ -1376,7 +1376,7 @@ pub trait TemplateTypeChecker {
         &mut self,
         component: &ClassDeclaration,
         optimize_for: OptimizeFor,
-    ) -> Option<Vec<r3_ast::Node>>;
+    ) -> Option<Arc<[r3_ast::Node]>>;
 
     /// Retrieves the [`HostElement`] AST node of `directive`, if any.
     fn get_host_element(
@@ -1609,6 +1609,25 @@ pub trait TemplateTypeChecker {
     /// Configures whether internal `FileTypeCheckingData` snapshots should be cloned into
     /// `IncrementalBuild` after updating the type-check program (disabled in one-shot CLI mode).
     fn set_retain_incremental_state(&mut self, _retain: bool) {}
+
+    /// Computes per-file Angular validation, template type-checking, template semantics, and
+    /// extended template diagnostics in parallel across Rayon worker threads after
+    /// [`Self::generate_all_type_check_blocks`] has completed.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_whole_program_ng_diagnostics_parallel(
+        &mut self,
+        _files: &[P<SourceFile>],
+        _precomputed_shims: &rustc_hash::FxHashMap<AbsoluteFsPath, Vec<P<tsrs_ast::Diagnostic>>>,
+        _par_scope_reader: &(dyn crate::scope::ComponentScopeReader + Sync),
+        _par_tc_scope_reg: &(dyn crate::scope::TypeCheckScopeLookup + Sync),
+        _par_validator: &(dyn Fn(P<SourceFile>) -> Option<Vec<NgDiagnostic>> + Sync),
+        _extended_check: Option<(
+            &crate::core::NgCompilerOptions,
+            &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration> + Sync),
+        )>,
+    ) -> Option<Vec<Vec<NgDiagnostic>>> {
+        None
+    }
 
     /// Constructs a [`TemplateDiagnostic`] for `source_span` in `clazz`'s template.
     fn make_template_diagnostic(

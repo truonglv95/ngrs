@@ -9,9 +9,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ngrs_compiler::output::output_ast::Expression;
+use rustc_hash::FxHashMap;
 use tsrs_ast::{Node, is_class_declaration};
 use tsrs_core::P;
 
@@ -779,6 +781,93 @@ impl ComponentScopeReader for LocalModuleScopeRegistry<'_> {
 
     fn get_remote_scope(&self, clazz: &ClassDeclaration) -> Option<RemoteScope> {
         self.state.borrow().remote_scoping.get(clazz).cloned()
+    }
+}
+
+/// Read-only lookup trait abstracting [`LocalModuleScopeRegistry`] and thread-safe snapshots for
+/// [`super::standalone::StandaloneComponentScopeReader`].
+pub trait LocalModuleScopeLookup: ComponentScopeReader {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope>;
+}
+
+impl<T: LocalModuleScopeLookup + ?Sized> LocalModuleScopeLookup for &T {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+        (**self).get_scope_of_module(clazz)
+    }
+}
+
+impl<T: LocalModuleScopeLookup + ?Sized> LocalModuleScopeLookup for Rc<T> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+        (**self).get_scope_of_module(clazz)
+    }
+}
+
+impl<T: LocalModuleScopeLookup + ?Sized> LocalModuleScopeLookup for Arc<T> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+        (**self).get_scope_of_module(clazz)
+    }
+}
+
+impl LocalModuleScopeLookup for LocalModuleScopeRegistry<'_> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+        LocalModuleScopeRegistry::get_scope_of_module(self, clazz)
+    }
+}
+
+/// Immutable `Send + Sync` snapshot of all local `NgModule` scopes after trait registration,
+/// allowing Rayon worker threads to resolve standalone & `NgModule` component scopes in parallel.
+#[derive(Clone, Default)]
+pub struct FrozenLocalModuleScopeSnapshot {
+    declaration_to_module: FxHashMap<ClassDeclaration, ClassDeclaration>,
+    module_scopes: FxHashMap<ClassDeclaration, Option<LocalModuleScope>>,
+    remote_scoping: FxHashMap<ClassDeclaration, RemoteScope>,
+}
+
+impl LocalModuleScopeRegistry<'_> {
+    /// Pre-computes all registered local `NgModule` scopes and returns an immutable `Send + Sync`
+    /// [`FrozenLocalModuleScopeSnapshot`] suitable for parallel worker threads.
+    pub fn snapshot_for_parallel(&self) -> FrozenLocalModuleScopeSnapshot {
+        let mod_classes: Vec<ClassDeclaration> =
+            self.state.borrow().module_to_ref.keys().cloned().collect();
+        let mut module_scopes =
+            FxHashMap::with_capacity_and_hasher(mod_classes.len(), Default::default());
+        for mod_cls in mod_classes {
+            let scope = self.get_scope_of_module(&mod_cls);
+            module_scopes.insert(mod_cls, scope);
+        }
+        let state = self.state.borrow();
+        let declaration_to_module = state
+            .declaration_to_module
+            .iter()
+            .map(|(k, v)| (k.clone(), v.ng_module.clone()))
+            .collect();
+        let remote_scoping = state
+            .remote_scoping
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        FrozenLocalModuleScopeSnapshot {
+            declaration_to_module,
+            module_scopes,
+            remote_scoping,
+        }
+    }
+}
+
+impl ComponentScopeReader for FrozenLocalModuleScopeSnapshot {
+    fn get_scope_for_component(&self, clazz: &ClassDeclaration) -> Option<ComponentScope> {
+        let module = self.declaration_to_module.get(clazz)?;
+        self.get_scope_of_module(module).map(ComponentScope::NgModule)
+    }
+
+    fn get_remote_scope(&self, clazz: &ClassDeclaration) -> Option<RemoteScope> {
+        self.remote_scoping.get(clazz).cloned()
+    }
+}
+
+impl LocalModuleScopeLookup for FrozenLocalModuleScopeSnapshot {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+        self.module_scopes.get(clazz).and_then(Clone::clone)
     }
 }
 

@@ -232,6 +232,17 @@ impl<'a> TraitCompiler<'a> {
         files: &[P<SourceFile>],
         preload_resources: &dyn Fn(&[(String, String)]),
     ) {
+        self.preanalyze_components_parallel(files, preload_resources, None);
+    }
+
+    /// Preloads external component resources, pre-parses component HTML templates, and optionally
+    /// runs full `@Component` static analysis across worker threads.
+    pub fn preanalyze_components_parallel(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+        ctx: Option<&super::api::ParallelAnalysisContext<'_>>,
+    ) {
         if self.compilation_mode == CompilationMode::Local || files.len() <= 4 {
             return;
         }
@@ -250,7 +261,7 @@ impl<'a> TraitCompiler<'a> {
             return;
         }
         for handler in &self.handlers {
-            handler.preparse_templates_parallel_erased(&fresh_files, preload_resources);
+            handler.preanalyze_components_parallel_erased(&fresh_files, preload_resources, ctx);
         }
     }
 
@@ -594,6 +605,17 @@ impl<'a> TraitCompiler<'a> {
     /// Runs whole-program resolution across all analyzed traits, optionally pre-binding component
     /// templates in parallel across worker threads when multiple components require resolution.
     pub fn resolve_with_parallelism(&mut self, parallel: bool) {
+        self.resolve_with_parallel_scope(parallel, None);
+    }
+
+    /// Runs whole-program resolution across all analyzed traits, computing both component scopes
+    /// and `SelectorMatcher` + `R3TargetBinder` bindings in parallel on worker threads when
+    /// `par_scope_reader` is supplied.
+    pub fn resolve_with_parallel_scope(
+        &mut self,
+        parallel: bool,
+        par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+    ) {
         let class_keys: Vec<ClassDeclaration> = self.classes.keys().cloned().collect();
 
         // Pass 1: Fast per-component semantic resolution reuse for adopted, unaffected traits.
@@ -662,8 +684,10 @@ impl<'a> TraitCompiler<'a> {
                 }
             }
             if remaining_components.len() > 4 {
-                self.handlers[comp_idx]
-                    .preresolve_components_parallel_erased(&remaining_components);
+                self.handlers[comp_idx].preresolve_components_parallel_with_scope_erased(
+                    &remaining_components,
+                    par_scope_reader,
+                );
             }
         }
 
@@ -765,6 +789,16 @@ impl<'a> TraitCompiler<'a> {
     /// Pre-binds `SelectorMatcher` + `R3TargetBinder` template targets across Rayon worker threads
     /// for all resolved components in `files` before `generate_all_type_check_blocks`.
     pub fn prebind_typecheck_parallel(&self, files: &[P<SourceFile>]) {
+        self.prebind_typecheck_parallel_with_scope(files, None);
+    }
+
+    /// Pre-binds `PreparedTypeCheckScope`, `HostElement`, `SelectorMatcher`, and `R3TargetBinder`
+    /// template targets across Rayon worker threads for all resolved components in `files`.
+    pub fn prebind_typecheck_parallel_with_scope(
+        &self,
+        files: &[P<SourceFile>],
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+    ) {
         if self.compilation_mode == CompilationMode::Local || files.len() <= 4 {
             return;
         }
@@ -794,7 +828,8 @@ impl<'a> TraitCompiler<'a> {
             }
         }
         if comp_items.len() > 4 {
-            self.handlers[comp_idx].prebind_typecheck_parallel_erased(&comp_items);
+            self.handlers[comp_idx]
+                .prebind_typecheck_parallel_with_scope_erased(&comp_items, par_tc_scope_reg);
         }
     }
 

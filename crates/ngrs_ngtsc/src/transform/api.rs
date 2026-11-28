@@ -612,6 +612,18 @@ pub trait DecoratorHandler {
     ) {
     }
 
+    /// Optional parallel pre-analysis hook preloading external resources, pre-parsing component
+    /// templates, and running full static `@Component` analysis across worker threads.
+    fn preanalyze_components_parallel(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+        ctx: Option<&ParallelAnalysisContext<'_>>,
+    ) {
+        let _ = ctx;
+        self.preparse_templates_parallel(files, preload_resources);
+    }
+
     /// Attempts to reuse `prior_resolution` for an adopted trait whose own file and semantic
     /// dependencies had no public API changes, re-linking semantic graph edges in place.
     fn try_reuse_prior_resolution(
@@ -629,9 +641,40 @@ pub trait DecoratorHandler {
     /// template bindings across worker threads when many components require resolution.
     fn preresolve_components_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
 
+    /// Optional parallel pre-resolution hook computing both component compilation scopes and
+    /// `SelectorMatcher` + `R3TargetBinder` bindings across worker threads.
+    fn preresolve_components_parallel_with_scope(
+        &self,
+        items: &[(ClassDeclaration, &Self::Analysis)],
+        par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+    ) {
+        let _ = par_scope_reader;
+        self.preresolve_components_parallel(items);
+    }
+
     /// Optional parallel pre-TCB hook building `SelectorMatcher` + `R3TargetBinder::bind` targets
     /// across worker threads before `generate_all_type_check_blocks`.
     fn prebind_typecheck_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
+
+    /// Optional parallel pre-TCB hook computing both `PreparedTypeCheckScope` / `HostElement` and
+    /// `SelectorMatcher` + `R3TargetBinder::bind` targets across worker threads.
+    fn prebind_typecheck_parallel_with_scope(
+        &self,
+        items: &[(ClassDeclaration, &Self::Analysis)],
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+    ) {
+        let _ = par_tc_scope_reg;
+        self.prebind_typecheck_parallel(items);
+    }
+}
+
+/// Thread-safe reflection, reference-emitter, and dependency-tracking context passed to
+/// [`DecoratorHandler::preanalyze_components_parallel`].
+pub struct ParallelAnalysisContext<'a> {
+    pub reflector: &'a crate::reflection::ParallelProgramReflectionHost,
+    pub make_ref_emitter: &'a (dyn Fn() -> crate::imports::ReferenceEmitter<'a> + Sync),
+    pub dep_tracker: Option<&'a (dyn crate::partial_evaluator::DependencyTracker + Sync)>,
+    pub can_full_preanalyze: bool,
 }
 
 /// Pre-built factory, class-metadata, and input-transform fields allowing a worker thread to run
@@ -766,6 +809,12 @@ pub trait DynDecoratorHandler {
         files: &[P<SourceFile>],
         preload_resources: &dyn Fn(&[(String, String)]),
     );
+    fn preanalyze_components_parallel_erased(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+        ctx: Option<&ParallelAnalysisContext<'_>>,
+    );
     fn try_reuse_prior_resolution_erased(
         &self,
         node: &ClassDeclaration,
@@ -775,7 +824,17 @@ pub trait DynDecoratorHandler {
         prior_resolution: &TraitData,
     ) -> bool;
     fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
+    fn preresolve_components_parallel_with_scope_erased(
+        &self,
+        items: &[(ClassDeclaration, TraitData)],
+        par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+    );
     fn prebind_typecheck_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
+    fn prebind_typecheck_parallel_with_scope_erased(
+        &self,
+        items: &[(ClassDeclaration, TraitData)],
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+    );
 }
 
 impl<H: DecoratorHandler> DynDecoratorHandler for H {
@@ -1006,6 +1065,15 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
         DecoratorHandler::preparse_templates_parallel(self, files, preload_resources);
     }
 
+    fn preanalyze_components_parallel_erased(
+        &self,
+        files: &[P<SourceFile>],
+        preload_resources: &dyn Fn(&[(String, String)]),
+        ctx: Option<&ParallelAnalysisContext<'_>>,
+    ) {
+        DecoratorHandler::preanalyze_components_parallel(self, files, preload_resources, ctx);
+    }
+
     fn try_reuse_prior_resolution_erased(
         &self,
         node: &ClassDeclaration,
@@ -1024,6 +1092,14 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
     }
 
     fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]) {
+        self.preresolve_components_parallel_with_scope_erased(items, None);
+    }
+
+    fn preresolve_components_parallel_with_scope_erased(
+        &self,
+        items: &[(ClassDeclaration, TraitData)],
+        par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -1035,11 +1111,23 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
             }
         }
         if !typed_items.is_empty() {
-            DecoratorHandler::preresolve_components_parallel(self, &typed_items);
+            DecoratorHandler::preresolve_components_parallel_with_scope(
+                self,
+                &typed_items,
+                par_scope_reader,
+            );
         }
     }
 
     fn prebind_typecheck_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]) {
+        self.prebind_typecheck_parallel_with_scope_erased(items, None);
+    }
+
+    fn prebind_typecheck_parallel_with_scope_erased(
+        &self,
+        items: &[(ClassDeclaration, TraitData)],
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -1051,7 +1139,11 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
             }
         }
         if !typed_items.is_empty() {
-            DecoratorHandler::prebind_typecheck_parallel(self, &typed_items);
+            DecoratorHandler::prebind_typecheck_parallel_with_scope(
+                self,
+                &typed_items,
+                par_tc_scope_reg,
+            );
         }
     }
 }

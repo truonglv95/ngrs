@@ -366,7 +366,7 @@ pub fn compile_template(
     let meta: R3ComponentMetadata<R3TemplateDependencyMetadata> = R3ComponentMetadata {
         directive,
         template: R3ComponentTemplateMetadata {
-            nodes: parsed.nodes.clone(),
+            nodes: parsed.nodes.clone().into(),
             ng_content_selectors: parsed.ng_content_selectors.clone(),
             preserve_whitespaces: opts.preserve_whitespaces,
         },

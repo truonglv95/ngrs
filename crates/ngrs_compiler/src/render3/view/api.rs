@@ -89,7 +89,7 @@ pub enum DeclarationListEmitMode {
 /// Parsed template information on [`R3ComponentMetadata`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct R3ComponentTemplateMetadata {
-    pub nodes: Vec<Node>,
+    pub nodes: std::sync::Arc<[Node]>,
     pub ng_content_selectors: Vec<String>,
     pub preserve_whitespaces: Option<bool>,
 }

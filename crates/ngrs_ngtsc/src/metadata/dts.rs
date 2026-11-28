@@ -6,7 +6,7 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/metadata/src/dts.ts`.
 
-use std::cell::RefCell;
+use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use ngrs_compiler::property_mapping::ClassPropertyMapping;
@@ -46,7 +46,18 @@ struct DtsMetadataCache {
 /// Mirrors `DtsMetadataReader` in `@angular/compiler-cli/src/ngtsc/metadata/src/dts.ts`.
 pub struct DtsMetadataReader<R> {
     reflector: R,
-    cache: RefCell<DtsMetadataCache>,
+    cache: Arc<RwLock<DtsMetadataCache>>,
+}
+
+impl<R> DtsMetadataReader<R> {
+    /// Creates a sibling [`DtsMetadataReader`] backed by `reflector` that shares the exact same
+    /// thread-safe `.d.ts` metadata cache (`Arc<RwLock<...>>`).
+    pub fn with_shared_cache<R2>(&self, reflector: R2) -> DtsMetadataReader<R2> {
+        DtsMetadataReader {
+            reflector,
+            cache: Arc::clone(&self.cache),
+        }
+    }
 }
 
 impl<R: ReflectionHost> DtsMetadataReader<R> {
@@ -54,7 +65,7 @@ impl<R: ReflectionHost> DtsMetadataReader<R> {
     pub fn new(reflector: R) -> Self {
         Self {
             reflector,
-            cache: RefCell::new(DtsMetadataCache::default()),
+            cache: Arc::new(RwLock::new(DtsMetadataCache::default())),
         }
     }
 
@@ -73,7 +84,7 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
                 .as_ref()
                 .map(|m| m.specifier.clone()),
         );
-        if let Some(cached) = self.cache.borrow().ng_modules.get(&key) {
+        if let Some(cached) = self.cache.read().unwrap().ng_modules.get(&key) {
             return cached.as_ref().map(|m| {
                 let mut out = m.clone();
                 out.r#ref = ref_.clone();
@@ -127,7 +138,8 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
         })();
 
         self.cache
-            .borrow_mut()
+            .write()
+            .unwrap()
             .ng_modules
             .insert(key, computed.clone());
         computed
@@ -140,7 +152,7 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
                 .as_ref()
                 .map(|m| m.specifier.clone()),
         );
-        if let Some(cached) = self.cache.borrow().directives.get(&key) {
+        if let Some(cached) = self.cache.read().unwrap().directives.get(&key) {
             return cached.as_ref().map(|d| {
                 let mut out = d.clone();
                 out.r#ref = ref_.clone();
@@ -251,14 +263,15 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
         })();
 
         self.cache
-            .borrow_mut()
+            .write()
+            .unwrap()
             .directives
             .insert(key, computed.clone());
         computed
     }
 
     fn get_pipe_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<PipeMeta> {
-        if let Some(cached) = self.cache.borrow().pipes.get(&ref_.node.id) {
+        if let Some(cached) = self.cache.read().unwrap().pipes.get(&ref_.node.id) {
             return cached.as_ref().map(|p| {
                 let mut out = p.clone();
                 out.r#ref = ref_.clone();
@@ -317,7 +330,8 @@ impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
         })();
 
         self.cache
-            .borrow_mut()
+            .write()
+            .unwrap()
             .pipes
             .insert(ref_.node.id, computed.clone());
         computed

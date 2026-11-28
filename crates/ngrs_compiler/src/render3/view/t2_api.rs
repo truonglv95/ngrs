@@ -276,7 +276,7 @@ pub struct HostTarget<DirectiveT> {
 /// A logical target for analysis, containing a template and/or host element bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target<DirectiveT> {
-    pub template: Option<Vec<Node>>,
+    pub template: Option<std::sync::Arc<[Node]>>,
     pub host: Option<HostTarget<DirectiveT>>,
 }
 
@@ -290,9 +290,9 @@ impl<DirectiveT> Default for Target<DirectiveT> {
 }
 
 impl<DirectiveT> Target<DirectiveT> {
-    pub fn from_template(nodes: Vec<Node>) -> Self {
+    pub fn from_template(nodes: impl Into<std::sync::Arc<[Node]>>) -> Self {
         Self {
-            template: Some(nodes),
+            template: Some(nodes.into()),
             host: None,
         }
     }

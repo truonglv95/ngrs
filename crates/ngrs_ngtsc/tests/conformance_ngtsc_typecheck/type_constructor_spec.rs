@@ -1,6 +1,5 @@
 // 1:1 port of `@angular/compiler-cli/src/ngtsc/typecheck/test/type_constructor_spec.ts`.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
@@ -40,20 +39,20 @@ const LIB_D_TS: &str = r"
 ";
 
 struct TestTypeCheckingHost {
-    source_manager: Rc<TemplateSourceManager>,
+    source_manager: Arc<TemplateSourceManager>,
 }
 
 impl TestTypeCheckingHost {
     fn new() -> Self {
         Self {
-            source_manager: Rc::new(TemplateSourceManager::new()),
+            source_manager: Arc::new(TemplateSourceManager::new()),
         }
     }
 }
 
 impl TypeCheckingHost for TestTypeCheckingHost {
-    fn get_source_manager(&mut self, _sf_path: &AbsoluteFsPath) -> Rc<TemplateSourceManager> {
-        Rc::clone(&self.source_manager)
+    fn get_source_manager(&mut self, _sf_path: &AbsoluteFsPath) -> Arc<TemplateSourceManager> {
+        Arc::clone(&self.source_manager)
     }
 
     fn should_check_class(&mut self, _node: &ClassDeclaration) -> bool {

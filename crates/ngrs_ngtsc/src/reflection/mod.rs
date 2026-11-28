@@ -17,10 +17,11 @@ pub use type_to_value::{
     entity_name_to_value, type_node_to_value_expr, type_to_value, type_to_value_syntactic,
 };
 pub use typescript::{
-    DecoratedClassMember, ReflectedTypeEntity, TypeEntityToDeclarationError,
-    TypeScriptReflectionHost, filter_to_members_with_decorator, find_member,
-    get_containing_import_declaration, reflect_class_member, reflect_identifier_of_declaration,
-    reflect_name_of_declaration, reflect_object_literal, reflect_type_entity_to_declaration,
+    DecoratedClassMember, ParallelProgramReflectionHost, ReflectedTypeEntity,
+    TypeEntityToDeclarationError, TypeScriptReflectionHost, filter_to_members_with_decorator,
+    find_member, get_containing_import_declaration, reflect_class_member,
+    reflect_identifier_of_declaration, reflect_name_of_declaration, reflect_object_literal,
+    reflect_type_entity_to_declaration,
 };
 pub use util::{
     class_member_access_level_to_string, is_named_class_declaration, is_named_function_declaration,

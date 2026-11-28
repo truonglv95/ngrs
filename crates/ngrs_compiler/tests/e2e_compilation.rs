@@ -81,7 +81,7 @@ fn base_component_meta(
     R3ComponentMetadata {
         directive: base_directive_meta(name, selector),
         template: R3ComponentTemplateMetadata {
-            nodes: parsed.nodes,
+            nodes: parsed.nodes.into(),
             ng_content_selectors: parsed.ng_content_selectors,
             preserve_whitespaces: parsed.preserve_whitespaces,
         },
@@ -260,7 +260,7 @@ fn e2e_defer_block_with_triggers_placeholder_loading_error_and_resolver() {
     ));
 
     let mut meta = base_component_meta("AnalyticsCmp", "app-analytics", template_str);
-    meta.template.nodes = parsed.nodes;
+    meta.template.nodes = parsed.nodes.into();
     meta.has_directive_dependencies = true;
     meta.defer = R3ComponentDeferMetadata::PerBlock {
         blocks: vec![(defer_block, Some(resolver_fn))],

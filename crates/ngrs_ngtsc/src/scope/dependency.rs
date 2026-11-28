@@ -3,9 +3,8 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/scope/src/dependency.ts`.
 
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::SourceFile;
@@ -55,8 +54,96 @@ impl<T: DtsModuleScopeResolver + ?Sized> DtsModuleScopeResolver for Arc<T> {
 pub struct MetadataDtsModuleScopeResolver<'a, R> {
     dts_meta_reader: R,
     aliasing_host: Option<Box<dyn AliasingHost + 'a>>,
-    cache: RefCell<FxHashMap<ClassDeclaration, Option<ExportScope>>>,
-    resolving: RefCell<FxHashSet<ClassDeclaration>>,
+    cache: Arc<RwLock<FxHashMap<ClassDeclaration, Option<ExportScope>>>>,
+    resolving: RwLock<FxHashSet<ClassDeclaration>>,
+}
+
+/// Thread-safe (`Send + Sync`) `.d.ts` `NgModule` scope resolver sharing its `ExportScope` cache
+/// with [`MetadataDtsModuleScopeResolver`] when no [`AliasingHost`] is configured.
+pub struct ParallelMetadataDtsModuleScopeResolver<R> {
+    dts_meta_reader: R,
+    cache: Arc<RwLock<FxHashMap<ClassDeclaration, Option<ExportScope>>>>,
+    resolving: RwLock<FxHashSet<ClassDeclaration>>,
+}
+
+impl<R: MetadataReader> DtsModuleScopeResolver for ParallelMetadataDtsModuleScopeResolver<R> {
+    fn resolve(&self, ref_: &Reference<ClassDeclaration>) -> Option<ExportScope> {
+        let clazz = &ref_.node;
+        let is_dts = is_from_dts_file(clazz.node) || is_dts_path(&clazz.source_file_path);
+        assert!(
+            is_dts,
+            "Debug error: DtsModuleScopeResolver.resolve({:?} from {}), but not a .d.ts file",
+            ref_.debug_name(),
+            clazz.source_file_path
+        );
+
+        if let Some(cached) = self.cache.read().unwrap().get(clazz) {
+            return cached.clone();
+        }
+
+        if !self.resolving.write().unwrap().insert(clazz.clone()) {
+            return None;
+        }
+
+        let Some(meta) = self.dts_meta_reader.get_ng_module_metadata(ref_) else {
+            self.resolving.write().unwrap().remove(clazz);
+            self.cache.write().unwrap().insert(clazz.clone(), None);
+            return None;
+        };
+
+        let mut dependencies = Vec::new();
+        for export_ref in &meta.exports {
+            if let Some(directive) = self.dts_meta_reader.get_directive_metadata(export_ref) {
+                dependencies.push(ScopeDependency::Directive(directive));
+                continue;
+            }
+            if let Some(pipe) = self.dts_meta_reader.get_pipe_metadata(export_ref) {
+                dependencies.push(ScopeDependency::Pipe(pipe));
+                continue;
+            }
+            if let Some(export_scope) = self.resolve(export_ref) {
+                dependencies.extend(export_scope.exported.dependencies);
+            }
+        }
+
+        self.resolving.write().unwrap().remove(clazz);
+
+        let export_scope = ExportScope {
+            exported: ScopeData {
+                dependencies,
+                is_poisoned: meta.is_poisoned,
+            },
+        };
+        self.cache
+            .write()
+            .unwrap()
+            .insert(clazz.clone(), Some(export_scope.clone()));
+        Some(export_scope)
+    }
+}
+
+impl<R> MetadataDtsModuleScopeResolver<'_, R> {
+    /// Returns `true` if an [`AliasingHost`] is attached to this resolver.
+    #[inline]
+    pub fn has_aliasing_host(&self) -> bool {
+        self.aliasing_host.is_some()
+    }
+
+    /// Creates a thread-safe sibling [`ParallelMetadataDtsModuleScopeResolver`] sharing `self`'s
+    /// `ExportScope` cache when no [`AliasingHost`] is configured.
+    pub fn with_shared_cache<R2>(
+        &self,
+        dts_meta_reader: R2,
+    ) -> Option<ParallelMetadataDtsModuleScopeResolver<R2>> {
+        if self.aliasing_host.is_some() {
+            return None;
+        }
+        Some(ParallelMetadataDtsModuleScopeResolver {
+            dts_meta_reader,
+            cache: Arc::clone(&self.cache),
+            resolving: RwLock::new(FxHashSet::default()),
+        })
+    }
 }
 
 impl<'a, R: MetadataReader> MetadataDtsModuleScopeResolver<'a, R> {
@@ -65,8 +152,8 @@ impl<'a, R: MetadataReader> MetadataDtsModuleScopeResolver<'a, R> {
         Self {
             dts_meta_reader,
             aliasing_host,
-            cache: RefCell::new(FxHashMap::default()),
-            resolving: RefCell::new(FxHashSet::default()),
+            cache: Arc::new(RwLock::new(FxHashMap::default())),
+            resolving: RwLock::new(FxHashSet::default()),
         }
     }
 
@@ -105,18 +192,18 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
             clazz.source_file_path
         );
 
-        if let Some(cached) = self.cache.borrow().get(clazz) {
+        if let Some(cached) = self.cache.read().unwrap().get(clazz) {
             return cached.clone();
         }
 
-        if !self.resolving.borrow_mut().insert(clazz.clone()) {
+        if !self.resolving.write().unwrap().insert(clazz.clone()) {
             return None;
         }
 
         let source_file = get_source_file(clazz.node);
         let Some(meta) = self.dts_meta_reader.get_ng_module_metadata(ref_) else {
-            self.resolving.borrow_mut().remove(clazz);
-            self.cache.borrow_mut().insert(clazz.clone(), None);
+            self.resolving.write().unwrap().remove(clazz);
+            self.cache.write().unwrap().insert(clazz.clone(), None);
             return None;
         };
 
@@ -159,7 +246,7 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
             }
         }
 
-        self.resolving.borrow_mut().remove(clazz);
+        self.resolving.write().unwrap().remove(clazz);
 
         let export_scope = ExportScope {
             exported: ScopeData {
@@ -168,7 +255,8 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
             },
         };
         self.cache
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(clazz.clone(), Some(export_scope.clone()));
         Some(export_scope)
     }

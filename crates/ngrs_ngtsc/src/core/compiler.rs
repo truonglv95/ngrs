@@ -586,6 +586,131 @@ impl MetadataReader for ProgramAwareLocalMetadataReader {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParallelCompoundMetadataReader<'a> {
+    local: &'a LocalMetadataRegistry,
+    program: &'static Program,
+    dts: &'a DtsMetadataReader<crate::reflection::ParallelProgramReflectionHost>,
+}
+
+impl ParallelCompoundMetadataReader<'_> {
+    fn rebind_ref(&self, node: &Reference<ClassDeclaration>) -> Option<Reference<ClassDeclaration>> {
+        if node.node.source_file_path.is_empty() || node.node.name.is_empty() {
+            return None;
+        }
+        let sf = self.program.get_source_file(&node.node.source_file_path)?;
+        for &stmt in sf.statements().nodes() {
+            if let Some(cls) = ClassDeclaration::try_from_node(stmt)
+                && cls.name == node.node.name
+                && cls != node.node
+            {
+                return Some(Reference::new(cls));
+            }
+        }
+        None
+    }
+}
+
+impl MetadataReader for ParallelCompoundMetadataReader<'_> {
+    fn get_directive_metadata(&self, node: &Reference<ClassDeclaration>) -> Option<DirectiveMeta> {
+        self.local
+            .get_directive_metadata(node)
+            .or_else(|| {
+                let rebound = self.rebind_ref(node)?;
+                self.local.get_directive_metadata(&rebound)
+            })
+            .or_else(|| self.dts.get_directive_metadata(node))
+    }
+
+    fn get_ng_module_metadata(&self, node: &Reference<ClassDeclaration>) -> Option<NgModuleMeta> {
+        self.local
+            .get_ng_module_metadata(node)
+            .or_else(|| {
+                let rebound = self.rebind_ref(node)?;
+                self.local.get_ng_module_metadata(&rebound)
+            })
+            .or_else(|| self.dts.get_ng_module_metadata(node))
+    }
+
+    fn get_pipe_metadata(&self, node: &Reference<ClassDeclaration>) -> Option<PipeMeta> {
+        self.local
+            .get_pipe_metadata(node)
+            .or_else(|| {
+                let rebound = self.rebind_ref(node)?;
+                self.local.get_pipe_metadata(&rebound)
+            })
+            .or_else(|| self.dts.get_pipe_metadata(node))
+    }
+}
+
+struct ParallelCompoundScopeReader<'a, S> {
+    standalone: &'a S,
+    local_modules: &'a crate::scope::FrozenLocalModuleScopeSnapshot,
+}
+
+impl<S: crate::scope::ComponentScopeReader> crate::scope::ComponentScopeReader
+    for ParallelCompoundScopeReader<'_, S>
+{
+    fn get_scope_for_component(
+        &self,
+        clazz: &ClassDeclaration,
+    ) -> Option<crate::scope::ComponentScope> {
+        self.standalone
+            .get_scope_for_component(clazz)
+            .or_else(|| self.local_modules.get_scope_for_component(clazz))
+    }
+
+    fn get_remote_scope(&self, clazz: &ClassDeclaration) -> Option<crate::scope::RemoteScope> {
+        self.local_modules.get_remote_scope(clazz)
+    }
+}
+
+fn build_parallel_ref_emitter<'a>(
+    program: &'static Program,
+    par_reflector: &'a crate::reflection::ParallelProgramReflectionHost,
+    options: &NgCompilerOptions,
+    effective_compilation_mode: CompilationMode,
+    root_dirs: &[AbsoluteFsPath],
+    case_sensitive: bool,
+) -> ReferenceEmitter<'a> {
+    let reflector_dyn: &'a dyn ReflectionHost = par_reflector;
+    let mut strategies: Vec<Box<dyn ReferenceEmitStrategy + 'a>> =
+        vec![Box::new(LocalIdentifierStrategy)];
+
+    if options.generate_deep_reexports {
+        strategies.push(Box::new(AliasStrategy::new()));
+    }
+    if effective_compilation_mode != CompilationMode::Local {
+        strategies.push(Box::new(AbsoluteModuleStrategy::new(
+            program,
+            ModuleResolver::from_program(program),
+            reflector_dyn,
+        )));
+
+        if options
+            .ts_options
+            .root_dirs
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
+        {
+            let logical_fs = LogicalFileSystem::new(
+                root_dirs.to_vec(),
+                &SimpleCanonicalProvider { case_sensitive },
+            );
+            strategies.push(Box::new(SafeLogicalProjectStrategy::new(
+                reflector_dyn,
+                logical_fs,
+            )));
+        } else {
+            strategies.push(Box::new(RelativePathStrategy::new(reflector_dyn)));
+        }
+    } else {
+        strategies.push(Box::new(RelativePathStrategy::new(reflector_dyn)));
+    }
+
+    ReferenceEmitter::new(strategies)
+}
+
 // ============================================================================
 // Layered Self-Contained Compilation State (strict topological Drop order)
 // ============================================================================
@@ -614,6 +739,7 @@ struct Layer2<'a> {
     injectable_registry: InjectableClassRegistry<'a, dyn ReflectionHost>,
     ref_emitter: ReferenceEmitter<'a>,
     alias_exports_in_dts: bool,
+    can_build_parallel_ref_emitter: bool,
     exported_provider_resolver: ExportedProviderStatusResolver<&'a dyn MetadataReader>,
     usage_tracker: Rc<SimpleTemplateUsageTracker<&'a dyn MetadataReader>>,
 }
@@ -623,7 +749,17 @@ struct Layer3a<'a> {
     meta_registry: CompoundMetadataRegistry<'a>,
 }
 
+type StandaloneDtsScopeResolver<'a> =
+    MetadataDtsModuleScopeResolver<'a, &'a DtsMetadataReader<TypeScriptReflectionHost<'static>>>;
+type StandaloneScopeReaderType<'a> = StandaloneComponentScopeReader<
+    &'a dyn MetadataReader,
+    &'a LocalModuleScopeRegistry<'a>,
+    Rc<StandaloneDtsScopeResolver<'a>>,
+>;
+
 struct Layer3b<'a> {
+    standalone_dts_scope_resolver: Rc<StandaloneDtsScopeResolver<'a>>,
+    standalone_scope_reader: Rc<StandaloneScopeReaderType<'a>>,
     scope_reader: Rc<CompoundComponentScopeReader<'a>>,
     type_check_scope_registry: TypeCheckScopeRegistry<
         Rc<CompoundComponentScopeReader<'a>>,
@@ -902,11 +1038,15 @@ impl CompilationPipeline {
         let exported_provider_resolver = ExportedProviderStatusResolver::new(meta_reader_dyn);
         let usage_tracker = Rc::new(SimpleTemplateUsageTracker::new(meta_reader_dyn));
 
+        let can_build_parallel_ref_emitter =
+            !has_unified_host && adapter_ref.entry_point().is_none();
+
         let layer2_ptr = Box::into_raw(Box::new(Layer2 {
             evaluator,
             injectable_registry,
             ref_emitter,
             alias_exports_in_dts,
+            can_build_parallel_ref_emitter,
             exported_provider_resolver,
             usage_tracker,
         }));
@@ -929,10 +1069,10 @@ impl CompilationPipeline {
 
         let dts_scope_resolver =
             MetadataDtsModuleScopeResolver::new(l1.dts_meta_reader.as_ref(), dts_aliasing_host);
-        let standalone_dts_scope_resolver = MetadataDtsModuleScopeResolver::new(
+        let standalone_dts_scope_resolver = Rc::new(MetadataDtsModuleScopeResolver::new(
             l1.dts_meta_reader.as_ref(),
             standalone_dts_aliasing_host,
-        );
+        ));
         let scope_registry = Rc::new(LocalModuleScopeRegistry::new(
             l1.local_meta_registry.as_ref(),
             meta_reader_dyn,
@@ -953,19 +1093,21 @@ impl CompilationPipeline {
         let scope_reg_ref: &'static LocalModuleScopeRegistry<'static> =
             l3a.scope_registry.as_ref();
 
-        let standalone_scope_reader = StandaloneComponentScopeReader::new(
+        let standalone_scope_reader = Rc::new(StandaloneComponentScopeReader::new(
             meta_reader_dyn,
             scope_reg_ref,
-            standalone_dts_scope_resolver,
-        );
+            Rc::clone(&standalone_dts_scope_resolver),
+        ));
         let scope_reader = Rc::new(CompoundComponentScopeReader::new(vec![
-            Box::new(standalone_scope_reader),
+            Box::new(Rc::clone(&standalone_scope_reader)),
             Box::new(Rc::clone(&l3a.scope_registry)),
         ]));
         let type_check_scope_registry =
             TypeCheckScopeRegistry::from_readers(Rc::clone(&scope_reader), meta_reader_dyn);
 
         let layer3b_ptr = Box::into_raw(Box::new(Layer3b {
+            standalone_dts_scope_resolver,
+            standalone_scope_reader,
             scope_reader,
             type_check_scope_registry,
             incremental_adapter: TtcIncrementalAdapter(incremental_ref),
@@ -1832,6 +1974,10 @@ impl NgCompiler {
         let adapter_ptr: *const dyn NgCompilerAdapter = &raw const *self.adapter;
         let can_preprocess_resources = self.adapter.resource_loader().can_preprocess();
         let one_shot_mode = self.one_shot_mode;
+        let effective_mode_for_analysis = self.effective_compilation_mode();
+        let options_for_analysis = self.options.clone();
+        let root_dirs_for_analysis = self.adapter.root_dirs().to_vec();
+        let case_sensitive_for_analysis = self.adapter.use_case_sensitive_file_names();
 
         let pipeline = self.ensure_pipeline();
         if pipeline.analyzed {
@@ -1844,13 +1990,49 @@ impl NgCompiler {
         let mut sub_t = std::time::Instant::now();
 
         if is_parallel_analysis {
+            program.bind_source_files();
             let adapter_ref: &dyn NgCompilerAdapter = unsafe { &*adapter_ptr };
-            pipeline
-                .l4()
-                .trait_compiler
-                .preparse_component_templates_parallel(&project_files, &|reqs| {
-                    adapter_ref.preload_resources_parallel(reqs);
-                });
+            let l1 = unsafe { &*pipeline.layer1 };
+            let l2 = unsafe { &*pipeline.layer2 };
+            let incremental_ref = unsafe { &*incremental_ptr };
+
+            if let Some(par_reflector) = l1.reflector.as_parallel_host() {
+                let make_ref_emitter = || -> ReferenceEmitter<'_> {
+                    build_parallel_ref_emitter(
+                        program,
+                        &par_reflector,
+                        &options_for_analysis,
+                        effective_mode_for_analysis,
+                        &root_dirs_for_analysis,
+                        case_sensitive_for_analysis,
+                    )
+                };
+                let par_ctx = crate::transform::api::ParallelAnalysisContext {
+                    reflector: &par_reflector,
+                    make_ref_emitter: &make_ref_emitter,
+                    dep_tracker: Some(&incremental_ref.dep_graph),
+                    can_full_preanalyze: !can_preprocess_resources
+                        && l2.can_build_parallel_ref_emitter
+                        && effective_mode_for_analysis != CompilationMode::Local,
+                };
+                pipeline
+                    .l4()
+                    .trait_compiler
+                    .preanalyze_components_parallel(
+                        &project_files,
+                        &|reqs| {
+                            adapter_ref.preload_resources_parallel(reqs);
+                        },
+                        Some(&par_ctx),
+                    );
+            } else {
+                pipeline
+                    .l4()
+                    .trait_compiler
+                    .preparse_component_templates_parallel(&project_files, &|reqs| {
+                        adapter_ref.preload_resources_parallel(reqs);
+                    });
+            }
             log_phase("  03a_preparse_and_preload_parallel", &mut sub_t);
         }
         // 1. Analyze all non-.d.ts project files (`detect` -> `analyze` -> `symbol` -> `register`)
@@ -1882,10 +2064,56 @@ impl NgCompiler {
 
         // 2. Whole-program resolution (`resolve` on all analyzed records)
         let mut res_t = std::time::Instant::now();
-        pipeline
-            .l4_mut()
-            .trait_compiler
-            .resolve_with_parallelism(!program.single_threaded());
+        if !program.single_threaded() {
+            let l1 = unsafe { &*pipeline.layer1 };
+            let l3a = unsafe { &*pipeline.layer3a };
+            let l3b = unsafe { &*pipeline.layer3b };
+            if let (Some(par_reflector), false) = (
+                l1.reflector.as_parallel_host(),
+                l3b.standalone_dts_scope_resolver.has_aliasing_host(),
+            ) {
+                let par_dts_reader = l1.dts_meta_reader.with_shared_cache(par_reflector);
+                let par_meta_reader = ParallelCompoundMetadataReader {
+                    local: l1.local_meta_registry.as_ref(),
+                    program,
+                    dts: &par_dts_reader,
+                };
+                let frozen_local_modules = l3a.scope_registry.snapshot_for_parallel();
+                if let Some(par_dts_scope) = l3b
+                    .standalone_dts_scope_resolver
+                    .with_shared_cache(&par_dts_reader)
+                {
+                    let par_standalone = l3b.standalone_scope_reader.with_shared_cache(
+                        par_meta_reader,
+                        &frozen_local_modules,
+                        par_dts_scope,
+                    );
+                    let par_scope_reader = ParallelCompoundScopeReader {
+                        standalone: &par_standalone,
+                        local_modules: &frozen_local_modules,
+                    };
+                    pipeline
+                        .l4_mut()
+                        .trait_compiler
+                        .resolve_with_parallel_scope(true, Some(&par_scope_reader));
+                } else {
+                    pipeline
+                        .l4_mut()
+                        .trait_compiler
+                        .resolve_with_parallelism(true);
+                }
+            } else {
+                pipeline
+                    .l4_mut()
+                    .trait_compiler
+                    .resolve_with_parallelism(true);
+            }
+        } else {
+            pipeline
+                .l4_mut()
+                .trait_compiler
+                .resolve_with_parallelism(false);
+        }
         log_phase("  03c_trait_compiler_resolve", &mut res_t);
 
         // 3. Populate `SimpleTemplateUsageTracker` from resolved `ComponentSymbol`s so
@@ -1944,12 +2172,9 @@ impl NgCompiler {
                     let Some(cmp_sym) = sym_ref.downcast_ref::<ComponentSymbol>() else {
                         continue;
                     };
-                    let mut used_dirs = Vec::new();
+                    let mut used_dir_decls = FxHashSet::default();
                     for sem_dir in cmp_sym.used_directives() {
-                        let ref_ = Reference::new(sem_dir.symbol.decl().clone());
-                        if let Some(dir_meta) = meta_reader.get_directive_metadata(&ref_) {
-                            used_dirs.push(dir_meta);
-                        }
+                        used_dir_decls.insert(sem_dir.symbol.decl().clone());
                     }
                     let mut used_pipe_names = Vec::new();
                     for sem_pipe in cmp_sym.used_pipes() {
@@ -1960,9 +2185,9 @@ impl NgCompiler {
                             used_pipe_names.push(name);
                         }
                     }
-                    l2.usage_tracker.record_component_usage(
+                    l2.usage_tracker.record_component_usage_decls(
                         class_rec.node.clone(),
-                        used_dirs,
+                        used_dir_decls,
                         used_pipe_names,
                     );
                 }
@@ -2064,10 +2289,55 @@ impl NgCompiler {
                         .template_type_checker
                         .uncached_type_check_files();
                     if uncached.len() > 4 {
-                        pipeline
-                            .l4()
-                            .trait_compiler
-                            .prebind_typecheck_parallel(&uncached);
+                        let l1 = unsafe { &*pipeline.layer1 };
+                        let l3a = unsafe { &*pipeline.layer3a };
+                        let l3b = unsafe { &*pipeline.layer3b };
+                        if let (Some(par_reflector), false) = (
+                            l1.reflector.as_parallel_host(),
+                            l3b.standalone_dts_scope_resolver.has_aliasing_host(),
+                        ) {
+                            let par_dts_reader = l1.dts_meta_reader.with_shared_cache(par_reflector);
+                            let par_meta_reader = ParallelCompoundMetadataReader {
+                                local: l1.local_meta_registry.as_ref(),
+                                program: self.program,
+                                dts: &par_dts_reader,
+                            };
+                            let frozen_local_modules = l3a.scope_registry.snapshot_for_parallel();
+                            if let Some(par_dts_scope) = l3b
+                                .standalone_dts_scope_resolver
+                                .with_shared_cache(&par_dts_reader)
+                            {
+                                let par_standalone = l3b.standalone_scope_reader.with_shared_cache(
+                                    par_meta_reader,
+                                    &frozen_local_modules,
+                                    par_dts_scope,
+                                );
+                                let par_scope_reader = ParallelCompoundScopeReader {
+                                    standalone: &par_standalone,
+                                    local_modules: &frozen_local_modules,
+                                };
+                                let par_tc_scope_reg = l3b
+                                    .type_check_scope_registry
+                                    .with_shared_cache(&par_scope_reader, par_meta_reader);
+                                pipeline
+                                    .l4()
+                                    .trait_compiler
+                                    .prebind_typecheck_parallel_with_scope(
+                                        &uncached,
+                                        Some(&par_tc_scope_reg),
+                                    );
+                            } else {
+                                pipeline
+                                    .l4()
+                                    .trait_compiler
+                                    .prebind_typecheck_parallel(&uncached);
+                            }
+                        } else {
+                            pipeline
+                                .l4()
+                                .trait_compiler
+                                .prebind_typecheck_parallel(&uncached);
+                        }
                     }
                 }
                 log_phase("    03d0_tcb_prebind_parallel", &mut prebind_t);
@@ -2104,61 +2374,178 @@ impl NgCompiler {
                 all.push(diag);
             }
             if effective_mode != CompilationMode::Local {
-                let mut uncached_entries: Vec<(P<SourceFile>, Vec<NgDiagnostic>)> =
-                    Vec::with_capacity(checked_files.len());
-
+                let mut uncached_sfs: Vec<P<SourceFile>> = Vec::with_capacity(checked_files.len());
                 for sf in &checked_files {
-                    let sf_key = sf.file_name();
-                    if let Some(cached_ng) = self.ng_file_diagnostics_cache.get(sf_key) {
+                    if let Some(cached_ng) = self.ng_file_diagnostics_cache.get(sf.file_name()) {
                         all.extend(cached_ng.iter().cloned());
-                        continue;
+                    } else {
+                        uncached_sfs.push(*sf);
                     }
-
-                    let mut per_file_ng = Vec::new();
-                    if let Some(val_diags) = pipeline
-                        .l4()
-                        .source_file_validator
-                        .get_diagnostics_for_file(*sf)
-                    {
-                        for mut diag in val_diags {
-                            enrich_diagnostic_guide(&mut diag);
-                            per_file_ng.push(diag);
-                        }
-                    }
-
-                    let ttc = &mut *pipeline.layer5.template_type_checker;
-                    for tpl_diag in ttc.get_diagnostics_for_file_with_precomputed_shims(
-                        *sf,
-                        OptimizeFor::WholeProgram,
-                        &precomputed_shim_diags,
-                    ) {
-                        let mut diag = tpl_diag.into_ng_diagnostic();
-                        enrich_diagnostic_guide(&mut diag);
-                        per_file_ng.push(diag);
-                    }
-                    uncached_entries.push((*sf, per_file_ng));
                 }
 
-                if run_extended && !uncached_entries.is_empty() {
+                let mut uncached_entries: Option<Vec<(P<SourceFile>, Vec<NgDiagnostic>)>> = None;
+
+                if !self.program.single_threaded() && uncached_sfs.len() > 4 {
                     let mut ext_t = std::time::Instant::now();
+                    let l1 = unsafe { &*pipeline.layer1 };
+                    let l2 = unsafe { &*pipeline.layer2 };
+                    let l3a = unsafe { &*pipeline.layer3a };
+                    let l3b = unsafe { &*pipeline.layer3b };
                     let trait_compiler = unsafe { &(*pipeline.layer4).trait_compiler };
-                    let ttc = &mut *pipeline.layer5.template_type_checker;
-                    let mut ext_checker =
-                        ExtendedTemplateCheckerImpl::new(ttc, &options_snapshot);
-                    ErasedExtendedTemplateChecker::with(&mut ext_checker, |erased_ext| {
-                        for (sf, per_file_ng) in &mut uncached_entries {
-                            let ext_diags =
-                                trait_compiler.run_additional_checks(*sf, |clazz, handler| {
-                                    Some(handler.extended_template_check_erased(clazz, erased_ext))
-                                });
-                            for mut diag in ext_diags {
+
+                    if let (Some(par_reflector), false) = (
+                        l1.reflector.as_parallel_host(),
+                        l3b.standalone_dts_scope_resolver.has_aliasing_host(),
+                    ) {
+                        let par_dts_reader =
+                            l1.dts_meta_reader.with_shared_cache(par_reflector.clone());
+                        let par_meta_reader = ParallelCompoundMetadataReader {
+                            local: l1.local_meta_registry.as_ref(),
+                            program: self.program,
+                            dts: &par_dts_reader,
+                        };
+                        let frozen_local_modules = l3a.scope_registry.snapshot_for_parallel();
+                        if let Some(par_dts_scope) = l3b
+                            .standalone_dts_scope_resolver
+                            .with_shared_cache(&par_dts_reader)
+                        {
+                            let par_standalone = l3b.standalone_scope_reader.with_shared_cache(
+                                par_meta_reader,
+                                &frozen_local_modules,
+                                par_dts_scope,
+                            );
+                            let par_scope_reader = ParallelCompoundScopeReader {
+                                standalone: &par_standalone,
+                                local_modules: &frozen_local_modules,
+                            };
+                            let par_tc_scope_reg = l3b
+                                .type_check_scope_registry
+                                .with_shared_cache(&par_scope_reader, par_meta_reader);
+
+                            let par_usage_tracker =
+                                l2.usage_tracker.with_shared_usage(par_meta_reader);
+                            let import_tracker = &l1.import_tracker;
+                            let tc_cfg_for_val = options_snapshot.to_type_checking_config();
+                            let run_validator = |sf: P<SourceFile>| -> Option<Vec<NgDiagnostic>> {
+                                let validator = SourceFileValidator::new(
+                                    &par_reflector,
+                                    import_tracker,
+                                    &par_usage_tracker,
+                                    tc_cfg_for_val.clone(),
+                                );
+                                validator.get_diagnostics_for_file(sf)
+                            };
+
+                            let mut ext_classes_by_sf: FxHashMap<
+                                P<SourceFile>,
+                                Vec<ClassDeclaration>,
+                            > = FxHashMap::default();
+                            if run_extended {
+                                for &sf in &uncached_sfs {
+                                    let mut classes = Vec::new();
+                                    let _ =
+                                        trait_compiler.run_additional_checks(sf, |clazz, handler| {
+                                            if handler.name() == "ComponentDecoratorHandler" {
+                                                classes.push(clazz.clone());
+                                            }
+                                            None
+                                        });
+                                    if !classes.is_empty() {
+                                        ext_classes_by_sf.insert(sf, classes);
+                                    }
+                                }
+                            }
+                            let get_ext_classes = |sf: P<SourceFile>| -> Vec<ClassDeclaration> {
+                                ext_classes_by_sf.get(&sf).cloned().unwrap_or_default()
+                            };
+
+                            let ttc = &mut *pipeline.layer5.template_type_checker;
+                            if let Some(par_results) = ttc
+                                .collect_whole_program_ng_diagnostics_parallel(
+                                    &uncached_sfs,
+                                    &precomputed_shim_diags,
+                                    &par_scope_reader,
+                                    &par_tc_scope_reg,
+                                    &run_validator,
+                                    run_extended.then_some((
+                                        &options_snapshot,
+                                        &get_ext_classes
+                                            as &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration>
+                                                  + Sync),
+                                    )),
+                                )
+                            {
+                                let mut entries = Vec::with_capacity(uncached_sfs.len());
+                                for (sf, mut diags) in uncached_sfs.iter().copied().zip(par_results)
+                                {
+                                    for diag in &mut diags {
+                                        enrich_diagnostic_guide(diag);
+                                    }
+                                    entries.push((sf, diags));
+                                }
+                                uncached_entries = Some(entries);
+                                log_phase("  03g_extended_template_checker", &mut ext_t);
+                            }
+                        }
+                    }
+                }
+
+                let uncached_entries = match uncached_entries {
+                    Some(entries) => entries,
+                    None => {
+                        let mut entries = Vec::with_capacity(uncached_sfs.len());
+                        for sf in uncached_sfs {
+                            let mut per_file_ng = Vec::new();
+                            if let Some(val_diags) = pipeline
+                                .l4()
+                                .source_file_validator
+                                .get_diagnostics_for_file(sf)
+                            {
+                                for mut diag in val_diags {
+                                    enrich_diagnostic_guide(&mut diag);
+                                    per_file_ng.push(diag);
+                                }
+                            }
+
+                            let ttc = &mut *pipeline.layer5.template_type_checker;
+                            for tpl_diag in ttc.get_diagnostics_for_file_with_precomputed_shims(
+                                sf,
+                                OptimizeFor::WholeProgram,
+                                &precomputed_shim_diags,
+                            ) {
+                                let mut diag = tpl_diag.into_ng_diagnostic();
                                 enrich_diagnostic_guide(&mut diag);
                                 per_file_ng.push(diag);
                             }
+                            entries.push((sf, per_file_ng));
                         }
-                    });
-                    log_phase("  03g_extended_template_checker", &mut ext_t);
-                }
+
+                        if run_extended && !entries.is_empty() {
+                            let mut ext_t = std::time::Instant::now();
+                            let trait_compiler = unsafe { &(*pipeline.layer4).trait_compiler };
+                            let ttc = &mut *pipeline.layer5.template_type_checker;
+                            let mut ext_checker =
+                                ExtendedTemplateCheckerImpl::new(ttc, &options_snapshot);
+                            ErasedExtendedTemplateChecker::with(&mut ext_checker, |erased_ext| {
+                                for (sf, per_file_ng) in &mut entries {
+                                    let ext_diags = trait_compiler
+                                        .run_additional_checks(*sf, |clazz, handler| {
+                                            Some(
+                                                handler
+                                                    .extended_template_check_erased(clazz, erased_ext),
+                                            )
+                                        });
+                                    for mut diag in ext_diags {
+                                        enrich_diagnostic_guide(&mut diag);
+                                        per_file_ng.push(diag);
+                                    }
+                                }
+                            });
+                            log_phase("  03g_extended_template_checker", &mut ext_t);
+                        }
+                        entries
+                    }
+                };
 
                 for (sf, per_file_ng) in uncached_entries {
                     if self.one_shot_mode {
@@ -2525,6 +2912,41 @@ impl NgCompiler {
                                     );
                                     crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
                                     crate::transform::transform::clear_tracked_synthetic_comments();
+
+                                    if let Some(mut js_text) =
+                                        crate::transform::fast_js_emit::try_emit_fast_es2022_ivy_js_direct(
+                                            &prepared,
+                                            lowered_user_sf,
+                                            ts_options,
+                                            emit_ctx,
+                                            |sf, ctx, known| {
+                                                elide_unused_imports_syntactic_with_known_ivy_idents(
+                                                    sf,
+                                                    ctx,
+                                                    Some(known),
+                                                )
+                                            },
+                                        )
+                                    {
+                                        if !legacy_i18n && js_text.contains('\u{241F}') {
+                                            js_text = strip_spurious_legacy_i18n_ids(&js_text);
+                                        }
+                                        if let Some(ad) = fused_adapter_ref {
+                                            let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                                            return FusedJsSlot::Printed {
+                                                orig_sf,
+                                                js_out_path,
+                                                js_text: retain_files.then_some(js_text),
+                                                already_written: true,
+                                            };
+                                        }
+                                        return FusedJsSlot::Printed {
+                                            orig_sf,
+                                            js_out_path,
+                                            js_text: Some(js_text),
+                                            already_written: false,
+                                        };
+                                    }
 
                                     let (mut js_sf, used_default_imports, wrapped_ident_names) =
                                         prepared.splice_ivy_into_lowered_js(lowered_user_sf, emit_ctx);
@@ -3407,6 +3829,45 @@ impl NgCompiler {
                                                 orig_sf_opt,
                                                 parallel_fields,
                                             } => {
+                                                if !alias_exports {
+                                                    let fast_spliced = match &parallel_fields {
+                                                        None => Some(raw_dts_text.clone()),
+                                                        Some(fields) => {
+                                                            crate::transform::fast_js_emit::try_splice_parallel_dts_text(
+                                                                &raw_dts_text,
+                                                                fields,
+                                                            )
+                                                        }
+                                                    };
+                                                    if let Some(mut final_dts_text) = fast_spliced {
+                                                        if let (Some(flat_id), Some(flat_ts)) =
+                                                            (flat_module_id, flat_ts_ref)
+                                                            && orig_sf_opt.is_some_and(|sf| {
+                                                                sf.file_name() == flat_ts.as_str()
+                                                            })
+                                                            && !final_dts_text
+                                                                .contains("<amd-module")
+                                                        {
+                                                            final_dts_text = format!(
+                                                                "/// <amd-module name=\"{flat_id}\" />\n{final_dts_text}"
+                                                            );
+                                                        }
+                                                        if let Some(ad) = dts_adapter_ref {
+                                                            let _ = ad.write_file_prepared(
+                                                                &dts_path,
+                                                                &final_dts_text,
+                                                            );
+                                                            let kept = retain_dts
+                                                                .then_some(final_dts_text);
+                                                            return (dts_path, kept, orig_sf_opt);
+                                                        }
+                                                        return (
+                                                            dts_path,
+                                                            Some(final_dts_text),
+                                                            orig_sf_opt,
+                                                        );
+                                                    }
+                                                }
                                                 let logical_dts_file_name = orig_sf_opt
                                                     .map_or_else(
                                                         || dts_path.clone(),
@@ -5139,7 +5600,9 @@ fn print_lowered_js_with_comments(
     if !enable_i18n_legacy_message_id_format && printed.contains('\u{241F}') {
         printed = strip_spurious_legacy_i18n_ids(&printed);
     }
-    if printed.chars().any(|c| c == '\u{FFFD}' || c > '\u{FFFF}') {
+    if printed.as_bytes().iter().any(|&b| b >= 0xEF)
+        && printed.chars().any(|c| c == '\u{FFFD}' || c > '\u{FFFF}')
+    {
         printed = escape_replacement_and_astral_chars(&printed);
     }
     if ts_options.target == tsrs_core::ScriptTarget::ES5 {

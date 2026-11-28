@@ -62,7 +62,7 @@ use super::type_constructor::{generate_inline_type_ctor, requires_inline_type_ct
 /// Mirrors `TypeCheckData` in `@angular/compiler-cli/src/ngtsc/typecheck/src/context.ts`.
 #[derive(Clone)]
 pub struct TypeCheckData {
-    pub template: Option<Vec<r3_ast::Node>>,
+    pub template: Option<Arc<[r3_ast::Node]>>,
     pub bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
     pub template_parsing_diagnostics: Vec<TemplateDiagnostic>,
     pub host_element: Option<HostElement>,
@@ -97,7 +97,7 @@ pub struct ShimTypeCheckingData {
 #[derive(Debug, Clone)]
 pub struct FileTypeCheckingData {
     pub has_inlines: bool,
-    pub source_manager: Rc<TemplateSourceManager>,
+    pub source_manager: Arc<TemplateSourceManager>,
     pub shim_data: IndexMap<AbsoluteFsPath, ShimTypeCheckingData>,
     pub is_complete: bool,
 }
@@ -112,7 +112,7 @@ impl FileTypeCheckingData {
     pub fn new() -> Self {
         Self {
             has_inlines: false,
-            source_manager: Rc::new(TemplateSourceManager::new()),
+            source_manager: Arc::new(TemplateSourceManager::new()),
             shim_data: IndexMap::new(),
             is_complete: false,
         }
@@ -129,7 +129,7 @@ impl ReusableTypeCheckData for FileTypeCheckingData {
 ///
 /// Mirrors `TypeCheckingHost` in `@angular/compiler-cli/src/ngtsc/typecheck/src/context.ts`.
 pub trait TypeCheckingHost {
-    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Rc<TemplateSourceManager>;
+    fn get_source_manager(&mut self, sf_path: &AbsoluteFsPath) -> Arc<TemplateSourceManager>;
     fn should_check_class(&mut self, node: &ClassDeclaration) -> bool;
     fn record_shim_data(&mut self, sf_path: &AbsoluteFsPath, data: ShimTypeCheckingData);
     fn record_complete(&mut self, sf_path: &AbsoluteFsPath);
@@ -145,7 +145,7 @@ struct PendingShimData<'a> {
 
 struct PendingFileTypeCheckingData<'a> {
     has_inlines: bool,
-    source_manager: Rc<TemplateSourceManager>,
+    source_manager: Arc<TemplateSourceManager>,
     shim_data: IndexMap<AbsoluteFsPath, PendingShimData<'a>>,
     source_file: Option<P<SourceFile>>,
 }
@@ -316,7 +316,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
         let file_data = self.file_map.get_mut(&sf_path).expect("inserted file_data");
         if !file_data.shim_data.contains_key(&shim_path) {
             let resolver: Rc<dyn TypeCheckSourceResolver> =
-                Rc::clone(&file_data.source_manager) as Rc<dyn TypeCheckSourceResolver>;
+                Rc::new(Arc::clone(&file_data.source_manager));
             let dom_schema_checker = DomSchemaCheckerImpl::new(Rc::clone(&resolver));
             let oob_recorder = match &self.source_file_lookup {
                 Some(lookup) => {
@@ -762,7 +762,7 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
         }
 
         let target = Target {
-            template: template_context.as_ref().map(|t| t.nodes.clone()),
+            template: template_context.as_ref().map(|t| Arc::clone(&t.nodes)),
             host: host_binding_context.as_ref().map(|h| HostTarget {
                 node: h.node.clone(),
                 directives: h.directives.clone(),
@@ -900,7 +900,7 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
             shim_data.data.insert(
                 id.clone(),
                 TypeCheckData {
-                    template: template_context.as_ref().map(|t| t.nodes.clone()),
+                    template: template_context.as_ref().map(|t| Arc::clone(&t.nodes)),
                     bound_target: Arc::clone(&bound_target),
                     template_parsing_diagnostics,
                     host_element: host_binding_context.as_ref().map(|h| h.node.clone()),

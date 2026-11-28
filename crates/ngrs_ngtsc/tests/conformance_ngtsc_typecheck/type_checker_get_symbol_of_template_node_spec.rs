@@ -2741,7 +2741,7 @@ fn setup_let_declarations() -> (SetupResult, ClassDeclaration, Vec<r3_ast::Node>
         .template_type_checker
         .get_template(&cmp, OptimizeFor::SingleFile)
         .unwrap();
-    (res, cmp, ast)
+    (res, cmp, ast.to_vec())
 }
 
 #[test]

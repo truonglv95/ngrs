@@ -3,7 +3,7 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/imports/src/imported_symbols_tracker.ts`.
 
-use std::cell::RefCell;
+use std::sync::RwLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{
@@ -33,7 +33,7 @@ struct ScannedFileImports {
 /// `@angular/compiler-cli/src/ngtsc/imports/src/imported_symbols_tracker.ts`.
 #[derive(Default)]
 pub struct ImportedSymbolsTracker {
-    files: RefCell<FxHashMap<P<SourceFile>, ScannedFileImports>>,
+    files: RwLock<FxHashMap<P<SourceFile>, ScannedFileImports>>,
 }
 
 impl ImportedSymbolsTracker {
@@ -57,7 +57,7 @@ impl ImportedSymbolsTracker {
             return false;
         };
         self.ensure_scanned(source_file);
-        let files = self.files.borrow();
+        let files = self.files.read().unwrap();
         files
             .get(&source_file)
             .and_then(|f| f.named_imports.get(module_name))
@@ -79,7 +79,7 @@ impl ImportedSymbolsTracker {
             return false;
         };
         self.ensure_scanned(source_file);
-        let files = self.files.borrow();
+        let files = self.files.read().unwrap();
         files
             .get(&source_file)
             .and_then(|f| f.namespace_imports.get(module_name))
@@ -94,7 +94,7 @@ impl ImportedSymbolsTracker {
         module_name: &str,
     ) -> bool {
         self.ensure_scanned(source_file);
-        let files = self.files.borrow();
+        let files = self.files.read().unwrap();
         files
             .get(&source_file)
             .and_then(|f| f.named_imports.get(module_name))
@@ -104,14 +104,14 @@ impl ImportedSymbolsTracker {
     /// Checks if `source_file` has any namespace import (`import * as ns`) from `module_name`.
     pub fn has_namespace_import(&self, source_file: P<SourceFile>, module_name: &str) -> bool {
         self.ensure_scanned(source_file);
-        let files = self.files.borrow();
+        let files = self.files.read().unwrap();
         files
             .get(&source_file)
             .is_some_and(|f| f.namespace_imports.contains_key(module_name))
     }
 
     fn ensure_scanned(&self, source_file: P<SourceFile>) {
-        if self.files.borrow().contains_key(&source_file) {
+        if self.files.read().unwrap().contains_key(&source_file) {
             return;
         }
 
@@ -156,7 +156,7 @@ impl ImportedSymbolsTracker {
             }
         }
 
-        self.files.borrow_mut().insert(
+        self.files.write().unwrap().insert(
             source_file,
             ScannedFileImports {
                 named_imports,

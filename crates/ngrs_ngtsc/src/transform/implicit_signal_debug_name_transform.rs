@@ -293,6 +293,127 @@ pub fn may_contain_angular_signal_call(source_text: &str) -> bool {
     KEYWORDS.iter().any(|kw| source_text.contains(kw))
 }
 
+fn try_callee_uses_angular_signal_import_parallel(call_expr: P<Node>) -> Option<bool> {
+    let callee = call_expr.as_call_expression().expression();
+    let target = if is_property_access_expression(callee) {
+        callee.as_property_access_expression().expression()
+    } else {
+        callee
+    };
+    if !is_identifier(target) {
+        return Some(false);
+    }
+    let Some(pkg) = lookup_signal_package(target.text()) else {
+        return Some(false);
+    };
+    let imp_opt = crate::reflection::typescript::try_bound_direct_import_lookup(target, false)?;
+    let Some(imp) = imp_opt else {
+        return Some(false);
+    };
+    let expected = pkg.prefix();
+    Some(
+        imp.from == expected
+            || imp
+                .from
+                .strip_prefix(expected)
+                .is_some_and(|rest| rest.starts_with('/')),
+    )
+}
+
+/// Worker-safe lock-free counterpart of [`collect_verified_angular_signal_calls`] over an
+/// already-bound non-`.d.ts` [`SourceFile`]. Returns `None` only if the file requires
+/// `ReflectionHost` / `Checker` resolution (e.g. ambient `declare module` in a `.ts` file).
+pub fn try_collect_verified_angular_signal_calls_parallel(
+    root_node: P<SourceFile>,
+) -> Option<rustc_hash::FxHashSet<P<Node>>> {
+    if !may_contain_angular_signal_call(root_node.text()) {
+        return Some(rustc_hash::FxHashSet::default());
+    }
+    if root_node.is_declaration_file()
+        || root_node.symbol().is_none()
+        || root_node
+            .statements()
+            .nodes()
+            .iter()
+            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+    {
+        return None;
+    }
+
+    let mut verified = rustc_hash::FxHashSet::default();
+    let mut bailed = false;
+
+    fn walk(
+        node: P<Node>,
+        out: &mut rustc_hash::FxHashSet<P<Node>>,
+        bailed: &mut bool,
+    ) {
+        if *bailed {
+            return;
+        }
+        if is_variable_declaration(node)
+            && let Some(init) = node.as_variable_declaration().initializer()
+            && has_signal_call_shape(init)
+            && node.name().and_then(declaration_name_text).is_some()
+        {
+            match try_callee_uses_angular_signal_import_parallel(init) {
+                Some(true) => {
+                    out.insert(init);
+                }
+                Some(false) => {}
+                None => {
+                    *bailed = true;
+                    return;
+                }
+            }
+        } else if is_expression_statement(node) {
+            let expr = node.as_expression_statement().expression();
+            if is_binary_expression(expr) {
+                let bin = expr.as_binary_expression();
+                if bin.operator_token().kind() == Kind::EqualsToken
+                    && is_property_access_expression(bin.left())
+                    && is_identifier(bin.left().as_property_access_expression().name())
+                    && has_signal_call_shape(bin.right())
+                {
+                    match try_callee_uses_angular_signal_import_parallel(bin.right()) {
+                        Some(true) => {
+                            out.insert(bin.right());
+                        }
+                        Some(false) => {}
+                        None => {
+                            *bailed = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        } else if is_property_declaration(node)
+            && let Some(init) = node.as_property_declaration().initializer()
+            && has_signal_call_shape(init)
+            && node.name().and_then(declaration_name_text).is_some()
+        {
+            match try_callee_uses_angular_signal_import_parallel(init) {
+                Some(true) => {
+                    out.insert(init);
+                }
+                Some(false) => {}
+                None => {
+                    *bailed = true;
+                    return;
+                }
+            }
+        }
+
+        node.for_each_child(&mut |child| {
+            walk(child, out, bailed);
+            *bailed
+        });
+    }
+
+    walk(root_node.as_node(), &mut verified, &mut bailed);
+    (!bailed).then_some(verified)
+}
+
 /// Collects all `CallExpression` `P<Node>`s in `root_node` that match an Angular signal primitive
 /// declaration/assignment shape AND resolve via `reflector` to `@angular/core` or `@angular/common`.
 ///

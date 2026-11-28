@@ -641,7 +641,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>) -> (&'static Program, Box<dyn Tem
                 let binder = R3TargetBinder::new(Some(&matcher), Some(&foreign_matcher));
                 let class_ref = Reference::new(class_decl.clone());
                 let template_context = TemplateContext {
-                    nodes: parsed.nodes,
+                    nodes: parsed.nodes.into(),
                     pipes: IndexMap::new(),
                     source_mapping: TemplateSourceMapping::External {
                         component_class: class_decl.clone(),

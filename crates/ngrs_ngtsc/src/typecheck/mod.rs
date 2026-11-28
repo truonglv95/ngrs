@@ -568,7 +568,7 @@ mod tests {
                 &binder,
                 scope.schemas.clone(),
                 Some(TemplateContext {
-                    nodes,
+                    nodes: nodes.into(),
                     source_mapping: TemplateSourceMapping::External {
                         component_class: app_cls_for_adapter.clone(),
                         node: tpl_url_node,
@@ -765,7 +765,7 @@ mod tests {
                 &binder,
                 Vec::new(),
                 Some(TemplateContext {
-                    nodes,
+                    nodes: nodes.into(),
                     source_mapping: TemplateSourceMapping::External {
                         component_class: cmp_for_adapter.clone(),
                         node: cmp_sf.as_node(),
@@ -1006,7 +1006,7 @@ mod tests {
                 &binder,
                 Vec::new(),
                 Some(TemplateContext {
-                    nodes,
+                    nodes: nodes.into(),
                     source_mapping: TemplateSourceMapping::Direct { node: tpl_lit_node },
                     file: parse_file,
                     parse_errors: None,

@@ -305,7 +305,7 @@ impl PartialComponentLinkerVersion1 {
             directive: base_meta,
             view_providers,
             template: R3ComponentTemplateMetadata {
-                nodes: template.nodes,
+                nodes: template.nodes.into(),
                 ng_content_selectors: template.ng_content_selectors,
                 preserve_whitespaces: None,
             },
@@ -428,7 +428,7 @@ impl PartialComponentLinkerVersion1 {
 
         let binder = R3TargetBinder::<SimpleDirectiveMeta>::new(None, None);
         let bound_target = binder.bind(Target {
-            template: Some(template.nodes.clone()),
+            template: Some(template.nodes.as_slice().into()),
             host: None,
         });
         let deferred_blocks = bound_target.get_defer_blocks();

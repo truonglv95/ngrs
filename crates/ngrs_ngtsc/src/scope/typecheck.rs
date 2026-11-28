@@ -5,9 +5,7 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/scope/src/typecheck.ts`.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use indexmap::{IndexMap, IndexSet};
 use ngrs_compiler::core::SchemaMetadata;
@@ -34,7 +32,7 @@ use super::api::{ComponentScope, ComponentScopeReader, StandaloneScopeDependency
 pub struct TypeCheckScope {
     /// [`SelectorMatcher`] populated with flattened directive metadata (and transitive host
     /// directives) for all directives in scope.
-    pub matcher: Option<Rc<SelectorMatcher<Vec<DirectiveMeta>>>>,
+    pub matcher: Option<Arc<SelectorMatcher<Vec<DirectiveMeta>>>>,
     /// [`SelectorlessMatcher`] populated with resolved foreign component metadata, if any.
     pub foreign_matcher: Option<SelectorlessMatcher<ForeignComponentMeta>>,
     /// [`SelectorlessMatcher`] projected to `ngrs_compiler`'s [`T2ForeignComponentMeta`] for direct
@@ -92,7 +90,7 @@ impl TypeCheckScope {
 
 #[derive(Clone)]
 struct CachedScopeCore {
-    matcher: Rc<SelectorMatcher<Vec<DirectiveMeta>>>,
+    matcher: Arc<SelectorMatcher<Vec<DirectiveMeta>>>,
     directives: Vec<DirectiveMeta>,
     pipes: IndexMap<String, PipeMeta>,
     schemas: Vec<SchemaMetadata>,
@@ -109,9 +107,32 @@ pub struct TypeCheckScopeRegistry<S, M, H> {
     scope_reader: S,
     meta_reader: M,
     host_directives_resolver: H,
-    flattened_directive_meta_cache: RefCell<FxHashMap<ClassDeclaration, DirectiveMeta>>,
-    directive_matcher_entry_cache: RefCell<FxHashMap<ClassDeclaration, CachedMatcherEntry>>,
-    scope_cache: RefCell<FxHashMap<ClassDeclaration, CachedScopeCore>>,
+    flattened_directive_meta_cache: Arc<RwLock<FxHashMap<ClassDeclaration, DirectiveMeta>>>,
+    directive_matcher_entry_cache: Arc<RwLock<FxHashMap<ClassDeclaration, CachedMatcherEntry>>>,
+    scope_cache: Arc<RwLock<FxHashMap<ClassDeclaration, CachedScopeCore>>>,
+}
+
+impl<S, M, H> TypeCheckScopeRegistry<S, M, H> {
+    /// Creates a sibling [`TypeCheckScopeRegistry`] sharing `self`'s thread-safe caches
+    /// (`Arc<RwLock<...>>`) with parallel reader backends.
+    pub fn with_shared_cache<S2, Reader2>(
+        &self,
+        scope_reader: S2,
+        meta_reader: Reader2,
+    ) -> TypeCheckScopeRegistry<S2, Reader2, Reader2>
+    where
+        S2: ComponentScopeReader,
+        Reader2: MetadataReader + Clone,
+    {
+        TypeCheckScopeRegistry {
+            scope_reader,
+            host_directives_resolver: meta_reader.clone(),
+            meta_reader,
+            flattened_directive_meta_cache: Arc::clone(&self.flattened_directive_meta_cache),
+            directive_matcher_entry_cache: Arc::clone(&self.directive_matcher_entry_cache),
+            scope_cache: Arc::clone(&self.scope_cache),
+        }
+    }
 }
 
 impl<S, Reader> TypeCheckScopeRegistry<S, Reader, Reader>
@@ -128,9 +149,9 @@ where
             scope_reader,
             host_directives_resolver: meta_reader.clone(),
             meta_reader,
-            flattened_directive_meta_cache: RefCell::new(FxHashMap::default()),
-            directive_matcher_entry_cache: RefCell::new(FxHashMap::default()),
-            scope_cache: RefCell::new(FxHashMap::default()),
+            flattened_directive_meta_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            directive_matcher_entry_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            scope_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
 }
@@ -171,9 +192,9 @@ where
             scope_reader,
             meta_reader,
             host_directives_resolver,
-            flattened_directive_meta_cache: RefCell::new(FxHashMap::default()),
-            directive_matcher_entry_cache: RefCell::new(FxHashMap::default()),
-            scope_cache: RefCell::new(FxHashMap::default()),
+            flattened_directive_meta_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            directive_matcher_entry_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            scope_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
 
@@ -209,7 +230,7 @@ where
             ComponentScope::Standalone(s) => s.component.clone(),
         };
 
-        if let Some(cached) = self.scope_cache.borrow().get(&cache_key).cloned() {
+        if let Some(cached) = self.scope_cache.read().unwrap().get(&cache_key).cloned() {
             return TypeCheckScope {
                 matcher: Some(cached.matcher),
                 foreign_matcher,
@@ -243,7 +264,7 @@ where
             }
         };
 
-        let matcher = Rc::new(self.get_selector_matcher(&all_dependencies));
+        let matcher = Arc::new(self.get_selector_matcher(&all_dependencies));
         let mut directives = Vec::new();
         let mut pipes = IndexMap::new();
 
@@ -281,13 +302,13 @@ where
         // clones on 500-component applications while `flattened_directive_meta_cache` stays warm!
         if matches!(scope, ComponentScope::NgModule(_)) {
             let core = CachedScopeCore {
-                matcher: Rc::clone(&matcher),
+                matcher: Arc::clone(&matcher),
                 directives: directives.clone(),
                 pipes: pipes.clone(),
                 schemas: schemas.clone(),
                 is_poisoned,
             };
-            self.scope_cache.borrow_mut().insert(cache_key, core);
+            self.scope_cache.write().unwrap().insert(cache_key, core);
         }
 
         TypeCheckScope {
@@ -309,7 +330,8 @@ where
     ) -> Option<DirectiveMeta> {
         if let Some(cached) = self
             .flattened_directive_meta_cache
-            .borrow()
+            .read()
+            .unwrap()
             .get(&ref_.node)
         {
             return Some(cached.clone());
@@ -317,7 +339,8 @@ where
 
         let meta = flatten_inherited_directive_metadata(&self.meta_reader, ref_)?;
         self.flattened_directive_meta_cache
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(ref_.node.clone(), meta.clone());
         Some(meta)
     }
@@ -326,7 +349,8 @@ where
         if !meta.is_explicitly_deferred {
             if let Some(cached) = self
                 .directive_matcher_entry_cache
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&meta.r#ref.node)
             {
                 let mut entry = cached.clone();
@@ -349,7 +373,8 @@ where
                 ))
             })();
             self.directive_matcher_entry_cache
-                .borrow_mut()
+                .write()
+                .unwrap()
                 .insert(meta.r#ref.node.clone(), computed.clone());
             return computed;
         }

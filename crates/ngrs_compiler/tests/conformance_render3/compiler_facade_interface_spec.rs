@@ -508,7 +508,7 @@ fn compiler_facade_compile_and_compile_declaration_methods_all_emit_1_to_1() {
     let cmp_meta = R3ComponentMetadata {
         directive: dir_meta,
         template: R3ComponentTemplateMetadata {
-            nodes: parsed.nodes.clone(),
+            nodes: parsed.nodes.clone().into(),
             ng_content_selectors: parsed.ng_content_selectors.clone(),
             preserve_whitespaces: parsed.preserve_whitespaces,
         },

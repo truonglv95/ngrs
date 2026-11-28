@@ -4,7 +4,7 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/metadata/src/registry.ts` and `CompoundMetadataReader`
 //! from `util.ts`.
 
-use std::cell::RefCell;
+use std::sync::RwLock;
 
 use indexmap::IndexMap;
 
@@ -29,7 +29,7 @@ struct LocalMetadataStore {
 /// Mirrors `LocalMetadataRegistry` in `@angular/compiler-cli/src/ngtsc/metadata/src/registry.ts`.
 #[derive(Default)]
 pub struct LocalMetadataRegistry {
-    store: RefCell<LocalMetadataStore>,
+    store: RwLock<LocalMetadataStore>,
 }
 
 impl LocalMetadataRegistry {
@@ -41,21 +41,21 @@ impl LocalMetadataRegistry {
 
 impl MetadataReader for LocalMetadataRegistry {
     fn get_directive_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<DirectiveMeta> {
-        self.store.borrow().directives.get(&ref_.node).cloned()
+        self.store.read().unwrap().directives.get(&ref_.node).cloned()
     }
 
     fn get_ng_module_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<NgModuleMeta> {
-        self.store.borrow().ng_modules.get(&ref_.node).cloned()
+        self.store.read().unwrap().ng_modules.get(&ref_.node).cloned()
     }
 
     fn get_pipe_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<PipeMeta> {
-        self.store.borrow().pipes.get(&ref_.node).cloned()
+        self.store.read().unwrap().pipes.get(&ref_.node).cloned()
     }
 }
 
 impl MetadataReaderWithIndex for LocalMetadataRegistry {
     fn get_known(&self, kind: MetaKind) -> Vec<ClassDeclaration> {
-        let store = self.store.borrow();
+        let store = self.store.read().unwrap();
         match kind {
             MetaKind::Directive => store.directives.values().map(|v| v.r#ref.node.clone()).collect(),
             MetaKind::Pipe => store.pipes.values().map(|v| v.r#ref.node.clone()).collect(),
@@ -67,21 +67,24 @@ impl MetadataReaderWithIndex for LocalMetadataRegistry {
 impl MetadataRegistry for LocalMetadataRegistry {
     fn register_directive_metadata(&self, meta: DirectiveMeta) {
         self.store
-            .borrow_mut()
+            .write()
+            .unwrap()
             .directives
             .insert(meta.r#ref.node.clone(), meta);
     }
 
     fn register_ng_module_metadata(&self, meta: NgModuleMeta) {
         self.store
-            .borrow_mut()
+            .write()
+            .unwrap()
             .ng_modules
             .insert(meta.r#ref.node.clone(), meta);
     }
 
     fn register_pipe_metadata(&self, meta: PipeMeta) {
         self.store
-            .borrow_mut()
+            .write()
+            .unwrap()
             .pipes
             .insert(meta.r#ref.node.clone(), meta);
     }

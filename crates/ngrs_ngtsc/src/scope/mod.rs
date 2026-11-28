@@ -16,7 +16,10 @@ pub use api::{
 };
 pub use component_scope::CompoundComponentScopeReader;
 pub use dependency::{DtsModuleScopeResolver, MetadataDtsModuleScopeResolver};
-pub use local::{DeclarationData, LocalModuleScopeRegistry, LocalNgModuleData, RefEmitterHandle};
+pub use local::{
+    DeclarationData, FrozenLocalModuleScopeSnapshot, LocalModuleScopeLookup,
+    LocalModuleScopeRegistry, LocalNgModuleData, RefEmitterHandle,
+};
 pub use standalone::StandaloneComponentScopeReader;
 pub use typecheck::{
     HostDirectivesLookup, TypeCheckScope, TypeCheckScopeLookup, TypeCheckScopeRegistry,

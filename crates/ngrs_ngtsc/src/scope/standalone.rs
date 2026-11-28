@@ -5,7 +5,7 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/scope/src/standalone.ts`.
 
-use std::cell::RefCell;
+use std::sync::{Arc, RwLock};
 
 use indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxHashMap;
@@ -21,7 +21,7 @@ use super::api::{
     ScopeDependency, StandaloneScope, StandaloneScopeDependency,
 };
 use super::dependency::DtsModuleScopeResolver;
-use super::local::LocalModuleScopeRegistry;
+use super::local::LocalModuleScopeLookup;
 use super::util::{
     NotStandaloneKind, make_not_standalone_diagnostic,
     make_unknown_component_deferred_import_diagnostic, make_unknown_component_import_diagnostic,
@@ -29,7 +29,7 @@ use super::util::{
 
 #[derive(Default)]
 struct StandaloneScopeCache {
-    scopes: FxHashMap<ClassDeclaration, Option<StandaloneScope>>,
+    scopes: FxHashMap<ClassDeclaration, Option<Arc<StandaloneScope>>>,
     diagnostics: FxHashMap<ClassDeclaration, Vec<NgDiagnostic>>,
 }
 
@@ -38,47 +38,62 @@ struct StandaloneScopeCache {
 ///
 /// Mirrors `StandaloneComponentScopeReader` in
 /// `@angular/compiler-cli/src/ngtsc/scope/src/standalone.ts`.
-pub struct StandaloneComponentScopeReader<'a, M, D> {
+pub struct StandaloneComponentScopeReader<M, L, D> {
     meta_reader: M,
-    local_module_reader: &'a LocalModuleScopeRegistry<'a>,
+    local_module_reader: L,
     dts_module_reader: D,
-    cache: RefCell<StandaloneScopeCache>,
+    cache: Arc<RwLock<StandaloneScopeCache>>,
 }
 
-impl<'a, M, D> StandaloneComponentScopeReader<'a, M, D>
+impl<M, L, D> StandaloneComponentScopeReader<M, L, D> {
+    /// Creates a sibling [`StandaloneComponentScopeReader`] sharing `self`'s thread-safe
+    /// [`StandaloneScope`] cache (`Arc<RwLock<...>>`) with parallel reader backends.
+    pub fn with_shared_cache<M2, L2, D2>(
+        &self,
+        meta_reader: M2,
+        local_module_reader: L2,
+        dts_module_reader: D2,
+    ) -> StandaloneComponentScopeReader<M2, L2, D2> {
+        StandaloneComponentScopeReader {
+            meta_reader,
+            local_module_reader,
+            dts_module_reader,
+            cache: Arc::clone(&self.cache),
+        }
+    }
+}
+
+impl<M, L, D> StandaloneComponentScopeReader<M, L, D>
 where
     M: MetadataReader,
+    L: LocalModuleScopeLookup,
     D: DtsModuleScopeResolver,
 {
     /// Creates a new [`StandaloneComponentScopeReader`].
-    pub fn new(
-        meta_reader: M,
-        local_module_reader: &'a LocalModuleScopeRegistry<'a>,
-        dts_module_reader: D,
-    ) -> Self {
+    pub fn new(meta_reader: M, local_module_reader: L, dts_module_reader: D) -> Self {
         Self {
             meta_reader,
             local_module_reader,
             dts_module_reader,
-            cache: RefCell::new(StandaloneScopeCache::default()),
+            cache: Arc::new(RwLock::new(StandaloneScopeCache::default())),
         }
     }
 
-    /// Computes and returns the [`StandaloneScope`] of `clazz`, or `None` if `clazz` is not a
-    /// standalone component.
-    pub fn get_standalone_scope(&self, clazz: &ClassDeclaration) -> Option<StandaloneScope> {
-        if let Some(cached) = self.cache.borrow().scopes.get(clazz) {
+    /// Computes and returns a shared [`Arc<StandaloneScope>`] for `clazz`, or `None` if `clazz` is
+    /// not a standalone component.
+    pub fn get_standalone_scope_arc(&self, clazz: &ClassDeclaration) -> Option<Arc<StandaloneScope>> {
+        if let Some(cached) = self.cache.read().unwrap().scopes.get(clazz) {
             return cached.clone();
         }
 
         let clazz_ref = Reference::new(clazz.clone());
         let Some(clazz_meta) = self.meta_reader.get_directive_metadata(&clazz_ref) else {
-            self.cache.borrow_mut().scopes.insert(clazz.clone(), None);
+            self.cache.write().unwrap().scopes.insert(clazz.clone(), None);
             return None;
         };
 
         if !clazz_meta.is_component || !clazz_meta.is_standalone {
-            self.cache.borrow_mut().scopes.insert(clazz.clone(), None);
+            self.cache.write().unwrap().scopes.insert(clazz.clone(), None);
             return None;
         }
 
@@ -103,7 +118,7 @@ where
                             NotStandaloneKind::Directive
                         };
                         diagnostics.push(make_not_standalone_diagnostic(
-                            self.local_module_reader,
+                            &self.local_module_reader,
                             ref_,
                             clazz_meta.raw_imports,
                             kind,
@@ -121,7 +136,7 @@ where
                 if let Some(mut pipe_meta) = self.meta_reader.get_pipe_metadata(ref_) {
                     if !pipe_meta.is_standalone {
                         diagnostics.push(make_not_standalone_diagnostic(
-                            self.local_module_reader,
+                            &self.local_module_reader,
                             ref_,
                             clazz_meta.raw_imports,
                             NotStandaloneKind::Pipe,
@@ -201,7 +216,7 @@ where
                             NotStandaloneKind::Directive
                         };
                         diagnostics.push(make_not_standalone_diagnostic(
-                            self.local_module_reader,
+                            &self.local_module_reader,
                             ref_,
                             None,
                             kind,
@@ -221,7 +236,7 @@ where
                 if let Some(mut pipe_meta) = self.meta_reader.get_pipe_metadata(ref_) {
                     if !pipe_meta.is_standalone {
                         diagnostics.push(make_not_standalone_diagnostic(
-                            self.local_module_reader,
+                            &self.local_module_reader,
                             ref_,
                             None,
                             NotStandaloneKind::Pipe,
@@ -242,21 +257,27 @@ where
             }
         }
 
-        let scope = StandaloneScope {
+        let scope = Arc::new(StandaloneScope {
             kind: ComponentScopeKind::Standalone,
             component: clazz.clone(),
             dependencies,
             deferred_dependencies,
             schemas: clazz_meta.schemas.unwrap_or_default(),
             is_poisoned,
-        };
+        });
 
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.cache.write().unwrap();
         if !diagnostics.is_empty() {
             cache.diagnostics.insert(clazz.clone(), diagnostics);
         }
-        cache.scopes.insert(clazz.clone(), Some(scope.clone()));
+        cache.scopes.insert(clazz.clone(), Some(Arc::clone(&scope)));
         Some(scope)
+    }
+
+    /// Computes and returns the [`StandaloneScope`] of `clazz`, or `None` if `clazz` is not a
+    /// standalone component.
+    pub fn get_standalone_scope(&self, clazz: &ClassDeclaration) -> Option<StandaloneScope> {
+        self.get_standalone_scope_arc(clazz).map(|s| (*s).clone())
     }
 
     /// Returns any [`NgDiagnostic`]s produced when resolving the standalone scope of `clazz`, or
@@ -265,14 +286,15 @@ where
         &self,
         clazz: &ClassDeclaration,
     ) -> Option<Vec<NgDiagnostic>> {
-        let _ = self.get_standalone_scope(clazz);
-        self.cache.borrow().diagnostics.get(clazz).cloned()
+        let _ = self.get_standalone_scope_arc(clazz);
+        self.cache.read().unwrap().diagnostics.get(clazz).cloned()
     }
 }
 
-impl<M, D> ComponentScopeReader for StandaloneComponentScopeReader<'_, M, D>
+impl<M, L, D> ComponentScopeReader for StandaloneComponentScopeReader<M, L, D>
 where
     M: MetadataReader,
+    L: LocalModuleScopeLookup,
     D: DtsModuleScopeResolver,
 {
     fn get_scope_for_component(&self, clazz: &ClassDeclaration) -> Option<ComponentScope> {
