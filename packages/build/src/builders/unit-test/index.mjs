@@ -93,6 +93,19 @@ function findExternalVitestConfig(dirs) {
   return false;
 }
 
+function normalizeNonEmptyReporters(reporters) {
+  if (!Array.isArray(reporters) || reporters.length === 0) {
+    return undefined;
+  }
+  const cleaned = reporters.filter(
+    (entry) =>
+      (typeof entry === 'string' && entry.trim().length > 0) ||
+      (Array.isArray(entry) && entry.length > 0) ||
+      (entry && typeof entry === 'object' && !Array.isArray(entry)),
+  );
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 /**
  * Architect-compatible `@ngrs/build:unit-test` async generator powered by Vitest + `@ngrs/vite/testing`.
  * 1:1 drop-in replacement for `@angular/build:unit-test` (`ng test` / `ngrs test`).
@@ -134,31 +147,49 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       : toPosixPath(relProjectRoot));
   const projectSourceRoot = path.resolve(workspaceRoot, relSourceRoot);
 
-  // Merge inherited options from `buildTarget` (`::development` by default)
+  // Merge inherited options from `buildTarget` (`::development` by default, falling back to base
+  // `build` options if the project does not define a named `development` configuration)
+  const hasExplicitBuildTarget = Boolean(options.buildTarget);
   const buildTargetSpec = parseTargetString(
     options.buildTarget || '::development',
     projectName || 'app',
     'build',
   );
+  const fallbackBaseSpec = {
+    project: buildTargetSpec.project,
+    target: buildTargetSpec.target,
+  };
   let baseBuildOpts = {};
   if (context?.getTargetOptions) {
     try {
       baseBuildOpts = (await context.getTargetOptions(buildTargetSpec)) || {};
     } catch {
-      baseBuildOpts = {};
+      if (!hasExplicitBuildTarget) {
+        try {
+          baseBuildOpts = (await context.getTargetOptions(fallbackBaseSpec)) || {};
+        } catch {
+          baseBuildOpts = {};
+        }
+      }
     }
   } else if (loadedWorkspace) {
     try {
       baseBuildOpts =
         resolveTargetOptions(loadedWorkspace, buildTargetSpec, 'development') || {};
     } catch {
-      baseBuildOpts = {};
+      if (!hasExplicitBuildTarget) {
+        try {
+          baseBuildOpts = resolveTargetOptions(loadedWorkspace, fallbackBaseSpec) || {};
+        } catch {
+          baseBuildOpts = {};
+        }
+      }
     }
   }
 
   const searchDirs = [projectRoot, workspaceRoot, process.cwd()];
-  const includePatterns = options.include ?? ['**/*.spec.ts'];
-  const excludePatterns = options.exclude ?? [];
+  const includePatterns = options.include?.length ? options.include : ['**/*.spec.ts'];
+  const excludePatterns = options.exclude?.length ? options.exclude : [];
 
   const scanRoot = fs.existsSync(projectSourceRoot) ? projectSourceRoot : projectRoot;
   const discoveredTestFiles = await discoverSpecFiles(
@@ -229,8 +260,12 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     }
   }
 
+  const explicitPolyfills =
+    Array.isArray(options.polyfills) && options.polyfills.length > 0
+      ? options.polyfills
+      : undefined;
   const rawPolyfills =
-    options.polyfills ??
+    explicitPolyfills ??
     (Array.isArray(baseBuildOpts.polyfills)
       ? baseBuildOpts.polyfills
       : typeof baseBuildOpts.polyfills === 'string'
@@ -240,7 +275,13 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
   const isInteractiveTty = Boolean(
     process.stdout.isTTY && process.stdin.isTTY && !process.env.CI,
   );
-  const watch = Boolean(options.watch ?? (options.ui ? true : isInteractiveTty && context?.isCliInteractive === true));
+  let watch = Boolean(
+    options.watch ?? (options.ui ? true : isInteractiveTty && context?.isCliInteractive !== false),
+  );
+  if (options.ui && options.watch === false) {
+    logger.warn("The '--ui' option requires watch mode. The '--no-watch' flag will be ignored.");
+    watch = true;
+  }
 
   let externalConfigPath = false;
   if (typeof options.runnerConfig === 'string' && options.runnerConfig.length > 0) {
@@ -267,7 +308,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     tsconfig: explicitTsconfig,
     polyfills: rawPolyfills,
     providersFile: options.providersFile,
-    setupFiles: options.setupFiles,
+    setupFiles: options.setupFiles?.length ? options.setupFiles : undefined,
     inlineStyleLanguage: baseBuildOpts.inlineStyleLanguage ?? 'css',
     stylePreprocessorOptions: baseBuildOpts.stylePreprocessorOptions,
     fileReplacements,
@@ -278,6 +319,9 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     exclude: excludePatterns,
   });
 
+  const normalizedReporters = normalizeNonEmptyReporters(options.reporters);
+  const normalizedCoverageReporters = normalizeNonEmptyReporters(options.coverageReporters);
+
   const cliOptions = {
     config: externalConfigPath,
     root: projectRoot,
@@ -285,16 +329,18 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     passWithNoTests: false,
     ...(options.filter !== undefined ? { testNamePattern: options.filter } : {}),
     ...(options.outputFile !== undefined ? { outputFile: options.outputFile } : {}),
-    ...(options.reporters ? { reporters: options.reporters } : {}),
+    ...(normalizedReporters ? { reporters: normalizedReporters } : {}),
     ...(typeof options.ui === 'boolean' ? { ui: options.ui } : {}),
     ...(options.coverage
       ? {
           coverage: {
             enabled: true,
-            ...(options.coverageReporters ? { reporter: options.coverageReporters } : {}),
-            ...(options.coverageInclude ? { include: options.coverageInclude } : {}),
-            ...(options.coverageExclude ? { exclude: options.coverageExclude } : {}),
-            ...(options.coverageThresholds ? { thresholds: options.coverageThresholds } : {}),
+            ...(normalizedCoverageReporters ? { reporter: normalizedCoverageReporters } : {}),
+            ...(options.coverageInclude?.length ? { include: options.coverageInclude } : {}),
+            ...(options.coverageExclude?.length ? { exclude: options.coverageExclude } : {}),
+            ...(options.coverageThresholds && Object.keys(options.coverageThresholds).length > 0
+              ? { thresholds: options.coverageThresholds }
+              : {}),
           },
         }
       : {}),

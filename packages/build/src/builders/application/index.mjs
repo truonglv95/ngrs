@@ -444,7 +444,7 @@ export async function executeApplicationBuild(
               find: r.replace,
               replacement: r.with,
             })),
-            ...(appOptions.conditions ? { conditions: appOptions.conditions } : {}),
+            ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
           },
           css: {
             preprocessorOptions: {

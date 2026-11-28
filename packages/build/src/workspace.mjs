@@ -760,7 +760,7 @@ export function normalizeApplicationOptions(
     deployUrl: rawOptions.deployUrl,
     define: rawOptions.define ? { ...rawOptions.define } : undefined,
     externalDependencies: normalizeExternals(rawOptions.externalDependencies),
-    conditions: rawOptions.conditions,
+    conditions: rawOptions.conditions?.length ? rawOptions.conditions : undefined,
     budgets: Array.isArray(rawOptions.budgets) ? rawOptions.budgets : [],
     namedChunks: Boolean(rawOptions.namedChunks ?? false),
     subresourceIntegrity: Boolean(rawOptions.subresourceIntegrity ?? false),

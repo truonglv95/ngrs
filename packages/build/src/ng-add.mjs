@@ -7,6 +7,7 @@ const localRequire = createRequire(import.meta.url);
 const {
   BUILDER_MIGRATIONS,
   HAPPY_DOM_VERSION,
+  NGRS_BUILD_VERSION,
   migratePackageJsonForHappyDom,
   migrateWorkspaceJsoncText,
   ngAdd,
@@ -15,6 +16,7 @@ const {
 export {
   BUILDER_MIGRATIONS,
   HAPPY_DOM_VERSION,
+  NGRS_BUILD_VERSION,
   migratePackageJsonForHappyDom,
   migrateWorkspaceJsoncText,
   ngAdd,
@@ -55,6 +57,9 @@ export async function initWorkspaceWithNgrsBuild(options = {}) {
       }
       if (pkgRes.removedJsdom) {
         options.logger?.info?.('Removed legacy jsdom dependency from package.json');
+      }
+      if (pkgRes.addedNgrsBuild) {
+        options.logger?.info?.(`Added @ngrs/build (${NGRS_BUILD_VERSION}) to devDependencies`);
       }
       if (pkgRes.addedHappyDom) {
         options.logger?.info?.(`Added happy-dom (${HAPPY_DOM_VERSION}) to devDependencies`);

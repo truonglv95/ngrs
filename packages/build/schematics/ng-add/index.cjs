@@ -1,10 +1,14 @@
 'use strict';
 
+const path = require('node:path');
+const { createRequire } = require('node:module');
 const { applyEdits, modify, parse, printParseErrorCode } = require('jsonc-parser');
+const ownPkg = require('../../package.json');
 
 const WORKSPACE_CANDIDATES = ['/angular.json', '/workspace.json'];
 const PACKAGE_JSON_CANDIDATES = ['/package.json', 'package.json'];
 const HAPPY_DOM_VERSION = '^20.0.0';
+const NGRS_BUILD_VERSION = `^${ownPkg.version}`;
 
 const BUILDER_MIGRATIONS = Object.freeze({
   '@angular/build:application': '@ngrs/build:application',
@@ -108,19 +112,22 @@ function migrateWorkspaceJsoncText(rawText, options = {}) {
 }
 
 /**
- * Updates `package.json` to standardize unit test DOM environment on `happy-dom` (adding
- * `"happy-dom"` to `devDependencies` if absent and removing legacy `"jsdom"` / `"@types/jsdom"`).
+ * Updates `package.json` to ensure `@ngrs/build` and `happy-dom` are declared in `devDependencies`
+ * (even when `ng add` skipped `npm install` due to a parent `node_modules` match) and removes
+ * legacy `"jsdom"` / `"@types/jsdom"`.
  *
  * @param {string} rawPkgText
- * @returns {{ updatedText: string, changed: boolean, addedHappyDom: boolean, removedJsdom: boolean }}
+ * @param {{ ensureNgrsBuild?: boolean }} [options]
+ * @returns {{ updatedText: string, changed: boolean, addedNgrsBuild: boolean, addedHappyDom: boolean, removedJsdom: boolean }}
  */
-function migratePackageJsonForHappyDom(rawPkgText) {
+function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
   const parseErrors = [];
   const pkg = parse(rawPkgText, parseErrors, { allowTrailingComma: true });
   if (parseErrors.length > 0 || !pkg || typeof pkg !== 'object') {
     return {
       updatedText: rawPkgText,
       changed: false,
+      addedNgrsBuild: false,
       addedHappyDom: false,
       removedJsdom: false,
     };
@@ -128,6 +135,7 @@ function migratePackageJsonForHappyDom(rawPkgText) {
 
   let updatedText = rawPkgText;
   let removedJsdom = false;
+  let addedNgrsBuild = false;
   let addedHappyDom = false;
 
   for (const section of ['devDependencies', 'dependencies']) {
@@ -142,6 +150,19 @@ function migratePackageJsonForHappyDom(rawPkgText) {
         }
       }
     }
+  }
+
+  const ensureNgrsBuild = options.ensureNgrsBuild !== false;
+  const hasNgrsBuild =
+    (pkg.devDependencies && '@ngrs/build' in pkg.devDependencies) ||
+    (pkg.dependencies && '@ngrs/build' in pkg.dependencies);
+
+  if (ensureNgrsBuild && !hasNgrsBuild) {
+    const edits = modify(updatedText, ['devDependencies', '@ngrs/build'], NGRS_BUILD_VERSION, {
+      formattingOptions: { tabSize: 2, insertSpaces: true },
+    });
+    updatedText = applyEdits(updatedText, edits);
+    addedNgrsBuild = true;
   }
 
   const hasHappyDom =
@@ -159,9 +180,31 @@ function migratePackageJsonForHappyDom(rawPkgText) {
   return {
     updatedText,
     changed: updatedText !== rawPkgText,
+    addedNgrsBuild,
     addedHappyDom,
     removedJsdom,
   };
+}
+
+function trySchedulePackageInstallTask(context) {
+  if (typeof context?.addTask !== 'function') {
+    return;
+  }
+  const loaders = [
+    () => createRequire(path.join(process.cwd(), 'package.json'))('@angular-devkit/schematics/tasks'),
+    () => require('@angular-devkit/schematics/tasks'),
+  ];
+  for (const load of loaders) {
+    try {
+      const tasksMod = load();
+      if (tasksMod && typeof tasksMod.NodePackageInstallTask === 'function') {
+        context.addTask(new tasksMod.NodePackageInstallTask());
+        return;
+      }
+    } catch {
+      // Optional in standalone unit tests
+    }
+  }
 }
 
 /**
@@ -211,8 +254,14 @@ function ngAdd(options = {}) {
           if (pkgRes.removedJsdom) {
             context?.logger?.info?.('Removed legacy jsdom dependency from package.json');
           }
+          if (pkgRes.addedNgrsBuild) {
+            context?.logger?.info?.(`Added @ngrs/build (${NGRS_BUILD_VERSION}) to devDependencies`);
+          }
           if (pkgRes.addedHappyDom) {
             context?.logger?.info?.(`Added happy-dom (${HAPPY_DOM_VERSION}) to devDependencies`);
+          }
+          if (pkgRes.addedNgrsBuild || pkgRes.addedHappyDom) {
+            trySchedulePackageInstallTask(context);
           }
         }
       }
@@ -227,5 +276,6 @@ module.exports.default = ngAdd;
 module.exports.ngAdd = ngAdd;
 module.exports.BUILDER_MIGRATIONS = BUILDER_MIGRATIONS;
 module.exports.HAPPY_DOM_VERSION = HAPPY_DOM_VERSION;
+module.exports.NGRS_BUILD_VERSION = NGRS_BUILD_VERSION;
 module.exports.migrateWorkspaceJsoncText = migrateWorkspaceJsoncText;
 module.exports.migratePackageJsonForHappyDom = migratePackageJsonForHappyDom;

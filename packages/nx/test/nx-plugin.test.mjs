@@ -286,6 +286,7 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
   const migratedPkgJson = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
   assert.equal('jsdom' in (migratedPkgJson.devDependencies || {}), false);
   assert.equal(migratedPkgJson.devDependencies['happy-dom'], '^20.0.0');
+  assert.match(migratedPkgJson.devDependencies['@ngrs/nx'], /^\^\d+\.\d+\.\d+/);
 
   // Verify `angularTesting()` hardcodes `happy-dom` exclusively
   const testingPlugins = angularTesting({ workspaceRoot: dir });

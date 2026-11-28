@@ -275,6 +275,8 @@ function collectProjectJsonPathsInTree(tree) {
 }
 
 const HAPPY_DOM_VERSION = '^20.0.0';
+const ownPkg = require('../../../package.json');
+const NGRS_NX_VERSION = `^${ownPkg.version}`;
 
 function migratePackageJsonForHappyDom(rawPkgText) {
   const pkg = parse(rawPkgText, [], { allowTrailingComma: true });
@@ -297,6 +299,18 @@ function migratePackageJsonForHappyDom(rawPkgText) {
         }
       }
     }
+  }
+
+  const hasNgrsNx =
+    (pkg.devDependencies && '@ngrs/nx' in pkg.devDependencies) ||
+    (pkg.dependencies && '@ngrs/nx' in pkg.dependencies);
+
+  if (!hasNgrsNx) {
+    const edits = modify(updatedText, ['devDependencies', '@ngrs/nx'], NGRS_NX_VERSION, {
+      formattingOptions: { tabSize: 2, insertSpaces: true },
+    });
+    updatedText = applyEdits(updatedText, edits);
+    updates.push({ packageJson: 'add', dependency: '@ngrs/nx', version: NGRS_NX_VERSION });
   }
 
   const hasHappyDom =

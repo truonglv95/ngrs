@@ -15,6 +15,7 @@ import {
   checkBudgets,
   devServerBuilder,
   executeApplicationBuild,
+  executeUnitTestBuilder,
   extractI18nBuilder,
   initWorkspaceWithNgrsBuild,
   loadProxyConfiguration,
@@ -1057,6 +1058,7 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
   assert.equal('jsdom' in (updatedPkg.devDependencies || {}), false, 'jsdom must be removed');
   assert.equal('@types/jsdom' in (updatedPkg.devDependencies || {}), false);
   assert.equal(updatedPkg.devDependencies['happy-dom'], '^20.0.0');
+  assert.match(updatedPkg.devDependencies['@ngrs/build'], /^\^\d+\.\d+\.\d+/);
 
   const afterSingleProject = virtualFiles.get('/angular.json').toString('utf8');
   assert.match(afterSingleProject, /\/\/ Top-level workspace comment preserved/);
@@ -1097,4 +1099,127 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
   const res2 = await initWorkspaceWithNgrsBuild({ workspaceRoot: dir });
   assert.equal(res2.changed, false);
   assert.equal(res2.alreadyConfiguredCount, 6);
+});
+
+test('`executeUnitTestBuilder` ignores empty arrays injected by Angular CLI `addUndefinedDefaults` (`reporters: []`, `polyfills: []`, `include: []`)', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-unit-test-defaults-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(path.join(dir, 'src', 'app'), { recursive: true });
+  await mkdir(path.join(dir, 'node_modules', 'vitest'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'test-app', private: true }, null, 2),
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'angular.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        projects: {
+          'test-app': {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  tsConfig: 'tsconfig.app.json',
+                  polyfills: ['zone.js'],
+                },
+              },
+              test: {
+                builder: '@ngrs/build:unit-test',
+              },
+            },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ES2022' } }, null, 2),
+    'utf8',
+  );
+  await writeFile(path.join(dir, 'src', 'app', 'app.spec.ts'), 'export {};\n', 'utf8');
+
+  // Lightweight local `vitest/node` stub to inspect exact `cliOptions` & `viteServerOverrides`
+  await writeFile(
+    path.join(dir, 'node_modules', 'vitest', 'package.json'),
+    JSON.stringify({
+      name: 'vitest',
+      version: '5.0.0',
+      type: 'module',
+      exports: { './node': './node.mjs' },
+    }),
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', 'vitest', 'node.mjs'),
+    `\
+export async function startVitest(mode, cliFilters, cliOptions, viteServerOverrides) {
+  globalThis.__NGRS_CAPTURED_VITEST_CALL__ = { mode, cliFilters, cliOptions, viteServerOverrides };
+  return {
+    state: {
+      getTestModules() {
+        return [{ ok: () => true }];
+      },
+    },
+    async close() {},
+    onClose() {},
+  };
+}
+`,
+    'utf8',
+  );
+
+  delete globalThis.__NGRS_CAPTURED_VITEST_CALL__;
+  const outputs = [];
+  for await (const out of executeUnitTestBuilder(
+    {
+      watch: false,
+      // Simulate `@angular/cli` `addUndefinedDefaults` mutating omitted schema arrays into `[]`
+      include: [],
+      exclude: [],
+      polyfills: [],
+      reporters: [],
+      setupFiles: [],
+      coverage: true,
+      coverageReporters: [],
+      coverageInclude: [],
+      coverageExclude: [],
+      coverageThresholds: {},
+    },
+    { workspaceRoot: dir, target: { project: 'test-app', target: 'test' } },
+  )) {
+    outputs.push(out);
+  }
+
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0].success, true);
+
+  const captured = globalThis.__NGRS_CAPTURED_VITEST_CALL__;
+  delete globalThis.__NGRS_CAPTURED_VITEST_CALL__;
+  assert.ok(captured, 'Expected startVitest to be invoked');
+  assert.equal(
+    'reporters' in captured.cliOptions,
+    false,
+    'Empty `reporters: []` must NOT be forwarded to Vitest (which silences all console output!)',
+  );
+  assert.deepEqual(captured.cliOptions.coverage, { enabled: true });
+
+  // Verify `polyfills: []` fell back to `buildTarget` `polyfills: ['zone.js']` + auto `zone.js/testing`!
+  const setupPlugin = captured.viteServerOverrides.plugins.find(
+    (p) => p && p.name === 'ngrs:vitest-setup',
+  );
+  assert.ok(setupPlugin);
+  const initCompilerCode = setupPlugin.load('\0ngrs:vitest-init-compiler.mjs');
+  assert.match(initCompilerCode, /zone\.js/);
+  assert.match(initCompilerCode, /zone\.js\/testing/);
 });
