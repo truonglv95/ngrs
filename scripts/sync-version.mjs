@@ -77,3 +77,16 @@ for (const relCargo of [
 ]) {
   updateCargoTomlVersion(path.join(REPO_ROOT, relCargo));
 }
+
+// 4. Patch expected version strings inside `napi/index.js` if present
+const napiIndexJsPath = path.join(REPO_ROOT, 'napi', 'index.js');
+if (fs.existsSync(napiIndexJsPath)) {
+  const rawJs = fs.readFileSync(napiIndexJsPath, 'utf8');
+  const patchedJs = rawJs
+    .replace(/bindingPackageVersion !== '[^']+'/g, `bindingPackageVersion !== '${newVersion}'`)
+    .replace(/expected [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)? but got/g, `expected ${newVersion} but got`);
+  if (patchedJs !== rawJs) {
+    fs.writeFileSync(napiIndexJsPath, patchedJs, 'utf8');
+    console.log(`Updated napi/index.js -> ${newVersion}`);
+  }
+}
