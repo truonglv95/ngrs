@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/linux-arm64-gnu",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Prebuilt native Rust Angular compiler binary for ngrs (linux-arm64-gnu)",
   "os": [
     "linux"

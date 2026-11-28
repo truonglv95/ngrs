@@ -28,7 +28,7 @@
     "@angular/build": "^21.2.31",
     "@angular/cli": "^21.2.31",
     "@angular/compiler-cli": "^21.2.0",
-    "@ngrs/build": "^0.3.2",
+    "@ngrs/build": "^0.3.3",
     "prettier": "^3.8.1",
     "sass": "^1.85.0",
     "typescript": "~5.9.2",
