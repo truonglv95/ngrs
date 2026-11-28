@@ -90,7 +90,7 @@ function main() {
     'index.d.ts',
     '-o',
     NAPI_DIR,
-    ...(release ? ['--release', '--strip'] : []),
+    ...(release ? ['--release'] : []),
     ...(crossCompile ? ['--cross-compile'] : []),
     ...(targetTriple ? ['--target', targetTriple] : []),
   ];

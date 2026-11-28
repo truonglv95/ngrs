@@ -2,6 +2,8 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/property_mapping.ts`
 
+use std::sync::Arc;
+
 use indexmap::IndexMap;
 
 /// The name of a class property that backs an input or output declared by a directive or component.
@@ -243,12 +245,35 @@ impl From<InputBindingValue> for MappedPropertyValue<InputBindingValue> {
 /// Allows bidirectional querying of the mapping: looking up all inputs/outputs with a given
 /// binding property name, or mapping from a specific class property to its binding property name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassPropertyMapping<T: PropertyMappingEntry = InputOrOutput> {
+struct ClassPropertyMappingInner<T> {
     /// Mapping from class property names to the single entry for that class property.
     forward_map: IndexMap<ClassPropertyName, T>,
 
     /// Mapping from binding property names to one or more entries that share that name.
     reverse_map: IndexMap<BindingPropertyName, Vec<T>>,
+}
+
+/// A mapping of component property and template binding property names, for example containing the
+/// inputs or outputs of a particular directive or component.
+///
+/// A single component property has exactly one input/output annotation (and therefore one binding
+/// property name) associated with it, but the same binding property name may be shared across many
+/// component property names.
+///
+/// Allows bidirectional querying of the mapping: looking up all inputs/outputs with a given
+/// binding property name, or mapping from a specific class property to its binding property name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClassPropertyMapping<T: PropertyMappingEntry = InputOrOutput> {
+    inner: Arc<ClassPropertyMappingInner<T>>,
+}
+
+impl<T: PropertyMappingEntry> Clone for ClassPropertyMapping<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<T: PropertyMappingEntry> Default for ClassPropertyMapping<T> {
@@ -261,8 +286,10 @@ impl<T: PropertyMappingEntry> ClassPropertyMapping<T> {
     fn from_forward_map(forward_map: IndexMap<ClassPropertyName, T>) -> Self {
         let reverse_map = reverse_map_from_forward_map(&forward_map);
         Self {
-            forward_map,
-            reverse_map,
+            inner: Arc::new(ClassPropertyMappingInner {
+                forward_map,
+                reverse_map,
+            }),
         }
     }
 
@@ -314,8 +341,14 @@ impl<T: PropertyMappingEntry> ClassPropertyMapping<T> {
     /// Merge two mappings into one, with class properties from `b` taking precedence over class
     /// properties from `a`.
     pub fn merge(a: &Self, b: &Self) -> Self {
-        let mut forward_map = a.forward_map.clone();
-        for (class_property_name, input_or_output) in &b.forward_map {
+        if b.is_empty() {
+            return a.clone();
+        }
+        if a.is_empty() {
+            return b.clone();
+        }
+        let mut forward_map = a.inner.forward_map.clone();
+        for (class_property_name, input_or_output) in &b.inner.forward_map {
             forward_map.insert(class_property_name.clone(), input_or_output.clone());
         }
         Self::from_forward_map(forward_map)
@@ -323,22 +356,22 @@ impl<T: PropertyMappingEntry> ClassPropertyMapping<T> {
 
     /// Returns the number of mapped class properties.
     pub fn len(&self) -> usize {
-        self.forward_map.len()
+        self.inner.forward_map.len()
     }
 
     /// Returns `true` if this mapping contains no entries.
     pub fn is_empty(&self) -> bool {
-        self.forward_map.is_empty()
+        self.inner.forward_map.is_empty()
     }
 
     /// All class property names mapped in this mapping.
     pub fn class_property_names(&self) -> Vec<ClassPropertyName> {
-        self.forward_map.keys().cloned().collect()
+        self.inner.forward_map.keys().cloned().collect()
     }
 
     /// All binding property names mapped in this mapping.
     pub fn binding_property_names(&self) -> Vec<BindingPropertyName> {
-        self.reverse_map.keys().cloned().collect()
+        self.inner.reverse_map.keys().cloned().collect()
     }
 
     /// Alias for [`Self::binding_property_names`] matching TypeScript's `propertyNames` getter.
@@ -348,24 +381,27 @@ impl<T: PropertyMappingEntry> ClassPropertyMapping<T> {
 
     /// Check whether a mapping for the given binding property name exists.
     pub fn has_binding_property_name(&self, property_name: &str) -> bool {
-        self.reverse_map.contains_key(property_name)
+        self.inner.reverse_map.contains_key(property_name)
     }
 
     /// Lookup all entries that use this `property_name`.
     pub fn get_by_binding_property_name(&self, property_name: &str) -> Option<&[T]> {
-        self.reverse_map.get(property_name).map(Vec::as_slice)
+        self.inner
+            .reverse_map
+            .get(property_name)
+            .map(Vec::as_slice)
     }
 
     /// Lookup the entry associated with a `class_property_name`.
     pub fn get_by_class_property_name(&self, class_property_name: &str) -> Option<&T> {
-        self.forward_map.get(class_property_name)
+        self.inner.forward_map.get(class_property_name)
     }
 
     /// Convert this mapping to a map from each class property directly to the binding property
     /// name associated with it.
     pub fn to_direct_mapped_object(&self) -> IndexMap<ClassPropertyName, BindingPropertyName> {
-        let mut obj = IndexMap::with_capacity(self.forward_map.len());
-        for (class_property_name, input_or_output) in &self.forward_map {
+        let mut obj = IndexMap::with_capacity(self.inner.forward_map.len());
+        for (class_property_name, input_or_output) in &self.inner.forward_map {
             obj.insert(
                 class_property_name.clone(),
                 input_or_output.binding_property_name().to_owned(),
@@ -382,8 +418,8 @@ impl<T: PropertyMappingEntry> ClassPropertyMapping<T> {
     where
         F: FnMut(&T) -> O,
     {
-        let mut obj = IndexMap::with_capacity(self.forward_map.len());
-        for (class_property_name, input_or_output) in &self.forward_map {
+        let mut obj = IndexMap::with_capacity(self.inner.forward_map.len());
+        for (class_property_name, input_or_output) in &self.inner.forward_map {
             obj.insert(class_property_name.clone(), transform(input_or_output));
         }
         obj
@@ -392,7 +428,7 @@ impl<T: PropertyMappingEntry> ClassPropertyMapping<T> {
     /// Iterate over all mapped entries in insertion order.
     pub fn iter(&self) -> PropertyMappingIter<'_, T> {
         PropertyMappingIter {
-            inner: self.forward_map.values(),
+            inner: self.inner.forward_map.values(),
         }
     }
 }
@@ -449,8 +485,12 @@ impl<T: PropertyMappingEntry> IntoIterator for ClassPropertyMapping<T> {
     type IntoIter = PropertyMappingIntoIter<T>;
 
     fn into_iter(self) -> Self::IntoIter {
+        let forward_map = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner.forward_map,
+            Err(arc) => arc.forward_map.clone(),
+        };
         PropertyMappingIntoIter {
-            inner: self.forward_map.into_values(),
+            inner: forward_map.into_values(),
         }
     }
 }

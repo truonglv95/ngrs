@@ -1668,8 +1668,11 @@ function runSuite4() {
   const ngrsOutDir = path.join(appDir, 'dist', 'ngrs-prod');
   const ngOutDir = path.join(appDir, 'dist', 'ng-prod');
 
-  const runNgrsProdBuild = () => {
+  const runNgrsProdBuild = (cold = true) => {
     fs.rmSync(ngrsOutDir, { recursive: true, force: true });
+    if (cold) {
+      fs.rmSync(path.join(appDir, '.angular'), { recursive: true, force: true });
+    }
     return runTimedSubprocess(
       process.execPath,
       [
@@ -1684,9 +1687,11 @@ function runSuite4() {
     );
   };
 
-  const runAngularProdBuild = () => {
+  const runAngularProdBuild = (cold = true) => {
     fs.rmSync(ngOutDir, { recursive: true, force: true });
-    fs.rmSync(path.join(appDir, '.angular'), { recursive: true, force: true });
+    if (cold) {
+      fs.rmSync(path.join(appDir, '.angular'), { recursive: true, force: true });
+    }
     return runTimedSubprocess(
       ARCHITECT_BIN,
       ['enterprise-app:build:production', '--output-path=dist/ng-prod'],
@@ -1695,8 +1700,8 @@ function runSuite4() {
   };
 
   // Warmup & verify output bundles
-  const ngrsWarm = runNgrsProdBuild();
-  const ngWarm = runAngularProdBuild();
+  const ngrsWarm = runNgrsProdBuild(true);
+  const ngWarm = runAngularProdBuild(true);
 
   const ngrsBundles = measureDistBundleSizes(path.join(ngrsOutDir, 'browser'));
   const ngBundles = measureDistBundleSizes(path.join(ngOutDir, 'browser'));
@@ -1718,34 +1723,51 @@ function runSuite4() {
   const ngrsTimes = [];
   const ngrsRss = [];
   for (let i = 0; i < ngrsIters; i++) {
-    const r = runNgrsProdBuild();
+    const r = runNgrsProdBuild(true);
     ngrsTimes.push(r.wallMs);
     if (r.peakRssMiB !== null) ngrsRss.push(r.peakRssMiB);
+  }
+
+  // Warm persistent linker cache (`.angular/cache/ngrs-linker`)
+  runNgrsProdBuild(true);
+  const ngrsWarmCacheTimes = [];
+  const ngrsWarmCacheRss = [];
+  for (let i = 0; i < ngrsIters; i++) {
+    const r = runNgrsProdBuild(false);
+    ngrsWarmCacheTimes.push(r.wallMs);
+    if (r.peakRssMiB !== null) ngrsWarmCacheRss.push(r.peakRssMiB);
   }
 
   const ngTimes = [];
   const ngRss = [];
   for (let i = 0; i < ngIters; i++) {
-    const r = runAngularProdBuild();
+    const r = runAngularProdBuild(true);
     ngTimes.push(r.wallMs);
     if (r.peakRssMiB !== null) ngRss.push(r.peakRssMiB);
   }
 
   const ngrsStats = computeStats(ngrsTimes, ngrsRss);
+  const ngrsWarmCacheStats = computeStats(ngrsWarmCacheTimes, ngrsWarmCacheRss);
   const ngStats = computeStats(ngTimes, ngRss);
   const speedup = round2(ngStats.medianMs / ngrsStats.medianMs);
+  const warmCacheSpeedup = round2(ngStats.medianMs / ngrsWarmCacheStats.medianMs);
   const memoryReduction =
     ngrsStats.peakRssMiB && ngStats.peakRssMiB
       ? round2(ngStats.peakRssMiB / ngrsStats.peakRssMiB)
       : null;
 
   console.log(
-    `   [@ngrs/build]    median=${ngrsStats.medianMs} ms (min=${ngrsStats.minMs}, max=${ngrsStats.maxMs}) | RSS=${ngrsStats.peakRssMiB} MiB | Bundle=${ngrsBundles.totalKB} kB (${ngrsBundles.totalGzipKB} kB gzip)`,
+    `   [@ngrs/build cold] median=${ngrsStats.medianMs} ms (min=${ngrsStats.minMs}, max=${ngrsStats.maxMs}) | RSS=${ngrsStats.peakRssMiB} MiB | Bundle=${ngrsBundles.totalKB} kB (${ngrsBundles.totalGzipKB} kB gzip)`,
   );
   console.log(
-    `   [@angular/build] median=${ngStats.medianMs} ms (min=${ngStats.minMs}, max=${ngStats.maxMs}) | RSS=${ngStats.peakRssMiB} MiB | Bundle=${ngBundles.totalKB} kB (${ngBundles.totalGzipKB} kB gzip)`,
+    `   [@ngrs/build warm] median=${ngrsWarmCacheStats.medianMs} ms (min=${ngrsWarmCacheStats.minMs}, max=${ngrsWarmCacheStats.maxMs}) | RSS=${ngrsWarmCacheStats.peakRssMiB} MiB`,
   );
-  console.log(`   => Speedup: ${speedup}x faster | Memory: ${memoryReduction}x lower RSS`);
+  console.log(
+    `   [@angular/build]   median=${ngStats.medianMs} ms (min=${ngStats.minMs}, max=${ngStats.maxMs}) | RSS=${ngStats.peakRssMiB} MiB | Bundle=${ngBundles.totalKB} kB (${ngBundles.totalGzipKB} kB gzip)`,
+  );
+  console.log(
+    `   => Cold Speedup: ${speedup}x faster (Warm cache: ${warmCacheSpeedup}x) | Memory: ${memoryReduction}x lower RSS`,
+  );
 
   return {
     label: '100-Component Production Application Build (AOT + Linker + Bundler + Minify)',
@@ -1755,11 +1777,16 @@ function runSuite4() {
       ...ngrsStats,
       bundles: ngrsBundles,
     },
+    ngrsBuildWarmCache: {
+      ...ngrsWarmCacheStats,
+      bundles: ngrsBundles,
+    },
     angularBuild: {
       ...ngStats,
       bundles: ngBundles,
     },
     speedup,
+    warmCacheSpeedup,
     memoryReduction,
   };
 }

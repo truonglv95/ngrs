@@ -61,7 +61,7 @@ impl FS for NgtscVfsAdapter {
             return true;
         }
         let abs_path = self.fs.resolve(&[path]);
-        self.fs.exists(&abs_path) && self.fs.stat(&abs_path).is_ok_and(|s| s.is_file())
+        self.fs.stat(&abs_path).is_ok_and(|s| s.is_file())
     }
 
     fn read_file(&self, path: &str) -> Option<String> {
@@ -69,14 +69,18 @@ impl FS for NgtscVfsAdapter {
             return Some(embedded.to_string());
         }
         let abs_path = self.fs.resolve(&[path]);
-        if !self.fs.exists(&abs_path) || !self.fs.stat(&abs_path).is_ok_and(|s| s.is_file()) {
-            return None;
-        }
         self.fs.read_file(&abs_path).ok()
     }
 
     fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
         let abs_path = self.fs.resolve(&[path]);
+        if self
+            .fs
+            .write_file(&abs_path, data.as_bytes(), false)
+            .is_ok()
+        {
+            return Ok(());
+        }
         let parent = AbsoluteFsPath::new_unchecked(self.fs.dirname_str(abs_path.as_str()));
         self.fs.ensure_dir(&parent).map_err(|e| e.to_string())?;
         self.fs
@@ -122,11 +126,14 @@ impl FS for NgtscVfsAdapter {
             return true;
         }
         let abs_path = self.fs.resolve(&[path]);
-        self.fs.exists(&abs_path) && self.fs.stat(&abs_path).is_ok_and(|s| s.is_directory())
+        self.fs.stat(&abs_path).is_ok_and(|s| s.is_directory())
     }
 
     fn get_accessible_entries(&self, path: &str) -> Entries {
         let abs_path = self.fs.resolve(&[path]);
+        if let Some(fast) = self.fs.get_accessible_entries_fast(&abs_path) {
+            return fast;
+        }
         let Ok(children) = self.fs.readdir(&abs_path) else {
             return Entries::default();
         };
@@ -334,6 +341,9 @@ impl NgtscCompilerHost {
 
     pub fn write_file(&self, file_name: &str, data: &str) -> FsResult<()> {
         let path = self.fs.resolve(&[file_name]);
+        if self.fs.write_file(&path, data.as_bytes(), false).is_ok() {
+            return Ok(());
+        }
         let dir = AbsoluteFsPath::new_unchecked(self.fs.dirname_str(path.as_str()));
         self.fs.ensure_dir(&dir)?;
         self.fs.write_file(&path, data.as_bytes(), false)

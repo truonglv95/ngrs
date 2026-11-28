@@ -1263,7 +1263,7 @@ pub fn tcb(
         foreign_components,
     );
     let binder = R3TargetBinder::new(Some(&matcher), Some(&foreign_matcher));
-    let bound_target = Rc::new(binder.bind(Target {
+    let bound_target = Arc::new(binder.bind(Target {
         template: Some(parsed.nodes),
         host: None,
     }));

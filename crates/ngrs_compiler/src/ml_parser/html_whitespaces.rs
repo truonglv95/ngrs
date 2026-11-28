@@ -97,10 +97,13 @@ fn has_non_ws(text: &str) -> bool {
     text.chars().any(|ch| !is_ws_char(ch))
 }
 
-/// Context passed to the visitor containing sibling information.
+/// Compact `Copy` context passed to the visitor containing sibling flags.
+#[derive(Clone, Copy, Default)]
 struct SiblingVisitorContext {
-    prev: Option<ast::Node>,
-    next: Option<ast::Node>,
+    has_prev: bool,
+    has_next: bool,
+    prev_is_expansion: bool,
+    next_is_expansion: bool,
 }
 
 // ============================================================================
@@ -214,8 +217,7 @@ impl WhitespaceVisitor {
         context: &SiblingVisitorContext,
     ) -> Option<ast::Node> {
         let is_not_blank = has_non_ws(&text.value);
-        let has_expansion_sibling = context.prev.as_ref().is_some_and(is_expansion_node)
-            || context.next.as_ref().is_some_and(is_expansion_node);
+        let has_expansion_sibling = context.prev_is_expansion || context.next_is_expansion;
 
         // Don't trim within ICU expansions when preserving significant whitespace
         let in_icu_expansion = self.icu_expansion_depth > 0;
@@ -242,13 +244,13 @@ impl WhitespaceVisitor {
                 let mut tokens = tokens;
                 // Trim leading
                 let first = &tokens[0];
-                if first.token_type == TokenType::Text && context.prev.is_none() {
+                if first.token_type == TokenType::Text && !context.has_prev {
                     tokens[0] = transform_text_token(first, trim_start_ws);
                 }
                 // Trim trailing (might be the same token)
                 let last_idx = tokens.len() - 1;
                 let last = &tokens[last_idx];
-                if last.token_type == TokenType::Text && context.next.is_none() {
+                if last.token_type == TokenType::Text && !context.has_next {
                     tokens[last_idx] = transform_text_token(last, trim_end_ws);
                 }
                 tokens
@@ -352,14 +354,10 @@ impl Visitor for WhitespaceVisitor {
         element: &ast::Element,
         context: &mut dyn std::any::Any,
     ) -> Option<ast::Node> {
-        let ctx = context
+        let ctx = *context
             .downcast_ref::<SiblingVisitorContext>()
             .expect("WhitespaceVisitor requires SiblingVisitorContext");
-        // We need to work around the borrow checker
-        let prev = ctx.prev.clone();
-        let next = ctx.next.clone();
-        let fake_ctx = SiblingVisitorContext { prev, next };
-        Some(self.visit_element_impl(element, &fake_ctx))
+        Some(self.visit_element_impl(element, &ctx))
     }
 
     fn visit_attribute(
@@ -379,13 +377,10 @@ impl Visitor for WhitespaceVisitor {
         text: &ast::Text,
         context: &mut dyn std::any::Any,
     ) -> Option<ast::Node> {
-        let ctx = context
+        let ctx = *context
             .downcast_ref::<SiblingVisitorContext>()
             .expect("WhitespaceVisitor requires SiblingVisitorContext");
-        let prev = ctx.prev.clone();
-        let next = ctx.next.clone();
-        let fake_ctx = SiblingVisitorContext { prev, next };
-        self.visit_text_impl(text, &fake_ctx)
+        self.visit_text_impl(text, &ctx)
     }
 
     fn visit_comment(
@@ -401,13 +396,10 @@ impl Visitor for WhitespaceVisitor {
         expansion: &ast::Expansion,
         context: &mut dyn std::any::Any,
     ) -> Option<ast::Node> {
-        let ctx = context
+        let ctx = *context
             .downcast_ref::<SiblingVisitorContext>()
             .expect("WhitespaceVisitor requires SiblingVisitorContext");
-        let prev = ctx.prev.clone();
-        let next = ctx.next.clone();
-        let fake_ctx = SiblingVisitorContext { prev, next };
-        Some(self.visit_expansion_impl(expansion, &fake_ctx))
+        Some(self.visit_expansion_impl(expansion, &ctx))
     }
 
     fn visit_expansion_case(
@@ -415,13 +407,10 @@ impl Visitor for WhitespaceVisitor {
         expansion_case: &ast::ExpansionCase,
         context: &mut dyn std::any::Any,
     ) -> Option<ast::Node> {
-        let ctx = context
+        let ctx = *context
             .downcast_ref::<SiblingVisitorContext>()
             .expect("WhitespaceVisitor requires SiblingVisitorContext");
-        let prev = ctx.prev.clone();
-        let next = ctx.next.clone();
-        let fake_ctx = SiblingVisitorContext { prev, next };
-        Some(self.visit_expansion_case_impl(expansion_case, &fake_ctx))
+        Some(self.visit_expansion_case_impl(expansion_case, &ctx))
     }
 
     fn visit_block(
@@ -429,13 +418,10 @@ impl Visitor for WhitespaceVisitor {
         block: &ast::Block,
         context: &mut dyn std::any::Any,
     ) -> Option<ast::Node> {
-        let ctx = context
+        let ctx = *context
             .downcast_ref::<SiblingVisitorContext>()
             .expect("WhitespaceVisitor requires SiblingVisitorContext");
-        let prev = ctx.prev.clone();
-        let next = ctx.next.clone();
-        let fake_ctx = SiblingVisitorContext { prev, next };
-        Some(self.visit_block_impl(block, &fake_ctx))
+        Some(self.visit_block_impl(block, &ctx))
     }
 
     fn visit_block_parameter(
@@ -511,8 +497,8 @@ fn trim_leading_and_trailing_whitespace(
     text: &str,
     context: &SiblingVisitorContext,
 ) -> String {
-    let is_first_in_tag = context.prev.is_none();
-    let is_last_in_tag = context.next.is_none();
+    let is_first_in_tag = !context.has_prev;
+    let is_last_in_tag = !context.has_next;
 
     let result = if is_first_in_tag {
         trim_start_ws(text)
@@ -532,12 +518,16 @@ pub fn visit_all_with_siblings(
     visitor: &mut WhitespaceVisitor,
     nodes: &[ast::Node],
 ) -> Vec<ast::Node> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(nodes.len());
 
     for (i, node) in nodes.iter().enumerate() {
+        let prev = if i > 0 { Some(&nodes[i - 1]) } else { None };
+        let next = nodes.get(i + 1);
         let mut context = SiblingVisitorContext {
-            prev: if i > 0 { Some(nodes[i - 1].clone()) } else { None },
-            next: nodes.get(i + 1).cloned(),
+            has_prev: prev.is_some(),
+            has_next: next.is_some(),
+            prev_is_expansion: prev.is_some_and(is_expansion_node),
+            next_is_expansion: next.is_some_and(is_expansion_node),
         };
 
         let ast_result = node.visit(visitor, &mut context);
@@ -571,10 +561,7 @@ pub fn remove_whitespace_nodes_without_root_context(
         icu_expansion_depth: 0,
         node_id_counter: 0,
     };
-    let mut empty_ctx = SiblingVisitorContext {
-        prev: None,
-        next: None,
-    };
+    let mut empty_ctx = SiblingVisitorContext::default();
     nodes
         .iter()
         .filter_map(|node| node.visit(&mut visitor, &mut empty_ctx))

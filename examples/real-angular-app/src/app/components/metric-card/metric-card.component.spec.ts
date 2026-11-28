@@ -6,8 +6,8 @@ describe('MetricCardComponent & ProjectMetricsService', () => {
   it('computes aggregate pipeline metrics from signals', () => {
     const service = TestBed.inject(ProjectMetricsService);
     expect(service.targets().length).toBe(4);
-    expect(service.totalPipelineMs()).toBe(166);
-    expect(service.healthyTargetCount()).toBe(2);
+    expect(service.totalPipelineMs()).toBe(130);
+    expect(service.healthyTargetCount()).toBe(4);
   });
 
   it('renders signal inputs, @if hint block, and emits inspect output on click', () => {

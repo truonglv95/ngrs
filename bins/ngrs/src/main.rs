@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use ngrs_ngtsc::cli::{run_cli, try_exec_ngrs_build};
+use ngrs_ngtsc::cli::{run_cli_for_process, try_exec_ngrs_build};
 use ngrs_ngtsc::file_system::{OsFileSystem, set_global_file_system};
 
 fn main() {
@@ -15,7 +15,7 @@ fn main() {
     }
 
     let mut stdout = io::stdout();
-    let exit_code = run_cli(&args, &mut stdout, &mut stderr);
+    let exit_code = run_cli_for_process(&args, &mut stdout, &mut stderr);
     let _ = stdout.flush();
     let _ = stderr.flush();
     std::process::exit(exit_code);

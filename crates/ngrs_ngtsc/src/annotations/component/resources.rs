@@ -918,6 +918,9 @@ pub fn preload_and_parse_template<H: ReflectionHost + ?Sized, S: std::hash::Buil
     options: ExtractTemplateOptions,
     compilation_mode: CompilationMode,
 ) -> Result<Option<ParsedTemplateWithSource>, FatalDiagnosticError> {
+    if let Some(cached) = preanalyze_template_cache.get(&node.node) {
+        return Ok(Some(cached.clone()));
+    }
     if let Some(&template_url_expr) = component.get("templateUrl") {
         let evaluated = evaluator.evaluate(template_url_expr);
         let Some(template_url) = evaluated.as_string() else {

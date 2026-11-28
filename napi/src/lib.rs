@@ -138,6 +138,14 @@ pub struct NapiEmittedFile {
     pub dts: Option<String>,
 }
 
+/// Emitted JavaScript module and optional raw V3 source-map JSON string (avoiding inline Base64 roundtrips).
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NapiEmittedModule {
+    pub code: String,
+    pub map: Option<String>,
+}
+
 /// Full compilation output returned by [`transform_angular_files`] and [`compile_project_on_disk`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +216,7 @@ pub struct NapiProjectOptions {
     pub support_jit_mode: Option<bool>,
     pub inline_style_language: Option<String>,
     pub style_include_paths: Option<Vec<String>>,
+    pub disable_native_external_sass: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -1130,7 +1139,11 @@ pub struct NapiProjectCompiler {
     file_versions: IndexMap<AbsoluteFsPath, String>,
     source_file_cache: Arc<Mutex<FxHashMap<String, P<SourceFile>>>>,
     canon_cache: Mutex<FxHashMap<String, String>>,
-    cached_js: HashMap<String, String>,
+    cached_js: HashMap<String, Arc<str>>,
+    cached_maps: HashMap<String, Arc<str>>,
+    compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
+    sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
+    failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
     emitted_by_output_path: IndexMap<String, NapiEmittedFile>,
     source_to_output_path: HashMap<String, String>,
     diagnostics: Vec<NapiDiagnostic>,
@@ -1207,6 +1220,10 @@ impl NapiProjectCompiler {
             source_file_cache: Arc::new(Mutex::new(FxHashMap::default())),
             canon_cache: Mutex::new(FxHashMap::default()),
             cached_js: HashMap::new(),
+            cached_maps: HashMap::new(),
+            compiled_styles: Arc::new(Mutex::new(FxHashMap::default())),
+            sass_partials: Arc::new(Mutex::new(FxHashMap::default())),
+            failed_external_sass: Arc::new(Mutex::new(FxHashSet::default())),
             emitted_by_output_path: IndexMap::new(),
             source_to_output_path: HashMap::new(),
             diagnostics: Vec::new(),
@@ -1329,10 +1346,69 @@ impl NapiProjectCompiler {
     pub fn get_emitted_js(&self, file_path: String) -> Option<String> {
         for candidate in self.lookup_keys_for_path(&file_path) {
             if let Some(js) = self.cached_js.get(&candidate) {
-                return Some(js.clone());
+                if let Some(map_json) = self.cached_maps.get(&candidate) {
+                    return Some(attach_inline_source_map_json(js, map_json));
+                }
+                return Some(js.to_string());
             }
         }
         None
+    }
+
+    /// Returns separated `{ code, map }` for `file_path` directly without Base64 encoding or regex
+    /// extraction on the JavaScript side.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_emitted_module(&self, file_path: String) -> Option<NapiEmittedModule> {
+        for candidate in self.lookup_keys_for_path(&file_path) {
+            if let Some(js) = self.cached_js.get(&candidate) {
+                let map = self.cached_maps.get(&candidate).map(ToString::to_string);
+                return Some(NapiEmittedModule {
+                    code: js.to_string(),
+                    map,
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns the compiled CSS text produced by native `grass_compiler` for `style_path`, if any.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_compiled_style_css(&self, style_path: String) -> Option<String> {
+        let guard = self.compiled_styles.lock().unwrap();
+        for candidate in self.lookup_keys_for_path(&style_path) {
+            if let Some(css) = guard.get(&candidate) {
+                return Some(css.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns all SCSS/Sass partial paths (`@use` / `@forward` / `@import`) loaded while compiling
+    /// `style_path` in Rust.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_sass_partials_for_style(&self, style_path: String) -> Vec<String> {
+        let guard = self.sass_partials.lock().unwrap();
+        for candidate in self.lookup_keys_for_path(&style_path) {
+            if let Some(partials) = guard.get(&candidate) {
+                return partials.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Returns any external `.scss`/`.sass` file paths that could not be compiled natively by
+    /// `grass_compiler` and require fallback compilation via JS `sass`.
+    #[napi]
+    pub fn get_uncompiled_external_sass_files(&self) -> Vec<String> {
+        self.failed_external_sass
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Returns all currently cached emitted JavaScript / `.d.ts` files for the project.
@@ -1676,16 +1752,36 @@ impl NapiProjectCompiler {
     }
 
     fn seed_missing_file_versions(&mut self, root_names: &[String]) {
-        for root in root_names {
-            let abs = self.fs_dyn.resolve(&[root.as_str()]);
-            if !self.file_versions.contains_key(&abs)
-                && let Ok(content) = self.fs_dyn.read_file(&abs)
-            {
-                let fp = fingerprint_source_text(&content);
-                self.file_versions.insert(abs.clone(), fp.clone());
-                let canon = canonicalize_with_existing_ancestor(&abs, &self.os_fs);
-                if canon != abs {
-                    self.file_versions.insert(canon, fp);
+        use rayon::prelude::*;
+        let missing: Vec<AbsoluteFsPath> = root_names
+            .iter()
+            .map(|root| self.fs_dyn.resolve(&[root.as_str()]))
+            .filter(|abs| !self.file_versions.contains_key(abs))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+
+        if missing.len() > 4 && self.project_options.single_threaded != Some(true) {
+            let fs_dyn = &*self.fs_dyn;
+            let entries: Vec<(AbsoluteFsPath, String)> = tsrs_compiler::worker_pool().install(|| {
+                missing
+                    .par_iter()
+                    .filter_map(|abs| {
+                        let content = fs_dyn.read_file(abs).ok()?;
+                        let fp = fingerprint_source_text(&content);
+                        Some((abs.clone(), fp))
+                    })
+                    .collect()
+            });
+            for (abs, fp) in entries {
+                self.file_versions.insert(abs, fp);
+            }
+        } else {
+            for abs in missing {
+                if let Ok(content) = self.fs_dyn.read_file(&abs) {
+                    let fp = fingerprint_source_text(&content);
+                    self.file_versions.insert(abs, fp);
                 }
             }
         }
@@ -1737,6 +1833,7 @@ impl NapiProjectCompiler {
         let fallback_prior = self.prior_program.take().zip(self.prior_state.take());
         let is_incremental_build = prev_live_compiler.is_some() || fallback_prior.is_some();
 
+        self.failed_external_sass.lock().unwrap().clear();
         let mut compiler = if only_resources_changed
             && modified_abs_set.as_ref().is_some_and(|m| !m.is_empty())
             && let Some(prev_compiler) = prev_live_compiler
@@ -1746,13 +1843,18 @@ impl NapiProjectCompiler {
                 config.ng_options.clone(),
             )
         } else {
-            let inline_sass_transform = build_inline_sass_transform(
+            let inline_sass_transform = build_native_sass_resource_transform(
                 self.project_options.inline_style_language.as_deref(),
                 self.project_options
                     .style_include_paths
                     .as_deref()
                     .unwrap_or(&[]),
                 &self.base_path,
+                self.project_options.disable_native_external_sass == Some(true),
+                Arc::clone(&self.overlay_fs),
+                Arc::clone(&self.compiled_styles),
+                Arc::clone(&self.sass_partials),
+                Arc::clone(&self.failed_external_sass),
             );
             let mut host = NgCompilerHost::wrap_with_resources(
                 Arc::clone(&self.fs_dyn),
@@ -2024,8 +2126,8 @@ impl NapiProjectCompiler {
 
             let emitted_js = sf_keys
                 .iter()
-                .find_map(|k| self.cached_js.get(k).cloned())
-                .unwrap_or_default();
+                .find_map(|k| self.cached_js.get(k))
+                .map_or("", std::ops::Deref::deref);
 
             let mut ids_for_sf = Vec::new();
             for (class_name, class_decl) in classes {
@@ -2078,8 +2180,20 @@ impl NapiProjectCompiler {
 
             if let Some(raw_js) = emit_result.get(&js_out_path) {
                 reemitted_sf_names.insert(sf_name.to_owned());
-                let final_js = if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
-                    append_inline_source_map(raw_js, &js_out_path, sf_name, sf.text())
+                let map_json_arc: Option<Arc<str>> =
+                    if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
+                        Some(Arc::from(build_source_map_json(
+                            raw_js,
+                            &js_out_path,
+                            sf_name,
+                            sf.text(),
+                        )))
+                    } else {
+                        None
+                    };
+                let clean_js_arc: Arc<str> = Arc::from(raw_js);
+                let full_js_for_emitted = if let Some(ref map_json) = map_json_arc {
+                    attach_inline_source_map_json(raw_js, map_json)
                 } else {
                     raw_js.to_owned()
                 };
@@ -2093,7 +2207,7 @@ impl NapiProjectCompiler {
 
                 let entry = NapiEmittedFile {
                     path: js_out_path.clone(),
-                    js: final_js.clone(),
+                    js: full_js_for_emitted,
                     dts: dts_code,
                 };
                 self.emitted_by_output_path
@@ -2107,7 +2221,12 @@ impl NapiProjectCompiler {
                     .chain(self.lookup_keys_for_path(&js_out_path))
                     .chain(self.lookup_keys_for_path(&stem_js))
                 {
-                    self.cached_js.insert(key, final_js.clone());
+                    self.cached_js.insert(key.clone(), Arc::clone(&clean_js_arc));
+                    if let Some(ref map_arc) = map_json_arc {
+                        self.cached_maps.insert(key, Arc::clone(map_arc));
+                    } else {
+                        self.cached_maps.remove(&key);
+                    }
                 }
             }
         }
@@ -2119,8 +2238,10 @@ impl NapiProjectCompiler {
                 continue;
             }
             if !emitted.js.is_empty() {
+                let js_arc: Arc<str> = Arc::from(emitted.js.as_str());
                 for key in self.lookup_keys_for_path(&emitted.path) {
-                    self.cached_js.insert(key, emitted.js.clone());
+                    self.cached_js.insert(key.clone(), Arc::clone(&js_arc));
+                    self.cached_maps.remove(&key);
                 }
             }
             self.emitted_by_output_path
@@ -2143,6 +2264,7 @@ impl NapiProjectCompiler {
                     .chain(self.lookup_keys_for_path(&stem_js))
                 {
                     self.cached_js.remove(&key);
+                    self.cached_maps.remove(&key);
                 }
             }
         }
@@ -2232,6 +2354,16 @@ impl ProjectOverlayFileSystem {
 
     fn clear_resource_overrides(&self) {
         self.resource_overrides.lock().unwrap().clear();
+    }
+
+    fn has_resource_override(&self, raw_path: &str) -> bool {
+        let abs = self.os_fs.resolve(&[raw_path]);
+        let guard = self.resource_overrides.lock().unwrap();
+        if guard.contains_key(&abs) {
+            return true;
+        }
+        let target = self.mapped_target(&abs);
+        guard.contains_key(target)
     }
 
     #[inline]
@@ -2704,44 +2836,131 @@ fn load_project_configuration(
     config
 }
 
-fn build_inline_sass_transform(
+#[allow(clippy::too_many_arguments)]
+fn build_native_sass_resource_transform(
     inline_style_language: Option<&str>,
     include_paths: &[String],
     base_path: &AbsoluteFsPath,
+    disable_external_sass: bool,
+    overlay_fs: Arc<ProjectOverlayFileSystem>,
+    compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
+    sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
+    failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
 ) -> Option<Arc<ngrs_ngtsc::core::ResourceTransformFn>> {
-    let lang = inline_style_language?.trim().to_ascii_lowercase();
-    let syntax = match lang.as_str() {
-        "scss" => grass_compiler::InputSyntax::Scss,
-        "sass" => grass_compiler::InputSyntax::Sass,
-        _ => return None,
-    };
-    let extra_paths: Vec<std::path::PathBuf> = include_paths
-        .iter()
-        .map(std::path::PathBuf::from)
-        .chain(std::iter::once(std::path::PathBuf::from(
-            base_path.as_str(),
-        )))
-        .collect();
+    let inline_syntax = inline_style_language
+        .map(|s| s.trim().to_ascii_lowercase())
+        .and_then(|lang| match lang.as_str() {
+            "scss" => Some(grass_compiler::InputSyntax::Scss),
+            "sass" => Some(grass_compiler::InputSyntax::Sass),
+            _ => None,
+        });
+
+    if inline_syntax.is_none() && disable_external_sass {
+        return None;
+    }
+
+    let mut extra_paths: Vec<std::path::PathBuf> =
+        include_paths.iter().map(std::path::PathBuf::from).collect();
+    let base_pb = std::path::PathBuf::from(base_path.as_str());
+    if !extra_paths.contains(&base_pb) {
+        extra_paths.push(base_pb.clone());
+    }
+    // Walk `base_path` and ancestors to register `node_modules` for `@use '@angular/material'` etc.
+    let mut cursor: Option<&Path> = Some(base_pb.as_path());
+    while let Some(dir) = cursor {
+        let nm = dir.join("node_modules");
+        if nm.is_dir() && !extra_paths.contains(&nm) {
+            extra_paths.push(nm);
+        }
+        cursor = dir.parent();
+    }
 
     Some(Arc::new(
         move |data: &str, ctx: &ngrs_ngtsc::resource::ResourceHostContext| {
-            if ctx.resource_type != ngrs_ngtsc::resource::ComponentResourceType::Style
-                || ctx.resource_file.is_some()
-            {
+            if ctx.resource_type != ngrs_ngtsc::resource::ComponentResourceType::Style {
                 return Ok(None);
             }
-            let mut opts = grass_compiler::Options::default()
-                .input_syntax(syntax)
-                .logger(&grass_compiler::NullLogger);
-            if let Some(parent) = Path::new(&ctx.containing_file).parent() {
-                opts = opts.load_path(parent);
-            }
-            for p in &extra_paths {
-                opts = opts.load_path(p);
-            }
-            match grass_compiler::from_string(data.to_owned(), &opts) {
-                Ok(css) => Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css))),
-                Err(err) => Err(err.to_string()),
+
+            if let Some(ref res_file) = ctx.resource_file {
+                if disable_external_sass || overlay_fs.has_resource_override(res_file) {
+                    return Ok(None);
+                }
+                let ext_opt = Path::new(res_file)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                let is_scss = matches!(ext_opt.as_deref(), Some("scss" | "sass"));
+                if !is_scss {
+                    return Ok(None);
+                }
+
+                let tracking_fs = TrackingSassFs::default();
+                let mut opts = grass_compiler::Options::default()
+                    .fs(&tracking_fs)
+                    .style(grass_compiler::OutputStyle::Expanded)
+                    .logger(&grass_compiler::NullLogger);
+                if let Some(parent) = Path::new(res_file).parent() {
+                    opts = opts.load_path(parent);
+                }
+                for p in &extra_paths {
+                    opts = opts.load_path(p);
+                }
+
+                match grass_compiler::from_path(res_file, &opts) {
+                    Ok(css) => {
+                        let norm_style = normalize_forward_slashes(res_file);
+                        let canon_style = std::fs::canonicalize(res_file)
+                            .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
+                            .unwrap_or_else(|_| norm_style.clone());
+                        let partials: Vec<String> = tracking_fs
+                            .loaded
+                            .into_inner()
+                            .unwrap()
+                            .into_iter()
+                            .filter(|p| p != &norm_style && p != &canon_style)
+                            .collect();
+
+                        {
+                            let mut styles_guard = compiled_styles.lock().unwrap();
+                            styles_guard.insert(norm_style.clone(), css.clone());
+                            if canon_style != norm_style {
+                                styles_guard.insert(canon_style.clone(), css.clone());
+                            }
+                        }
+                        {
+                            let mut partials_guard = sass_partials.lock().unwrap();
+                            partials_guard.insert(norm_style.clone(), partials.clone());
+                            if canon_style != norm_style {
+                                partials_guard.insert(canon_style, partials);
+                            }
+                        }
+                        Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css)))
+                    }
+                    Err(_) => {
+                        failed_external_sass
+                            .lock()
+                            .unwrap()
+                            .insert(normalize_forward_slashes(res_file));
+                        Ok(None)
+                    }
+                }
+            } else {
+                let Some(syntax) = inline_syntax else {
+                    return Ok(None);
+                };
+                let mut opts = grass_compiler::Options::default()
+                    .input_syntax(syntax)
+                    .logger(&grass_compiler::NullLogger);
+                if let Some(parent) = Path::new(&ctx.containing_file).parent() {
+                    opts = opts.load_path(parent);
+                }
+                for p in &extra_paths {
+                    opts = opts.load_path(p);
+                }
+                match grass_compiler::from_string(data.to_owned(), &opts) {
+                    Ok(css) => Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css))),
+                    Err(err) => Err(err.to_string()),
+                }
             }
         },
     ))
@@ -2923,7 +3142,7 @@ fn compute_source_js_output_path(
     }
 }
 
-fn append_inline_source_map(
+fn build_source_map_json(
     js_code: &str,
     js_out_path: &str,
     source_path: &str,
@@ -2952,11 +3171,43 @@ fn append_inline_source_map(
         sources_content: Some(vec![Some(source_text.to_owned())]),
         mappings: encode_vlq_mappings(&line_mappings),
     };
-    let mut out = js_code.to_owned();
+    map.to_json()
+}
+
+fn attach_inline_source_map_json(js_code: &str, map_json: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = map_json.as_bytes();
+    let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push(B64[((n >> 6) & 63) as usize] as char);
+        b64.push(B64[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = u32::from(bytes[i]) << 16;
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push('=');
+        b64.push('=');
+    } else if rem == 2 {
+        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push(B64[((n >> 6) & 63) as usize] as char);
+        b64.push('=');
+    }
+    let mut out = String::with_capacity(js_code.len() + b64.len() + 64);
+    out.push_str(js_code);
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&map.to_inline_comment());
+    out.push_str("//# sourceMappingURL=data:application/json;base64,");
+    out.push_str(&b64);
     out.push('\n');
     out
 }

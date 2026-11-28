@@ -237,6 +237,10 @@ impl ReadonlyFileSystem for OsFileSystem {
     fn get_default_lib_location(&self) -> AbsoluteFsPath {
         AbsoluteFsPath::new_unchecked(tsrs_vfs::bundled::default_lib_path())
     }
+
+    fn get_accessible_entries_fast(&self, path: &AbsoluteFsPath) -> Option<Entries> {
+        Some(tsrs_vfs::osvfs::fs().get_accessible_entries(path.as_str()))
+    }
 }
 
 impl FileSystem for OsFileSystem {

@@ -339,6 +339,14 @@ impl ImportManager {
         Self::with_factory(config, NodeFactory::default())
     }
 
+    /// Returns `true` if no import additions, removals, or updates have been recorded yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.new_imports.is_empty()
+            && self.removed_imports.is_empty()
+            && self.updated_existing_imports.is_empty()
+    }
+
     /// Creates a new [`ImportManager`] using a specific [`NodeFactory`].
     pub fn with_factory(config: ImportManagerConfig, factory: NodeFactory) -> Self {
         Self {

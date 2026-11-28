@@ -2214,6 +2214,9 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
             .as_ref()
             .map(|set| set.iter().map(|s| path_str_to_abs_path(s)).collect());
 
+        let mut phase_t = Instant::now();
+        crate::core::compiler::log_phase("00_before_create_program", &mut phase_t);
+
         let (program, ticket) = match opts.prior_state.take() {
             Some(prior)
                 if prior.reuse_program
@@ -2257,6 +2260,7 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
             }
             None => {
                 let program = create_program_for_options(&host, opts.ng_options.ts_options);
+                crate::core::compiler::log_phase("01_host_create_program", &mut phase_t);
                 let adapter = host.create_adapter(program, &opts.ng_options);
                 let ticket = CompilationTicket::Fresh {
                     program,
@@ -2269,10 +2273,12 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
 
         let _ = program;
         let mut compiler = NgCompiler::from_ticket(ticket, opts.ng_options.clone());
+        crate::core::compiler::log_phase("02_ng_compiler_init", &mut phase_t);
 
         let before_diags = Instant::now();
         let gather = opts.gather_diagnostics.unwrap_or(default_gather_diagnostics);
         let mut all_diagnostics = gather(&mut compiler);
+        crate::core::compiler::log_phase("03_gather_diagnostics_total", &mut phase_t);
 
         if opts.ts_options.diagnostics.is_true() {
             let elapsed_ms = before_diags.elapsed().as_millis();

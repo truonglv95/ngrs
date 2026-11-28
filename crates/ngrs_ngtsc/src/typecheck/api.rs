@@ -9,7 +9,6 @@
 //! - `@angular/compiler-cli/src/ngtsc/typecheck/api/symbols.ts`
 
 use std::ops::Deref;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -523,7 +522,7 @@ impl From<&TemplateDiagnostic> for P<Diagnostic> {
 #[derive(Clone)]
 pub struct TypeCheckBlockMetadata {
     pub id: TemplateId,
-    pub bound_target: Rc<dyn BoundTarget<TypeCheckableDirectiveMeta>>,
+    pub bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
     pub pipes: Option<IndexMap<String, PipeMeta>>,
     pub schemas: Vec<SchemaMetadata>,
     pub is_standalone: bool,

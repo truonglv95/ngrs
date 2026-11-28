@@ -6,11 +6,14 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/metadata/src/dts.ts`.
 
+use std::cell::RefCell;
+
 use indexmap::IndexMap;
 use ngrs_compiler::property_mapping::ClassPropertyMapping;
 use ngrs_compiler::render3::view::t2_api::MatchSource;
+use rustc_hash::FxHashMap;
 use tsrs_ast::{
-    Kind, Node, is_identifier, is_literal_type_node, is_qualified_name, is_string_literal,
+    Kind, Node, NodeId, is_identifier, is_literal_type_node, is_qualified_name, is_string_literal,
     is_tuple_type_node, is_type_literal_node, is_type_query_node, is_type_reference_node,
 };
 use tsrs_core::P;
@@ -28,18 +31,31 @@ use super::util::{
     unwrap_type_element,
 };
 
+type DtsCacheKey = (NodeId, Option<String>);
+
+#[derive(Default)]
+struct DtsMetadataCache {
+    ng_modules: FxHashMap<DtsCacheKey, Option<NgModuleMeta>>,
+    directives: FxHashMap<DtsCacheKey, Option<DirectiveMeta>>,
+    pipes: FxHashMap<NodeId, Option<PipeMeta>>,
+}
+
 /// A [`MetadataReader`] that reads Angular metadata from `.d.ts` files (or pre-compiled classes)
 /// carrying static Ivy property declarations (`ɵcmp`, `ɵdir`, `ɵpipe`, `ɵmod`).
 ///
 /// Mirrors `DtsMetadataReader` in `@angular/compiler-cli/src/ngtsc/metadata/src/dts.ts`.
 pub struct DtsMetadataReader<R> {
     reflector: R,
+    cache: RefCell<DtsMetadataCache>,
 }
 
 impl<R: ReflectionHost> DtsMetadataReader<R> {
     /// Creates a new [`DtsMetadataReader`] backed by `reflector`.
     pub fn new(reflector: R) -> Self {
-        Self { reflector }
+        Self {
+            reflector,
+            cache: RefCell::new(DtsMetadataCache::default()),
+        }
     }
 
     /// Borrows the underlying [`ReflectionHost`].
@@ -51,199 +67,260 @@ impl<R: ReflectionHost> DtsMetadataReader<R> {
 
 impl<R: ReflectionHost> MetadataReader for DtsMetadataReader<R> {
     fn get_ng_module_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<NgModuleMeta> {
-        let clazz = &ref_.node;
-        let ng_module_def = self
-            .reflector
-            .get_members_of_class(clazz)
-            .into_iter()
-            .find(|member| member.is_static && member.name == "ɵmod")?;
-
-        let def_type = ng_module_def.type_node?;
-        if !is_type_reference_node(def_type) {
-            return None;
-        }
-        let type_args = def_type.type_arguments();
-        if type_args.len() != 4 {
-            return None;
+        let key: DtsCacheKey = (
+            ref_.node.id,
+            ref_.best_guess_owning_module
+                .as_ref()
+                .map(|m| m.specifier.clone()),
+        );
+        if let Some(cached) = self.cache.borrow().ng_modules.get(&key) {
+            return cached.as_ref().map(|m| {
+                let mut out = m.clone();
+                out.r#ref = ref_.clone();
+                out
+            });
         }
 
-        let declaration_metadata = type_args[1];
-        let import_metadata = type_args[2];
-        let export_metadata = type_args[3];
+        let computed = (|| {
+            let clazz = &ref_.node;
+            let ng_module_def = self
+                .reflector
+                .get_members_of_class(clazz)
+                .into_iter()
+                .find(|member| member.is_static && member.name == "ɵmod")?;
 
-        let owning = ref_.best_guess_owning_module.as_ref();
-        let declarations = evaluate_ng_module_type_arg(declaration_metadata, &self.reflector, owning);
-        let exports = evaluate_ng_module_type_arg(export_metadata, &self.reflector, owning);
-        let imports = evaluate_ng_module_type_arg(import_metadata, &self.reflector, owning);
+            let def_type = ng_module_def.type_node?;
+            if !is_type_reference_node(def_type) {
+                return None;
+            }
+            let type_args = def_type.type_arguments();
+            if type_args.len() != 4 {
+                return None;
+            }
 
-        let is_poisoned = exports.is_incomplete;
+            let declaration_metadata = type_args[1];
+            let import_metadata = type_args[2];
+            let export_metadata = type_args[3];
 
-        Some(NgModuleMeta {
-            kind: MetaKind::NgModule,
-            r#ref: ref_.clone(),
-            declarations: declarations.result,
-            imports: imports.result,
-            exports: exports.result,
-            schemas: Vec::new(),
-            is_poisoned,
-            raw_declarations: None,
-            raw_imports: None,
-            raw_exports: None,
-            decorator: None,
-            may_declare_providers: true,
-        })
+            let owning = ref_.best_guess_owning_module.as_ref();
+            let declarations =
+                evaluate_ng_module_type_arg(declaration_metadata, &self.reflector, owning);
+            let exports = evaluate_ng_module_type_arg(export_metadata, &self.reflector, owning);
+            let imports = evaluate_ng_module_type_arg(import_metadata, &self.reflector, owning);
+
+            let is_poisoned = exports.is_incomplete;
+
+            Some(NgModuleMeta {
+                kind: MetaKind::NgModule,
+                r#ref: ref_.clone(),
+                declarations: declarations.result,
+                imports: imports.result,
+                exports: exports.result,
+                schemas: Vec::new(),
+                is_poisoned,
+                raw_declarations: None,
+                raw_imports: None,
+                raw_exports: None,
+                decorator: None,
+                may_declare_providers: true,
+            })
+        })();
+
+        self.cache
+            .borrow_mut()
+            .ng_modules
+            .insert(key, computed.clone());
+        computed
     }
 
     fn get_directive_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<DirectiveMeta> {
-        let clazz = &ref_.node;
-        let def = self
-            .reflector
-            .get_members_of_class(clazz)
-            .into_iter()
-            .find(|field| field.is_static && (field.name == "ɵcmp" || field.name == "ɵdir"))?;
-
-        let def_type = def.type_node?;
-        if !is_type_reference_node(def_type) {
-            return None;
-        }
-        let type_args = def_type.type_arguments();
-        if type_args.len() < 2 {
-            return None;
+        let key: DtsCacheKey = (
+            ref_.node.id,
+            ref_.best_guess_owning_module
+                .as_ref()
+                .map(|m| m.specifier.clone()),
+        );
+        if let Some(cached) = self.cache.borrow().directives.get(&key) {
+            return cached.as_ref().map(|d| {
+                let mut out = d.clone();
+                out.r#ref = ref_.clone();
+                out
+            });
         }
 
-        let is_component = def.name == "ɵcmp";
-        let is_structural = !is_component
-            && self
+        let computed = (|| {
+            let clazz = &ref_.node;
+            let def = self
                 .reflector
-                .get_constructor_parameters(clazz)
-                .is_some_and(|params| {
-                    params.iter().any(|param| {
-                        matches!(
-                            &param.type_value_reference,
-                            TypeValueReference::Imported {
-                                module_name,
-                                imported_name,
-                                ..
-                            } if module_name == "@angular/core" && imported_name == "TemplateRef"
-                        )
-                    })
+                .get_members_of_class(clazz)
+                .into_iter()
+                .find(|field| field.is_static && (field.name == "ɵcmp" || field.name == "ɵdir"))?;
+
+            let def_type = def.type_node?;
+            if !is_type_reference_node(def_type) {
+                return None;
+            }
+            let type_args = def_type.type_arguments();
+            if type_args.len() < 2 {
+                return None;
+            }
+
+            let is_component = def.name == "ɵcmp";
+            let is_structural = !is_component
+                && self
+                    .reflector
+                    .get_constructor_parameters(clazz)
+                    .is_some_and(|params| {
+                        params.iter().any(|param| {
+                            matches!(
+                                &param.type_value_reference,
+                                TypeValueReference::Imported {
+                                    module_name,
+                                    imported_name,
+                                    ..
+                                } if module_name == "@angular/core" && imported_name == "TemplateRef"
+                            )
+                        })
+                    });
+
+            let selector = read_string_type(type_args[1]);
+            let export_as = type_args.get(2).and_then(|&t| {
+                let unwrapped = unwrap_type_element(t);
+                is_tuple_type_node(unwrapped).then(|| read_string_array_type(unwrapped))
+            });
+
+            let inputs = type_args
+                .get(3)
+                .map_or_else(ClassPropertyMapping::empty, |&t| {
+                    ClassPropertyMapping::from_entries(read_inputs_type(t))
                 });
 
-        let selector = read_string_type(type_args[1]);
-        let export_as = type_args.get(2).and_then(|&t| {
-            let unwrapped = unwrap_type_element(t);
-            is_tuple_type_node(unwrapped).then(|| read_string_array_type(unwrapped))
-        });
+            let outputs = type_args
+                .get(4)
+                .map_or_else(ClassPropertyMapping::empty, |&t| {
+                    ClassPropertyMapping::from_mapped_object(read_map_type(t, read_string_type))
+                });
 
-        let inputs = type_args
-            .get(3)
-            .map_or_else(ClassPropertyMapping::empty, |&t| {
-                ClassPropertyMapping::from_entries(read_inputs_type(t))
+            let queries = type_args
+                .get(5)
+                .map_or_else(Vec::new, |&t| read_string_array_type(t));
+
+            let ng_content_selectors = type_args.get(6).and_then(|&t| {
+                let unwrapped = unwrap_type_element(t);
+                if unwrapped.kind() == Kind::NeverKeyword {
+                    None
+                } else {
+                    Some(read_string_array_type(unwrapped))
+                }
             });
 
-        let outputs = type_args
-            .get(4)
-            .map_or_else(ClassPropertyMapping::empty, |&t| {
-                ClassPropertyMapping::from_mapped_object(read_map_type(t, read_string_type))
-            });
+            let is_standalone = type_args
+                .get(7)
+                .and_then(|&t| read_boolean_type(t))
+                .unwrap_or(false);
 
-        let queries = type_args
-            .get(5)
-            .map_or_else(Vec::new, |&t| read_string_array_type(t));
+            let (host_directives, host_directives_incomplete) = match type_args.get(8) {
+                Some(&t) => read_host_directives_type(
+                    &self.reflector,
+                    t,
+                    ref_.best_guess_owning_module.as_ref(),
+                ),
+                None => (None, false),
+            };
 
-        let ng_content_selectors = type_args.get(6).and_then(|&t| {
-            let unwrapped = unwrap_type_element(t);
-            if unwrapped.kind() == Kind::NeverKeyword {
-                None
-            } else {
-                Some(read_string_array_type(unwrapped))
-            }
-        });
+            let is_poisoned = host_directives_incomplete;
+            let type_check_meta = extract_directive_type_check_meta(clazz, &inputs, &self.reflector);
+            let base_class = read_base_class(clazz, &self.reflector);
 
-        let is_standalone = type_args
-            .get(7)
-            .and_then(|&t| read_boolean_type(t))
-            .unwrap_or(false);
+            let mut meta = DirectiveMeta::new(ref_.clone()).with_type_check_meta(type_check_meta);
+            meta.match_source = MatchSource::Selector;
+            meta.is_component = is_component;
+            meta.selector = selector;
+            meta.export_as = export_as;
+            meta.inputs = inputs;
+            meta.outputs = outputs;
+            meta.host_directives = host_directives;
+            meta.queries = queries;
+            meta.base_class = base_class;
+            meta.is_poisoned = is_poisoned;
+            meta.is_structural = is_structural;
+            meta.ng_content_selectors = ng_content_selectors;
+            meta.is_standalone = is_standalone;
+            meta.assumed_to_export_providers = is_component && is_standalone;
+            Some(meta)
+        })();
 
-        let (host_directives, host_directives_incomplete) = match type_args.get(8) {
-            Some(&t) => read_host_directives_type(
-                &self.reflector,
-                t,
-                ref_.best_guess_owning_module.as_ref(),
-            ),
-            None => (None, false),
-        };
-
-        let is_poisoned = host_directives_incomplete;
-        let type_check_meta = extract_directive_type_check_meta(clazz, &inputs, &self.reflector);
-        let base_class = read_base_class(clazz, &self.reflector);
-
-        let mut meta = DirectiveMeta::new(ref_.clone()).with_type_check_meta(type_check_meta);
-        meta.match_source = MatchSource::Selector;
-        meta.is_component = is_component;
-        meta.selector = selector;
-        meta.export_as = export_as;
-        meta.inputs = inputs;
-        meta.outputs = outputs;
-        meta.host_directives = host_directives;
-        meta.queries = queries;
-        meta.base_class = base_class;
-        meta.is_poisoned = is_poisoned;
-        meta.is_structural = is_structural;
-        meta.ng_content_selectors = ng_content_selectors;
-        meta.is_standalone = is_standalone;
-        meta.assumed_to_export_providers = is_component && is_standalone;
-        Some(meta)
+        self.cache
+            .borrow_mut()
+            .directives
+            .insert(key, computed.clone());
+        computed
     }
 
     fn get_pipe_metadata(&self, ref_: &Reference<ClassDeclaration>) -> Option<PipeMeta> {
-        let def = self
-            .reflector
-            .get_members_of_class(&ref_.node)
-            .into_iter()
-            .find(|field| field.is_static && field.name == "ɵpipe")?;
-
-        let def_type = def.type_node?;
-        if !is_type_reference_node(def_type) {
-            return None;
-        }
-        let type_args = def_type.type_arguments();
-        if type_args.len() < 2 {
-            return None;
+        if let Some(cached) = self.cache.borrow().pipes.get(&ref_.node.id) {
+            return cached.as_ref().map(|p| {
+                let mut out = p.clone();
+                out.r#ref = ref_.clone();
+                out
+            });
         }
 
-        let name_type = unwrap_type_element(type_args[1]);
-        let name = if name_type.kind() == Kind::NullKeyword {
-            None
-        } else if is_literal_type_node(name_type) {
-            let lit = name_type.as_literal_type_node().literal();
-            if is_string_literal(lit) {
-                Some(lit.text().to_owned())
-            } else if lit.kind() == Kind::NullKeyword {
-                None
-            } else {
+        let computed = (|| {
+            let def = self
+                .reflector
+                .get_members_of_class(&ref_.node)
+                .into_iter()
+                .find(|field| field.is_static && field.name == "ɵpipe")?;
+
+            let def_type = def.type_node?;
+            if !is_type_reference_node(def_type) {
                 return None;
             }
-        } else {
-            return None;
-        };
+            let type_args = def_type.type_arguments();
+            if type_args.len() < 2 {
+                return None;
+            }
 
-        let is_standalone = type_args
-            .get(2)
-            .and_then(|&t| read_boolean_type(t))
-            .unwrap_or(false);
+            let name_type = unwrap_type_element(type_args[1]);
+            let name = if name_type.kind() == Kind::NullKeyword {
+                None
+            } else if is_literal_type_node(name_type) {
+                let lit = name_type.as_literal_type_node().literal();
+                if is_string_literal(lit) {
+                    Some(lit.text().to_owned())
+                } else if lit.kind() == Kind::NullKeyword {
+                    None
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
 
-        Some(PipeMeta {
-            kind: MetaKind::Pipe,
-            r#ref: ref_.clone(),
-            name,
-            name_expr: None,
-            is_standalone,
-            is_pure: true,
-            decorator: None,
-            is_explicitly_deferred: false,
-            deferred_blocks: None,
-        })
+            let is_standalone = type_args
+                .get(2)
+                .and_then(|&t| read_boolean_type(t))
+                .unwrap_or(false);
+
+            Some(PipeMeta {
+                kind: MetaKind::Pipe,
+                r#ref: ref_.clone(),
+                name,
+                name_expr: None,
+                is_standalone,
+                is_pure: true,
+                decorator: None,
+                is_explicitly_deferred: false,
+                deferred_blocks: None,
+            })
+        })();
+
+        self.cache
+            .borrow_mut()
+            .pipes
+            .insert(ref_.node.id, computed.clone());
+        computed
     }
 }
 

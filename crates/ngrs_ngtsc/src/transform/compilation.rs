@@ -802,6 +802,7 @@ impl<'a> TraitCompiler<'a> {
             return FxHashMap::default();
         };
 
+        let mut pre_t = std::time::Instant::now();
         let mut file_jobs: Vec<(P<SourceFile>, Vec<PreparedComponentPrecompile>)> = Vec::new();
 
         for &sf in files {
@@ -867,6 +868,7 @@ impl<'a> TraitCompiler<'a> {
             }
         }
 
+        crate::core::compiler::log_phase("    04a1_prepare_precompile_jobs", &mut pre_t);
         if file_jobs.len() <= 1 {
             return FxHashMap::default();
         }
@@ -902,6 +904,7 @@ impl<'a> TraitCompiler<'a> {
             })
         };
 
+        crate::core::compiler::log_phase("    04a2_rayon_compile_components", &mut pre_t);
         let comp_handler = &self.handlers[comp_handler_idx];
         let mut pools = FxHashMap::with_capacity_and_hasher(
             compiled_files.len(),

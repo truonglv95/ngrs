@@ -4,6 +4,7 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/src/checker.ts`.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use ngrs_compiler::directive_matching::CssSelector;
@@ -107,7 +108,7 @@ struct CachedScopeData {
 }
 
 struct BoundTargetSymbolAdapter {
-    delegate: Rc<dyn BoundTarget<TypeCheckableDirectiveMeta>>,
+    delegate: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
     module_map: FxHashMap<NodeId, Option<ClassDeclaration>>,
 }
 
@@ -414,19 +415,26 @@ where
                 inlining_mode,
                 perf,
             )
-            .with_core_supports_signal_brand(program_supports_signal_brand(original_program));
+            .with_core_supports_signal_brand(program_supports_signal_brand(original_program))
+            .with_parallel_codegen(!original_program.single_threaded());
 
+            let mut tcb_sub = std::time::Instant::now();
             for (sf, _) in &files_to_check {
                 self.type_check_adapter.type_check(*sf, &mut ctx);
             }
+            crate::core::compiler::log_phase("    03d1_tcb_add_directives", &mut tcb_sub);
 
-            ctx.finalize()
+            let res = ctx.finalize();
+            crate::core::compiler::log_phase("    03d2_tcb_finalize_and_render", &mut tcb_sub);
+            res
         });
 
+        let mut upd_t = std::time::Instant::now();
         for (_, sf_path) in files_to_check {
             self.get_or_insert_file_data(&sf_path).is_complete = true;
         }
         self.apply_updates(updates);
+        crate::core::compiler::log_phase("    03d3_program_driver_update_files", &mut upd_t);
         self.is_complete = true;
     }
 
@@ -647,7 +655,7 @@ where
             }
 
             let adapter = BoundTargetSymbolAdapter {
-                delegate: Rc::clone(&data.bound_target),
+                delegate: Arc::clone(&data.bound_target),
                 module_map,
             };
             let builder = SymbolBuilder::new(

@@ -435,7 +435,15 @@ impl<'a> PlainCharacterCursor<'a> {
         self.input[start.state.offset..self.state.offset].to_string()
     }
 
+    #[inline]
     fn char_at(&self, pos: usize) -> (u32, usize) {
+        if pos >= self.end {
+            return (CH_EOF, 0);
+        }
+        let b = self.input.as_bytes()[pos];
+        if b < 0x80 {
+            return (b as u32, 1);
+        }
         if let Some(ch) = self.input[pos..self.end].chars().next() {
             (ch as u32, ch.len_utf8())
         } else {
@@ -443,6 +451,7 @@ impl<'a> PlainCharacterCursor<'a> {
         }
     }
 
+    #[inline]
     fn advance_state(&mut self, state: &mut CursorState) -> Result<(), LexerError<'a>> {
         if state.offset >= self.end {
             self.state = *state;
@@ -451,7 +460,12 @@ impl<'a> PlainCharacterCursor<'a> {
                 cursor: Cursor::Plain(*self),
             });
         }
-        let (current_char, char_len) = self.char_at(state.offset);
+        let b = self.input.as_bytes()[state.offset];
+        let (current_char, char_len) = if b < 0x80 {
+            (b as u32, 1)
+        } else {
+            self.char_at(state.offset)
+        };
         if current_char == CH_LF {
             state.line += 1;
             state.column = 0;
@@ -463,11 +477,17 @@ impl<'a> PlainCharacterCursor<'a> {
         Ok(())
     }
 
+    #[inline]
     fn update_peek(&self, state: &mut CursorState) {
         if state.offset >= self.end {
             state.peek = CH_EOF;
         } else {
-            state.peek = self.char_at(state.offset).0;
+            let b = self.input.as_bytes()[state.offset];
+            if b < 0x80 {
+                state.peek = b as u32;
+            } else {
+                state.peek = self.char_at(state.offset).0;
+            }
         }
     }
 
@@ -811,6 +831,9 @@ struct Tokenizer<'a, 'b, F: ?Sized> {
     tokenize_blocks: bool,
     tokenize_let: bool,
     interpolation_config: InterpolationConfig,
+    interp_start_first: u32,
+    interp_end_first: u32,
+    interp_is_default: bool,
     tokens: Vec<Token>,
     errors: Vec<ParseError>,
     non_normalized_icu_expressions: Vec<Token>,
@@ -841,6 +864,19 @@ where
         } else {
             Cursor::Plain(PlainCharacterCursor::new(file, range))
         };
+        let interpolation_config = options.interpolation_config.clone().unwrap_or_default();
+        let interp_start_first = interpolation_config
+            .start
+            .chars()
+            .next()
+            .map_or(u32::MAX, |c| c as u32);
+        let interp_end_first = interpolation_config
+            .end
+            .chars()
+            .next()
+            .map_or(u32::MAX, |c| c as u32);
+        let interp_is_default =
+            interpolation_config.start == "{{" && interpolation_config.end == "}}";
 
         let mut tokenizer = Self {
             cursor,
@@ -857,7 +893,10 @@ where
                 .unwrap_or(false),
             tokenize_blocks: options.tokenize_blocks.unwrap_or(true),
             tokenize_let: options.tokenize_let.unwrap_or(true),
-            interpolation_config: options.interpolation_config.clone().unwrap_or_default(),
+            interpolation_config,
+            interp_start_first,
+            interp_end_first,
+            interp_is_default,
             tokens: Vec::new(),
             errors: Vec::new(),
             non_normalized_icu_expressions: Vec::new(),
@@ -1873,6 +1912,50 @@ where
         Ok(())
     }
 
+    #[inline]
+    fn attempt_interp_start(&mut self) -> Result<bool, LexerError<'a>> {
+        if self.cursor.peek() != self.interp_start_first {
+            return Ok(false);
+        }
+        if self.interp_is_default {
+            if self.cursor.chars_left() < 2 {
+                return Ok(false);
+            }
+            let initial = self.cursor;
+            self.cursor.advance()?;
+            if self.cursor.peek() == CH_LBRACE {
+                self.cursor.advance()?;
+                return Ok(true);
+            }
+            self.cursor = initial;
+            return Ok(false);
+        }
+        let start = self.interpolation_config.start.clone();
+        self.attempt_str(&start)
+    }
+
+    #[inline]
+    fn attempt_interp_end(&mut self) -> Result<bool, LexerError<'a>> {
+        if self.cursor.peek() != self.interp_end_first {
+            return Ok(false);
+        }
+        if self.interp_is_default {
+            if self.cursor.chars_left() < 2 {
+                return Ok(false);
+            }
+            let initial = self.cursor;
+            self.cursor.advance()?;
+            if self.cursor.peek() == CH_RBRACE {
+                self.cursor.advance()?;
+                return Ok(true);
+            }
+            self.cursor = initial;
+            return Ok(false);
+        }
+        let end = self.interpolation_config.end.clone();
+        self.attempt_str(&end)
+    }
+
     fn consume_with_interpolation(
         &mut self,
         text_token_type: TokenType,
@@ -1882,11 +1965,10 @@ where
     ) -> Result<(), LexerError<'a>> {
         self.begin_token(text_token_type, None);
         let mut buf = String::new();
-        let interp_start_str = self.interpolation_config.start.clone();
 
         while !end_predicate(self) {
             let current = self.cursor;
-            if self.attempt_str(&interp_start_str)? {
+            if self.attempt_interp_start()? {
                 let processed = self.process_carriage_returns(&buf);
                 self.end_token(vec![processed], Some(current))?;
                 buf.clear();
@@ -1920,12 +2002,9 @@ where
         interpolation_start: Cursor<'a>,
         premature_end_predicate: Option<&dyn Fn(&mut Self) -> bool>,
     ) -> Result<(), LexerError<'a>> {
-        let interp_start_str = self.interpolation_config.start.clone();
-        let interp_end_str = self.interpolation_config.end.clone();
-
         let mut parts = Vec::with_capacity(3);
         self.begin_token(interpolation_token_type, Some(interpolation_start));
-        parts.push(interp_start_str);
+        parts.push(self.interpolation_config.start.clone());
 
         let expression_start = self.cursor;
         let mut in_quote: Option<u32> = None;
@@ -1945,12 +2024,12 @@ where
             }
 
             if in_quote.is_none() {
-                if self.attempt_str(&interp_end_str)? {
+                if self.attempt_interp_end()? {
                     parts.push(self.get_processed_chars(&expression_start, &current));
-                    parts.push(interp_end_str);
+                    parts.push(self.interpolation_config.end.clone());
                     self.end_token(parts, None)?;
                     return Ok(());
-                } else if self.attempt_str("//")? {
+                } else if self.cursor.peek() == CH_SLASH && self.attempt_str("//")? {
                     in_comment = true;
                 }
             }
@@ -2044,8 +2123,7 @@ where
             return false;
         }
         let start = self.cursor;
-        let interp_start = self.interpolation_config.start.clone();
-        let is_interpolation = self.attempt_str(&interp_start).unwrap_or(false);
+        let is_interpolation = self.attempt_interp_start().unwrap_or(false);
         self.cursor = start;
         !is_interpolation
     }

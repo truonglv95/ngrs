@@ -1185,7 +1185,8 @@ impl CompilationPipeline {
         let l4: &'static Layer4<'static> = unsafe { &*layer4_ptr };
 
         let program_driver =
-            TsCreateProgramDriver::from_program(program, vec!["ngtypecheck".to_owned()]);
+            TsCreateProgramDriver::from_program(program, vec!["ngtypecheck".to_owned()])
+                .with_reuse_original_source_files(!program.single_threaded());
         let ng_module_index =
             NgModuleIndexImpl::new(Rc::clone(&l1.meta_reader), Rc::clone(&l1.local_meta_registry));
         let template_type_checker: Box<dyn TemplateTypeChecker + 'static> =
@@ -1243,6 +1244,70 @@ impl CompilationPipeline {
     }
 }
 
+/// Env-gated phase profiler (`NGRS_PHASE_TIMING=1`) printing wall-clock ms & macOS RSS.
+pub(crate) fn phase_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NGRS_PHASE_TIMING").is_some())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn current_and_max_rss_mib() -> (f64, f64) {
+    #[repr(C)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [u32; 2],
+        system_time: [u32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut MachTaskBasicInfo,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    let kr = unsafe {
+        task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            info.as_mut_ptr(),
+            &raw mut count,
+        )
+    };
+    if kr == 0 {
+        let info = unsafe { info.assume_init() };
+        (
+            info.resident_size as f64 / (1024.0 * 1024.0),
+            info.resident_size_max as f64 / (1024.0 * 1024.0),
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn current_and_max_rss_mib() -> (f64, f64) {
+    (0.0, 0.0)
+}
+
+pub(crate) fn log_phase(label: &str, timer: &mut std::time::Instant) {
+    if !phase_timing_enabled() {
+        return;
+    }
+    let ms = timer.elapsed().as_secs_f64() * 1000.0;
+    let (cur_mib, max_mib) = current_and_max_rss_mib();
+    eprintln!("[NGRS_PHASE] {label:<42} {ms:>8.2} ms | cur_rss={cur_mib:>7.1} MiB | max_rss={max_mib:>7.1} MiB");
+    *timer = std::time::Instant::now();
+}
+
 // ============================================================================
 // NgCompiler Orchestrator
 // ============================================================================
@@ -1252,6 +1317,7 @@ impl CompilationPipeline {
 /// Mirrors `NgCompiler` in `@angular/compiler-cli/src/ngtsc/core/src/compiler.ts`.
 pub struct NgCompiler {
     program: &'static Program,
+    abs_path_to_sf: FxHashMap<AbsoluteFsPath, P<SourceFile>>,
     options: NgCompilerOptions,
     is_core: bool,
     pipeline: Option<CompilationPipeline>,
@@ -1339,8 +1405,17 @@ impl NgCompiler {
             .is_core
             .unwrap_or_else(|| detect_is_angular_core_package(program));
 
+        let mut abs_path_to_sf = FxHashMap::with_capacity_and_hasher(
+            program.get_source_files().len(),
+            rustc_hash::FxBuildHasher,
+        );
+        for &sf in program.get_source_files() {
+            abs_path_to_sf.insert(source_file_to_abs_path(&sf), sf);
+        }
+
         Self {
             program,
+            abs_path_to_sf,
             options,
             is_core,
             pipeline: None,
@@ -1717,8 +1792,8 @@ impl NgCompiler {
 
         let _ = NOOP_PERF_RECORDER.phase(PerfPhase::Analysis);
 
-        let is_parallel_analysis =
-            !program.single_threaded() && project_files.len() > 4 && !can_preprocess_resources;
+        let is_parallel_analysis = !program.single_threaded() && project_files.len() > 1;
+        let mut sub_t = std::time::Instant::now();
 
         if is_parallel_analysis {
             let adapter_ref: &dyn NgCompilerAdapter = unsafe { &*adapter_ptr };
@@ -1728,6 +1803,7 @@ impl NgCompiler {
                 .preparse_component_templates_parallel(&project_files, &|reqs| {
                     adapter_ref.preload_resources_parallel(reqs);
                 });
+            log_phase("  03a_preparse_and_preload_parallel", &mut sub_t);
         }
         // 1. Analyze all non-.d.ts project files (`detect` -> `analyze` -> `symbol` -> `register`)
         for &sf in &project_files {
@@ -1737,6 +1813,7 @@ impl NgCompiler {
                 pipeline.l4_mut().trait_compiler.analyze_sync(sf);
             }
         }
+        log_phase("  03b_analyze_all_files", &mut sub_t);
 
         // 1b. Register every analyzed primary SemanticSymbol into `SemanticDepGraphUpdater`
         //     BEFORE `resolve()` runs, so `get_semantic_reference` during `resolve()` links to
@@ -1759,7 +1836,9 @@ impl NgCompiler {
         }
 
         // 2. Whole-program resolution (`resolve` on all analyzed records)
+        let mut res_t = std::time::Instant::now();
         pipeline.l4_mut().trait_compiler.resolve();
+        log_phase("  03c_trait_compiler_resolve", &mut res_t);
 
         // 3. Populate `SimpleTemplateUsageTracker` from resolved `ComponentSymbol`s so
         //    `SourceFileValidator` (`UnusedStandaloneImportsRule`) knows every directive and pipe
@@ -1911,14 +1990,18 @@ impl NgCompiler {
         > = FxHashMap::default();
 
         if effective_mode != CompilationMode::Local {
+            let mut diag_t = std::time::Instant::now();
             if let Some(pipeline) = &mut self.pipeline {
                 pipeline
                     .layer5
                     .template_type_checker
                     .generate_all_type_check_blocks();
             }
+            log_phase("  03d_generate_all_tcb_and_tc_prog", &mut diag_t);
             precomputed_shim_diags = self.populate_whole_program_diagnostics(&checked_files);
+            log_phase("  03e_populate_whole_prog_diags", &mut diag_t);
             all.extend(self.collect_global_ts_diagnostics());
+            log_phase("  03f_collect_global_ts_diags", &mut diag_t);
         }
 
         // Per-file TypeScript diagnostics (instant cache hit when populated above)
@@ -1978,6 +2061,7 @@ impl NgCompiler {
                 }
 
                 if run_extended && !uncached_entries.is_empty() {
+                    let mut ext_t = std::time::Instant::now();
                     let trait_compiler = unsafe { &(*pipeline.layer4).trait_compiler };
                     let ttc = &mut *pipeline.layer5.template_type_checker;
                     let mut ext_checker =
@@ -1994,6 +2078,7 @@ impl NgCompiler {
                             }
                         }
                     });
+                    log_phase("  03g_extended_template_checker", &mut ext_t);
                 }
 
                 for (sf, per_file_ng) in uncached_entries {
@@ -2185,356 +2270,373 @@ impl NgCompiler {
         let case_sensitive = self.adapter.use_case_sensitive_file_names();
 
         let is_parallel = !self.program.single_threaded();
-
-        // Step 1A: Parallel precompilation of `@Component` 75-phase template IR + `ShadowCss`
-        // across all worker threads when emitting multiple JS files in multi-threaded mode.
-        let mut precomputed_pools = if is_parallel
-            && !emit_declaration_only
-            && files_to_emit.len() > 1
-            && custom_transformers.is_none()
-        {
-            let pipeline = self.pipeline.as_ref().expect("pipeline initialized");
-            pipeline
-                .l4()
-                .trait_compiler
-                .precompile_components_parallel(&files_to_emit, is_closure)
-        } else {
-            FxHashMap::default()
-        };
-
-        // Step 1B: Run `ivy_source_file_transformer` on every non-skipped emittable project `.ts` file!
-        #[allow(clippy::items_after_statements)]
-        struct PendingJsEmit {
-            orig_sf: P<SourceFile>,
-            transformed_sf: P<SourceFile>,
-            emit_ctx: P<tsrs_printer::EmitContext>,
-            raw_overrides: Vec<(String, String)>,
-            recorded_comments:
-                Option<crate::translator::typescript_ast_factory::RecordedSyntheticComments>,
-            js_out_path: String,
-        }
-        let mut pending_js_emits: Vec<PendingJsEmit> = if !emit_declaration_only {
-            Vec::with_capacity(files_to_emit.len())
-        } else {
-            Vec::new()
-        };
-        let has_custom_ts_transformers =
-            custom_transformers.is_some_and(|c| !c.before_ts.is_empty() || !c.after_ts.is_empty());
-
-        // Clear any leftover thread-local `$localize` overrides and recorded comments prior to per-file AST translation.
-        let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
-        crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
-
-        for &sf in &files_to_emit {
-            let emit_ctx = tsrs_printer::new_emit_context();
-            let mut default_import_tracker = DefaultImportTracker::new();
-            let precomputed_constant_pool = precomputed_pools.remove(&sf);
-
-            let transformed_sf = {
-                let pipeline = self.pipeline.as_mut().expect("pipeline initialized");
-                let l1 = unsafe { &*pipeline.layer1 };
-                let l2 = unsafe { &*pipeline.layer2 };
-                let extra_imports_borrow = l1
-                    .local_extra_imports_tracker
-                    .as_ref()
-                    .map(|rc| rc.borrow());
-
-                let mut input_sf = sf;
-                if let Some(custom) = custom_transformers {
-                    for before in &custom.before_ts {
-                        input_sf = before(input_sf, emit_ctx);
-                    }
-                }
-
-                let mut transformed = ivy_source_file_transformer(
-                    input_sf,
-                    &mut pipeline.l4_mut().trait_compiler,
-                    &l1.reflector,
-                    IvyTransformOptions {
-                        import_rewriter: None,
-                        default_import_tracker: Some(&mut default_import_tracker),
-                        local_compilation_extra_imports_tracker: extra_imports_borrow.as_deref(),
-                        perf: &NOOP_PERF_RECORDER,
-                        is_core,
-                        is_closure_compiler_enabled: is_closure,
-                        emit_declaration_only,
-                        ref_emitter: Some(&l2.ref_emitter),
-                        enable_type_reification: false,
-                        target,
-                        emit_context: Some(emit_ctx),
-                        precomputed_constant_pool,
-                    },
-                );
-
-                if !emit_declaration_only {
-                    transformed = alias_transform(
-                        transformed,
-                        pipeline.l4().trait_compiler.export_statements(),
-                        Some(emit_ctx),
-                    );
-
-                    if support_jit && !l1.jit_declaration_registry.is_empty() {
-                        let jit_reg = &l1.jit_declaration_registry;
-                        let orig_file = sf;
-                        let mut filter = |node: P<tsrs_ast::Node>| -> bool {
-                            let orig = emit_ctx
-                                .most_original(Some(node))
-                                .filter(|&n| tsrs_ast::is_class_declaration(n))
-                                .unwrap_or(node);
-                            if let Some(cls) = ClassDeclaration::try_from_node(orig) {
-                                if jit_reg.is_jit_declaration(&cls) {
-                                    return true;
-                                }
-                                // If an earlier pass updated `ClassDeclaration` without recording
-                                // `set_original`, match by class name against top-level classes in `sf`.
-                                for &stmt in orig_file.statements().nodes() {
-                                    if let Some(orig_cls) = ClassDeclaration::try_from_node(stmt)
-                                        && orig_cls.name == cls.name
-                                        && jit_reg.is_jit_declaration(&orig_cls)
-                                    {
-                                        return true;
-                                    }
-                                }
-                            }
-                            false
-                        };
-                        transformed = angular_jit_application_transform(
-                            transformed,
-                            &l1.reflector,
-                            is_core,
-                            Some(&mut filter),
-                            &mut emit_diagnostics,
-                            Some(emit_ctx),
-                        );
-                    }
-                    if is_closure {
-                        transformed =
-                            wrap_closure_metadata_provider_functions(transformed, emit_ctx);
-                    }
-                    transformed = default_import_tracker
-                        .preserve_used_imports_in_source_file(transformed, emit_ctx);
-
-                    if let Some(custom) = custom_transformers {
-                        for after in &custom.after_ts {
-                            transformed = after(transformed, emit_ctx);
-                        }
-                    }
-                }
-
-                transformed
+        let mut emit_t = std::time::Instant::now();
+        let emit_chunk_size =
+            if is_parallel && !emit_declaration_only && custom_transformers.is_none() {
+                128
+            } else {
+                files_to_emit.len().max(1)
             };
 
-            let raw_overrides =
-                crate::translator::typescript_ast_factory::take_raw_template_overrides();
-            let drained_comments =
-                crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
-            let recorded_comments = (!has_custom_ts_transformers).then_some(drained_comments);
+        for emit_chunk in files_to_emit.chunks(emit_chunk_size) {
+            // Step 1A: Parallel precompilation of `@Component` 75-phase template IR + `ShadowCss`
+            // across all worker threads when emitting multiple JS files in multi-threaded mode.
+            let mut precomputed_pools = if is_parallel
+                && !emit_declaration_only
+                && emit_chunk.len() > 1
+                && custom_transformers.is_none()
+            {
+                let pipeline = self.pipeline.as_ref().expect("pipeline initialized");
+                pipeline
+                    .l4()
+                    .trait_compiler
+                    .precompile_components_parallel(emit_chunk, is_closure)
+            } else {
+                FxHashMap::default()
+            };
+            log_phase("  04a_emit_precompile_parallel", &mut emit_t);
 
-            if !emit_declaration_only {
-                let js_out_path = compute_js_output_path(sf, &ts_options, self.program);
-                pending_js_emits.push(PendingJsEmit {
-                    orig_sf: sf,
-                    transformed_sf,
-                    emit_ctx,
-                    raw_overrides,
-                    recorded_comments,
-                    js_out_path,
-                });
+            // Step 1B: Run `ivy_source_file_transformer` on every non-skipped emittable project `.ts` file!
+            #[allow(clippy::items_after_statements)]
+            struct PendingJsEmit {
+                orig_sf: P<SourceFile>,
+                transformed_sf: P<SourceFile>,
+                emit_ctx: P<tsrs_printer::EmitContext>,
+                raw_overrides: Vec<(String, String)>,
+                recorded_comments:
+                    Option<crate::translator::typescript_ast_factory::RecordedSyntheticComments>,
+                js_out_path: String,
             }
-        }
+            let mut pending_js_emits: Vec<PendingJsEmit> = if !emit_declaration_only {
+                Vec::with_capacity(emit_chunk.len())
+            } else {
+                Vec::new()
+            };
+            let has_custom_ts_transformers = custom_transformers
+                .is_some_and(|c| !c.before_ts.is_empty() || !c.after_ts.is_empty());
 
-        // Step 1C: Lower TS -> JS, restore synthetic pure/closure comments, print JS, and write!
-        if !pending_js_emits.is_empty() {
-            let legacy_i18n = self.options.enable_i18n_legacy_message_id_format;
-            let prog_has_const_enums = program_declares_const_enum(self.program);
-            let warm_tc_prog_opt = self.pipeline.as_ref().and_then(|pipe| {
-                let ttc = &*pipe.layer5.template_type_checker;
-                let tc_prog = ttc.get_type_check_program();
-                (!std::ptr::eq(tc_prog, self.program) && !ttc.has_any_inline_type_check_blocks())
+            // Clear any leftover thread-local `$localize` overrides and recorded comments prior to per-file AST translation.
+            let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
+            crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
+
+            for &sf in emit_chunk {
+                let emit_ctx = tsrs_printer::new_emit_context();
+                let mut default_import_tracker = DefaultImportTracker::new();
+                let precomputed_constant_pool = precomputed_pools.remove(&sf);
+
+                let transformed_sf = {
+                    let pipeline = self.pipeline.as_mut().expect("pipeline initialized");
+                    let l1 = unsafe { &*pipeline.layer1 };
+                    let l2 = unsafe { &*pipeline.layer2 };
+                    let extra_imports_borrow = l1
+                        .local_extra_imports_tracker
+                        .as_ref()
+                        .map(|rc| rc.borrow());
+
+                    let mut input_sf = sf;
+                    if let Some(custom) = custom_transformers {
+                        for before in &custom.before_ts {
+                            input_sf = before(input_sf, emit_ctx);
+                        }
+                    }
+
+                    let mut transformed = ivy_source_file_transformer(
+                        input_sf,
+                        &mut pipeline.l4_mut().trait_compiler,
+                        &l1.reflector,
+                        IvyTransformOptions {
+                            import_rewriter: None,
+                            default_import_tracker: Some(&mut default_import_tracker),
+                            local_compilation_extra_imports_tracker: extra_imports_borrow.as_deref(),
+                            perf: &NOOP_PERF_RECORDER,
+                            is_core,
+                            is_closure_compiler_enabled: is_closure,
+                            emit_declaration_only,
+                            ref_emitter: Some(&l2.ref_emitter),
+                            enable_type_reification: false,
+                            target,
+                            emit_context: Some(emit_ctx),
+                            precomputed_constant_pool,
+                        },
+                    );
+
+                    if !emit_declaration_only {
+                        transformed = alias_transform(
+                            transformed,
+                            pipeline.l4().trait_compiler.export_statements(),
+                            Some(emit_ctx),
+                        );
+
+                        if support_jit && !l1.jit_declaration_registry.is_empty() {
+                            let jit_reg = &l1.jit_declaration_registry;
+                            let orig_file = sf;
+                            let mut filter = |node: P<tsrs_ast::Node>| -> bool {
+                                let orig = emit_ctx
+                                    .most_original(Some(node))
+                                    .filter(|&n| tsrs_ast::is_class_declaration(n))
+                                    .unwrap_or(node);
+                                if let Some(cls) = ClassDeclaration::try_from_node(orig) {
+                                    if jit_reg.is_jit_declaration(&cls) {
+                                        return true;
+                                    }
+                                    // If an earlier pass updated `ClassDeclaration` without recording
+                                    // `set_original`, match by class name against top-level classes in `sf`.
+                                    for &stmt in orig_file.statements().nodes() {
+                                        if let Some(orig_cls) = ClassDeclaration::try_from_node(stmt)
+                                            && orig_cls.name == cls.name
+                                            && jit_reg.is_jit_declaration(&orig_cls)
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                false
+                            };
+                            transformed = angular_jit_application_transform(
+                                transformed,
+                                &l1.reflector,
+                                is_core,
+                                Some(&mut filter),
+                                &mut emit_diagnostics,
+                                Some(emit_ctx),
+                            );
+                        }
+                        if is_closure {
+                            transformed =
+                                wrap_closure_metadata_provider_functions(transformed, emit_ctx);
+                        }
+                        transformed = default_import_tracker
+                            .preserve_used_imports_in_source_file(transformed, emit_ctx);
+
+                        if let Some(custom) = custom_transformers {
+                            for after in &custom.after_ts {
+                                transformed = after(transformed, emit_ctx);
+                            }
+                        }
+                    }
+
+                    transformed
+                };
+
+                let raw_overrides =
+                    crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                let drained_comments =
+                    crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
+                let recorded_comments = (!has_custom_ts_transformers).then_some(drained_comments);
+
+                if !emit_declaration_only {
+                    let js_out_path = compute_js_output_path(sf, &ts_options, self.program);
+                    pending_js_emits.push(PendingJsEmit {
+                        orig_sf: sf,
+                        transformed_sf,
+                        emit_ctx,
+                        raw_overrides,
+                        recorded_comments,
+                        js_out_path,
+                    });
+                }
+            }
+
+            log_phase("  04b_emit_ivy_sf_transformer", &mut emit_t);
+            // Step 1C: Lower TS -> JS, restore synthetic pure/closure comments, print JS, and write!
+            if !pending_js_emits.is_empty() {
+                let legacy_i18n = self.options.enable_i18n_legacy_message_id_format;
+                let prog_has_const_enums = program_declares_const_enum(self.program);
+                let warm_tc_prog_opt = self.pipeline.as_ref().and_then(|pipe| {
+                    let ttc = &*pipe.layer5.template_type_checker;
+                    let tc_prog = ttc.get_type_check_program();
+                    (!std::ptr::eq(tc_prog, self.program)
+                        && !ttc.has_any_inline_type_check_blocks())
                     .then_some(tc_prog)
-            });
+                });
 
-            if is_parallel && pending_js_emits.len() > 1 {
-                use rayon::prelude::*;
+                if is_parallel && pending_js_emits.len() > 1 {
+                    use rayon::prelude::*;
 
-                let program = self.program;
-                let lowered_slots: Vec<Mutex<Option<P<SourceFile>>>> = (0..pending_js_emits.len())
-                    .map(|_| Mutex::new(None))
-                    .collect();
-
-                let mut syntactic_indices: Vec<usize> = Vec::with_capacity(pending_js_emits.len());
-                let mut checker_indices: Vec<usize> = Vec::new();
-                for (idx, p) in pending_js_emits.iter().enumerate() {
-                    if can_lower_sf_syntactically(
-                        p.transformed_sf,
-                        &ts_options,
-                        prog_has_const_enums,
-                    ) {
-                        syntactic_indices.push(idx);
-                    } else {
-                        checker_indices.push(idx);
-                    }
-                }
-
-                if !syntactic_indices.is_empty() {
-                    tsrs_compiler::worker_pool().install(|| {
-                        syntactic_indices.par_iter().for_each(|&idx| {
-                            tsrs_ast::use_id_blocks();
-                            let p = &pending_js_emits[idx];
-                            let js_sf = lower_transformed_sf_syntactic(
-                                program,
-                                p.transformed_sf,
-                                ts_options,
-                                p.emit_ctx,
-                            );
-                            *lowered_slots[idx].lock().unwrap() = Some(js_sf);
-                        });
-                    });
-                }
-
-                if !checker_indices.is_empty() {
-                    let chosen_prog = warm_tc_prog_opt.filter(|tc_prog| {
-                        checker_indices.iter().all(|&idx| {
-                            let orig_sf = pending_js_emits[idx].orig_sf;
-                            tc_prog
-                                .get_source_file_by_path(orig_sf.path())
-                                .is_some_and(|tc_sf| tc_sf.text() == orig_sf.text())
-                        })
-                    });
-                    if let Some(tc_prog) = chosen_prog {
-                        let tc_sfs: Vec<P<SourceFile>> = checker_indices
-                            .iter()
-                            .map(|&idx| {
-                                tc_prog
-                                    .get_source_file_by_path(pending_js_emits[idx].orig_sf.path())
-                                    .expect("verified above")
-                            })
+                    let program = self.program;
+                    let lowered_slots: Vec<Mutex<Option<P<SourceFile>>>> =
+                        (0..pending_js_emits.len())
+                            .map(|_| Mutex::new(None))
                             .collect();
-                        tc_prog.bind_source_files();
-                        tc_prog.for_each_checker_group(&tc_sfs, |checker, group_idx, _| {
-                            tsrs_ast::use_id_blocks();
-                            let orig_idx = checker_indices[group_idx];
-                            let p = &pending_js_emits[orig_idx];
-                            let js_sf = lower_transformed_sf_with_checker(
-                                program,
-                                checker,
-                                p.transformed_sf,
-                                ts_options,
-                                p.emit_ctx,
-                            );
-                            *lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
-                        });
-                    } else {
-                        let orig_sfs: Vec<P<SourceFile>> = checker_indices
-                            .iter()
-                            .map(|&idx| pending_js_emits[idx].orig_sf)
-                            .collect();
-                        program.bind_source_files();
-                        program.for_each_checker_group(&orig_sfs, |checker, group_idx, _| {
-                            tsrs_ast::use_id_blocks();
-                            let orig_idx = checker_indices[group_idx];
-                            let p = &pending_js_emits[orig_idx];
-                            let js_sf = lower_transformed_sf_with_checker(
-                                program,
-                                checker,
-                                p.transformed_sf,
-                                ts_options,
-                                p.emit_ctx,
-                            );
-                            *lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
-                        });
+
+                    let mut syntactic_indices: Vec<usize> =
+                        Vec::with_capacity(pending_js_emits.len());
+                    let mut checker_indices: Vec<usize> = Vec::new();
+                    for (idx, p) in pending_js_emits.iter().enumerate() {
+                        if can_lower_sf_syntactically(
+                            p.transformed_sf,
+                            &ts_options,
+                            prog_has_const_enums,
+                        ) {
+                            syntactic_indices.push(idx);
+                        } else {
+                            checker_indices.push(idx);
+                        }
                     }
-                }
 
-                let lowered_pairs: Vec<(PendingJsEmit, P<SourceFile>)> = pending_js_emits
-                    .into_iter()
-                    .zip(lowered_slots)
-                    .map(|(p, slot)| {
-                        let js_sf = slot.into_inner().unwrap().unwrap_or(p.transformed_sf);
-                        (p, js_sf)
-                    })
-                    .collect();
-
-                let js_writes: Vec<(P<SourceFile>, String, String)> =
-                    tsrs_compiler::worker_pool().install(|| {
-                        lowered_pairs
-                            .into_par_iter()
-                            .map(|(p, js_sf)| {
+                    if !syntactic_indices.is_empty() {
+                        tsrs_compiler::worker_pool().install(|| {
+                            syntactic_indices.par_iter().for_each(|&idx| {
                                 tsrs_ast::use_id_blocks();
-                                let js_text = print_lowered_js_with_comments(
+                                let p = &pending_js_emits[idx];
+                                let js_sf = lower_transformed_sf_syntactic(
+                                    program,
                                     p.transformed_sf,
-                                    js_sf,
                                     ts_options,
                                     p.emit_ctx,
-                                    is_closure,
-                                    legacy_i18n,
-                                    &p.raw_overrides,
-                                    p.recorded_comments.as_ref(),
                                 );
-                                (p.orig_sf, p.js_out_path, js_text)
-                            })
-                            .collect()
-                    });
+                                *lowered_slots[idx].lock().unwrap() = Some(js_sf);
+                            });
+                        });
+                    }
 
-                let disk_batch: Vec<(String, String)> = js_writes
-                    .iter()
-                    .map(|(_, path, text)| (path.clone(), text.clone()))
-                    .collect();
-                let _ = self.adapter.write_files(&disk_batch, true);
-
-                for (orig_sf, out_path, js_text) in js_writes {
-                    emitted_files.insert(out_path, js_text);
-                    self.incremental.record_successful_emit(orig_sf);
-                }
-            } else {
-                for p in pending_js_emits {
-                    let js_text = if can_lower_sf_syntactically(
-                        p.transformed_sf,
-                        &ts_options,
-                        prog_has_const_enums,
-                    ) {
-                        let js_sf = lower_transformed_sf_syntactic(
-                            self.program,
-                            p.transformed_sf,
-                            ts_options,
-                            p.emit_ctx,
-                        );
-                        print_lowered_js_with_comments(
-                            p.transformed_sf,
-                            js_sf,
-                            ts_options,
-                            p.emit_ctx,
-                            is_closure,
-                            legacy_i18n,
-                            &p.raw_overrides,
-                            p.recorded_comments.as_ref(),
-                        )
-                    } else {
-                        let active_prog = warm_tc_prog_opt
-                            .filter(|tc_prog| {
+                    if !checker_indices.is_empty() {
+                        let chosen_prog = warm_tc_prog_opt.filter(|tc_prog| {
+                            checker_indices.iter().all(|&idx| {
+                                let orig_sf = pending_js_emits[idx].orig_sf;
                                 tc_prog
-                                    .get_source_file_by_path(p.orig_sf.path())
-                                    .is_some_and(|tc_sf| tc_sf.text() == p.orig_sf.text())
+                                    .get_source_file_by_path(orig_sf.path())
+                                    .is_some_and(|tc_sf| tc_sf.text() == orig_sf.text())
                             })
-                            .unwrap_or(self.program);
-                        emit_js_with_program_and_comments(
-                            active_prog,
+                        });
+                        if let Some(tc_prog) = chosen_prog {
+                            let tc_sfs: Vec<P<SourceFile>> = checker_indices
+                                .iter()
+                                .map(|&idx| {
+                                    tc_prog
+                                        .get_source_file_by_path(
+                                            pending_js_emits[idx].orig_sf.path(),
+                                        )
+                                        .expect("verified above")
+                                })
+                                .collect();
+                            tc_prog.bind_source_files();
+                            tc_prog.for_each_checker_group(&tc_sfs, |checker, group_idx, _| {
+                                tsrs_ast::use_id_blocks();
+                                let orig_idx = checker_indices[group_idx];
+                                let p = &pending_js_emits[orig_idx];
+                                let js_sf = lower_transformed_sf_with_checker(
+                                    program,
+                                    checker,
+                                    p.transformed_sf,
+                                    ts_options,
+                                    p.emit_ctx,
+                                );
+                                *lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
+                            });
+                        } else {
+                            let orig_sfs: Vec<P<SourceFile>> = checker_indices
+                                .iter()
+                                .map(|&idx| pending_js_emits[idx].orig_sf)
+                                .collect();
+                            program.bind_source_files();
+                            program.for_each_checker_group(&orig_sfs, |checker, group_idx, _| {
+                                tsrs_ast::use_id_blocks();
+                                let orig_idx = checker_indices[group_idx];
+                                let p = &pending_js_emits[orig_idx];
+                                let js_sf = lower_transformed_sf_with_checker(
+                                    program,
+                                    checker,
+                                    p.transformed_sf,
+                                    ts_options,
+                                    p.emit_ctx,
+                                );
+                                *lowered_slots[orig_idx].lock().unwrap() = Some(js_sf);
+                            });
+                        }
+                    }
+
+                    let lowered_pairs: Vec<(PendingJsEmit, P<SourceFile>)> = pending_js_emits
+                        .into_iter()
+                        .zip(lowered_slots)
+                        .map(|(p, slot)| {
+                            let js_sf = slot.into_inner().unwrap().unwrap_or(p.transformed_sf);
+                            (p, js_sf)
+                        })
+                        .collect();
+
+                    let js_writes: Vec<(P<SourceFile>, String, String)> =
+                        tsrs_compiler::worker_pool().install(|| {
+                            lowered_pairs
+                                .into_par_iter()
+                                .map(|(p, js_sf)| {
+                                    tsrs_ast::use_id_blocks();
+                                    let js_text = print_lowered_js_with_comments(
+                                        p.transformed_sf,
+                                        js_sf,
+                                        ts_options,
+                                        p.emit_ctx,
+                                        is_closure,
+                                        legacy_i18n,
+                                        &p.raw_overrides,
+                                        p.recorded_comments.as_ref(),
+                                    );
+                                    (p.orig_sf, p.js_out_path, js_text)
+                                })
+                                .collect()
+                        });
+
+                    let disk_batch: Vec<(String, String)> = js_writes
+                        .iter()
+                        .map(|(_, path, text)| (path.clone(), text.clone()))
+                        .collect();
+                    let _ = self.adapter.write_files(&disk_batch, true);
+
+                    for (orig_sf, out_path, js_text) in js_writes {
+                        emitted_files.insert(out_path, js_text);
+                        self.incremental.record_successful_emit(orig_sf);
+                    }
+                } else {
+                    for p in pending_js_emits {
+                        let js_text = if can_lower_sf_syntactically(
                             p.transformed_sf,
-                            ts_options,
-                            p.emit_ctx,
-                            is_closure,
-                            legacy_i18n,
-                            &p.raw_overrides,
-                            p.recorded_comments.as_ref(),
-                        )
-                    };
-                    let _ = self.adapter.write_file(&p.js_out_path, &js_text);
-                    emitted_files.insert(p.js_out_path, js_text);
-                    self.incremental.record_successful_emit(p.orig_sf);
+                            &ts_options,
+                            prog_has_const_enums,
+                        ) {
+                            let js_sf = lower_transformed_sf_syntactic(
+                                self.program,
+                                p.transformed_sf,
+                                ts_options,
+                                p.emit_ctx,
+                            );
+                            print_lowered_js_with_comments(
+                                p.transformed_sf,
+                                js_sf,
+                                ts_options,
+                                p.emit_ctx,
+                                is_closure,
+                                legacy_i18n,
+                                &p.raw_overrides,
+                                p.recorded_comments.as_ref(),
+                            )
+                        } else {
+                            let active_prog = warm_tc_prog_opt
+                                .filter(|tc_prog| {
+                                    tc_prog
+                                        .get_source_file_by_path(p.orig_sf.path())
+                                        .is_some_and(|tc_sf| tc_sf.text() == p.orig_sf.text())
+                                })
+                                .unwrap_or(self.program);
+                            emit_js_with_program_and_comments(
+                                active_prog,
+                                p.transformed_sf,
+                                ts_options,
+                                p.emit_ctx,
+                                is_closure,
+                                legacy_i18n,
+                                &p.raw_overrides,
+                                p.recorded_comments.as_ref(),
+                            )
+                        };
+                        let _ = self.adapter.write_file(&p.js_out_path, &js_text);
+                        emitted_files.insert(p.js_out_path, js_text);
+                        self.incremental.record_successful_emit(p.orig_sf);
+                    }
                 }
             }
-        }
 
+            log_phase("  04c_emit_lower_and_print_js", &mut emit_t);
+        }
         // Collect any compilation-time diagnostics added by handlers during `compile_full`/`compile_partial`/`compile_local`
         if let Some(pipeline) = &self.pipeline {
             for mut diag in pipeline.l4().trait_compiler.diagnostics() {
@@ -2615,6 +2717,7 @@ impl NgCompiler {
                     write_file: Some(&capture_fn),
                 },
             );
+            log_phase("  04d_emit_ts_dts_raw", &mut emit_t);
 
             for &ts_diag in &ts_emit_res.diagnostics {
                 if self.effective_compilation_mode() == CompilationMode::Local {
@@ -2801,6 +2904,7 @@ impl NgCompiler {
             }
         }
 
+        log_phase("  04e_emit_dts_ivy_transform_print", &mut emit_t);
         if let Some(trace_path) = &self.options.trace_performance {
             let perf_json = "{\n  \"events\": {},\n  \"phases\": {},\n  \"memory\": {}\n}";
             let _ = self.adapter.write_file(trace_path, perf_json);
@@ -3178,11 +3282,7 @@ impl NgCompiler {
             return Some(sf);
         }
         let target_abs = path_str_to_abs_path(file_name);
-        self.program
-            .get_source_files()
-            .iter()
-            .copied()
-            .find(|&sf| source_file_to_abs_path(&sf) == target_abs)
+        self.abs_path_to_sf.get(&target_abs).copied()
     }
 
     /// Populates whole-program TypeScript diagnostics (`self.ts_diagnostics_cache` and

@@ -35,7 +35,7 @@ impl OpId {
 enum NodePayload<T> {
     Head,
     Tail,
-    Item(T),
+    Item(Box<T>),
     Free(Option<usize>),
 }
 
@@ -194,6 +194,7 @@ impl<T> OpList<T> {
     }
 
     fn alloc_node(&mut self, op: T) -> usize {
+        let boxed = Box::new(op);
         if let Some(free_idx) = self.free_head {
             let NodePayload::Free(next_free) = self.nodes[free_idx].payload else {
                 unreachable!("free list must only point to Free nodes")
@@ -202,7 +203,7 @@ impl<T> OpList<T> {
             self.nodes[free_idx] = OpNode {
                 prev: None,
                 next: None,
-                payload: NodePayload::Item(op),
+                payload: NodePayload::Item(boxed),
             };
             free_idx
         } else {
@@ -210,7 +211,7 @@ impl<T> OpList<T> {
             self.nodes.push(OpNode {
                 prev: None,
                 next: None,
-                payload: NodePayload::Item(op),
+                payload: NodePayload::Item(boxed),
             });
             idx
         }
@@ -377,7 +378,7 @@ impl<T> OpList<T> {
         self.len -= 1;
 
         match old_payload {
-            NodePayload::Item(item) => item,
+            NodePayload::Item(item) => *item,
             _ => unreachable!("non-end owned node must contain Item"),
         }
     }
@@ -396,7 +397,7 @@ impl<T> OpList<T> {
             "AssertionError: illegal operation on list head or tail"
         );
         match &mut self.nodes[id.index].payload {
-            NodePayload::Item(existing) => std::mem::replace(existing, new_op),
+            NodePayload::Item(existing) => std::mem::replace(existing.as_mut(), new_op),
             _ => unreachable!("non-end owned node must contain Item"),
         }
     }
@@ -635,7 +636,7 @@ impl<T> Iterator for OpListIntoIter<T> {
         self.remaining -= 1;
         let payload = std::mem::replace(&mut self.nodes[idx].payload, NodePayload::Free(None));
         match payload {
-            NodePayload::Item(item) => Some(item),
+            NodePayload::Item(item) => Some(*item),
             _ => None,
         }
     }

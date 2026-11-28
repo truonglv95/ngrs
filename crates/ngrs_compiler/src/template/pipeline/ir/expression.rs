@@ -1095,81 +1095,90 @@ impl IrExpression {
     {
         match self {
             Self::StoreLet(e) => {
-                *e.value = transform_expressions_in_expression((*e.value).clone(), transform, flags);
+                *e.value =
+                    transform_expressions_in_expression(take_expr(&mut e.value), transform, flags);
             }
             Self::RestoreView(e) => {
                 if let RestoreViewTarget::Dynamic(expr) = &mut e.view {
-                    **expr = transform_expressions_in_expression((**expr).clone(), transform, flags);
+                    **expr =
+                        transform_expressions_in_expression(take_expr(expr), transform, flags);
                 }
             }
             Self::ResetView(e) => {
-                *e.expr = transform_expressions_in_expression((*e.expr).clone(), transform, flags);
+                *e.expr =
+                    transform_expressions_in_expression(take_expr(&mut e.expr), transform, flags);
             }
             Self::TwoWayBindingSet(e) => {
                 *e.target =
-                    transform_expressions_in_expression((*e.target).clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(&mut e.target), transform, flags);
                 *e.value =
-                    transform_expressions_in_expression((*e.value).clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(&mut e.value), transform, flags);
             }
             Self::PureFunction(e) => {
                 if let Some(body) = &mut e.body {
                     **body = transform_expressions_in_expression(
-                        (**body).clone(),
+                        take_expr(body),
                         transform,
                         flags | VisitorContextFlag::InChildOperation,
                     );
                 } else if let Some(fn_ref) = &mut e.fn_ref {
                     **fn_ref =
-                        transform_expressions_in_expression((**fn_ref).clone(), transform, flags);
+                        transform_expressions_in_expression(take_expr(fn_ref), transform, flags);
                 }
                 for arg in &mut e.args {
-                    *arg = transform_expressions_in_expression(arg.clone(), transform, flags);
+                    *arg = transform_expressions_in_expression(take_expr(arg), transform, flags);
                 }
             }
             Self::PipeBinding(e) => {
                 for arg in &mut e.args {
-                    *arg = transform_expressions_in_expression(arg.clone(), transform, flags);
+                    *arg = transform_expressions_in_expression(take_expr(arg), transform, flags);
                 }
             }
             Self::PipeBindingVariadic(e) => {
-                *e.args = transform_expressions_in_expression((*e.args).clone(), transform, flags);
+                *e.args =
+                    transform_expressions_in_expression(take_expr(&mut e.args), transform, flags);
             }
             Self::SafePropertyRead(e) => {
-                *e.receiver =
-                    transform_expressions_in_expression((*e.receiver).clone(), transform, flags);
+                *e.receiver = transform_expressions_in_expression(
+                    take_expr(&mut e.receiver),
+                    transform,
+                    flags,
+                );
             }
             Self::SafeKeyedRead(e) => {
-                *e.receiver =
-                    transform_expressions_in_expression((*e.receiver).clone(), transform, flags);
+                *e.receiver = transform_expressions_in_expression(
+                    take_expr(&mut e.receiver),
+                    transform,
+                    flags,
+                );
                 *e.index =
-                    transform_expressions_in_expression((*e.index).clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(&mut e.index), transform, flags);
             }
             Self::SafeNavigationMigration(e) => {
                 *e.expr = transform_expressions_in_expression(
-                    (*e.expr).clone(),
+                    take_expr(&mut e.expr),
                     transform,
                     flags | VisitorContextFlag::InSafeNavigationMigration,
                 );
             }
             Self::SafeTernary(e) => {
                 *e.guard =
-                    transform_expressions_in_expression((*e.guard).clone(), transform, flags);
-                *e.expr = transform_expressions_in_expression((*e.expr).clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(&mut e.guard), transform, flags);
+                *e.expr =
+                    transform_expressions_in_expression(take_expr(&mut e.expr), transform, flags);
             }
             Self::AssignTemporary(e) => {
-                *e.expr = transform_expressions_in_expression((*e.expr).clone(), transform, flags);
+                *e.expr =
+                    transform_expressions_in_expression(take_expr(&mut e.expr), transform, flags);
             }
             Self::ConditionalCase(e) => {
                 if let Some(case_expr) = &mut e.expr {
-                    **case_expr = transform_expressions_in_expression(
-                        (**case_expr).clone(),
-                        transform,
-                        flags,
-                    );
+                    **case_expr =
+                        transform_expressions_in_expression(take_expr(case_expr), transform, flags);
                 }
             }
             Self::ConstCollected(e) => {
-                *e.expr = transform((*e.expr).clone(), flags);
+                *e.expr = transform(take_expr(&mut e.expr), flags);
             }
             Self::ArrowFunction(e) => {
                 let inner_flags = flags
@@ -1178,6 +1187,104 @@ impl IrExpression {
                 e.ops.for_each_mut(|op| {
                     transform_expressions_in_update_op(op, transform, inner_flags);
                 });
+            }
+            Self::LexicalRead(_)
+            | Self::Reference(_)
+            | Self::ForeignContent(_)
+            | Self::BoundaryState(_)
+            | Self::Context(_)
+            | Self::TrackContext(_)
+            | Self::NextContext(_)
+            | Self::GetCurrentView(_)
+            | Self::ReadVariable(_)
+            | Self::PureFunctionParameter(_)
+            | Self::Empty(_)
+            | Self::ReadTemporary(_)
+            | Self::SlotLiteral(_)
+            | Self::ContextLetReference(_)
+            | Self::Invalid(_) => {}
+        }
+    }
+
+    /// Visits child expressions inside this [`IrExpression`] read-only without cloning.
+    pub fn visit_internal_expressions<F>(&self, visitor: &mut F, flags: VisitorContextFlag)
+    where
+        F: FnMut(&o::Expression, VisitorContextFlag),
+    {
+        match self {
+            Self::StoreLet(e) => {
+                visit_expressions_in_expression(&e.value, visitor, flags);
+            }
+            Self::RestoreView(e) => {
+                if let RestoreViewTarget::Dynamic(expr) = &e.view {
+                    visit_expressions_in_expression(expr, visitor, flags);
+                }
+            }
+            Self::ResetView(e) => {
+                visit_expressions_in_expression(&e.expr, visitor, flags);
+            }
+            Self::TwoWayBindingSet(e) => {
+                visit_expressions_in_expression(&e.target, visitor, flags);
+                visit_expressions_in_expression(&e.value, visitor, flags);
+            }
+            Self::PureFunction(e) => {
+                if let Some(body) = &e.body {
+                    visit_expressions_in_expression(
+                        body,
+                        visitor,
+                        flags | VisitorContextFlag::InChildOperation,
+                    );
+                } else if let Some(fn_ref) = &e.fn_ref {
+                    visit_expressions_in_expression(fn_ref, visitor, flags);
+                }
+                for arg in &e.args {
+                    visit_expressions_in_expression(arg, visitor, flags);
+                }
+            }
+            Self::PipeBinding(e) => {
+                for arg in &e.args {
+                    visit_expressions_in_expression(arg, visitor, flags);
+                }
+            }
+            Self::PipeBindingVariadic(e) => {
+                visit_expressions_in_expression(&e.args, visitor, flags);
+            }
+            Self::SafePropertyRead(e) => {
+                visit_expressions_in_expression(&e.receiver, visitor, flags);
+            }
+            Self::SafeKeyedRead(e) => {
+                visit_expressions_in_expression(&e.receiver, visitor, flags);
+                visit_expressions_in_expression(&e.index, visitor, flags);
+            }
+            Self::SafeNavigationMigration(e) => {
+                visit_expressions_in_expression(
+                    &e.expr,
+                    visitor,
+                    flags | VisitorContextFlag::InSafeNavigationMigration,
+                );
+            }
+            Self::SafeTernary(e) => {
+                visit_expressions_in_expression(&e.guard, visitor, flags);
+                visit_expressions_in_expression(&e.expr, visitor, flags);
+            }
+            Self::AssignTemporary(e) => {
+                visit_expressions_in_expression(&e.expr, visitor, flags);
+            }
+            Self::ConditionalCase(e) => {
+                if let Some(case_expr) = &e.expr {
+                    visit_expressions_in_expression(case_expr, visitor, flags);
+                }
+            }
+            Self::ConstCollected(e) => {
+                visitor(&e.expr, flags);
+            }
+            Self::ArrowFunction(e) => {
+                let inner_flags = flags
+                    | VisitorContextFlag::InChildOperation
+                    | VisitorContextFlag::InArrowFunctionOperation;
+                for op in &e.ops {
+                    visit_expressions_in_update_op_with_flags(op, visitor, inner_flags);
+                }
             }
             Self::LexicalRead(_)
             | Self::Reference(_)
@@ -1297,11 +1404,8 @@ pub fn is_ir_expression(expr: &o::Expression) -> bool {
     as_ir_expression(expr).is_some()
 }
 
-/// Downcasts an [`o::Expression`] to `&IrExpression` if it wraps an IR expression.
-pub fn as_ir_expression(expr: &o::Expression) -> Option<&IrExpression> {
-    let o::Expression::WrappedNode(wrapped) = expr else {
-        return None;
-    };
+/// Downcasts an [`o::WrappedNodeExpr`] to `&IrExpression` if it wraps an IR expression.
+fn as_ir_expression_wrapped(wrapped: &o::WrappedNodeExpr) -> Option<&IrExpression> {
     if let Some(wrapper) = wrapped.node.downcast_ref::<IrExprWrapper>() {
         return Some(&wrapper.0);
     }
@@ -1311,8 +1415,21 @@ pub fn as_ir_expression(expr: &o::Expression) -> Option<&IrExpression> {
     let _ = write!(NoopFmtWrite, "{:?}", wrapped.node);
     drop(guard);
     // SAFETY: `wrapped.node` holds an `Arc` owning the `IrExprWrapper` allocation for at least the
-    // lifetime of `expr`, and `IrExprWrapper` never mutates `self.0` through shared references.
+    // lifetime of `wrapped`, and `IrExprWrapper` never mutates `self.0` through shared references.
     IR_PROBE_PTR.take().map(|ptr| unsafe { &*ptr })
+}
+
+/// Downcasts an [`o::Expression`] to `&IrExpression` if it wraps an IR expression.
+pub fn as_ir_expression(expr: &o::Expression) -> Option<&IrExpression> {
+    let o::Expression::WrappedNode(wrapped) = expr else {
+        return None;
+    };
+    as_ir_expression_wrapped(wrapped)
+}
+
+#[inline]
+fn take_expr(slot: &mut o::Expression) -> o::Expression {
+    std::mem::replace(slot, o::NULL_EXPR)
 }
 
 /// Extracts an owned [`IrExpression`] from `expr`, or returns `Err(expr)` if not an IR expression.
@@ -1412,7 +1529,7 @@ fn transform_expressions_in_interpolation<F>(
     F: FnMut(o::Expression, VisitorContextFlag) -> o::Expression,
 {
     for expr in &mut interpolation.expressions {
-        *expr = transform_expressions_in_expression(expr.clone(), transform, flags);
+        *expr = transform_expressions_in_expression(take_expr(expr), transform, flags);
     }
 }
 
@@ -1428,7 +1545,36 @@ fn transform_binding_expression<F>(
             transform_expressions_in_interpolation(interp, transform, flags);
         }
         BindingExpression::Expression(expr) => {
-            *expr = transform_expressions_in_expression(expr.clone(), transform, flags);
+            *expr = transform_expressions_in_expression(take_expr(expr), transform, flags);
+        }
+    }
+}
+
+fn visit_expressions_in_interpolation<F>(
+    interpolation: &Interpolation,
+    visitor: &mut F,
+    flags: VisitorContextFlag,
+) where
+    F: FnMut(&o::Expression, VisitorContextFlag),
+{
+    for expr in &interpolation.expressions {
+        visit_expressions_in_expression(expr, visitor, flags);
+    }
+}
+
+fn visit_binding_expression<F>(
+    binding_expr: &BindingExpression,
+    visitor: &mut F,
+    flags: VisitorContextFlag,
+) where
+    F: FnMut(&o::Expression, VisitorContextFlag),
+{
+    match binding_expr {
+        BindingExpression::Interpolation(interp) => {
+            visit_expressions_in_interpolation(interp, visitor, flags);
+        }
+        BindingExpression::Expression(expr) => {
+            visit_expressions_in_expression(expr, visitor, flags);
         }
     }
 }
@@ -1447,7 +1593,7 @@ pub fn transform_expressions_in_create_op<F>(
         }
         CreateOp::Variable(v) => {
             v.initializer =
-                transform_expressions_in_expression(v.initializer.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut v.initializer), transform, flags);
         }
         CreateOp::AnimationString(a) => {
             transform_binding_expression(&mut a.expression, transform, flags);
@@ -1478,10 +1624,10 @@ pub fn transform_expressions_in_create_op<F>(
         }
         CreateOp::ExtractedAttribute(attr) => {
             if let Some(expr) = &mut attr.expression {
-                *expr = transform_expressions_in_expression(expr.clone(), transform, flags);
+                *expr = transform_expressions_in_expression(take_expr(expr), transform, flags);
             }
             if let Some(tv) = &mut attr.trusted_value_fn {
-                *tv = transform_expressions_in_expression(tv.clone(), transform, flags);
+                *tv = transform_expressions_in_expression(take_expr(tv), transform, flags);
             }
         }
         CreateOp::RepeaterCreate(rep) => {
@@ -1492,34 +1638,35 @@ pub fn transform_expressions_in_create_op<F>(
                 });
             } else {
                 rep.track =
-                    transform_expressions_in_expression(rep.track.clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(&mut rep.track), transform, flags);
             }
             if let Some(track_fn) = &mut rep.track_by_fn {
-                *track_fn = transform_expressions_in_expression(track_fn.clone(), transform, flags);
+                *track_fn =
+                    transform_expressions_in_expression(take_expr(track_fn), transform, flags);
             }
         }
         CreateOp::Defer(d) => {
             if let Some(lc) = &mut d.loading_config {
-                *lc = transform_expressions_in_expression(lc.clone(), transform, flags);
+                *lc = transform_expressions_in_expression(take_expr(lc), transform, flags);
             }
             if let Some(pc) = &mut d.placeholder_config {
-                *pc = transform_expressions_in_expression(pc.clone(), transform, flags);
+                *pc = transform_expressions_in_expression(take_expr(pc), transform, flags);
             }
             if let Some(rf) = &mut d.resolver_fn {
-                *rf = transform_expressions_in_expression(rf.clone(), transform, flags);
+                *rf = transform_expressions_in_expression(take_expr(rf), transform, flags);
             }
         }
         CreateOp::I18nMessage(msg) => {
             for (_, expr) in &mut msg.params {
-                *expr = transform_expressions_in_expression(expr.clone(), transform, flags);
+                *expr = transform_expressions_in_expression(take_expr(expr), transform, flags);
             }
             for (_, expr) in &mut msg.postprocessing_params {
-                *expr = transform_expressions_in_expression(expr.clone(), transform, flags);
+                *expr = transform_expressions_in_expression(take_expr(expr), transform, flags);
             }
         }
         CreateOp::ForeignComponent(fc) => {
             for (_, expr) in &mut fc.props {
-                *expr = transform_expressions_in_expression(expr.clone(), transform, flags);
+                *expr = transform_expressions_in_expression(take_expr(expr), transform, flags);
             }
         }
         CreateOp::ListEnd(_)
@@ -1575,7 +1722,7 @@ pub fn transform_expressions_in_update_op<F>(
         }
         UpdateOp::ClassProp(c) => {
             c.expression =
-                transform_expressions_in_expression(c.expression.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut c.expression), transform, flags);
         }
         UpdateOp::ClassMap(c) => {
             transform_binding_expression(&mut c.expression, transform, flags);
@@ -1589,31 +1736,31 @@ pub fn transform_expressions_in_update_op<F>(
         UpdateOp::Property(p) => {
             transform_binding_expression(&mut p.expression, transform, flags);
             if let Some(san) = &mut p.sanitizer {
-                *san = transform_expressions_in_expression(san.clone(), transform, flags);
+                *san = transform_expressions_in_expression(take_expr(san), transform, flags);
             }
         }
         UpdateOp::DomProperty(p) => {
             transform_binding_expression(&mut p.expression, transform, flags);
             if let Some(san) = &mut p.sanitizer {
-                *san = transform_expressions_in_expression(san.clone(), transform, flags);
+                *san = transform_expressions_in_expression(take_expr(san), transform, flags);
             }
         }
         UpdateOp::Attribute(a) => {
             transform_binding_expression(&mut a.expression, transform, flags);
             if let Some(san) = &mut a.sanitizer {
-                *san = transform_expressions_in_expression(san.clone(), transform, flags);
+                *san = transform_expressions_in_expression(take_expr(san), transform, flags);
             }
         }
         UpdateOp::TwoWayProperty(p) => {
             p.expression =
-                transform_expressions_in_expression(p.expression.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut p.expression), transform, flags);
             if let Some(san) = &mut p.sanitizer {
-                *san = transform_expressions_in_expression(san.clone(), transform, flags);
+                *san = transform_expressions_in_expression(take_expr(san), transform, flags);
             }
         }
         UpdateOp::I18nExpression(e) => {
             e.expression =
-                transform_expressions_in_expression(e.expression.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut e.expression), transform, flags);
         }
         UpdateOp::InterpolateText(t) => {
             transform_expressions_in_interpolation(&mut t.interpolation, transform, flags);
@@ -1623,77 +1770,459 @@ pub fn transform_expressions_in_update_op<F>(
         }
         UpdateOp::Variable(v) => {
             v.initializer =
-                transform_expressions_in_expression(v.initializer.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut v.initializer), transform, flags);
         }
         UpdateOp::Conditional(c) => {
             for cond in &mut c.conditions {
                 if let Some(expr) = &mut cond.expr {
-                    **expr = transform_expressions_in_expression((**expr).clone(), transform, flags);
+                    **expr =
+                        transform_expressions_in_expression(take_expr(expr), transform, flags);
                 }
             }
             if let Some(proc_expr) = &mut c.processed {
                 *proc_expr =
-                    transform_expressions_in_expression(proc_expr.clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(proc_expr), transform, flags);
             }
             if let Some(ctx_val) = &mut c.context_value {
-                *ctx_val = transform_expressions_in_expression(ctx_val.clone(), transform, flags);
+                *ctx_val =
+                    transform_expressions_in_expression(take_expr(ctx_val), transform, flags);
             }
         }
         UpdateOp::Boundary(b) => {
             for cond in &mut b.conditions {
                 if let Some(expr) = &mut cond.expr {
-                    **expr = transform_expressions_in_expression((**expr).clone(), transform, flags);
+                    **expr =
+                        transform_expressions_in_expression(take_expr(expr), transform, flags);
                 }
             }
             if let Some(proc_expr) = &mut b.processed {
                 *proc_expr =
-                    transform_expressions_in_expression(proc_expr.clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(proc_expr), transform, flags);
             }
         }
         UpdateOp::Repeater(r) => {
             r.collection =
-                transform_expressions_in_expression(r.collection.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut r.collection), transform, flags);
         }
         UpdateOp::DeferWhen(w) => {
-            w.expr = transform_expressions_in_expression(w.expr.clone(), transform, flags);
+            w.expr = transform_expressions_in_expression(take_expr(&mut w.expr), transform, flags);
         }
         UpdateOp::StoreLet(s) => {
-            s.value = transform_expressions_in_expression(s.value.clone(), transform, flags);
+            s.value =
+                transform_expressions_in_expression(take_expr(&mut s.value), transform, flags);
         }
         UpdateOp::ListEnd(_) | UpdateOp::Advance(_) | UpdateOp::I18nApply(_) | UpdateOp::Control(_) => {}
     }
 }
 
-/// Visits all expressions in a [`CreateOp`] read-only.
+/// Visits all expressions in a [`CreateOp`] read-only without cloning.
 pub fn visit_expressions_in_create_op<F>(op: &CreateOp, mut visitor: F)
 where
     F: FnMut(&o::Expression, VisitorContextFlag),
 {
-    let mut cloned = op.clone();
-    transform_expressions_in_create_op(
-        &mut cloned,
-        &mut |expr, flags| {
-            visitor(&expr, flags);
-            expr
-        },
-        VisitorContextFlag::None,
-    );
+    let flags = VisitorContextFlag::None;
+    match op {
+        CreateOp::Statement(s) => {
+            visit_expressions_in_statement(&s.statement, &mut visitor, flags);
+        }
+        CreateOp::Variable(v) => {
+            visit_expressions_in_expression(&v.initializer, &mut visitor, flags);
+        }
+        CreateOp::AnimationString(a) => {
+            visit_binding_expression(&a.expression, &mut visitor, flags);
+        }
+        CreateOp::Animation(a) => {
+            let child_flags = flags | VisitorContextFlag::InChildOperation;
+            for inner in &a.handler_ops {
+                visit_expressions_in_update_op_with_flags(inner, &mut visitor, child_flags);
+            }
+        }
+        CreateOp::AnimationListener(l) => {
+            let child_flags = flags | VisitorContextFlag::InChildOperation;
+            for inner in &l.handler_ops {
+                visit_expressions_in_update_op_with_flags(inner, &mut visitor, child_flags);
+            }
+        }
+        CreateOp::Listener(l) => {
+            let child_flags = flags | VisitorContextFlag::InChildOperation;
+            for inner in &l.handler_ops {
+                visit_expressions_in_update_op_with_flags(inner, &mut visitor, child_flags);
+            }
+        }
+        CreateOp::TwoWayListener(l) => {
+            let child_flags = flags | VisitorContextFlag::InChildOperation;
+            for inner in &l.handler_ops {
+                visit_expressions_in_update_op_with_flags(inner, &mut visitor, child_flags);
+            }
+        }
+        CreateOp::ExtractedAttribute(attr) => {
+            if let Some(expr) = &attr.expression {
+                visit_expressions_in_expression(expr, &mut visitor, flags);
+            }
+            if let Some(tv) = &attr.trusted_value_fn {
+                visit_expressions_in_expression(tv, &mut visitor, flags);
+            }
+        }
+        CreateOp::RepeaterCreate(rep) => {
+            if let Some(track_ops) = &rep.track_by_ops {
+                let child_flags = flags | VisitorContextFlag::InChildOperation;
+                for inner in track_ops {
+                    visit_expressions_in_update_op_with_flags(inner, &mut visitor, child_flags);
+                }
+            } else {
+                visit_expressions_in_expression(&rep.track, &mut visitor, flags);
+            }
+            if let Some(track_fn) = &rep.track_by_fn {
+                visit_expressions_in_expression(track_fn, &mut visitor, flags);
+            }
+        }
+        CreateOp::Defer(d) => {
+            if let Some(lc) = &d.loading_config {
+                visit_expressions_in_expression(lc, &mut visitor, flags);
+            }
+            if let Some(pc) = &d.placeholder_config {
+                visit_expressions_in_expression(pc, &mut visitor, flags);
+            }
+            if let Some(rf) = &d.resolver_fn {
+                visit_expressions_in_expression(rf, &mut visitor, flags);
+            }
+        }
+        CreateOp::I18nMessage(msg) => {
+            for (_, expr) in &msg.params {
+                visit_expressions_in_expression(expr, &mut visitor, flags);
+            }
+            for (_, expr) in &msg.postprocessing_params {
+                visit_expressions_in_expression(expr, &mut visitor, flags);
+            }
+        }
+        CreateOp::ForeignComponent(fc) => {
+            for (_, expr) in &fc.props {
+                visit_expressions_in_expression(expr, &mut visitor, flags);
+            }
+        }
+        CreateOp::ListEnd(_)
+        | CreateOp::Element(_)
+        | CreateOp::ElementStart(_)
+        | CreateOp::ElementEnd(_)
+        | CreateOp::Container(_)
+        | CreateOp::ContainerStart(_)
+        | CreateOp::ContainerEnd(_)
+        | CreateOp::Template(_)
+        | CreateOp::EnableBindings(_)
+        | CreateOp::DisableBindings(_)
+        | CreateOp::Text(_)
+        | CreateOp::Pipe(_)
+        | CreateOp::Namespace(_)
+        | CreateOp::ProjectionDef(_)
+        | CreateOp::EnableIncrementalHydrationRuntime(_)
+        | CreateOp::Projection(_)
+        | CreateOp::Content(_)
+        | CreateOp::DeferOn(_)
+        | CreateOp::ConditionalCreate(_)
+        | CreateOp::ConditionalBranchCreate(_)
+        | CreateOp::I18n(_)
+        | CreateOp::I18nStart(_)
+        | CreateOp::I18nEnd(_)
+        | CreateOp::IcuStart(_)
+        | CreateOp::IcuEnd(_)
+        | CreateOp::IcuPlaceholder(_)
+        | CreateOp::I18nContext(_)
+        | CreateOp::I18nAttributes(_)
+        | CreateOp::DeclareLet(_)
+        | CreateOp::SourceLocation(_)
+        | CreateOp::ControlCreate(_)
+        | CreateOp::BoundaryCreate(_)
+        | CreateOp::BoundaryErrorCreate(_) => {}
+    }
 }
 
-/// Visits all expressions in an [`UpdateOp`] read-only.
+/// Visits all expressions in an [`UpdateOp`] read-only without cloning.
 pub fn visit_expressions_in_update_op<F>(op: &UpdateOp, mut visitor: F)
 where
     F: FnMut(&o::Expression, VisitorContextFlag),
 {
-    let mut cloned = op.clone();
-    transform_expressions_in_update_op(
-        &mut cloned,
-        &mut |expr, flags| {
-            visitor(&expr, flags);
-            expr
-        },
-        VisitorContextFlag::None,
-    );
+    visit_expressions_in_update_op_with_flags(op, &mut visitor, VisitorContextFlag::None);
+}
+
+fn visit_expressions_in_update_op_with_flags<F>(
+    op: &UpdateOp,
+    visitor: &mut F,
+    flags: VisitorContextFlag,
+) where
+    F: FnMut(&o::Expression, VisitorContextFlag),
+{
+    match op {
+        UpdateOp::StyleProp(s) => {
+            visit_binding_expression(&s.expression, visitor, flags);
+        }
+        UpdateOp::StyleMap(s) => {
+            visit_binding_expression(&s.expression, visitor, flags);
+        }
+        UpdateOp::ClassProp(c) => {
+            visit_expressions_in_expression(&c.expression, visitor, flags);
+        }
+        UpdateOp::ClassMap(c) => {
+            visit_binding_expression(&c.expression, visitor, flags);
+        }
+        UpdateOp::AnimationBinding(a) => {
+            visit_binding_expression(&a.expression, visitor, flags);
+        }
+        UpdateOp::Binding(b) => {
+            visit_binding_expression(&b.expression, visitor, flags);
+        }
+        UpdateOp::Property(p) => {
+            visit_binding_expression(&p.expression, visitor, flags);
+            if let Some(san) = &p.sanitizer {
+                visit_expressions_in_expression(san, visitor, flags);
+            }
+        }
+        UpdateOp::DomProperty(p) => {
+            visit_binding_expression(&p.expression, visitor, flags);
+            if let Some(san) = &p.sanitizer {
+                visit_expressions_in_expression(san, visitor, flags);
+            }
+        }
+        UpdateOp::Attribute(a) => {
+            visit_binding_expression(&a.expression, visitor, flags);
+            if let Some(san) = &a.sanitizer {
+                visit_expressions_in_expression(san, visitor, flags);
+            }
+        }
+        UpdateOp::TwoWayProperty(p) => {
+            visit_expressions_in_expression(&p.expression, visitor, flags);
+            if let Some(san) = &p.sanitizer {
+                visit_expressions_in_expression(san, visitor, flags);
+            }
+        }
+        UpdateOp::I18nExpression(e) => {
+            visit_expressions_in_expression(&e.expression, visitor, flags);
+        }
+        UpdateOp::InterpolateText(t) => {
+            visit_expressions_in_interpolation(&t.interpolation, visitor, flags);
+        }
+        UpdateOp::Statement(s) => {
+            visit_expressions_in_statement(&s.statement, visitor, flags);
+        }
+        UpdateOp::Variable(v) => {
+            visit_expressions_in_expression(&v.initializer, visitor, flags);
+        }
+        UpdateOp::Conditional(c) => {
+            for cond in &c.conditions {
+                if let Some(expr) = &cond.expr {
+                    visit_expressions_in_expression(expr, visitor, flags);
+                }
+            }
+            if let Some(proc_expr) = &c.processed {
+                visit_expressions_in_expression(proc_expr, visitor, flags);
+            }
+            if let Some(ctx_val) = &c.context_value {
+                visit_expressions_in_expression(ctx_val, visitor, flags);
+            }
+        }
+        UpdateOp::Boundary(b) => {
+            for cond in &b.conditions {
+                if let Some(expr) = &cond.expr {
+                    visit_expressions_in_expression(expr, visitor, flags);
+                }
+            }
+            if let Some(proc_expr) = &b.processed {
+                visit_expressions_in_expression(proc_expr, visitor, flags);
+            }
+        }
+        UpdateOp::Repeater(r) => {
+            visit_expressions_in_expression(&r.collection, visitor, flags);
+        }
+        UpdateOp::DeferWhen(w) => {
+            visit_expressions_in_expression(&w.expr, visitor, flags);
+        }
+        UpdateOp::StoreLet(s) => {
+            visit_expressions_in_expression(&s.value, visitor, flags);
+        }
+        UpdateOp::ListEnd(_) | UpdateOp::Advance(_) | UpdateOp::I18nApply(_) | UpdateOp::Control(_) => {}
+    }
+}
+
+/// Visits all expressions in `expr` (both Output AST and wrapped [`IrExpression`]s) bottom-up without cloning.
+pub fn visit_expressions_in_expression<F>(
+    expr: &o::Expression,
+    visitor: &mut F,
+    flags: VisitorContextFlag,
+) where
+    F: FnMut(&o::Expression, VisitorContextFlag),
+{
+    match expr {
+        o::Expression::WrappedNode(wrapped) => {
+            if let Some(ir_expr) = as_ir_expression_wrapped(wrapped) {
+                ir_expr.visit_internal_expressions(visitor, flags);
+            }
+        }
+        o::Expression::BinaryOperator(b) => {
+            visit_expressions_in_expression(&b.lhs, visitor, flags);
+            visit_expressions_in_expression(&b.rhs, visitor, flags);
+        }
+        o::Expression::UnaryOperator(u) => {
+            visit_expressions_in_expression(&u.expr, visitor, flags);
+        }
+        o::Expression::ReadProp(p) => {
+            visit_expressions_in_expression(&p.receiver, visitor, flags);
+        }
+        o::Expression::ReadKey(k) => {
+            visit_expressions_in_expression(&k.receiver, visitor, flags);
+            visit_expressions_in_expression(&k.index, visitor, flags);
+        }
+        o::Expression::WriteVar(w) => {
+            visit_expressions_in_expression(&w.value, visitor, flags);
+        }
+        o::Expression::WriteProp(w) => {
+            visit_expressions_in_expression(&w.receiver, visitor, flags);
+            visit_expressions_in_expression(&w.value, visitor, flags);
+        }
+        o::Expression::WriteKey(w) => {
+            visit_expressions_in_expression(&w.receiver, visitor, flags);
+            visit_expressions_in_expression(&w.index, visitor, flags);
+            visit_expressions_in_expression(&w.value, visitor, flags);
+        }
+        o::Expression::InvokeFunction(call) => {
+            visit_expressions_in_expression(&call.fn_expr, visitor, flags);
+            for arg in &call.args {
+                visit_expressions_in_expression(arg, visitor, flags);
+            }
+        }
+        o::Expression::Instantiate(inst) => {
+            visit_expressions_in_expression(&inst.class_expr, visitor, flags);
+            for arg in &inst.args {
+                visit_expressions_in_expression(arg, visitor, flags);
+            }
+        }
+        o::Expression::LiteralArray(arr) => {
+            for entry in &arr.entries {
+                visit_expressions_in_expression(entry, visitor, flags);
+            }
+        }
+        o::Expression::LiteralMap(map) => {
+            for entry in &map.entries {
+                match entry {
+                    o::LiteralMapEntry::Spread(s) => {
+                        visit_expressions_in_expression(&s.expression, visitor, flags);
+                    }
+                    o::LiteralMapEntry::Property(p) => {
+                        visit_expressions_in_expression(&p.value, visitor, flags);
+                    }
+                }
+            }
+        }
+        o::Expression::Conditional(c) => {
+            visit_expressions_in_expression(&c.condition, visitor, flags);
+            visit_expressions_in_expression(&c.true_case, visitor, flags);
+            if let Some(fc) = &c.false_case {
+                visit_expressions_in_expression(fc, visitor, flags);
+            }
+        }
+        o::Expression::Typeof(t) => {
+            visit_expressions_in_expression(&t.expr, visitor, flags);
+        }
+        o::Expression::Void(v) => {
+            visit_expressions_in_expression(&v.expr, visitor, flags);
+        }
+        o::Expression::Localized(loc) => {
+            for e in &loc.expressions {
+                visit_expressions_in_expression(e, visitor, flags);
+            }
+        }
+        o::Expression::Not(n) => {
+            visit_expressions_in_expression(&n.condition, visitor, flags);
+        }
+        o::Expression::TaggedTemplateLiteral(t) => {
+            visit_expressions_in_expression(&t.tag, visitor, flags);
+            for e in &t.template.expressions {
+                visit_expressions_in_expression(e, visitor, flags);
+            }
+        }
+        o::Expression::ArrowFunction(arrow) => {
+            let child_flags = flags | VisitorContextFlag::InChildOperation;
+            match &arrow.body {
+                o::ArrowFunctionBody::Statements(stmts) => {
+                    for stmt in stmts {
+                        visit_expressions_in_statement(stmt, visitor, child_flags);
+                    }
+                }
+                o::ArrowFunctionBody::Expr(body) => {
+                    visit_expressions_in_expression(body, visitor, child_flags);
+                }
+            }
+        }
+        o::Expression::TemplateLiteral(tpl) => {
+            for e in &tpl.expressions {
+                visit_expressions_in_expression(e, visitor, flags);
+            }
+        }
+        o::Expression::Parenthesized(p) => {
+            visit_expressions_in_expression(&p.expr, visitor, flags);
+        }
+        o::Expression::SpreadElement(s) => {
+            visit_expressions_in_expression(&s.expression, visitor, flags);
+        }
+        o::Expression::Comma(c) => {
+            for part in &c.parts {
+                visit_expressions_in_expression(part, visitor, flags);
+            }
+        }
+        o::Expression::DynamicImport(d) => {
+            if let o::DynamicImportUrl::Expr(url_expr) = &d.url {
+                visit_expressions_in_expression(url_expr, visitor, flags);
+            }
+        }
+        o::Expression::Function(f) => {
+            for stmt in &f.statements {
+                visit_expressions_in_statement(stmt, visitor, flags);
+            }
+        }
+        o::Expression::ReadVar(_)
+        | o::Expression::External(_)
+        | o::Expression::Literal(_)
+        | o::Expression::RegularExpressionLiteral(_)
+        | o::Expression::TemplateLiteralElement(_)
+        | o::Expression::Fixup(_) => {}
+    }
+
+    visitor(expr, flags);
+}
+
+/// Visits all expressions in `stmt` read-only without cloning.
+pub fn visit_expressions_in_statement<F>(
+    stmt: &o::Statement,
+    visitor: &mut F,
+    flags: VisitorContextFlag,
+) where
+    F: FnMut(&o::Expression, VisitorContextFlag),
+{
+    match stmt {
+        o::Statement::Expression(s) => {
+            visit_expressions_in_expression(&s.expr, visitor, flags);
+        }
+        o::Statement::Return(s) => {
+            visit_expressions_in_expression(&s.value, visitor, flags);
+        }
+        o::Statement::DeclareVar(s) => {
+            if let Some(val) = &s.value {
+                visit_expressions_in_expression(val, visitor, flags);
+            }
+        }
+        o::Statement::DeclareFunction(s) => {
+            for inner in &s.statements {
+                visit_expressions_in_statement(inner, visitor, flags);
+            }
+        }
+        o::Statement::If(s) => {
+            visit_expressions_in_expression(&s.condition, visitor, flags);
+            for case_stmt in &s.true_case {
+                visit_expressions_in_statement(case_stmt, visitor, flags);
+            }
+            for case_stmt in &s.false_case {
+                visit_expressions_in_statement(case_stmt, visitor, flags);
+            }
+        }
+    }
 }
 
 /// Transforms all expressions in `expr` (both Output AST and wrapped [`IrExpression`]s) bottom-up.
@@ -1706,60 +2235,70 @@ where
     F: FnMut(o::Expression, VisitorContextFlag) -> o::Expression,
 {
     match &mut expr {
-        o::Expression::WrappedNode(_) => {
-            if let Some(ir_expr) = as_ir_expression(&expr) {
-                let mut updated = ir_expr.clone();
+        o::Expression::WrappedNode(wrapped) => {
+            if let Some(wrapper) = wrapped.node.downcast_mut::<IrExprWrapper>() {
+                wrapper.0.transform_internal_expressions(transform, flags);
+                wrapped.source_span = wrapper.0.source_span().cloned();
+            } else if let Some(mut updated) = as_ir_expression_wrapped(wrapped).cloned() {
                 updated.transform_internal_expressions(transform, flags);
                 expr = updated.into_expr();
             }
         }
         o::Expression::BinaryOperator(b) => {
-            *b.lhs = transform_expressions_in_expression((*b.lhs).clone(), transform, flags);
-            *b.rhs = transform_expressions_in_expression((*b.rhs).clone(), transform, flags);
+            *b.lhs = transform_expressions_in_expression(take_expr(&mut b.lhs), transform, flags);
+            *b.rhs = transform_expressions_in_expression(take_expr(&mut b.rhs), transform, flags);
         }
         o::Expression::UnaryOperator(u) => {
-            *u.expr = transform_expressions_in_expression((*u.expr).clone(), transform, flags);
+            *u.expr = transform_expressions_in_expression(take_expr(&mut u.expr), transform, flags);
         }
         o::Expression::ReadProp(p) => {
             *p.receiver =
-                transform_expressions_in_expression((*p.receiver).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut p.receiver), transform, flags);
         }
         o::Expression::ReadKey(k) => {
             *k.receiver =
-                transform_expressions_in_expression((*k.receiver).clone(), transform, flags);
-            *k.index = transform_expressions_in_expression((*k.index).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut k.receiver), transform, flags);
+            *k.index =
+                transform_expressions_in_expression(take_expr(&mut k.index), transform, flags);
         }
         o::Expression::WriteVar(w) => {
-            *w.value = transform_expressions_in_expression((*w.value).clone(), transform, flags);
+            *w.value =
+                transform_expressions_in_expression(take_expr(&mut w.value), transform, flags);
         }
         o::Expression::WriteProp(w) => {
             *w.receiver =
-                transform_expressions_in_expression((*w.receiver).clone(), transform, flags);
-            *w.value = transform_expressions_in_expression((*w.value).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut w.receiver), transform, flags);
+            *w.value =
+                transform_expressions_in_expression(take_expr(&mut w.value), transform, flags);
         }
         o::Expression::WriteKey(w) => {
             *w.receiver =
-                transform_expressions_in_expression((*w.receiver).clone(), transform, flags);
-            *w.index = transform_expressions_in_expression((*w.index).clone(), transform, flags);
-            *w.value = transform_expressions_in_expression((*w.value).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut w.receiver), transform, flags);
+            *w.index =
+                transform_expressions_in_expression(take_expr(&mut w.index), transform, flags);
+            *w.value =
+                transform_expressions_in_expression(take_expr(&mut w.value), transform, flags);
         }
         o::Expression::InvokeFunction(call) => {
             *call.fn_expr =
-                transform_expressions_in_expression((*call.fn_expr).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut call.fn_expr), transform, flags);
             for arg in &mut call.args {
-                *arg = transform_expressions_in_expression(arg.clone(), transform, flags);
+                *arg = transform_expressions_in_expression(take_expr(arg), transform, flags);
             }
         }
         o::Expression::Instantiate(inst) => {
-            *inst.class_expr =
-                transform_expressions_in_expression((*inst.class_expr).clone(), transform, flags);
+            *inst.class_expr = transform_expressions_in_expression(
+                take_expr(&mut inst.class_expr),
+                transform,
+                flags,
+            );
             for arg in &mut inst.args {
-                *arg = transform_expressions_in_expression(arg.clone(), transform, flags);
+                *arg = transform_expressions_in_expression(take_expr(arg), transform, flags);
             }
         }
         o::Expression::LiteralArray(arr) => {
             for entry in &mut arr.entries {
-                *entry = transform_expressions_in_expression(entry.clone(), transform, flags);
+                *entry = transform_expressions_in_expression(take_expr(entry), transform, flags);
             }
         }
         o::Expression::LiteralMap(map) => {
@@ -1767,46 +2306,49 @@ where
                 match entry {
                     o::LiteralMapEntry::Spread(s) => {
                         s.expression = transform_expressions_in_expression(
-                            s.expression.clone(),
+                            take_expr(&mut s.expression),
                             transform,
                             flags,
                         );
                     }
                     o::LiteralMapEntry::Property(p) => {
-                        p.value =
-                            transform_expressions_in_expression(p.value.clone(), transform, flags);
+                        p.value = transform_expressions_in_expression(
+                            take_expr(&mut p.value),
+                            transform,
+                            flags,
+                        );
                     }
                 }
             }
         }
         o::Expression::Conditional(c) => {
             *c.condition =
-                transform_expressions_in_expression((*c.condition).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut c.condition), transform, flags);
             *c.true_case =
-                transform_expressions_in_expression((*c.true_case).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut c.true_case), transform, flags);
             if let Some(fc) = &mut c.false_case {
-                **fc = transform_expressions_in_expression((**fc).clone(), transform, flags);
+                **fc = transform_expressions_in_expression(take_expr(fc), transform, flags);
             }
         }
         o::Expression::Typeof(t) => {
-            *t.expr = transform_expressions_in_expression((*t.expr).clone(), transform, flags);
+            *t.expr = transform_expressions_in_expression(take_expr(&mut t.expr), transform, flags);
         }
         o::Expression::Void(v) => {
-            *v.expr = transform_expressions_in_expression((*v.expr).clone(), transform, flags);
+            *v.expr = transform_expressions_in_expression(take_expr(&mut v.expr), transform, flags);
         }
         o::Expression::Localized(loc) => {
             for e in &mut loc.expressions {
-                *e = transform_expressions_in_expression(e.clone(), transform, flags);
+                *e = transform_expressions_in_expression(take_expr(e), transform, flags);
             }
         }
         o::Expression::Not(n) => {
             *n.condition =
-                transform_expressions_in_expression((*n.condition).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut n.condition), transform, flags);
         }
         o::Expression::TaggedTemplateLiteral(t) => {
-            *t.tag = transform_expressions_in_expression((*t.tag).clone(), transform, flags);
+            *t.tag = transform_expressions_in_expression(take_expr(&mut t.tag), transform, flags);
             for e in &mut t.template.expressions {
-                *e = transform_expressions_in_expression(e.clone(), transform, flags);
+                *e = transform_expressions_in_expression(take_expr(e), transform, flags);
             }
         }
         o::Expression::ArrowFunction(arrow) => {
@@ -1819,31 +2361,31 @@ where
                 }
                 o::ArrowFunctionBody::Expr(body) => {
                     **body =
-                        transform_expressions_in_expression((**body).clone(), transform, child_flags);
+                        transform_expressions_in_expression(take_expr(body), transform, child_flags);
                 }
             }
         }
         o::Expression::TemplateLiteral(tpl) => {
             for e in &mut tpl.expressions {
-                *e = transform_expressions_in_expression(e.clone(), transform, flags);
+                *e = transform_expressions_in_expression(take_expr(e), transform, flags);
             }
         }
         o::Expression::Parenthesized(p) => {
-            *p.expr = transform_expressions_in_expression((*p.expr).clone(), transform, flags);
+            *p.expr = transform_expressions_in_expression(take_expr(&mut p.expr), transform, flags);
         }
         o::Expression::SpreadElement(s) => {
             *s.expression =
-                transform_expressions_in_expression((*s.expression).clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut s.expression), transform, flags);
         }
         o::Expression::Comma(c) => {
             for part in &mut c.parts {
-                *part = transform_expressions_in_expression(part.clone(), transform, flags);
+                *part = transform_expressions_in_expression(take_expr(part), transform, flags);
             }
         }
         o::Expression::DynamicImport(d) => {
             if let o::DynamicImportUrl::Expr(url_expr) = &mut d.url {
                 **url_expr =
-                    transform_expressions_in_expression((**url_expr).clone(), transform, flags);
+                    transform_expressions_in_expression(take_expr(url_expr), transform, flags);
             }
         }
         o::Expression::Function(f) => {
@@ -1872,14 +2414,15 @@ pub fn transform_expressions_in_statement<F>(
 {
     match stmt {
         o::Statement::Expression(s) => {
-            s.expr = transform_expressions_in_expression(s.expr.clone(), transform, flags);
+            s.expr = transform_expressions_in_expression(take_expr(&mut s.expr), transform, flags);
         }
         o::Statement::Return(s) => {
-            s.value = transform_expressions_in_expression(s.value.clone(), transform, flags);
+            s.value =
+                transform_expressions_in_expression(take_expr(&mut s.value), transform, flags);
         }
         o::Statement::DeclareVar(s) => {
             if let Some(val) = &mut s.value {
-                *val = transform_expressions_in_expression(val.clone(), transform, flags);
+                *val = transform_expressions_in_expression(take_expr(val), transform, flags);
             }
         }
         o::Statement::DeclareFunction(s) => {
@@ -1889,7 +2432,7 @@ pub fn transform_expressions_in_statement<F>(
         }
         o::Statement::If(s) => {
             s.condition =
-                transform_expressions_in_expression(s.condition.clone(), transform, flags);
+                transform_expressions_in_expression(take_expr(&mut s.condition), transform, flags);
             for case_stmt in &mut s.true_case {
                 transform_expressions_in_statement(case_stmt, transform, flags);
             }

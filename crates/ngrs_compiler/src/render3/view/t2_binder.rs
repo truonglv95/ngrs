@@ -3,7 +3,7 @@
 //! Reference: `_submodules/angular/packages/compiler/src/render3/view/t2_binder.ts`
 
 use indexmap::{IndexMap, IndexSet};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::directive_matching::{CssSelector, SelectorMatcher, SelectorlessMatcher};
 use crate::expression_parser::ast::{
@@ -42,27 +42,23 @@ use crate::util::ParseSourceSpan;
 #[derive(Debug, Clone)]
 struct BucketMap<H, K, V> {
     buckets: FxHashMap<H, Vec<(K, V)>>,
-    order: Vec<(H, usize)>,
 }
 
 impl<H, K, V> Default for BucketMap<H, K, V> {
     fn default() -> Self {
         Self {
             buckets: FxHashMap::default(),
-            order: Vec::new(),
         }
     }
 }
 
-impl<H: std::hash::Hash + Eq + Clone, K: PartialEq, V> BucketMap<H, K, V> {
+impl<H: std::hash::Hash + Eq, K: PartialEq, V> BucketMap<H, K, V> {
     fn insert(&mut self, hash_key: H, key: K, value: V) {
-        let bucket = self.buckets.entry(hash_key.clone()).or_default();
+        let bucket = self.buckets.entry(hash_key).or_default();
         if let Some(existing) = bucket.iter_mut().find(|(k, _)| *k == key) {
             existing.1 = value;
         } else {
-            let idx = bucket.len();
             bucket.push((key, value));
-            self.order.push((hash_key, idx));
         }
     }
 
@@ -73,28 +69,49 @@ impl<H: std::hash::Hash + Eq + Clone, K: PartialEq, V> BucketMap<H, K, V> {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
     }
-
-    fn get_mut(&mut self, hash_key: &H, key: &K) -> Option<&mut V> {
-        self.buckets
-            .get_mut(hash_key)?
-            .iter_mut()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-    }
-
-    fn contains_key(&self, hash_key: &H, key: &K) -> bool {
-        self.get(hash_key, key).is_some()
-    }
-
-    fn values_in_order(&self) -> impl Iterator<Item = &V> {
-        self.order
-            .iter()
-            .filter_map(|(h, idx)| self.buckets.get(h).and_then(|b| b.get(*idx)).map(|(_, v)| v))
-    }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct TaggedSpanKey(u8, ParseSourceSpan);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct TaggedSpanKey(u8, usize, usize, usize);
+
+impl TaggedSpanKey {
+    #[inline]
+    fn from_span(tag: u8, span: &ParseSourceSpan) -> Self {
+        Self(
+            tag,
+            span.start.offset,
+            span.end.offset,
+            std::sync::Arc::as_ptr(&span.start.file) as usize,
+        )
+    }
+
+    #[inline]
+    fn from_owner(owner: &DirectiveOwner) -> Self {
+        let extra = match owner {
+            DirectiveOwner::Template(t) => t.template_attrs.first().map_or(usize::MAX, |ta| match ta {
+                TemplateAttr::Text(a) => a.source_span.start.offset,
+                TemplateAttr::Bound(b) => b.source_span.start.offset,
+            }),
+            DirectiveOwner::Element(e) => e.start_source_span.end.offset,
+            DirectiveOwner::HostElement(_) => 0,
+        };
+        let span = owner.source_span();
+        Self(owner.kind_tag(), span.start.offset, span.end.offset, extra)
+    }
+
+    #[inline]
+    fn from_scoped(node: &ScopedNode) -> Self {
+        let extra = match node {
+            ScopedNode::Template(t) => t.template_attrs.first().map_or(usize::MAX, |ta| match ta {
+                TemplateAttr::Text(a) => a.source_span.start.offset,
+                TemplateAttr::Bound(b) => b.source_span.start.offset,
+            }),
+            _ => std::sync::Arc::as_ptr(&node.source_span().start.file) as usize,
+        };
+        let span = node.source_span();
+        Self(node.kind_tag(), span.start.offset, span.end.offset, extra)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct ExprSpanKey(usize, usize, usize, usize);
@@ -224,8 +241,8 @@ struct ScopeData {
     parent: Option<ScopeId>,
     root_node: Option<ScopedNode>,
     named_entities: IndexMap<String, TemplateEntity>,
-    element_like_in_scope: BucketMap<TaggedSpanKey, DirectiveOwner, ()>,
-    child_scopes: BucketMap<TaggedSpanKey, ScopedNode, ScopeId>,
+    element_like_in_scope: FxHashSet<TaggedSpanKey>,
+    child_scopes: IndexMap<TaggedSpanKey, ScopeId>,
     is_deferred: bool,
 }
 
@@ -255,8 +272,8 @@ impl ScopeArena {
             parent,
             root_node,
             named_entities: IndexMap::new(),
-            element_like_in_scope: BucketMap::default(),
-            child_scopes: BucketMap::default(),
+            element_like_in_scope: FxHashSet::default(),
+            child_scopes: IndexMap::new(),
             is_deferred,
         });
         id
@@ -288,10 +305,10 @@ impl ScopeArena {
     }
 
     fn get_child_scope(&self, scope_id: ScopeId, node: &ScopedNode) -> ScopeId {
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
+        let key = TaggedSpanKey::from_scoped(node);
         *self.scopes[scope_id.0]
             .child_scopes
-            .get(&key, node)
+            .get(&key)
             .unwrap_or_else(|| panic!("Assertion error: child scope for node not found"))
     }
 
@@ -413,26 +430,26 @@ impl ScopeBuilder<'_> {
         scope.named_entities.entry(name).or_insert(entity);
     }
 
-    fn add_element_like(&mut self, owner: DirectiveOwner) {
-        let key = TaggedSpanKey(owner.kind_tag(), owner.source_span().clone());
+    fn add_element_like_key(&mut self, key: TaggedSpanKey) {
         self.arena.scopes[self.current.0]
             .element_like_in_scope
-            .insert(key, owner, ());
+            .insert(key);
     }
 
     fn ingest_scoped_node(&mut self, node: ScopedNode) {
-        let child_id = self.arena.alloc(Some(self.current), Some(node.clone()));
+        let key = TaggedSpanKey::from_scoped(&node);
+        let child_id = self.arena.alloc(Some(self.current), Some(node));
+        let scoped_clone = self.arena.scopes[child_id.0].root_node.clone().unwrap();
         {
             let mut child_builder = ScopeBuilder {
                 arena: self.arena,
                 current: child_id,
             };
-            child_builder.ingest(ScopeInput::Scoped(&node));
+            child_builder.ingest(ScopeInput::Scoped(&scoped_clone));
         }
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
         self.arena.scopes[self.current.0]
             .child_scopes
-            .insert(key, node, child_id);
+            .insert(key, child_id);
     }
 }
 
@@ -446,11 +463,28 @@ impl Visitor for ScopeBuilder<'_> {
         for child in &element.children {
             child.visit(self);
         }
-        self.add_element_like(DirectiveOwner::Element(element.clone()));
+        self.add_element_like_key(TaggedSpanKey(
+            1,
+            element.source_span.start.offset,
+            element.source_span.end.offset,
+            element.start_source_span.end.offset,
+        ));
     }
 
     fn visit_template(&mut self, template: &Template) {
-        self.add_element_like(DirectiveOwner::Template(template.clone()));
+        let extra = template
+            .template_attrs
+            .first()
+            .map_or(usize::MAX, |ta| match ta {
+                TemplateAttr::Text(a) => a.source_span.start.offset,
+                TemplateAttr::Bound(b) => b.source_span.start.offset,
+            });
+        self.add_element_like_key(TaggedSpanKey(
+            2,
+            template.source_span.start.offset,
+            template.source_span.end.offset,
+            extra,
+        ));
         for r in &template.references {
             self.visit_reference(r);
         }
@@ -562,7 +596,7 @@ fn extract_scoped_node_entities(
     arena: &ScopeArena,
     root_id: ScopeId,
     root_entities: &mut Vec<TemplateEntity>,
-    scoped_entities: &mut BucketMap<TaggedSpanKey, ScopedNode, Vec<TemplateEntity>>,
+    scoped_entities: &mut FxHashMap<TaggedSpanKey, Vec<TemplateEntity>>,
 ) {
     fn compute_for_scope(
         arena: &ScopeArena,
@@ -589,14 +623,14 @@ fn extract_scoped_node_entities(
 
     let mut stack = vec![root_id];
     while let Some(id) = stack.pop() {
-        for &child_id in arena.scopes[id.0].child_scopes.values_in_order() {
+        for &child_id in arena.scopes[id.0].child_scopes.values() {
             stack.push(child_id);
         }
         let map = compute_for_scope(arena, id, &mut cache);
         let list: Vec<TemplateEntity> = map.into_values().collect();
         if let Some(scoped_node) = &arena.scopes[id.0].root_node {
-            let key = TaggedSpanKey(scoped_node.kind_tag(), scoped_node.source_span().clone());
-            scoped_entities.insert(key, scoped_node.clone(), list);
+            let key = TaggedSpanKey::from_scoped(scoped_node);
+            scoped_entities.insert(key, list);
         } else {
             *root_entities = list;
         }
@@ -613,13 +647,13 @@ pub type DirectiveMatcher<DirectiveT> = SelectorMatcher<Vec<DirectiveT>>;
 struct DirectiveBinder<'a, DirectiveT: DirectiveMeta> {
     directive_matcher: Option<&'a DirectiveMatcher<DirectiveT>>,
     foreign_matcher: Option<&'a SelectorlessMatcher<ForeignComponentMeta>>,
-    directives: &'a mut BucketMap<TaggedSpanKey, DirectiveOwner, Vec<DirectiveT>>,
-    foreign_components: &'a mut BucketMap<ParseSourceSpan, Element, ForeignComponentMeta>,
+    directives: &'a mut IndexMap<TaggedSpanKey, Vec<DirectiveT>>,
+    foreign_components: &'a mut FxHashMap<TaggedSpanKey, ForeignComponentMeta>,
     eager_directives: &'a mut Vec<DirectiveT>,
     bindings: &'a mut BucketMap<TaggedSpanKey, BindingNode, BindingConsumer<DirectiveT>>,
-    references: &'a mut BucketMap<ParseSourceSpan, Reference, ReferenceTarget<DirectiveT>>,
+    references: &'a mut BucketMap<TaggedSpanKey, Reference, ReferenceTarget<DirectiveT>>,
     conflicting_host_directive_bindings:
-        &'a mut BucketMap<TaggedSpanKey, DirectiveOwner, Vec<ConflictingHostDirectiveBinding<DirectiveT>>>,
+        &'a mut FxHashMap<TaggedSpanKey, Vec<ConflictingHostDirectiveBinding<DirectiveT>>>,
     is_in_defer_block: bool,
 }
 
@@ -629,14 +663,13 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
         template: &[Node],
         directive_matcher: Option<&'a DirectiveMatcher<DirectiveT>>,
         foreign_matcher: Option<&'a SelectorlessMatcher<ForeignComponentMeta>>,
-        directives: &'a mut BucketMap<TaggedSpanKey, DirectiveOwner, Vec<DirectiveT>>,
-        foreign_components: &'a mut BucketMap<ParseSourceSpan, Element, ForeignComponentMeta>,
+        directives: &'a mut IndexMap<TaggedSpanKey, Vec<DirectiveT>>,
+        foreign_components: &'a mut FxHashMap<TaggedSpanKey, ForeignComponentMeta>,
         eager_directives: &'a mut Vec<DirectiveT>,
         bindings: &'a mut BucketMap<TaggedSpanKey, BindingNode, BindingConsumer<DirectiveT>>,
-        references: &'a mut BucketMap<ParseSourceSpan, Reference, ReferenceTarget<DirectiveT>>,
-        conflicting_host_directive_bindings: &'a mut BucketMap<
+        references: &'a mut BucketMap<TaggedSpanKey, Reference, ReferenceTarget<DirectiveT>>,
+        conflicting_host_directive_bindings: &'a mut FxHashMap<
             TaggedSpanKey,
-            DirectiveOwner,
             Vec<ConflictingHostDirectiveBinding<DirectiveT>>,
         >,
     ) {
@@ -657,8 +690,12 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
     }
 
     fn visit_element_internal(&mut self, element: &Element) {
-        let owner = DirectiveOwner::Element(element.clone());
-        let owner_node = DirectiveOwnerNode::Element(element.clone());
+        let owner_key = TaggedSpanKey(
+            1,
+            element.source_span.start.offset,
+            element.source_span.end.offset,
+            element.start_source_span.end.offset,
+        );
         let mut matched_directives: Vec<DirectiveT> = Vec::new();
 
         if let Some(matcher) = self.directive_matcher {
@@ -666,21 +703,28 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
             matcher.match_selector(&css_selector, |_, results| {
                 matched_directives.extend(results.iter().cloned());
             });
-            let deduped = self.track_matched_directives(&owner, matched_directives.clone());
-            self.bind_element_or_template_refs_and_attrs(
-                &owner_node,
-                &element.references,
-                &element.inputs,
-                &element.attributes,
-                &[],
-                &element.outputs,
-                &deduped,
-            );
+            let deduped = self.track_matched_directives(owner_key, matched_directives.clone());
+            if !element.references.is_empty()
+                || !element.inputs.is_empty()
+                || !element.attributes.is_empty()
+                || !element.outputs.is_empty()
+            {
+                let owner_node = DirectiveOwnerNode::Element(element.clone());
+                self.bind_element_or_template_refs_and_attrs(
+                    &owner_node,
+                    &element.references,
+                    &element.inputs,
+                    &element.attributes,
+                    &[],
+                    &element.outputs,
+                    &deduped,
+                );
+            }
         } else {
             for r in &element.references {
                 if r.value.trim().is_empty() {
                     self.references.insert(
-                        r.source_span.clone(),
+                        TaggedSpanKey::from_span(99, &r.source_span),
                         r.clone(),
                         ReferenceTarget::Element(element.clone()),
                     );
@@ -696,11 +740,8 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
                     "Conflict: Element '{}' matches both an Angular directive and a foreign component.",
                     element.name
                 );
-                self.foreign_components.insert(
-                    element.source_span.clone(),
-                    element.clone(),
-                    first_foreign.clone(),
-                );
+                self.foreign_components
+                    .insert(owner_key, first_foreign.clone());
             }
         }
 
@@ -710,8 +751,19 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
     }
 
     fn visit_template_internal(&mut self, template: &Template) {
-        let owner = DirectiveOwner::Template(template.clone());
-        let owner_node = DirectiveOwnerNode::Template(template.clone());
+        let extra = template
+            .template_attrs
+            .first()
+            .map_or(usize::MAX, |ta| match ta {
+                TemplateAttr::Text(a) => a.source_span.start.offset,
+                TemplateAttr::Bound(b) => b.source_span.start.offset,
+            });
+        let owner_key = TaggedSpanKey(
+            2,
+            template.source_span.start.offset,
+            template.source_span.end.offset,
+            extra,
+        );
 
         if let Some(matcher) = self.directive_matcher {
             let mut matched_directives: Vec<DirectiveT> = Vec::new();
@@ -719,21 +771,29 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
             matcher.match_selector(&css_selector, |_, results| {
                 matched_directives.extend(results.iter().cloned());
             });
-            let deduped = self.track_matched_directives(&owner, matched_directives);
-            self.bind_element_or_template_refs_and_attrs(
-                &owner_node,
-                &template.references,
-                &template.inputs,
-                &template.attributes,
-                &template.template_attrs,
-                &template.outputs,
-                &deduped,
-            );
+            let deduped = self.track_matched_directives(owner_key, matched_directives);
+            if !template.references.is_empty()
+                || !template.inputs.is_empty()
+                || !template.attributes.is_empty()
+                || !template.template_attrs.is_empty()
+                || !template.outputs.is_empty()
+            {
+                let owner_node = DirectiveOwnerNode::Template(template.clone());
+                self.bind_element_or_template_refs_and_attrs(
+                    &owner_node,
+                    &template.references,
+                    &template.inputs,
+                    &template.attributes,
+                    &template.template_attrs,
+                    &template.outputs,
+                    &deduped,
+                );
+            }
         } else {
             for r in &template.references {
                 if r.value.trim().is_empty() {
                     self.references.insert(
-                        r.source_span.clone(),
+                        TaggedSpanKey::from_span(99, &r.source_span),
                         r.clone(),
                         ReferenceTarget::Template(template.clone()),
                     );
@@ -748,16 +808,14 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
 
     fn track_matched_directives(
         &mut self,
-        node: &DirectiveOwner,
+        owner_key: TaggedSpanKey,
         matched_directives: Vec<DirectiveT>,
     ) -> Vec<DirectiveT> {
         if matched_directives.is_empty() {
             return matched_directives;
         }
-        let deduped = self.dedupe_and_merge_directives(node, matched_directives);
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
-        self.directives
-            .insert(key, node.clone(), deduped.clone());
+        let deduped = self.dedupe_and_merge_directives(owner_key, matched_directives);
+        self.directives.insert(owner_key, deduped.clone());
         if !self.is_in_defer_block {
             self.eager_directives.extend(deduped.iter().cloned());
         }
@@ -766,7 +824,7 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
 
     fn dedupe_and_merge_directives(
         &mut self,
-        node: &DirectiveOwner,
+        owner_key: TaggedSpanKey,
         matches: Vec<DirectiveT>,
     ) -> Vec<DirectiveT> {
         if matches.is_empty()
@@ -806,14 +864,14 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
 
             for dir in &dirs {
                 self.merge_mapping(
-                    node,
+                    owner_key,
                     dir,
                     ConflictingBindingKind::Input,
                     &mut inputs_acc,
                     dir.inputs(),
                 );
                 self.merge_mapping(
-                    node,
+                    owner_key,
                     dir,
                     ConflictingBindingKind::Output,
                     &mut outputs_acc,
@@ -841,7 +899,7 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
 
     fn merge_mapping(
         &mut self,
-        node: &DirectiveOwner,
+        owner_key: TaggedSpanKey,
         directive: &DirectiveT,
         kind: ConflictingBindingKind,
         accumulator: &mut IndexMap<String, InputOrOutput>,
@@ -860,18 +918,10 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
                 continue;
             }
 
-            let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
-            if !self
-                .conflicting_host_directive_bindings
-                .contains_key(&key, node)
-            {
-                self.conflicting_host_directive_bindings
-                    .insert(key.clone(), node.clone(), Vec::new());
-            }
             let conflicts = self
                 .conflicting_host_directive_bindings
-                .get_mut(&key, node)
-                .unwrap();
+                .entry(owner_key)
+                .or_default();
 
             if let Some(conflict) = conflicts.iter_mut().find(|c| {
                 c.directive.ref_key() == directive.ref_key()
@@ -910,7 +960,7 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
             if r.value.trim().is_empty() {
                 if let Some(comp) = directives.iter().find(|d| d.is_component()) {
                     self.references.insert(
-                        r.source_span.clone(),
+                        TaggedSpanKey::from_span(99, &r.source_span),
                         r.clone(),
                         ReferenceTarget::Directive {
                             directive: comp.clone(),
@@ -922,15 +972,18 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
                         DirectiveOwnerNode::Element(el) => ReferenceTarget::Element(el.clone()),
                         DirectiveOwnerNode::Template(tpl) => ReferenceTarget::Template(tpl.clone()),
                     };
-                    self.references
-                        .insert(r.source_span.clone(), r.clone(), target);
+                    self.references.insert(
+                        TaggedSpanKey::from_span(99, &r.source_span),
+                        r.clone(),
+                        target,
+                    );
                 }
             } else if let Some(exported) = directives.iter().find(|d| {
                 d.export_as()
                     .is_some_and(|exports| exports.iter().any(|val| val == &r.value))
             }) {
                 self.references.insert(
-                    r.source_span.clone(),
+                    TaggedSpanKey::from_span(99, &r.source_span),
                     r.clone(),
                     ReferenceTarget::Directive {
                         directive: exported.clone(),
@@ -952,7 +1005,7 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
                 .map_or_else(make_default_consumer, |d| {
                     BindingConsumer::Directive(d.clone())
                 });
-            let key = TaggedSpanKey(binding.kind_tag(), binding.source_span().clone());
+            let key = TaggedSpanKey::from_span(binding.kind_tag(), binding.source_span());
             self.bindings.insert(key, binding, consumer);
         };
 
@@ -977,7 +1030,7 @@ impl<'a, DirectiveT: DirectiveMeta> DirectiveBinder<'a, DirectiveT> {
                 .map_or_else(make_default_consumer, |d| {
                     BindingConsumer::Directive(d.clone())
                 });
-            let key = TaggedSpanKey(binding.kind_tag(), binding.source_span().clone());
+            let key = TaggedSpanKey::from_span(binding.kind_tag(), binding.source_span());
             self.bindings.insert(key, binding, consumer);
         }
     }
@@ -1132,7 +1185,7 @@ struct TemplateBinder<'a> {
     level: usize,
     expressions: &'a mut BucketMap<ExprSpanKey, AST, TemplateEntity>,
     symbols: &'a mut BucketMap<TaggedSpanKey, TemplateEntity, ScopedNode>,
-    nesting_level: &'a mut BucketMap<TaggedSpanKey, ScopedNode, usize>,
+    nesting_level: &'a mut FxHashMap<TaggedSpanKey, usize>,
     used_pipes: &'a mut IndexSet<String>,
     eager_pipes: &'a mut IndexSet<String>,
     defer_blocks: &'a mut Vec<(DeferredBlock, ScopeId)>,
@@ -1147,7 +1200,7 @@ impl<'a> TemplateBinder<'a> {
         scope_id: ScopeId,
         expressions: &'a mut BucketMap<ExprSpanKey, AST, TemplateEntity>,
         symbols: &'a mut BucketMap<TaggedSpanKey, TemplateEntity, ScopedNode>,
-        nesting_level: &'a mut BucketMap<TaggedSpanKey, ScopedNode, usize>,
+        nesting_level: &'a mut FxHashMap<TaggedSpanKey, usize>,
         used_pipes: &'a mut IndexSet<String>,
         eager_pipes: &'a mut IndexSet<String>,
         defer_blocks: &'a mut Vec<(DeferredBlock, ScopeId)>,
@@ -1174,13 +1227,13 @@ impl<'a> TemplateBinder<'a> {
     }
 
     fn set_nesting(&mut self, node: &ScopedNode, level: usize) {
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
-        self.nesting_level.insert(key, node.clone(), level);
+        self.nesting_level
+            .insert(TaggedSpanKey::from_scoped(node), level);
     }
 
     fn register_symbol(&mut self, entity: TemplateEntity) {
         if let Some(root) = &self.root_node {
-            let key = TaggedSpanKey(entity.kind_tag(), entity.source_span().clone());
+            let key = TaggedSpanKey::from_span(entity.kind_tag(), entity.source_span());
             self.symbols.insert(key, entity, root.clone());
         }
     }
@@ -1540,8 +1593,10 @@ impl RecursiveAstVisitor for TemplateBinder<'_> {
             self.eager_pipes.insert(ast.name.clone());
         }
         let enclosing = self.arena.get_enclosing_defer_blocks(self.scope_id);
-        self.pipes
-            .insert(ExprSpanKey::from_pipe(ast), ast.clone(), enclosing);
+        if !enclosing.is_empty() {
+            self.pipes
+                .insert(ExprSpanKey::from_pipe(ast), ast.clone(), enclosing);
+        }
         walk_ast(self, &AST::BindingPipe(ast.clone()));
     }
 
@@ -1590,32 +1645,30 @@ impl<DirectiveT: DirectiveMeta> TargetBinder<DirectiveT> for R3TargetBinder<'_, 
             "Empty bound targets are not supported"
         );
 
-        let mut directives: BucketMap<TaggedSpanKey, DirectiveOwner, Vec<DirectiveT>> =
-            BucketMap::default();
-        let mut foreign_components: BucketMap<ParseSourceSpan, Element, ForeignComponentMeta> =
-            BucketMap::default();
+        let mut directives: IndexMap<TaggedSpanKey, Vec<DirectiveT>> = IndexMap::new();
+        let mut foreign_components: FxHashMap<TaggedSpanKey, ForeignComponentMeta> =
+            FxHashMap::default();
         let mut eager_directives: Vec<DirectiveT> = Vec::new();
         let mut bindings: BucketMap<TaggedSpanKey, BindingNode, BindingConsumer<DirectiveT>> =
             BucketMap::default();
-        let mut references: BucketMap<ParseSourceSpan, Reference, ReferenceTarget<DirectiveT>> =
+        let mut references: BucketMap<TaggedSpanKey, Reference, ReferenceTarget<DirectiveT>> =
             BucketMap::default();
         let mut root_entities: Vec<TemplateEntity> = Vec::new();
-        let mut scoped_node_entities: BucketMap<TaggedSpanKey, ScopedNode, Vec<TemplateEntity>> =
-            BucketMap::default();
+        let mut scoped_node_entities: FxHashMap<TaggedSpanKey, Vec<TemplateEntity>> =
+            FxHashMap::default();
         let mut expressions: BucketMap<ExprSpanKey, AST, TemplateEntity> = BucketMap::default();
         let mut symbols: BucketMap<TaggedSpanKey, TemplateEntity, ScopedNode> =
             BucketMap::default();
-        let mut nesting_level: BucketMap<TaggedSpanKey, ScopedNode, usize> = BucketMap::default();
+        let mut nesting_level: FxHashMap<TaggedSpanKey, usize> = FxHashMap::default();
         let mut used_pipes: IndexSet<String> = IndexSet::new();
         let mut eager_pipes: IndexSet<String> = IndexSet::new();
         let mut defer_blocks: Vec<(DeferredBlock, ScopeId)> = Vec::new();
         let mut pipes: BucketMap<ExprSpanKey, BindingPipe, Vec<DeferredBlock>> =
             BucketMap::default();
-        let mut conflicting_host_directive_bindings: BucketMap<
+        let mut conflicting_host_directive_bindings: FxHashMap<
             TaggedSpanKey,
-            DirectiveOwner,
             Vec<ConflictingHostDirectiveBinding<DirectiveT>>,
-        > = BucketMap::default();
+        > = FxHashMap::default();
 
         let mut template_arena = ScopeArena::default();
 
@@ -1656,9 +1709,13 @@ impl<DirectiveT: DirectiveMeta> TargetBinder<DirectiveT> for R3TargetBinder<'_, 
         }
 
         if let Some(host) = &target.host {
-            let owner = DirectiveOwner::HostElement(host.node.clone());
-            let key = TaggedSpanKey(owner.kind_tag(), owner.source_span().clone());
-            directives.insert(key, owner, host.directives.clone());
+            let key = TaggedSpanKey(
+                3,
+                host.node.source_span.start.offset,
+                host.node.source_span.end.offset,
+                0,
+            );
+            directives.insert(key, host.directives.clone());
 
             let host_scoped = ScopedNode::HostElement(host.node.clone());
             let (host_arena, host_scope_id) = ScopeArena::apply(ScopeInput::Scoped(&host_scoped));
@@ -1678,10 +1735,9 @@ impl<DirectiveT: DirectiveMeta> TargetBinder<DirectiveT> for R3TargetBinder<'_, 
         }
 
         let mut deferred_blocks_vec = Vec::with_capacity(defer_blocks.len());
-        let mut deferred_scopes_map: BucketMap<ParseSourceSpan, DeferredBlock, ScopeId> =
-            BucketMap::default();
+        let mut deferred_scopes_map: FxHashMap<TaggedSpanKey, ScopeId> = FxHashMap::default();
         for (block, scope_id) in defer_blocks {
-            deferred_scopes_map.insert(block.source_span.clone(), block.clone(), scope_id);
+            deferred_scopes_map.insert(TaggedSpanKey::from_span(6, &block.source_span), scope_id);
             deferred_blocks_vec.push(block);
         }
 
@@ -1713,23 +1769,23 @@ impl<DirectiveT: DirectiveMeta> TargetBinder<DirectiveT> for R3TargetBinder<'_, 
 pub struct R3BoundTarget<DirectiveT: DirectiveMeta> {
     target: Target<DirectiveT>,
     scope_arena: ScopeArena,
-    directives: BucketMap<TaggedSpanKey, DirectiveOwner, Vec<DirectiveT>>,
-    foreign_components: BucketMap<ParseSourceSpan, Element, ForeignComponentMeta>,
+    directives: IndexMap<TaggedSpanKey, Vec<DirectiveT>>,
+    foreign_components: FxHashMap<TaggedSpanKey, ForeignComponentMeta>,
     eager_directives: Vec<DirectiveT>,
     bindings: BucketMap<TaggedSpanKey, BindingNode, BindingConsumer<DirectiveT>>,
-    references: BucketMap<ParseSourceSpan, Reference, ReferenceTarget<DirectiveT>>,
+    references: BucketMap<TaggedSpanKey, Reference, ReferenceTarget<DirectiveT>>,
     expr_targets: BucketMap<ExprSpanKey, AST, TemplateEntity>,
     symbols: BucketMap<TaggedSpanKey, TemplateEntity, ScopedNode>,
-    nesting_level: BucketMap<TaggedSpanKey, ScopedNode, usize>,
+    nesting_level: FxHashMap<TaggedSpanKey, usize>,
     root_entities: Vec<TemplateEntity>,
-    scoped_node_entities: BucketMap<TaggedSpanKey, ScopedNode, Vec<TemplateEntity>>,
+    scoped_node_entities: FxHashMap<TaggedSpanKey, Vec<TemplateEntity>>,
     used_pipes: IndexSet<String>,
     eager_pipes: IndexSet<String>,
     deferred_blocks: Vec<DeferredBlock>,
-    deferred_scopes: BucketMap<ParseSourceSpan, DeferredBlock, ScopeId>,
+    deferred_scopes: FxHashMap<TaggedSpanKey, ScopeId>,
     pipes: BucketMap<ExprSpanKey, BindingPipe, Vec<DeferredBlock>>,
     conflicting_host_directive_bindings:
-        BucketMap<TaggedSpanKey, DirectiveOwner, Vec<ConflictingHostDirectiveBinding<DirectiveT>>>,
+        FxHashMap<TaggedSpanKey, Vec<ConflictingHostDirectiveBinding<DirectiveT>>>,
 }
 
 impl<DirectiveT: DirectiveMeta> R3BoundTarget<DirectiveT> {
@@ -1757,23 +1813,31 @@ impl<DirectiveT: DirectiveMeta> BoundTarget<DirectiveT> for R3BoundTarget<Direct
     }
 
     fn get_directives_of_node(&self, node: &DirectiveOwner) -> Option<&[DirectiveT]> {
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
-        self.directives.get(&key, node).map(Vec::as_slice)
+        self.directives
+            .get(&TaggedSpanKey::from_owner(node))
+            .map(Vec::as_slice)
     }
 
     fn get_foreign_component(&self, element: &Element) -> Option<&ForeignComponentMeta> {
-        self.foreign_components.get(&element.source_span, element)
+        let key = TaggedSpanKey(
+            1,
+            element.source_span.start.offset,
+            element.source_span.end.offset,
+            element.start_source_span.end.offset,
+        );
+        self.foreign_components.get(&key)
     }
 
     fn get_reference_target(&self, reference: &Reference) -> Option<&ReferenceTarget<DirectiveT>> {
-        self.references.get(&reference.source_span, reference)
+        let key = TaggedSpanKey::from_span(99, &reference.source_span);
+        self.references.get(&key, reference)
     }
 
     fn get_consumer_of_binding(
         &self,
         binding: &BindingNode,
     ) -> Option<&BindingConsumer<DirectiveT>> {
-        let key = TaggedSpanKey(binding.kind_tag(), binding.source_span().clone());
+        let key = TaggedSpanKey::from_span(binding.kind_tag(), binding.source_span());
         self.bindings.get(&key, binding)
     }
 
@@ -1782,30 +1846,30 @@ impl<DirectiveT: DirectiveMeta> BoundTarget<DirectiveT> for R3BoundTarget<Direct
     }
 
     fn get_definition_node_of_symbol(&self, symbol: &TemplateEntity) -> Option<&ScopedNode> {
-        let key = TaggedSpanKey(symbol.kind_tag(), symbol.source_span().clone());
+        let key = TaggedSpanKey::from_span(symbol.kind_tag(), symbol.source_span());
         self.symbols.get(&key, symbol)
     }
 
     fn get_nesting_level(&self, node: &ScopedNode) -> usize {
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
-        self.nesting_level.get(&key, node).copied().unwrap_or(0)
+        self.nesting_level
+            .get(&TaggedSpanKey::from_scoped(node))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn get_entities_in_scope(&self, node: Option<&ScopedNode>) -> &[TemplateEntity] {
         match node {
             None => &self.root_entities,
-            Some(scoped) => {
-                let key = TaggedSpanKey(scoped.kind_tag(), scoped.source_span().clone());
-                self.scoped_node_entities
-                    .get(&key, scoped)
-                    .map_or(&[], Vec::as_slice)
-            }
+            Some(scoped) => self
+                .scoped_node_entities
+                .get(&TaggedSpanKey::from_scoped(scoped))
+                .map_or(&[], Vec::as_slice),
         }
     }
 
     fn get_used_directives(&self) -> Vec<DirectiveT> {
         let mut out: Vec<DirectiveT> = Vec::new();
-        for dirs in self.directives.values_in_order() {
+        for dirs in self.directives.values() {
             for dir in dirs {
                 if !out.contains(dir) {
                     out.push(dir.clone());
@@ -1894,21 +1958,27 @@ impl<DirectiveT: DirectiveMeta> BoundTarget<DirectiveT> for R3BoundTarget<Direct
     }
 
     fn get_defer_blocks_of_node(&self, node: &DirectiveOwner) -> Vec<DeferredBlock> {
+        if self.deferred_blocks.is_empty() {
+            return Vec::new();
+        }
         let mut blocks = Vec::new();
-        let node_key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
+        let node_key = TaggedSpanKey::from_owner(node);
 
         for block in &self.deferred_blocks {
-            let Some(&start_scope) = self.deferred_scopes.get(&block.source_span, block) else {
+            let Some(&start_scope) = self
+                .deferred_scopes
+                .get(&TaggedSpanKey::from_span(6, &block.source_span))
+            else {
                 continue;
             };
             let mut stack = vec![start_scope];
             while let Some(current_id) = stack.pop() {
                 let scope = &self.scope_arena.scopes[current_id.0];
-                if scope.element_like_in_scope.contains_key(&node_key, node) {
+                if scope.element_like_in_scope.contains(&node_key) {
                     blocks.push(block.clone());
                     break;
                 }
-                for &child_id in scope.child_scopes.values_in_order() {
+                for &child_id in scope.child_scopes.values() {
                     stack.push(child_id);
                 }
             }
@@ -1918,6 +1988,9 @@ impl<DirectiveT: DirectiveMeta> BoundTarget<DirectiveT> for R3BoundTarget<Direct
     }
 
     fn get_defer_blocks_of_pipe(&self, ast: &BindingPipe) -> Vec<DeferredBlock> {
+        if self.deferred_blocks.is_empty() {
+            return Vec::new();
+        }
         self.pipes
             .get(&ExprSpanKey::from_pipe(ast), ast)
             .cloned()
@@ -1928,9 +2001,8 @@ impl<DirectiveT: DirectiveMeta> BoundTarget<DirectiveT> for R3BoundTarget<Direct
         &self,
         node: &DirectiveOwner,
     ) -> Option<&[ConflictingHostDirectiveBinding<DirectiveT>]> {
-        let key = TaggedSpanKey(node.kind_tag(), node.source_span().clone());
         self.conflicting_host_directive_bindings
-            .get(&key, node)
+            .get(&TaggedSpanKey::from_owner(node))
             .map(Vec::as_slice)
     }
 }

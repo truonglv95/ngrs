@@ -38,6 +38,12 @@ pub trait ReadonlyFileSystem: PathManipulation {
     fn stat(&self, path: &AbsoluteFsPath) -> FsResult<FileStats>;
     fn realpath(&self, file_path: &AbsoluteFsPath) -> FsResult<AbsoluteFsPath>;
     fn get_default_lib_location(&self) -> AbsoluteFsPath;
+
+    /// Optional fast-path returning `tsrs_vfs::Entries` directly (e.g. via OS `DirEntry::file_type()`)
+    /// without issuing per-child `lstat` + `stat` syscalls.
+    fn get_accessible_entries_fast(&self, _path: &AbsoluteFsPath) -> Option<tsrs_vfs::Entries> {
+        None
+    }
 }
 
 /// Mutable file-system abstraction used throughout `ngrs_ngtsc`.

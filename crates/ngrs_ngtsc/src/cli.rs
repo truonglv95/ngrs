@@ -415,7 +415,7 @@ pub fn main_ngc(args: &[String], stderr: &mut dyn Write) -> i32 {
         let _ = writeln!(stderr, "ngrs {CLI_VERSION}");
         return 0;
     }
-    main_with_config_internal(&parsed.config, parsed.watch, false, stderr)
+    main_with_config_internal(&parsed.config, parsed.watch, false, false, stderr)
 }
 
 /// Shared execution entrypoint used by both [`main_ngc`] and [`main_xi18n`].
@@ -424,13 +424,14 @@ pub fn main_with_config(
     watch: bool,
     stderr: &mut dyn Write,
 ) -> i32 {
-    main_with_config_internal(config, watch, false, stderr)
+    main_with_config_internal(config, watch, false, false, stderr)
 }
 
 fn main_with_config_internal(
     config: &ParsedConfiguration,
     watch: bool,
     block_on_watch: bool,
+    forget_on_exit: bool,
     stderr: &mut dyn Write,
 ) -> i32 {
     let fs = active_file_system();
@@ -486,7 +487,11 @@ fn main_with_config_internal(
         compile_opts.ng_options.ts_options = tsrs_core::P::new(compile_opts.ts_options.clone());
     }
     let result = perform_compilation(compile_opts);
-    report_errors_and_exit(&result.diagnostics, Some(&base_path), use_colors, stderr)
+    let code = report_errors_and_exit(&result.diagnostics, Some(&base_path), use_colors, stderr);
+    if forget_on_exit {
+        std::mem::forget(result);
+    }
+    code
 }
 
 /// Helper returning `(exit_code, diagnostics)` without writing to `stderr`, mirroring
@@ -570,6 +575,21 @@ pub fn main_diagnostics_for_test_with_reuse_program(
 ///   `ngrs xi18n [project] ...`, `ngrs link <input-file-or-dir> [-o <output-file-or-dir>] [--source-map]`
 /// - Standard `ngc` flags directly: `ngrs [-p <path>] [-w] [--noEmit] [--outDir <dir>] ...`
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    run_cli_internal(args, stdout, stderr, false)
+}
+
+/// Variant of [`run_cli`] used by the standalone `bins/ngrs` executable right before
+/// `std::process::exit`, skipping redundant AST destructor traversal at process teardown.
+pub fn run_cli_for_process(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    run_cli_internal(args, stdout, stderr, true)
+}
+
+fn run_cli_internal(
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    forget_on_exit: bool,
+) -> i32 {
     match args.first().map(String::as_str) {
         Some("build" | "serve" | "test" | "init") => delegate_ngrs_build(args, stderr),
         Some("link") => main_link(&args[1..], stdout, stderr),
@@ -588,7 +608,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                 return 0;
             }
             let parsed = read_ngc_command_line_and_configuration(rest);
-            main_with_config_internal(&parsed.config, parsed.watch, true, stderr)
+            main_with_config_internal(&parsed.config, parsed.watch, true, forget_on_exit, stderr)
         }
         Some("watch") => {
             let rest = &args[1..];
@@ -597,7 +617,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                 return 0;
             }
             let parsed = read_ngc_command_line_and_configuration(rest);
-            main_with_config_internal(&parsed.config, true, true, stderr)
+            main_with_config_internal(&parsed.config, true, true, false, stderr)
         }
         Some("xi18n" | "extract-i18n") => {
             let rest = &args[1..];
@@ -617,7 +637,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                 let _ = writeln!(stdout, "ngrs {CLI_VERSION}");
                 return 0;
             }
-            main_with_config_internal(&parsed.config, parsed.watch, true, stderr)
+            main_with_config_internal(&parsed.config, parsed.watch, true, forget_on_exit, stderr)
         }
     }
 }

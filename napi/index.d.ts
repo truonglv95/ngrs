@@ -40,6 +40,23 @@ export declare class NapiProjectCompiler {
    * `realpath` paths, and Vite module IDs with `?` query suffixes).
    */
   getEmittedJs(filePath: string): string | null
+  /**
+   * Returns separated `{ code, map }` for `file_path` directly without Base64 encoding or regex
+   * extraction on the JavaScript side.
+   */
+  getEmittedModule(filePath: string): NapiEmittedModule | null
+  /** Returns the compiled CSS text produced by native `grass_compiler` for `style_path`, if any. */
+  getCompiledStyleCss(stylePath: string): string | null
+  /**
+   * Returns all SCSS/Sass partial paths (`@use` / `@forward` / `@import`) loaded while compiling
+   * `style_path` in Rust.
+   */
+  getSassPartialsForStyle(stylePath: string): Array<string>
+  /**
+   * Returns any external `.scss`/`.sass` file paths that could not be compiled natively by
+   * `grass_compiler` and require fallback compilation via JS `sass`.
+   */
+  getUncompiledExternalSassFiles(): Array<string>
   /** Returns all currently cached emitted JavaScript / `.d.ts` files for the project. */
   getAllEmittedFiles(): Array<NapiEmittedFile>
   /** Returns diagnostics from the most recent compilation (`open` or `rebuild`). */
@@ -167,6 +184,12 @@ export interface NapiEmittedFile {
   dts?: string
 }
 
+/** Emitted JavaScript module and optional raw V3 source-map JSON string (avoiding inline Base64 roundtrips). */
+export interface NapiEmittedModule {
+  code: string
+  map?: string
+}
+
 /** Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`]. */
 export interface NapiExtractI18NOptions {
   format?: string
@@ -225,6 +248,7 @@ export interface NapiProjectOptions {
   supportJitMode?: boolean
   inlineStyleLanguage?: string
   styleIncludePaths?: Array<string>
+  disableNativeExternalSass?: boolean
 }
 
 /** Output returned by [`NapiProjectCompiler::rebuild`]. */

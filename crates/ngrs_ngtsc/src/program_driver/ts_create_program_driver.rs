@@ -56,6 +56,7 @@ struct OverlayVfs {
     use_case_sensitive: bool,
     overlays: FxHashMap<Path, OverlayFile>,
     overlay_dirs: FxHashSet<Path>,
+    overlays_by_dir: FxHashMap<Path, Vec<String>>,
 }
 
 impl OverlayVfs {
@@ -67,9 +68,27 @@ impl OverlayVfs {
         let current_directory = base_host.get_current_directory().to_owned();
         let use_case_sensitive = base_host.fs().use_case_sensitive_file_names();
         let mut overlay_dirs = FxHashSet::default();
+        let mut overlays_by_dir: FxHashMap<Path, Vec<String>> = FxHashMap::default();
 
         for entry in overlays.values() {
-            let mut dir = tspath::get_directory_path(&entry.file_name);
+            let parent_dir = tspath::get_directory_path(&entry.file_name);
+            let parent_key = tspath::to_path(&parent_dir, &current_directory, use_case_sensitive);
+            let base_name = tspath::get_base_file_name(&entry.file_name);
+            if !base_name.is_empty() {
+                let bucket = overlays_by_dir.entry(parent_key).or_default();
+                let exists = bucket.iter().any(|existing| {
+                    if use_case_sensitive {
+                        existing == &base_name
+                    } else {
+                        existing.eq_ignore_ascii_case(&base_name)
+                    }
+                });
+                if !exists {
+                    bucket.push(base_name);
+                }
+            }
+
+            let mut dir = parent_dir;
             while !dir.is_empty() {
                 let dir_key = tspath::to_path(&dir, &current_directory, use_case_sensitive);
                 if !overlay_dirs.insert(dir_key) {
@@ -90,6 +109,7 @@ impl OverlayVfs {
             use_case_sensitive,
             overlays,
             overlay_dirs,
+            overlays_by_dir,
         }
     }
 
@@ -169,19 +189,17 @@ impl FS for OverlayVfs {
         }
 
         let target_dir_key = self.to_path(path);
-        for entry in self.overlays.values() {
-            let parent_dir = tspath::get_directory_path(&entry.file_name);
-            if self.to_path(&parent_dir) == target_dir_key {
-                let base_name = tspath::get_base_file_name(&entry.file_name);
+        if let Some(overlay_files) = self.overlays_by_dir.get(&target_dir_key) {
+            for base_name in overlay_files {
                 let already_present = entries.files.iter().any(|existing| {
                     if self.use_case_sensitive {
-                        existing == &base_name
+                        existing == base_name
                     } else {
-                        existing.eq_ignore_ascii_case(&base_name)
+                        existing.eq_ignore_ascii_case(base_name)
                     }
                 });
-                if !already_present && !base_name.is_empty() {
-                    entries.files.push(base_name);
+                if !already_present {
+                    entries.files.push(base_name.clone());
                 }
             }
         }
@@ -255,9 +273,11 @@ struct UpdatedProgramHost {
     changed_overlay_paths: FxHashSet<Path>,
     shim_suffixes: Vec<String>,
     shim_tagger: Mutex<ShimReferenceTagger>,
+    reuse_original_source_files: bool,
 }
 
 impl UpdatedProgramHost {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         inner: Arc<dyn CompilerHost>,
         original_program: &'static Program,
@@ -266,6 +286,7 @@ impl UpdatedProgramHost {
         changed_overlay_paths: FxHashSet<Path>,
         shim_extension_prefixes: &[String],
         shim_suffixes: Vec<String>,
+        reuse_original_source_files: bool,
     ) -> Self {
         Self {
             inner,
@@ -275,6 +296,7 @@ impl UpdatedProgramHost {
             changed_overlay_paths,
             shim_suffixes,
             shim_tagger: Mutex::new(ShimReferenceTagger::new(shim_extension_prefixes)),
+            reuse_original_source_files,
         }
     }
 
@@ -353,7 +375,9 @@ impl CompilerHost for UpdatedProgramHost {
         if !self.all_overlay_paths.contains(&opts.path) {
             if let Some(orig) = delegate_sf
                 && orig.canonical_source_file().is_none()
-                && (orig.is_declaration_file() || opts.file_name.starts_with("bundled:///"))
+                && (orig.is_declaration_file()
+                    || opts.file_name.starts_with("bundled:///")
+                    || self.reuse_original_source_files)
             {
                 return Some(orig);
             }
@@ -454,6 +478,10 @@ pub struct TsCreateProgramDriver {
     overlays: IndexMap<AbsoluteFsPath, OverlayFile>,
     /// Latest type-checking `Program` incorporating `overlays`.
     program: &'static Program,
+    /// When `true`, unchanged user `.ts` `SourceFile` ASTs from `original_program` are shared
+    /// directly without re-parsing or mutating `referenced_files` shim tags (used in multi-core
+    /// whole-program compilations where all `.ngtypecheck.ts` shims are explicit root files).
+    reuse_original_source_files: bool,
 }
 
 impl TsCreateProgramDriver {
@@ -478,6 +506,7 @@ impl TsCreateProgramDriver {
             inlining_mode: InliningMode::InlineOps,
             overlays: IndexMap::new(),
             program: original_program,
+            reuse_original_source_files: false,
         }
     }
 
@@ -520,6 +549,14 @@ impl TsCreateProgramDriver {
     /// Mutably sets the [`InliningMode`] on this driver.
     pub fn set_inlining_mode(&mut self, mode: InliningMode) {
         self.inlining_mode = mode;
+    }
+
+    /// Enables direct zero-reparse sharing of unchanged user `.ts` `SourceFile` ASTs from
+    /// `original_program` when building `tc_prog`.
+    #[must_use]
+    pub fn with_reuse_original_source_files(mut self, enable: bool) -> Self {
+        self.reuse_original_source_files = enable;
+        self
     }
 
     /// Returns the original user `Program` prior to any type-checking overlays.
@@ -707,10 +744,13 @@ impl ProgramDriver for TsCreateProgramDriver {
             changed_overlay_paths,
             &self.shim_extension_prefixes,
             self.shim_suffixes.clone(),
+            self.reuse_original_source_files,
         ));
         let updated_host: Arc<dyn CompilerHost> = Arc::clone(&tagging_host) as Arc<dyn CompilerHost>;
 
-        retag_all_ts_files(old_program);
+        if !self.reuse_original_source_files {
+            retag_all_ts_files(old_program);
+        }
 
         let should_be_single_threaded =
             self.options.single_threaded.is_true() || self.original_program.single_threaded();
@@ -735,8 +775,10 @@ impl ProgramDriver for TsCreateProgramDriver {
                     .reuse_program(changed_path, Arc::clone(&updated_host), None, None);
             if reused && let Some(program) = reused_prog {
                 tagging_host.post_program_creation_cleanup();
-                untag_all_ts_files(old_program);
-                retag_all_ts_files(program);
+                if !self.reuse_original_source_files {
+                    untag_all_ts_files(old_program);
+                    retag_all_ts_files(program);
+                }
                 self.attach_original_file_metadata(program);
                 self.program = program;
                 return;
@@ -770,8 +812,10 @@ impl ProgramDriver for TsCreateProgramDriver {
 
         let new_prog = new_program(prog_opts);
         tagging_host.post_program_creation_cleanup();
-        untag_all_ts_files(old_program);
-        retag_all_ts_files(new_prog);
+        if !self.reuse_original_source_files {
+            untag_all_ts_files(old_program);
+            retag_all_ts_files(new_prog);
+        }
         self.attach_original_file_metadata(new_prog);
         self.program = new_prog;
     }

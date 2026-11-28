@@ -63,7 +63,7 @@ use super::type_constructor::{generate_inline_type_ctor, requires_inline_type_ct
 #[derive(Clone)]
 pub struct TypeCheckData {
     pub template: Option<Vec<r3_ast::Node>>,
-    pub bound_target: Rc<dyn BoundTarget<TypeCheckableDirectiveMeta>>,
+    pub bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
     pub template_parsing_diagnostics: Vec<TemplateDiagnostic>,
     pub host_element: Option<HostElement>,
 }
@@ -218,6 +218,7 @@ pub struct TypeCheckContextImpl<'a, 'h> {
     config: TypeCheckingConfig,
     use_case_sensitive_file_names: bool,
     core_supports_signal_brand: bool,
+    parallel_codegen: bool,
     source_file_lookup: Option<Rc<SourceFileLookupFn<'a>>>,
     ref_emitter: &'a ReferenceEmitter<'a>,
     reflector: &'a dyn ReflectionHost,
@@ -261,6 +262,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             config,
             use_case_sensitive_file_names,
             core_supports_signal_brand: true,
+            parallel_codegen: false,
             source_file_lookup: source_file_lookup.map(Rc::new),
             ref_emitter,
             reflector,
@@ -278,6 +280,14 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
     #[must_use]
     pub fn with_core_supports_signal_brand(mut self, supported: bool) -> Self {
         self.core_supports_signal_brand = supported;
+        self
+    }
+
+    /// Enables multi-core Rayon generation and rendering of out-of-line `.ngtypecheck.ts` shims
+    /// during [`Self::finalize`].
+    #[must_use]
+    pub fn with_parallel_codegen(mut self, enabled: bool) -> Self {
+        self.parallel_codegen = enabled;
         self
     }
 
@@ -572,6 +582,56 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             }
         }
 
+        let mut parallel_results: rustc_hash::FxHashMap<
+            (AbsoluteFsPath, AbsoluteFsPath),
+            super::type_check_file::ParallelShimResult,
+        > = rustc_hash::FxHashMap::default();
+
+        if self.parallel_codegen && self.file_map.len() > 2 {
+            use rayon::prelude::*;
+
+            let mut jobs: Vec<(
+                (AbsoluteFsPath, AbsoluteFsPath),
+                super::type_check_file::ParallelShimJob,
+            )> = Vec::new();
+            for (sf_path, pending_file) in &mut self.file_map {
+                let copy_mode_with_ops = self.inlining == InliningMode::CopySourceToTcb
+                    && pending_file
+                        .source_file
+                        .is_some_and(|sf| self.op_map.contains_key(&sf));
+                if copy_mode_with_ops {
+                    continue;
+                }
+                for (shim_path, shim) in &mut pending_file.shim_data {
+                    if shim.file.can_render_parallel() {
+                        jobs.push((
+                            (sf_path.clone(), shim_path.clone()),
+                            shim.file.take_parallel_job(),
+                        ));
+                    }
+                }
+            }
+
+            if jobs.len() > 2 {
+                let outputs: Vec<(
+                    (AbsoluteFsPath, AbsoluteFsPath),
+                    super::type_check_file::ParallelShimResult,
+                )> = tsrs_compiler::worker_pool().install(|| {
+                    jobs.into_par_iter()
+                        .map(|(key, job)| (key, job.run()))
+                        .collect()
+                });
+                parallel_results.extend(outputs);
+            } else {
+                for (key, job) in jobs {
+                    parallel_results.insert(
+                        key,
+                        super::type_check_file::ParallelShimResult::NeedsReplay(job.blocks),
+                    );
+                }
+            }
+        }
+
         let sf_paths: Vec<AbsoluteFsPath> = self.file_map.keys().cloned().collect();
         for sf_path in sf_paths {
             if self.inlining == InliningMode::CopySourceToTcb
@@ -633,8 +693,31 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             };
             let has_inlines = pending_file_data.has_inlines;
 
-            for (_, mut pending_shim_data) in pending_file_data.shim_data {
-                let sf_text = pending_shim_data.file.render();
+            for (shim_key, mut pending_shim_data) in pending_file_data.shim_data {
+                let sf_text = match parallel_results.remove(&(sf_path.clone(), shim_key)) {
+                    Some(super::type_check_file::ParallelShimResult::Clean(rendered)) => rendered,
+                    Some(super::type_check_file::ParallelShimResult::NeedsReplay(blocks)) => {
+                        pending_shim_data.file.flush_deferred_blocks_sync(
+                            blocks,
+                            &mut pending_shim_data.dom_schema_checker,
+                            &mut pending_shim_data.oob_recorder,
+                            &mut pending_shim_data.shim_diagnostics,
+                        );
+                        pending_shim_data.file.render()
+                    }
+                    None => {
+                        if !pending_shim_data.file.deferred_blocks.is_empty() {
+                            let blocks = std::mem::take(&mut pending_shim_data.file.deferred_blocks);
+                            pending_shim_data.file.flush_deferred_blocks_sync(
+                                blocks,
+                                &mut pending_shim_data.dom_schema_checker,
+                                &mut pending_shim_data.oob_recorder,
+                                &mut pending_shim_data.shim_diagnostics,
+                            );
+                        }
+                        pending_shim_data.file.render()
+                    }
+                };
                 let shim_file_name = pending_shim_data.file.file_name;
 
                 let mut genesis_diagnostics = pending_shim_data.shim_diagnostics;
@@ -699,8 +782,8 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 directives: h.directives.clone(),
             }),
         };
-        let bound_target: Rc<dyn BoundTarget<TypeCheckableDirectiveMeta>> =
-            Rc::new(binder.bind(target));
+        let bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync> =
+            Arc::new(binder.bind(target));
         let used_directives = bound_target.get_used_directives();
 
         if self.inlining == InliningMode::InlineOps {
@@ -782,7 +865,7 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 id.clone(),
                 TypeCheckData {
                     template: template_context.as_ref().map(|t| t.nodes.clone()),
-                    bound_target: Rc::clone(&bound_target),
+                    bound_target: Arc::clone(&bound_target),
                     template_parsing_diagnostics,
                     host_element: host_binding_context.as_ref().map(|h| h.node.clone()),
                 },
@@ -885,14 +968,24 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 .shim_data
                 .get_mut(&shim_path)
                 .unwrap();
-            shim_data.file.add_type_check_block(
-                &ref_,
-                &meta,
-                &mut shim_data.dom_schema_checker as &mut dyn DomSchemaChecker,
-                &mut shim_data.oob_recorder as &mut dyn OutOfBandDiagnosticRecorder,
-                behavior,
-                self.reflector,
-            );
+            if self.parallel_codegen {
+                shim_data.file.add_deferred_type_check_block(
+                    ref_.clone(),
+                    source_file,
+                    &meta,
+                    behavior,
+                    self.reflector,
+                );
+            } else {
+                shim_data.file.add_type_check_block(
+                    &ref_,
+                    &meta,
+                    &mut shim_data.dom_schema_checker as &mut dyn DomSchemaChecker,
+                    &mut shim_data.oob_recorder as &mut dyn OutOfBandDiagnosticRecorder,
+                    behavior,
+                    self.reflector,
+                );
+            }
             for mut fatal in shim_data.file.env.emit_env.fatal_errors.drain(..) {
                 fatal.node = ref_.node.name_node;
                 let diag = fatal.to_diagnostic();

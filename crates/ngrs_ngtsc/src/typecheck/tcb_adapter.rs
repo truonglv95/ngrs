@@ -3,6 +3,8 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/src/tcb_adapter.ts`.
 
+use std::sync::Arc;
+
 use indexmap::IndexMap;
 use ngrs_compiler::core::SchemaMetadata;
 use ngrs_compiler::expression_parser::ast::{AST, AbsoluteSourceSpan, BindingPipe};
@@ -49,20 +51,30 @@ use super::tcb_util::{generate_tcb_type_parameters, temp_print};
 use super::type_constructor::requires_inline_type_ctor;
 use super::type_parameter_emitter::TypeParameterEmitter;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SpanTagKey {
     tag: u8,
     start: usize,
     end: usize,
+    extra: usize,
 }
 
 impl SpanTagKey {
     fn from_owner(owner: &DirectiveOwner) -> Self {
+        let extra = match owner {
+            DirectiveOwner::Template(t) => t.template_attrs.first().map_or(usize::MAX, |ta| match ta {
+                TemplateAttr::Text(a) => a.source_span.start.offset,
+                TemplateAttr::Bound(b) => b.source_span.start.offset,
+            }),
+            DirectiveOwner::Element(e) => e.start_source_span.end.offset,
+            DirectiveOwner::HostElement(_) => 0,
+        };
         let s = owner.source_span();
         Self {
             tag: owner.kind_tag(),
             start: s.start.offset,
             end: s.end.offset,
+            extra,
         }
     }
 
@@ -72,6 +84,7 @@ impl SpanTagKey {
             tag: binding.kind_tag(),
             start: s.start.offset,
             end: s.end.offset,
+            extra: 0,
         }
     }
 
@@ -80,6 +93,7 @@ impl SpanTagKey {
             tag: 99,
             start: r.source_span.start.offset,
             end: r.source_span.end.offset,
+            extra: 0,
         }
     }
 }
@@ -118,26 +132,26 @@ impl<K: PartialEq, V> BucketStore<K, V> {
 /// Owned adapted [`BoundTarget<TcbDirectiveMetadata>`] delegating non-directive queries to the
 /// original `BoundTarget<TypeCheckableDirectiveMeta>` while serving pre-adapted
 /// [`TcbDirectiveMetadata`] slices and references without runtime borrow conflicts.
-pub struct AdaptedBoundTarget<'a> {
-    delegate: &'a dyn BoundTarget<TypeCheckableDirectiveMeta>,
+pub struct AdaptedBoundTarget {
+    delegate: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
     target: Target<TcbDirectiveMetadata>,
     used_directives: Vec<TcbDirectiveMetadata>,
     eagerly_used_directives: Vec<TcbDirectiveMetadata>,
-    directives_of_node: BucketStore<DirectiveOwner, Vec<TcbDirectiveMetadata>>,
+    directives_of_node: FxHashMap<SpanTagKey, Vec<TcbDirectiveMetadata>>,
     reference_targets: BucketStore<TmplReference, ReferenceTarget<TcbDirectiveMetadata>>,
     binding_consumers: BucketStore<BindingNode, BindingConsumer<TcbDirectiveMetadata>>,
     conflicting_bindings:
-        BucketStore<DirectiveOwner, Vec<ConflictingHostDirectiveBinding<TcbDirectiveMetadata>>>,
+        FxHashMap<SpanTagKey, Vec<ConflictingHostDirectiveBinding<TcbDirectiveMetadata>>>,
 }
 
-impl BoundTarget<TcbDirectiveMetadata> for AdaptedBoundTarget<'_> {
+impl BoundTarget<TcbDirectiveMetadata> for AdaptedBoundTarget {
     fn target(&self) -> &Target<TcbDirectiveMetadata> {
         &self.target
     }
 
     fn get_directives_of_node(&self, node: &DirectiveOwner) -> Option<&[TcbDirectiveMetadata]> {
         self.directives_of_node
-            .get(&SpanTagKey::from_owner(node), node)
+            .get(&SpanTagKey::from_owner(node))
             .map(Vec::as_slice)
     }
 
@@ -222,16 +236,16 @@ impl BoundTarget<TcbDirectiveMetadata> for AdaptedBoundTarget<'_> {
         node: &DirectiveOwner,
     ) -> Option<&[ConflictingHostDirectiveBinding<TcbDirectiveMetadata>]> {
         self.conflicting_bindings
-            .get(&SpanTagKey::from_owner(node), node)
+            .get(&SpanTagKey::from_owner(node))
             .map(Vec::as_slice)
     }
 }
 
 /// Owned bundle returned by [`adapt_type_check_block_metadata`] ready to pass to
 /// [`ngrs_compiler::typecheck::generate_type_check_block`].
-pub struct AdaptedTcbBlockBundle<'a> {
+pub struct AdaptedTcbBlockBundle {
     pub id: TypeCheckId,
-    pub adapted_bound_target: AdaptedBoundTarget<'a>,
+    pub adapted_bound_target: AdaptedBoundTarget,
     pub pipes: Option<IndexMap<String, TcbPipeMetadata>>,
     pub schemas: Vec<SchemaMetadata>,
     pub is_standalone: bool,
@@ -239,7 +253,7 @@ pub struct AdaptedTcbBlockBundle<'a> {
     pub component: TcbComponentMetadata,
 }
 
-impl AdaptedTcbBlockBundle<'_> {
+impl AdaptedTcbBlockBundle {
     /// Borrows this bundle as a [`TcbTypeCheckBlockMetadata`] for `generate_type_check_block`.
     pub fn as_tcb_meta(&self) -> TcbTypeCheckBlockMetadata<'_> {
         TcbTypeCheckBlockMetadata {
@@ -399,22 +413,20 @@ impl AdapterCtx<'_, '_> {
 struct TargetPrepopulator<'b, 'a, 'env> {
     ctx: &'b mut AdapterCtx<'a, 'env>,
     delegate: &'b dyn BoundTarget<TypeCheckableDirectiveMeta>,
-    directives_of_node: &'b mut BucketStore<DirectiveOwner, Vec<TcbDirectiveMetadata>>,
+    has_any_directives: bool,
+    directives_of_node: &'b mut FxHashMap<SpanTagKey, Vec<TcbDirectiveMetadata>>,
     reference_targets: &'b mut BucketStore<TmplReference, ReferenceTarget<TcbDirectiveMetadata>>,
     binding_consumers: &'b mut BucketStore<BindingNode, BindingConsumer<TcbDirectiveMetadata>>,
-    conflicting_bindings: &'b mut BucketStore<
-        DirectiveOwner,
-        Vec<ConflictingHostDirectiveBinding<TcbDirectiveMetadata>>,
-    >,
+    conflicting_bindings:
+        &'b mut FxHashMap<SpanTagKey, Vec<ConflictingHostDirectiveBinding<TcbDirectiveMetadata>>>,
 }
 
 impl TargetPrepopulator<'_, '_, '_> {
     fn record_owner(&mut self, owner: DirectiveOwner) {
         if let Some(dirs) = self.delegate.get_directives_of_node(&owner) {
-            let converted: Vec<TcbDirectiveMetadata> =
-                dirs.iter().map(|d| self.ctx.convert_dir(d)).collect();
+            let converted = dirs.iter().map(|d| self.ctx.convert_dir(d)).collect();
             self.directives_of_node
-                .insert(SpanTagKey::from_owner(&owner), owner.clone(), converted);
+                .insert(SpanTagKey::from_owner(&owner), converted);
         }
         if let Some(conflicts) = self.delegate.get_conflicting_host_directive_bindings(&owner) {
             let converted = conflicts
@@ -427,7 +439,7 @@ impl TargetPrepopulator<'_, '_, '_> {
                 })
                 .collect();
             self.conflicting_bindings
-                .insert(SpanTagKey::from_owner(&owner), owner, converted);
+                .insert(SpanTagKey::from_owner(&owner), converted);
         }
     }
 
@@ -473,7 +485,9 @@ impl TargetPrepopulator<'_, '_, '_> {
 
 impl RecursiveVisitor for TargetPrepopulator<'_, '_, '_> {
     fn visit_element(&mut self, element: &Element) {
-        self.record_owner(DirectiveOwner::Element(element.clone()));
+        if self.has_any_directives {
+            self.record_owner(DirectiveOwner::Element(element.clone()));
+        }
         for a in &element.attributes {
             self.record_binding(BindingNode::TextAttribute(a.clone()));
         }
@@ -490,7 +504,9 @@ impl RecursiveVisitor for TargetPrepopulator<'_, '_, '_> {
     }
 
     fn visit_template(&mut self, template: &Template) {
-        self.record_owner(DirectiveOwner::Template(template.clone()));
+        if self.has_any_directives {
+            self.record_owner(DirectiveOwner::Template(template.clone()));
+        }
         for a in &template.attributes {
             self.record_binding(BindingNode::TextAttribute(a.clone()));
         }
@@ -520,13 +536,13 @@ impl RecursiveVisitor for TargetPrepopulator<'_, '_, '_> {
 ///
 /// Mirrors `adaptTypeCheckBlockMetadata` in
 /// `@angular/compiler-cli/src/ngtsc/typecheck/src/tcb_adapter.ts`.
-pub fn adapt_type_check_block_metadata<'a>(
+pub fn adapt_type_check_block_metadata(
     ref_: &Reference<ClassDeclaration>,
-    meta: &'a TypeCheckBlockMetadata,
+    meta: &TypeCheckBlockMetadata,
     env: &mut Environment<'_>,
     reflector: &dyn ReflectionHost,
     generic_context_behavior: TcbGenericContextBehavior,
-) -> AdaptedTcbBlockBundle<'a> {
+) -> AdaptedTcbBlockBundle {
     let component_tcb_ref = extract_reference_metadata(ref_, env);
     let mut ctx = AdapterCtx {
         component_ref_key: component_tcb_ref.key.clone(),
@@ -560,15 +576,17 @@ pub fn adapt_type_check_block_metadata<'a>(
         .map(|d| ctx.convert_dir(d))
         .collect();
 
-    let mut directives_of_node = BucketStore::default();
+    let mut directives_of_node = FxHashMap::default();
     let mut reference_targets = BucketStore::default();
     let mut binding_consumers = BucketStore::default();
-    let mut conflicting_bindings = BucketStore::default();
+    let mut conflicting_bindings = FxHashMap::default();
+    let has_any_directives = !used_directives.is_empty();
 
     {
         let mut prepop = TargetPrepopulator {
             ctx: &mut ctx,
             delegate: meta.bound_target.as_ref(),
+            has_any_directives,
             directives_of_node: &mut directives_of_node,
             reference_targets: &mut reference_targets,
             binding_consumers: &mut binding_consumers,
@@ -619,7 +637,7 @@ pub fn adapt_type_check_block_metadata<'a>(
     };
 
     let adapted_bound_target = AdaptedBoundTarget {
-        delegate: meta.bound_target.as_ref(),
+        delegate: Arc::clone(&meta.bound_target),
         target: adapted_target,
         used_directives,
         eagerly_used_directives,

@@ -2,14 +2,27 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/src/type_check_file.ts`.
 
+use ngrs_compiler::core::SchemaMetadata;
+use ngrs_compiler::expression_parser::ast::{AST, BindingPipe, PropertyRead};
+use ngrs_compiler::render3::r3_ast::{
+    BoundAttribute, BoundEvent, Element, ForLoopBlock, HostElement, LetDeclaration, Reference as TmplReference,
+    Variable,
+};
+use ngrs_compiler::render3::view::t2_api::ConflictingBindingKind;
+use ngrs_compiler::schema::ElementSchemaRegistry as _;
 use ngrs_compiler::typecheck::api::{
     TcbDirectiveMetadata, TcbEnvironment, TcbPipeMetadata, TcbReferenceMetadata,
     TypeCheckingConfig,
 };
 use ngrs_compiler::typecheck::generate_type_check_block;
-use ngrs_compiler::typecheck::oob::OutOfBandDiagnosticRecorder;
+use ngrs_compiler::typecheck::oob::{
+    ControlFlowProjectionNode, ElementOrTemplate, FormFieldUnsupportedNode,
+    OutOfBandDiagnosticCategory, OutOfBandDiagnosticRecorder, ReferenceDeferredTrigger,
+    SplitTwoWayOutputConsumer, TcbDirectiveSummary,
+};
 use ngrs_compiler::typecheck::ops::{TcbExpr, TcbGenericContextBehavior};
 use ngrs_compiler::typecheck::schema::DomSchemaChecker;
+use ngrs_compiler::util::ParseSourceSpan;
 use tsrs_ast::{SourceFile, SourceFileParseOptions};
 use tsrs_core::{P, ScriptKind, tspath::{Path, get_canonical_file_name}};
 use tsrs_parser::parse_source_file;
@@ -22,13 +35,284 @@ use crate::translator::{
     ImportManager, ImportManagerConfig, print_node_with_context,
 };
 
-use super::api::TypeCheckBlockMetadata;
+use super::api::{TemplateDiagnostic, TypeCheckBlockMetadata};
 use super::environment::Environment;
-use super::tcb_adapter::adapt_type_check_block_metadata;
+use super::tcb_adapter::{AdaptedTcbBlockBundle, adapt_type_check_block_metadata};
 use super::tcb_util::ensure_type_check_file_preparation_imports;
 
 /// Function name prefix used for generated Type Check Blocks (`_tcb1`, `_tcb2`, ...).
 pub const TCB_FUNCTION_PREFIX: &str = "_tcb";
+
+pub(crate) struct DeferredTcbBlock {
+    pub fn_id: String,
+    pub class_ref: Reference<ClassDeclaration>,
+    pub source_file: P<SourceFile>,
+    pub adapted: AdaptedTcbBlockBundle,
+}
+
+pub(crate) struct ParallelShimJob {
+    pub context_file: P<SourceFile>,
+    pub config: TypeCheckingConfig,
+    pub core_supports_signal_brand: bool,
+    pub source_content: String,
+    pub blocks: Vec<DeferredTcbBlock>,
+}
+
+pub(crate) enum ParallelShimResult {
+    Clean(String),
+    NeedsReplay(Vec<DeferredTcbBlock>),
+}
+
+#[derive(Default)]
+struct FlaggingDomAndOob {
+    had_issue: bool,
+}
+
+impl DomSchemaChecker for FlaggingDomAndOob {
+    fn check_element(
+        &mut self,
+        _id: &str,
+        tag_name: &str,
+        _source_span_for_diagnostics: &ParseSourceSpan,
+        schemas: &[SchemaMetadata],
+        _host_is_standalone: bool,
+    ) {
+        let name = tag_name.strip_prefix(":xhtml:").unwrap_or(tag_name);
+        if !super::dom::REGISTRY.has_element(name, schemas) {
+            self.had_issue = true;
+        }
+    }
+
+    fn check_template_element_property(
+        &mut self,
+        _id: &str,
+        tag_name: &str,
+        name: &str,
+        _span: &ParseSourceSpan,
+        schemas: &[SchemaMetadata],
+        _host_is_standalone: bool,
+    ) {
+        if super::dom::REGISTRY.validate_property(name).error
+            || !super::dom::REGISTRY.has_property(tag_name, name, schemas)
+        {
+            self.had_issue = true;
+        }
+    }
+
+    fn check_template_element_event(
+        &mut self,
+        _id: &str,
+        _tag_name: &str,
+        event_name: &str,
+        _span: &ParseSourceSpan,
+        _schemas: &[SchemaMetadata],
+        _has_component: bool,
+    ) {
+        if !super::dom::REGISTRY.is_known_event_of_any_element(event_name) {
+            self.had_issue = true;
+        }
+    }
+
+    fn check_host_element_property(
+        &mut self,
+        _id: &str,
+        _element: &HostElement,
+        _name: &str,
+        _span: &ParseSourceSpan,
+        _schemas: &[SchemaMetadata],
+    ) {
+        self.had_issue = true;
+    }
+}
+
+impl OutOfBandDiagnosticRecorder for FlaggingDomAndOob {
+    fn missing_reference_target(&mut self, _id: &str, _ref: &TmplReference) {
+        self.had_issue = true;
+    }
+    fn missing_pipe(&mut self, _id: &str, _ast: &BindingPipe, _is_standalone: bool) {
+        self.had_issue = true;
+    }
+    fn deferred_pipe_used_eagerly(
+        &mut self,
+        _id: &str,
+        _ast: &BindingPipe,
+        _current_block_name: Option<&str>,
+        _declared_blocks: Option<&[String]>,
+    ) {
+        self.had_issue = true;
+    }
+    fn deferred_component_used_eagerly(
+        &mut self,
+        _id: &str,
+        _element: &ElementOrTemplate,
+        _dir_meta: &TcbDirectiveMetadata,
+        _current_block_name: Option<&str>,
+        _declared_blocks: Option<&[String]>,
+    ) {
+        self.had_issue = true;
+    }
+    fn duplicate_template_var(&mut self, _id: &str, _variable: &Variable, _first_decl: &Variable) {
+        self.had_issue = true;
+    }
+    fn suboptimal_type_inference(&mut self, _id: &str, _variables: &[Variable]) {
+        self.had_issue = true;
+    }
+    fn split_two_way_binding(
+        &mut self,
+        _id: &str,
+        _input: &BoundAttribute,
+        _output: &BoundEvent,
+        _input_consumer: &TcbDirectiveSummary,
+        _output_consumer: &SplitTwoWayOutputConsumer,
+    ) {
+        self.had_issue = true;
+    }
+    fn missing_required_inputs(
+        &mut self,
+        _id: &str,
+        _element: &ElementOrTemplate,
+        _directive_name: &str,
+        _is_component: bool,
+        _input_aliases: &[String],
+    ) {
+        self.had_issue = true;
+    }
+    fn illegal_for_loop_track_access(
+        &mut self,
+        _id: &str,
+        _block: &ForLoopBlock,
+        _access: &PropertyRead,
+    ) {
+        self.had_issue = true;
+    }
+    fn inaccessible_deferred_trigger_element(
+        &mut self,
+        _id: &str,
+        _trigger: &ReferenceDeferredTrigger,
+    ) {
+        self.had_issue = true;
+    }
+    fn control_flow_preventing_content_projection(
+        &mut self,
+        _id: &str,
+        _category: OutOfBandDiagnosticCategory,
+        _projection_node: &ElementOrTemplate,
+        _component_name: &str,
+        _slot_selector: &str,
+        _control_flow_node: &ControlFlowProjectionNode,
+        _preserves_whitespaces: bool,
+    ) {
+        self.had_issue = true;
+    }
+    fn illegal_write_to_let_declaration(
+        &mut self,
+        _id: &str,
+        _node: &AST,
+        _target: &LetDeclaration,
+    ) {
+        self.had_issue = true;
+    }
+    fn let_used_before_definition(
+        &mut self,
+        _id: &str,
+        _node: &PropertyRead,
+        _target: &LetDeclaration,
+    ) {
+        self.had_issue = true;
+    }
+    fn conflicting_declaration(&mut self, _id: &str, _current: &LetDeclaration) {
+        self.had_issue = true;
+    }
+    fn defer_implicit_trigger_missing_placeholder(
+        &mut self,
+        _id: &str,
+        _trigger: &ReferenceDeferredTrigger,
+    ) {
+        self.had_issue = true;
+    }
+    fn defer_implicit_trigger_invalid_placeholder(
+        &mut self,
+        _id: &str,
+        _trigger: &ReferenceDeferredTrigger,
+    ) {
+        self.had_issue = true;
+    }
+    fn form_field_unsupported_binding(&mut self, _id: &str, _node: &FormFieldUnsupportedNode) {
+        self.had_issue = true;
+    }
+    fn multiple_matching_components(
+        &mut self,
+        _id: &str,
+        _element: &Element,
+        _component_names: &[String],
+    ) {
+        self.had_issue = true;
+    }
+    fn conflicting_host_directive_binding(
+        &mut self,
+        _id: &str,
+        _node: &ElementOrTemplate,
+        _directive_name: &str,
+        _kind: ConflictingBindingKind,
+        _class_property_name: &str,
+        _aliases: &[String],
+    ) {
+        self.had_issue = true;
+    }
+}
+
+impl ParallelShimJob {
+    pub fn run(self) -> ParallelShimResult {
+        tsrs_ast::use_id_blocks();
+        let dummy_emitter = ReferenceEmitter::new(Vec::new());
+        let import_manager = ImportManager::new(
+            ImportManagerConfig {
+                force_generate_namespaces_for_new_imports: true,
+                ..ImportManagerConfig::default()
+            }
+            .with_single_quotes(true),
+        );
+        let mut temp_file = TypeCheckFile {
+            file_name: AbsoluteFsPath::new_unchecked(String::new()),
+            env: Environment::new(
+                self.config,
+                import_manager,
+                &dummy_emitter,
+                self.context_file,
+                None,
+            )
+            .with_core_supports_signal_brand(self.core_supports_signal_brand),
+            next_tcb_id: 1,
+            tcb_statements: Vec::with_capacity(self.blocks.len()),
+            source_content: self.source_content,
+            deferred_blocks: Vec::new(),
+        };
+
+        let mut dom_checker = FlaggingDomAndOob::default();
+        let mut oob_checker = FlaggingDomAndOob::default();
+
+        for block in &self.blocks {
+            let tcb_meta = block.adapted.as_tcb_meta();
+            let fn_code = generate_type_check_block(
+                &mut temp_file,
+                &block.adapted.component,
+                &block.fn_id,
+                &tcb_meta,
+                &mut dom_checker,
+                &mut oob_checker,
+            );
+            if dom_checker.had_issue
+                || oob_checker.had_issue
+                || !temp_file.env.emit_env.fatal_errors.is_empty()
+            {
+                return ParallelShimResult::NeedsReplay(self.blocks);
+            }
+            temp_file.tcb_statements.push(fn_code);
+        }
+
+        ParallelShimResult::Clean(temp_file.render())
+    }
+}
 
 /// Represents a `.ngtypecheck.ts` shim file hosting one or more component Type Check Blocks,
 /// hoisting shared pipe instances and directive type constructors to module top-level.
@@ -40,6 +324,7 @@ pub struct TypeCheckFile<'a> {
     next_tcb_id: usize,
     tcb_statements: Vec<String>,
     source_content: String,
+    pub(crate) deferred_blocks: Vec<DeferredTcbBlock>,
 }
 
 impl<'a> TypeCheckFile<'a> {
@@ -74,6 +359,7 @@ impl<'a> TypeCheckFile<'a> {
             next_tcb_id: 1,
             tcb_statements: Vec::new(),
             source_content: String::new(),
+            deferred_blocks: Vec::new(),
         }
     }
 
@@ -151,6 +437,84 @@ impl<'a> TypeCheckFile<'a> {
             oob_recorder,
         );
         self.tcb_statements.push(fn_code);
+    }
+
+    /// Adapts `meta` on the main thread and queues `generate_type_check_block` for parallel
+    /// execution during [`super::context::TypeCheckContextImpl::finalize`].
+    pub(crate) fn add_deferred_type_check_block(
+        &mut self,
+        ref_: Reference<ClassDeclaration>,
+        source_file: P<SourceFile>,
+        meta: &TypeCheckBlockMetadata,
+        generic_context_behavior: TcbGenericContextBehavior,
+        reflector: &dyn ReflectionHost,
+    ) {
+        let fn_id = format!("{TCB_FUNCTION_PREFIX}{}", self.next_tcb_id);
+        self.next_tcb_id += 1;
+
+        let adapted = adapt_type_check_block_metadata(
+            &ref_,
+            meta,
+            &mut self.env,
+            reflector,
+            generic_context_behavior,
+        );
+        self.deferred_blocks.push(DeferredTcbBlock {
+            fn_id,
+            class_ref: ref_,
+            source_file,
+            adapted,
+        });
+    }
+
+    pub(crate) fn flush_deferred_blocks_sync(
+        &mut self,
+        blocks: Vec<DeferredTcbBlock>,
+        dom_schema_checker: &mut dyn DomSchemaChecker,
+        oob_recorder: &mut dyn OutOfBandDiagnosticRecorder,
+        shim_diagnostics: &mut Vec<TemplateDiagnostic>,
+    ) {
+        for block in blocks {
+            let tcb_meta = block.adapted.as_tcb_meta();
+            let fn_code = generate_type_check_block(
+                self,
+                &block.adapted.component,
+                &block.fn_id,
+                &tcb_meta,
+                dom_schema_checker,
+                oob_recorder,
+            );
+            self.tcb_statements.push(fn_code);
+            for mut fatal in self.env.emit_env.fatal_errors.drain(..) {
+                fatal.node = block.class_ref.node.name_node;
+                let diag = fatal.to_diagnostic();
+                shim_diagnostics.push(TemplateDiagnostic {
+                    diagnostic: diag,
+                    source_file: Some(block.source_file),
+                    type_check_id: block.adapted.id.clone(),
+                    span: None,
+                    error_code: Some(fatal.code),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn can_render_parallel(&self) -> bool {
+        !self.deferred_blocks.is_empty()
+            && self.tcb_statements.is_empty()
+            && !self.has_copied_source()
+            && self.env.emit_env.import_manager.is_empty()
+            && self.env.emit_env.fatal_errors.is_empty()
+    }
+
+    pub(crate) fn take_parallel_job(&mut self) -> ParallelShimJob {
+        ParallelShimJob {
+            context_file: self.env.context_file(),
+            config: self.env.config.clone(),
+            core_supports_signal_brand: self.env.core_supports_signal_brand,
+            source_content: self.source_content.clone(),
+            blocks: std::mem::take(&mut self.deferred_blocks),
+        }
     }
 
     /// Renders the complete TypeScript source text of this `.ngtypecheck.ts` shim file.

@@ -172,10 +172,15 @@ impl MapType {
 
 trait OpaquePayload: Any + fmt::Debug + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 impl<T: Any + fmt::Debug + Send + Sync> OpaquePayload for T {
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }
@@ -191,6 +196,12 @@ impl WrappedNode {
 
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
         (*self.0).as_any().downcast_ref::<T>()
+    }
+
+    /// Returns a mutable reference to the inner `T` when this `WrappedNode` has exclusive
+    /// ownership (`Arc::strong_count == 1`).
+    pub fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
+        Arc::get_mut(&mut self.0)?.as_any_mut().downcast_mut::<T>()
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {

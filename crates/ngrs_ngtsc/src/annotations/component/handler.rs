@@ -1481,10 +1481,18 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         let mut styles: Vec<String> = Vec::new();
         if let Some(style_urls) = &analysis.style_urls {
             for s_url in style_urls {
-                if let Ok(resolved) = self.resource_loader.resolve(&s_url.url, &containing_file)
-                    && let Ok(style_text) = self.resource_loader.load(&resolved)
-                {
-                    styles.push(style_text);
+                if let Ok(resolved) = self.resource_loader.resolve(&s_url.url, &containing_file) {
+                    if self.resource_loader.can_preprocess() {
+                        let ctx = crate::resource::ResourceLoaderContext::new(
+                            crate::resource::ComponentResourceType::Style,
+                            containing_file.clone(),
+                            node.name.clone(),
+                        );
+                        let _ = self.resource_loader.preload(&resolved, &ctx);
+                    }
+                    if let Ok(style_text) = self.resource_loader.load(&resolved) {
+                        styles.push(style_text);
+                    }
                 }
             }
         }
@@ -3381,13 +3389,11 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             extract_opts: ExtractTemplateOptions,
         }
 
-        if self.options.compilation_mode == CompilationMode::Local
-            || self.resource_loader.can_preprocess()
-            || files.len() <= 4
-        {
+        if self.options.compilation_mode == CompilationMode::Local || files.len() <= 4 {
             return;
         }
 
+        let mut prep_t = std::time::Instant::now();
         let mut resource_requests: Vec<(String, String)> = Vec::new();
         let mut pending_components: Vec<PendingComponent> = Vec::new();
 
@@ -3470,9 +3476,11 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             }
         }
 
+        crate::core::compiler::log_phase("    03a1_scan_decorators", &mut prep_t);
         if !resource_requests.is_empty() {
             preload_resources(&resource_requests);
         }
+        crate::core::compiler::log_phase("    03a2_preload_resources", &mut prep_t);
 
         if pending_components.len() <= 2 {
             return;
@@ -3565,6 +3573,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             return;
         }
 
+        crate::core::compiler::log_phase("    03a3_prepare_jobs", &mut prep_t);
         let preparsed: Vec<(DeclarationNode, ParsedTemplateWithSource)> =
             tsrs_compiler::worker_pool().install(|| {
                 jobs.into_par_iter()
@@ -3593,6 +3602,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                     .collect()
             });
 
+        crate::core::compiler::log_phase("    03a4_rayon_parse_templates", &mut prep_t);
         let mut cache = self.preanalyze_template_cache.borrow_mut();
         for (decl_node, tpl) in preparsed {
             cache.insert(decl_node, tpl);

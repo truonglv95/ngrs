@@ -4,7 +4,6 @@ version = "0.2.0"
 description = "Node.js N-API bindings for the ngrs Angular compiler"
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 categories.workspace = true
 keywords.workspace = true
 license.workspace = true
@@ -26,6 +25,7 @@ tsrs_diagnostics = { workspace = true }
 tsrs_tsoptions = { workspace = true }
 tsrs_vfs = { workspace = true }
 indexmap = { workspace = true }
+rayon = { workspace = true }
 rustc-hash = { workspace = true }
 napi = { workspace = true }
 napi-derive = { workspace = true }
