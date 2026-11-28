@@ -37,7 +37,9 @@ use crate::translator::{
 
 use super::api::{TemplateDiagnostic, TypeCheckBlockMetadata};
 use super::environment::Environment;
-use super::tcb_adapter::{AdaptedTcbBlockBundle, adapt_type_check_block_metadata};
+use super::tcb_adapter::{
+    DeferredAdaptedTcbBundle, adapt_type_check_block_metadata, prepare_deferred_tcb_block_metadata,
+};
 use super::tcb_util::ensure_type_check_file_preparation_imports;
 
 /// Function name prefix used for generated Type Check Blocks (`_tcb1`, `_tcb2`, ...).
@@ -47,7 +49,7 @@ pub(crate) struct DeferredTcbBlock {
     pub fn_id: String,
     pub class_ref: Reference<ClassDeclaration>,
     pub source_file: P<SourceFile>,
-    pub adapted: AdaptedTcbBlockBundle,
+    pub adapted: DeferredAdaptedTcbBundle,
 }
 
 pub(crate) struct ParallelShimJob {
@@ -291,11 +293,13 @@ impl ParallelShimJob {
         let mut dom_checker = FlaggingDomAndOob::default();
         let mut oob_checker = FlaggingDomAndOob::default();
 
-        for block in &self.blocks {
-            let tcb_meta = block.adapted.as_tcb_meta();
+        let mut pending_iter = self.blocks.into_iter();
+        while let Some(block) = pending_iter.next() {
+            let adapted = block.adapted.into_adapted();
+            let tcb_meta = adapted.as_tcb_meta();
             let fn_code = generate_type_check_block(
                 &mut temp_file,
-                &block.adapted.component,
+                &adapted.component,
                 &block.fn_id,
                 &tcb_meta,
                 &mut dom_checker,
@@ -305,7 +309,15 @@ impl ParallelShimJob {
                 || oob_checker.had_issue
                 || !temp_file.env.emit_env.fatal_errors.is_empty()
             {
-                return ParallelShimResult::NeedsReplay(self.blocks);
+                let mut replay = Vec::with_capacity(1 + pending_iter.len());
+                replay.push(DeferredTcbBlock {
+                    fn_id: block.fn_id,
+                    class_ref: block.class_ref,
+                    source_file: block.source_file,
+                    adapted: DeferredAdaptedTcbBundle::Ready(Box::new(adapted)),
+                });
+                replay.extend(pending_iter);
+                return ParallelShimResult::NeedsReplay(replay);
             }
             temp_file.tcb_statements.push(fn_code);
         }
@@ -439,8 +451,9 @@ impl<'a> TypeCheckFile<'a> {
         self.tcb_statements.push(fn_code);
     }
 
-    /// Adapts `meta` on the main thread and queues `generate_type_check_block` for parallel
-    /// execution during [`super::context::TypeCheckContextImpl::finalize`].
+    /// Adapts `meta`'s unique directive references on the main thread and queues both
+    /// `TargetPrepopulator` and `generate_type_check_block` for parallel execution during
+    /// [`super::context::TypeCheckContextImpl::finalize`].
     pub(crate) fn add_deferred_type_check_block(
         &mut self,
         ref_: Reference<ClassDeclaration>,
@@ -452,7 +465,7 @@ impl<'a> TypeCheckFile<'a> {
         let fn_id = format!("{TCB_FUNCTION_PREFIX}{}", self.next_tcb_id);
         self.next_tcb_id += 1;
 
-        let adapted = adapt_type_check_block_metadata(
+        let adapted = prepare_deferred_tcb_block_metadata(
             &ref_,
             meta,
             &mut self.env,
@@ -475,10 +488,11 @@ impl<'a> TypeCheckFile<'a> {
         shim_diagnostics: &mut Vec<TemplateDiagnostic>,
     ) {
         for block in blocks {
-            let tcb_meta = block.adapted.as_tcb_meta();
+            let adapted = block.adapted.into_adapted();
+            let tcb_meta = adapted.as_tcb_meta();
             let fn_code = generate_type_check_block(
                 self,
-                &block.adapted.component,
+                &adapted.component,
                 &block.fn_id,
                 &tcb_meta,
                 dom_schema_checker,
@@ -491,7 +505,7 @@ impl<'a> TypeCheckFile<'a> {
                 shim_diagnostics.push(TemplateDiagnostic {
                     diagnostic: diag,
                     source_file: Some(block.source_file),
-                    type_check_id: block.adapted.id.clone(),
+                    type_check_id: adapted.id.clone(),
                     span: None,
                     error_code: Some(fatal.code),
                 });

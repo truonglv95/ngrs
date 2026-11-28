@@ -1030,6 +1030,26 @@ pub trait TypeCheckContext {
         host_binding_context: Option<HostBindingsContext>,
         is_standalone: bool,
     );
+
+    fn add_directive_prebound(
+        &mut self,
+        ref_: Reference<ClassDeclaration>,
+        bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
+        schemas: Vec<SchemaMetadata>,
+        template_context: Option<TemplateContext>,
+        host_binding_context: Option<HostBindingsContext>,
+        is_standalone: bool,
+    ) {
+        let _ = (
+            ref_,
+            bound_target,
+            schemas,
+            template_context,
+            host_binding_context,
+            is_standalone,
+        );
+        unimplemented!("TypeCheckContext::add_directive_prebound not implemented for this context");
+    }
 }
 
 /// Stack-scoped `Any`-compatible wrapper around `&mut dyn TypeCheckContext` passed into
@@ -1386,6 +1406,12 @@ pub trait TemplateTypeChecker {
 
     /// Ensures TCB shims for the entire program are generated.
     fn generate_all_type_check_blocks(&mut self);
+
+    /// Returns user `SourceFile`s that do not yet have complete TCB state (after adopting reusable
+    /// prior-build results), allowing parallel `R3TargetBinder` pre-binding before TCB generation.
+    fn uncached_type_check_files(&mut self) -> Vec<P<SourceFile>> {
+        Vec::new()
+    }
 
     /// Returns `true` if `file_path` is a known `.ngtypecheck.ts` shim tracked by the checker.
     fn is_tracked_type_check_file(&self, file_path: &AbsoluteFsPath) -> bool;

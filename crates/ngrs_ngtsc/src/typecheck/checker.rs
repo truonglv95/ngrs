@@ -1212,6 +1212,23 @@ where
         self.ensure_all_shims_for_all_files();
     }
 
+    fn uncached_type_check_files(&mut self) -> Vec<P<SourceFile>> {
+        if self.is_complete {
+            return Vec::new();
+        }
+        self.maybe_adopt_prior_results();
+        self.original_program
+            .get_source_files()
+            .iter()
+            .copied()
+            .filter(|&sf| !self.is_non_user_or_shim_file(sf))
+            .filter(|&sf| {
+                let sf_path = source_file_to_abs_path(&sf);
+                !self.state.get(&sf_path).is_some_and(|fd| fd.is_complete)
+            })
+            .collect()
+    }
+
     fn is_tracked_type_check_file(&self, file_path: &AbsoluteFsPath) -> bool {
         self.get_file_and_shim_records_for_path(file_path).is_some()
     }

@@ -271,6 +271,191 @@ fn declaration_name_text(name_node: P<Node>) -> Option<&'static str> {
     }
 }
 
+/// Fast substring scan returning `false` when `source_text` cannot contain any Angular signal
+/// primitive identifier (`signal`, `computed`, `linkedSignal`, `input`, `model`, `viewChild`,
+/// `viewChildren`, `contentChild`, `contentChildren`, `effect`, `afterRenderEffect`, `resource`,
+/// `httpResource`).
+#[inline]
+pub fn may_contain_angular_signal_call(source_text: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "signal",
+        "computed",
+        "linkedSignal",
+        "input",
+        "model",
+        "viewChild",
+        "contentChild",
+        "effect",
+        "afterRenderEffect",
+        "resource",
+        "httpResource",
+    ];
+    KEYWORDS.iter().any(|kw| source_text.contains(kw))
+}
+
+/// Collects all `CallExpression` `P<Node>`s in `root_node` that match an Angular signal primitive
+/// declaration/assignment shape AND resolve via `reflector` to `@angular/core` or `@angular/common`.
+///
+/// Runs on the main thread so subsequent [`signal_metadata_transform_preverified`] execution on
+/// worker threads requires zero `ReflectionHost` access.
+pub fn collect_verified_angular_signal_calls(
+    root_node: P<SourceFile>,
+    reflector: &dyn ReflectionHost,
+) -> rustc_hash::FxHashSet<P<Node>> {
+    if !may_contain_angular_signal_call(root_node.text()) {
+        return rustc_hash::FxHashSet::default();
+    }
+
+    let mut verified = rustc_hash::FxHashSet::default();
+    fn walk(
+        node: P<Node>,
+        reflector: &dyn ReflectionHost,
+        out: &mut rustc_hash::FxHashSet<P<Node>>,
+    ) {
+        if is_variable_declaration(node)
+            && let Some(init) = node.as_variable_declaration().initializer()
+            && has_signal_call_shape(init)
+            && node.name().and_then(declaration_name_text).is_some()
+            && callee_uses_angular_signal_import(reflector, init)
+        {
+            out.insert(init);
+        } else if is_expression_statement(node) {
+            let expr = node.as_expression_statement().expression();
+            if is_binary_expression(expr) {
+                let bin = expr.as_binary_expression();
+                if bin.operator_token().kind() == Kind::EqualsToken
+                    && is_property_access_expression(bin.left())
+                    && is_identifier(bin.left().as_property_access_expression().name())
+                    && has_signal_call_shape(bin.right())
+                    && callee_uses_angular_signal_import(reflector, bin.right())
+                {
+                    out.insert(bin.right());
+                }
+            }
+        } else if is_property_declaration(node)
+            && let Some(init) = node.as_property_declaration().initializer()
+            && has_signal_call_shape(init)
+            && node.name().and_then(declaration_name_text).is_some()
+            && callee_uses_angular_signal_import(reflector, init)
+        {
+            out.insert(init);
+        }
+
+        node.for_each_child(&mut |child| {
+            walk(child, reflector, out);
+            false
+        });
+    }
+
+    walk(root_node.as_node(), reflector, &mut verified);
+    verified
+}
+
+/// Thread-safe variant of [`signal_metadata_transform`] consuming pre-verified `CallExpression`
+/// nodes collected by [`collect_verified_angular_signal_calls`].
+pub fn signal_metadata_transform_preverified(
+    root_node: P<SourceFile>,
+    verified_calls: &rustc_hash::FxHashSet<P<Node>>,
+    emit_context: Option<P<EmitContext>>,
+) -> P<SourceFile> {
+    if verified_calls.is_empty() {
+        return root_node;
+    }
+
+    let ctx = emit_context.unwrap_or_else(default_translator_emit_context);
+    let factory = ctx.factory.as_node_factory().clone();
+    let factory_cb = factory.clone();
+
+    // SAFETY: `node_visitor` is dropped before this function returns, so `verified_calls` strictly
+    // outlives all visitor callbacks.
+    let verified_static: &'static rustc_hash::FxHashSet<P<Node>> =
+        unsafe { std::mem::transmute(verified_calls) };
+
+    let is_verified = move |call_node: P<Node>| -> bool {
+        let orig = ctx.most_original(Some(call_node)).unwrap_or(call_node);
+        verified_static.contains(&call_node) || verified_static.contains(&orig)
+    };
+
+    let visit_fn: tsrs_ast::VisitFn = Rc::new(move |ts_visitor, node| {
+        if is_variable_declaration(node)
+            && let Some(init) = node.as_variable_declaration().initializer()
+            && has_signal_call_shape(init)
+            && is_verified(init)
+            && let Some(name_node) = node.name()
+            && let Some(debug_name) = declaration_name_text(name_node)
+        {
+            let vd = node.as_variable_declaration();
+            let updated_init =
+                insert_debug_name_into_call_expression(&factory_cb, ctx, init, debug_name);
+            return Some(factory_cb.update_variable_declaration(
+                node,
+                vd.name(),
+                vd.exclamation_token(),
+                vd.type_(),
+                Some(updated_init),
+            ));
+        }
+
+        if is_expression_statement(node) {
+            let expr = node.as_expression_statement().expression();
+            if is_binary_expression(expr) {
+                let bin = expr.as_binary_expression();
+                if bin.operator_token().kind() == Kind::EqualsToken
+                    && is_property_access_expression(bin.left())
+                    && has_signal_call_shape(bin.right())
+                    && is_verified(bin.right())
+                {
+                    let prop_name = bin.left().as_property_access_expression().name();
+                    if is_identifier(prop_name) {
+                        let updated_call = insert_debug_name_into_call_expression(
+                            &factory_cb,
+                            ctx,
+                            bin.right(),
+                            prop_name.text(),
+                        );
+                        let updated_bin = factory_cb.new_binary_expression(
+                            None,
+                            bin.left(),
+                            None,
+                            bin.operator_token(),
+                            updated_call,
+                        );
+                        return Some(factory_cb.update_expression_statement(node, updated_bin));
+                    }
+                }
+            }
+        }
+
+        if is_property_declaration(node)
+            && let Some(init) = node.as_property_declaration().initializer()
+            && has_signal_call_shape(init)
+            && is_verified(init)
+            && let Some(name_node) = node.name()
+            && let Some(debug_name) = declaration_name_text(name_node)
+        {
+            let pd = node.as_property_declaration();
+            let updated_init =
+                insert_debug_name_into_call_expression(&factory_cb, ctx, init, debug_name);
+            return Some(factory_cb.update_property_declaration(
+                node,
+                node.modifiers(),
+                pd.name(),
+                pd.postfix_token(),
+                pd.type_(),
+                Some(updated_init),
+            ));
+        }
+
+        ts_visitor.visit_each_child(Some(node))
+    });
+
+    let mut node_visitor =
+        new_node_visitor(Some(visit_fn), Some(factory), NodeVisitorHooks::default());
+    node_visitor
+        .visit_node(Some(root_node.as_node()))
+        .map_or(root_node, |n| n.as_source_file_p())
+}
+
 /// Transforms `root_node` by injecting `ngDevMode`-guarded `{ debugName: "..." }` options into
 /// Angular signal primitive calls in variable declarations, class property declarations, and
 /// `this.<prop> = signal(...)` assignments.
@@ -282,6 +467,9 @@ pub fn signal_metadata_transform(
     reflector: &dyn ReflectionHost,
     emit_context: Option<P<EmitContext>>,
 ) -> P<SourceFile> {
+    if !may_contain_angular_signal_call(root_node.text()) {
+        return root_node;
+    }
     let ctx = emit_context.unwrap_or_else(default_translator_emit_context);
     let factory = ctx.factory.as_node_factory().clone();
     let factory_cb = factory.clone();

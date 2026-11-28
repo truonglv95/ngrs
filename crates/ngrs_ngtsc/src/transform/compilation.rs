@@ -762,6 +762,42 @@ impl<'a> TraitCompiler<'a> {
         }
     }
 
+    /// Pre-binds `SelectorMatcher` + `R3TargetBinder` template targets across Rayon worker threads
+    /// for all resolved components in `files` before `generate_all_type_check_blocks`.
+    pub fn prebind_typecheck_parallel(&self, files: &[P<SourceFile>]) {
+        if self.compilation_mode == CompilationMode::Local || files.len() <= 4 {
+            return;
+        }
+        let Some(&comp_idx) = self.handlers_by_name.get("ComponentDecoratorHandler") else {
+            return;
+        };
+        let mut comp_items: Vec<(ClassDeclaration, TraitData)> = Vec::new();
+        for &sf in files {
+            let Some(classes) = self.file_to_classes.get(&sf) else {
+                continue;
+            };
+            for clazz in classes {
+                let Some(record) = self.classes.get(clazz) else {
+                    continue;
+                };
+                for tr in &record.traits {
+                    if tr.state != TraitState::Resolved
+                        || tr.resolution.is_none()
+                        || tr.handler_name != "ComponentDecoratorHandler"
+                    {
+                        continue;
+                    }
+                    if let Some(analysis) = tr.analysis.as_ref() {
+                        comp_items.push((clazz.clone(), analysis.clone()));
+                    }
+                }
+            }
+        }
+        if comp_items.len() > 4 {
+            self.handlers[comp_idx].prebind_typecheck_parallel_erased(&comp_items);
+        }
+    }
+
     /// Runs an arbitrary additional check closure over all matched classes/handlers in `sf`.
     pub fn run_additional_checks(
         &self,

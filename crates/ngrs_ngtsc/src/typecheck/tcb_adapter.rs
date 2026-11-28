@@ -531,6 +531,300 @@ impl RecursiveVisitor for TargetPrepopulator<'_, '_, '_> {
     }
 }
 
+/// Pre-extracted thread-safe inputs allowing [`TargetPrepopulator`] (`walk_nodes`) to run on Rayon
+/// worker threads inside `ParallelShimJob::run` (and drop [`AdaptedBoundTarget`] immediately after
+/// `generate_type_check_block` instead of retaining all 500 [`BucketStore`]s simultaneously).
+pub enum DeferredAdaptedTcbBundle {
+    Ready(Box<AdaptedTcbBlockBundle>),
+    Deferred(Box<PreparedTcbBlockBundle>),
+}
+
+pub struct PreparedTcbBlockBundle {
+    pub id: TypeCheckId,
+    pub delegate: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
+    pub used_directives: Vec<TcbDirectiveMetadata>,
+    pub eagerly_used_directives: Vec<TcbDirectiveMetadata>,
+    pub dir_by_node_id: FxHashMap<NodeId, TcbDirectiveMetadata>,
+    pub pipes: Option<IndexMap<String, TcbPipeMetadata>>,
+    pub schemas: Vec<SchemaMetadata>,
+    pub is_standalone: bool,
+    pub preserve_whitespaces: bool,
+    pub component: TcbComponentMetadata,
+}
+
+impl DeferredAdaptedTcbBundle {
+    #[inline]
+    pub fn id(&self) -> &TypeCheckId {
+        match self {
+            Self::Ready(b) => &b.id,
+            Self::Deferred(p) => &p.id,
+        }
+    }
+
+    pub fn into_adapted(self) -> AdaptedTcbBlockBundle {
+        match self {
+            Self::Ready(b) => *b,
+            Self::Deferred(p) => p.build_adapted(),
+        }
+    }
+}
+
+struct PreconvertedTargetPrepopulator<'a> {
+    dir_by_node_id: &'a FxHashMap<NodeId, TcbDirectiveMetadata>,
+    delegate: &'a dyn BoundTarget<TypeCheckableDirectiveMeta>,
+    has_any_directives: bool,
+    directives_of_node: &'a mut FxHashMap<SpanTagKey, Vec<TcbDirectiveMetadata>>,
+    reference_targets: &'a mut BucketStore<TmplReference, ReferenceTarget<TcbDirectiveMetadata>>,
+    binding_consumers: &'a mut BucketStore<BindingNode, BindingConsumer<TcbDirectiveMetadata>>,
+}
+
+impl PreconvertedTargetPrepopulator<'_> {
+    #[inline]
+    fn lookup_dir(&self, d: &TypeCheckableDirectiveMeta) -> TcbDirectiveMetadata {
+        self.dir_by_node_id
+            .get(&d.r#ref.node.id)
+            .expect("all Selector-matched directives exist in used_directives")
+            .clone()
+    }
+
+    fn record_owner(&mut self, owner: DirectiveOwner) -> bool {
+        if let Some(dirs) = self.delegate.get_directives_of_node(&owner) {
+            let has_dirs = !dirs.is_empty();
+            let converted = dirs.iter().map(|d| self.lookup_dir(d)).collect();
+            self.directives_of_node
+                .insert(SpanTagKey::from_owner(&owner), converted);
+            has_dirs
+        } else {
+            false
+        }
+    }
+
+    fn record_binding(&mut self, binding: BindingNode) {
+        if let Some(consumer) = self.delegate.get_consumer_of_binding(&binding) {
+            let converted = match consumer {
+                BindingConsumer::Directive(d) => BindingConsumer::Directive(self.lookup_dir(d)),
+                BindingConsumer::Element(el) => BindingConsumer::Element(el.clone()),
+                BindingConsumer::Template(tpl) => BindingConsumer::Template(tpl.clone()),
+            };
+            self.binding_consumers
+                .insert(SpanTagKey::from_binding(&binding), binding, converted);
+        }
+    }
+
+    fn record_reference(&mut self, r: &TmplReference) {
+        if let Some(target) = self.delegate.get_reference_target(r) {
+            let converted = match target {
+                ReferenceTarget::Directive { directive, node } => ReferenceTarget::Directive {
+                    directive: self.lookup_dir(directive),
+                    node: node.clone(),
+                },
+                ReferenceTarget::Element(el) => ReferenceTarget::Element(el.clone()),
+                ReferenceTarget::Template(tpl) => ReferenceTarget::Template(tpl.clone()),
+            };
+            self.reference_targets
+                .insert(SpanTagKey::from_reference(r), r.clone(), converted);
+        }
+    }
+}
+
+impl RecursiveVisitor for PreconvertedTargetPrepopulator<'_> {
+    fn visit_element(&mut self, element: &Element) {
+        let el_has_dirs =
+            self.has_any_directives && self.record_owner(DirectiveOwner::Element(element.clone()));
+        if el_has_dirs {
+            for a in &element.attributes {
+                self.record_binding(BindingNode::TextAttribute(a.clone()));
+            }
+        }
+        for i in &element.inputs {
+            self.record_binding(BindingNode::BoundAttribute(i.clone()));
+        }
+        for o in &element.outputs {
+            self.record_binding(BindingNode::BoundEvent(o.clone()));
+        }
+        for r in &element.references {
+            self.record_reference(r);
+        }
+        walk_element(self, element);
+    }
+
+    fn visit_template(&mut self, template: &Template) {
+        if self.has_any_directives {
+            self.record_owner(DirectiveOwner::Template(template.clone()));
+        }
+        for a in &template.attributes {
+            self.record_binding(BindingNode::TextAttribute(a.clone()));
+        }
+        for i in &template.inputs {
+            self.record_binding(BindingNode::BoundAttribute(i.clone()));
+        }
+        for o in &template.outputs {
+            self.record_binding(BindingNode::BoundEvent(o.clone()));
+        }
+        for ta in &template.template_attrs {
+            match ta {
+                TemplateAttr::Text(t) => self.record_binding(BindingNode::TextAttribute(t.clone())),
+                TemplateAttr::Bound(b) => {
+                    self.record_binding(BindingNode::BoundAttribute(b.clone()));
+                }
+            }
+        }
+        for r in &template.references {
+            self.record_reference(r);
+        }
+        walk_template(self, template);
+    }
+}
+
+impl PreparedTcbBlockBundle {
+    pub fn build_adapted(self) -> AdaptedTcbBlockBundle {
+        let orig_target = self.delegate.target();
+        let adapted_target = Target {
+            template: orig_target.template.clone(),
+            host: None,
+        };
+        let mut directives_of_node = FxHashMap::default();
+        let mut reference_targets = BucketStore::default();
+        let mut binding_consumers = BucketStore::default();
+        let has_any_directives = !self.used_directives.is_empty();
+
+        if let Some(tpl_nodes) = &orig_target.template {
+            let mut prepop = PreconvertedTargetPrepopulator {
+                dir_by_node_id: &self.dir_by_node_id,
+                delegate: self.delegate.as_ref(),
+                has_any_directives,
+                directives_of_node: &mut directives_of_node,
+                reference_targets: &mut reference_targets,
+                binding_consumers: &mut binding_consumers,
+            };
+            walk_nodes(&mut prepop, tpl_nodes);
+        }
+
+        let adapted_bound_target = AdaptedBoundTarget {
+            delegate: self.delegate,
+            target: adapted_target,
+            used_directives: self.used_directives,
+            eagerly_used_directives: self.eagerly_used_directives,
+            directives_of_node,
+            reference_targets,
+            binding_consumers,
+            conflicting_bindings: FxHashMap::default(),
+        };
+
+        AdaptedTcbBlockBundle {
+            id: self.id,
+            adapted_bound_target,
+            pipes: self.pipes,
+            schemas: self.schemas,
+            is_standalone: self.is_standalone,
+            preserve_whitespaces: self.preserve_whitespaces,
+            component: self.component,
+        }
+    }
+}
+
+/// Fast main-thread preparation for parallel shim rendering: converts only the unique directives in
+/// `used_directives` and defers the full template [`TargetPrepopulator`] walk to Rayon workers
+/// whenever no host bindings or `hostDirectives` alias remappings are present.
+pub fn prepare_deferred_tcb_block_metadata(
+    ref_: &Reference<ClassDeclaration>,
+    meta: &TypeCheckBlockMetadata,
+    env: &mut Environment<'_>,
+    reflector: &dyn ReflectionHost,
+    generic_context_behavior: TcbGenericContextBehavior,
+) -> DeferredAdaptedTcbBundle {
+    let orig_target = meta.bound_target.target();
+    let used_raw = meta.bound_target.get_used_directives();
+    let can_defer_walk = orig_target.host.is_none()
+        && used_raw.iter().all(|d| {
+            d.match_source == ngrs_compiler::render3::view::t2_api::MatchSource::Selector
+        });
+
+    if !can_defer_walk {
+        return DeferredAdaptedTcbBundle::Ready(Box::new(adapt_type_check_block_metadata(
+            ref_,
+            meta,
+            env,
+            reflector,
+            generic_context_behavior,
+        )));
+    }
+
+    let component_tcb_ref = extract_reference_metadata(ref_, env);
+    let mut ctx = AdapterCtx {
+        component_ref_key: component_tcb_ref.key.clone(),
+        env,
+        reflector,
+        generic_context_behavior,
+        ref_cache: FxHashMap::from_iter([(ref_.node.id, component_tcb_ref.clone())]),
+        dir_cache: FxHashMap::default(),
+    };
+
+    let mut dir_by_node_id =
+        FxHashMap::with_capacity_and_hasher(used_raw.len(), rustc_hash::FxBuildHasher);
+    let mut used_directives = Vec::with_capacity(used_raw.len());
+    for d in &used_raw {
+        let converted = ctx.convert_dir(d);
+        dir_by_node_id.insert(d.r#ref.node.id, converted.clone());
+        used_directives.push(converted);
+    }
+    let eagerly_used_directives: Vec<TcbDirectiveMetadata> = meta
+        .bound_target
+        .get_eagerly_used_directives()
+        .iter()
+        .map(|d| ctx.convert_dir(d))
+        .collect();
+
+    let pipes = meta.pipes.as_ref().map(|pipe_map| {
+        let mut out = IndexMap::new();
+        for pipe_name in meta.bound_target.get_used_pipes() {
+            if out.contains_key(&pipe_name) {
+                continue;
+            }
+            if let Some(pipe) = pipe_map.get(&pipe_name)
+                && let Some(name) = &pipe.name
+            {
+                out.insert(
+                    pipe_name,
+                    TcbPipeMetadata {
+                        name: name.clone(),
+                        r#ref: ctx.extract_ref(&pipe.r#ref),
+                        is_explicitly_deferred: pipe.is_explicitly_deferred,
+                        deferred_blocks: pipe.deferred_blocks.clone(),
+                    },
+                );
+            }
+        }
+        out
+    });
+
+    let (comp_type_parameters, comp_type_arguments) = adapt_generics(
+        &ref_.node,
+        ctx.env,
+        ctx.reflector,
+        generic_context_behavior,
+    );
+
+    let component = TcbComponentMetadata {
+        r#ref: component_tcb_ref,
+        type_parameters: comp_type_parameters,
+        type_arguments: comp_type_arguments,
+    };
+
+    DeferredAdaptedTcbBundle::Deferred(Box::new(PreparedTcbBlockBundle {
+        id: meta.id.clone(),
+        delegate: Arc::clone(&meta.bound_target),
+        used_directives,
+        eagerly_used_directives,
+        dir_by_node_id,
+        pipes,
+        schemas: meta.schemas.clone(),
+        is_standalone: meta.is_standalone,
+        preserve_whitespaces: meta.preserve_whitespaces,
+        component,
+    }))
+}
+
 /// Adapts `ngtsc` [`TypeCheckBlockMetadata`] into an [`AdaptedTcbBlockBundle`] ready for
 /// [`ngrs_compiler::typecheck::generate_type_check_block`].
 ///

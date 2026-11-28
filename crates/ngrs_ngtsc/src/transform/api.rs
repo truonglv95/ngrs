@@ -628,6 +628,10 @@ pub trait DecoratorHandler {
     /// Optional parallel pre-resolution hook computing pure `SelectorMatcher` + `R3TargetBinder`
     /// template bindings across worker threads when many components require resolution.
     fn preresolve_components_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
+
+    /// Optional parallel pre-TCB hook building `SelectorMatcher` + `R3TargetBinder::bind` targets
+    /// across worker threads before `generate_all_type_check_blocks`.
+    fn prebind_typecheck_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
 }
 
 /// Thread-safe component compilation inputs extracted on the main thread for parallel 75-phase
@@ -759,6 +763,7 @@ pub trait DynDecoratorHandler {
         prior_resolution: &TraitData,
     ) -> bool;
     fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
+    fn prebind_typecheck_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
 }
 
 impl<H: DecoratorHandler> DynDecoratorHandler for H {
@@ -1019,6 +1024,22 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
         }
         if !typed_items.is_empty() {
             DecoratorHandler::preresolve_components_parallel(self, &typed_items);
+        }
+    }
+
+    fn prebind_typecheck_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut typed_items: Vec<(ClassDeclaration, &H::Analysis)> =
+            Vec::with_capacity(items.len());
+        for (decl, data) in items {
+            if let Some(a) = data.downcast_ref::<H::Analysis>() {
+                typed_items.push((decl.clone(), a));
+            }
+        }
+        if !typed_items.is_empty() {
+            DecoratorHandler::prebind_typecheck_parallel(self, &typed_items);
         }
     }
 }

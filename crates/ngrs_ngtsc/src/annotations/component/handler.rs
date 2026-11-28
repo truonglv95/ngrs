@@ -298,6 +298,15 @@ impl AnyUsedType {
 
 type ComponentDeclarations = IndexMap<ClassDeclaration, AnyUsedType>;
 
+struct PreboundTcbEntry {
+    bound_target: std::sync::Arc<
+        dyn ngrs_compiler::render3::view::t2_api::BoundTarget<DirectiveMeta> + Send + Sync,
+    >,
+    pipes: IndexMap<String, PipeMeta>,
+    schemas: Vec<SchemaMetadata>,
+    host_ctx: Option<crate::typecheck::api::HostBindingsContext>,
+}
+
 /// Decorator handler compiling Angular `@Component` classes into `ɵcmp` and `ɵfac` Ivy definitions.
 ///
 /// Mirrors `ComponentDecoratorHandler` in
@@ -331,6 +340,7 @@ pub struct ComponentDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn Reflec
     preanalyze_styles_cache: RefCell<HashMap<DeclarationNode, Option<Vec<String>>>>,
     preresolved_deps_cache:
         RefCell<HashMap<ClassDeclaration, (ResolvedComponentDeps, Option<NgDiagnostic>)>>,
+    prebound_tcb_cache: RefCell<HashMap<ClassDeclaration, PreboundTcbEntry>>,
     precompiled_cache:
         RefCell<HashMap<ClassDeclaration, crate::transform::api::PrecompiledComponentOutput>>,
 }
@@ -393,6 +403,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             preanalyze_template_cache: RefCell::new(HashMap::new()),
             preanalyze_styles_cache: RefCell::new(HashMap::new()),
             preresolved_deps_cache: RefCell::new(HashMap::new()),
+            prebound_tcb_cache: RefCell::new(HashMap::new()),
             precompiled_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -3200,6 +3211,31 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         else {
             return;
         };
+
+        if let Some(prebound) = self.prebound_tcb_cache.borrow_mut().remove(node) {
+            let parse_errors = analysis.template.errors().map(<[_]>::to_vec);
+            let tpl_ctx = crate::typecheck::api::TemplateContext {
+                nodes: analysis.template.diag_nodes.clone(),
+                source_mapping: analysis.template.source_mapping.clone().into(),
+                file: std::sync::Arc::clone(&analysis.template.file),
+                parse_errors,
+                pipes: prebound.pipes,
+                preserve_whitespaces: analysis
+                    .template
+                    .preserve_whitespaces()
+                    .unwrap_or(self.options.default_preserve_whitespaces),
+            };
+            erased_ctx.get_mut().add_directive_prebound(
+                Reference::new(node.clone()),
+                prebound.bound_target,
+                prebound.schemas,
+                Some(tpl_ctx),
+                prebound.host_ctx,
+                analysis.meta.directive.is_standalone,
+            );
+            return;
+        }
+
         let scope = tc_scope_reg.get_type_check_scope(&Reference::new(node.clone()));
         if scope.is_poisoned && !self.options.use_poisoned_data {
             return;
@@ -3855,6 +3891,103 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         let mut cache = self.preresolved_deps_cache.borrow_mut();
         for (clazz, res) in computed {
             cache.insert(clazz, res);
+        }
+    }
+
+    fn prebind_typecheck_parallel(&self, items: &[(ClassDeclaration, &Self::Analysis)]) {
+        use ngrs_compiler::render3::view::t2_api::{HostTarget, Target, TargetBinder};
+        use ngrs_compiler::render3::view::t2_binder::R3TargetBinder;
+        use rayon::prelude::*;
+
+        struct PrebindJob {
+            clazz: ClassDeclaration,
+            prepared_scope: crate::scope::typecheck::PreparedTypeCheckScope,
+            diag_nodes: Vec<ngrs_compiler::render3::r3_ast::Node>,
+            host_ctx: Option<crate::typecheck::api::HostBindingsContext>,
+        }
+
+        if self.options.compilation_mode == CompilationMode::Local || items.len() <= 4 {
+            return;
+        }
+        let Some(tc_scope_reg) = self.type_check_scope_registry else {
+            return;
+        };
+
+        let use_poisoned = self.options.use_poisoned_data;
+        let mut jobs: Vec<PrebindJob> = Vec::with_capacity(items.len());
+
+        for (clazz, analysis) in items {
+            if !tsrs_ast::is_class_declaration(clazz.node)
+                || (analysis.is_poisoned && !use_poisoned)
+            {
+                continue;
+            }
+            let prepared_scope =
+                tc_scope_reg.prepare_type_check_scope(&Reference::new(clazz.clone()));
+            if prepared_scope.is_poisoned && !use_poisoned {
+                continue;
+            }
+            let host_el = self.create_type_check_host_element(clazz, analysis);
+            let host_ctx = host_el.map(|he| crate::typecheck::api::HostBindingsContext {
+                node: he,
+                directives: prepared_scope
+                    .directives_on_host
+                    .clone()
+                    .unwrap_or_default(),
+                source_mapping: crate::typecheck::api::TemplateSourceMapping::Direct {
+                    node: clazz.name_node,
+                },
+            });
+            jobs.push(PrebindJob {
+                clazz: clazz.clone(),
+                prepared_scope,
+                diag_nodes: analysis.template.diag_nodes.clone(),
+                host_ctx,
+            });
+        }
+
+        if jobs.len() <= 4 {
+            return;
+        }
+
+        let computed: Vec<(ClassDeclaration, PreboundTcbEntry)> =
+            tsrs_compiler::worker_pool().install(|| {
+                jobs.into_par_iter()
+                    .map(|job| {
+                        tsrs_ast::use_id_blocks();
+                        let matcher = job.prepared_scope.build_selector_matcher();
+                        let binder = R3TargetBinder::new(
+                            matcher.as_ref(),
+                            job.prepared_scope.t2_foreign_matcher.as_ref(),
+                        );
+                        let target = Target {
+                            template: Some(job.diag_nodes),
+                            host: job.host_ctx.as_ref().map(|h| HostTarget {
+                                node: h.node.clone(),
+                                directives: h.directives.clone(),
+                            }),
+                        };
+                        let bound_target: std::sync::Arc<
+                            dyn ngrs_compiler::render3::view::t2_api::BoundTarget<DirectiveMeta>
+                                + Send
+                                + Sync,
+                        > = std::sync::Arc::new(binder.bind(target));
+                        (
+                            job.clazz,
+                            PreboundTcbEntry {
+                                bound_target,
+                                pipes: job.prepared_scope.pipes,
+                                schemas: job.prepared_scope.schemas,
+                                host_ctx: job.host_ctx,
+                            },
+                        )
+                    })
+                    .collect()
+            });
+
+        let mut cache = self.prebound_tcb_cache.borrow_mut();
+        for (clazz, entry) in computed {
+            cache.insert(clazz, entry);
         }
     }
 }

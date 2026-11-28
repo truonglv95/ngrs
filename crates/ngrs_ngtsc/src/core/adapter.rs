@@ -124,13 +124,12 @@ impl NgtscResourceHostAdapter {
         modified_resource_files: Option<FxHashSet<String>>,
         transform_fn: Option<Arc<ResourceTransformFn>>,
     ) -> Self {
-        let allow_preload = transform_fn.is_some();
         Self {
             host,
             root_dir_strings: root_dirs.iter().map(|p| p.as_str().to_owned()).collect(),
             modified_resource_files,
             transform_fn,
-            allow_preload,
+            allow_preload: true,
         }
     }
 }
@@ -350,6 +349,16 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
         if parallel && files.len() > 4 && self.write_file_observer.is_none() {
             use rayon::prelude::*;
             let host = &self.host;
+            let fs = host.fs_arc();
+            let mut created_dirs: FxHashSet<String> = FxHashSet::default();
+            for (file_name, _) in files {
+                let abs_path = fs.resolve(&[file_name.as_str()]);
+                let parent_str = fs.dirname_str(abs_path.as_str());
+                if created_dirs.insert(parent_str.clone()) {
+                    let parent = AbsoluteFsPath::new_unchecked(parent_str);
+                    fs.ensure_dir(&parent).map_err(|e| e.to_string())?;
+                }
+            }
             tsrs_compiler::worker_pool().install(|| {
                 files
                     .par_iter()

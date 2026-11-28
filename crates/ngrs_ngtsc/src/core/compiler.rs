@@ -2031,6 +2031,20 @@ impl NgCompiler {
         if effective_mode != CompilationMode::Local {
             let mut diag_t = std::time::Instant::now();
             if let Some(pipeline) = &mut self.pipeline {
+                let mut prebind_t = std::time::Instant::now();
+                if !self.program.single_threaded() {
+                    let uncached = pipeline
+                        .layer5
+                        .template_type_checker
+                        .uncached_type_check_files();
+                    if uncached.len() > 4 {
+                        pipeline
+                            .l4()
+                            .trait_compiler
+                            .prebind_typecheck_parallel(&uncached);
+                    }
+                }
+                log_phase("    03d0_tcb_prebind_parallel", &mut prebind_t);
                 pipeline
                     .layer5
                     .template_type_checker
@@ -2310,9 +2324,14 @@ impl NgCompiler {
 
         let is_parallel = !self.program.single_threaded();
         let mut emit_t = std::time::Instant::now();
+        let prog_const_enum_names = if !emit_declaration_only {
+            collect_program_const_enum_names(self.program)
+        } else {
+            FxHashSet::default()
+        };
         let emit_chunk_size =
             if is_parallel && !emit_declaration_only && custom_transformers.is_none() {
-                128
+                256
             } else {
                 files_to_emit.len().max(1)
             };
@@ -2346,6 +2365,289 @@ impl NgCompiler {
                     Option<crate::translator::typescript_ast_factory::RecordedSyntheticComments>,
                 js_out_path: String,
             }
+
+            let can_fuse_parallel_js = is_parallel
+                && !emit_declaration_only
+                && emit_chunk.len() > 1
+                && custom_transformers.is_none()
+                && (!support_jit
+                    || self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|p| p.l1().jit_declaration_registry.is_empty()));
+
+            if can_fuse_parallel_js {
+                use rayon::prelude::*;
+
+                #[allow(clippy::items_after_statements)]
+                enum FusedJsSlot {
+                    Printed {
+                        orig_sf: P<SourceFile>,
+                        js_out_path: String,
+                        js_text: String,
+                    },
+                    NeedsChecker(PendingJsEmit),
+                }
+
+                let mut prepared_jobs: Vec<(
+                    P<SourceFile>,
+                    crate::transform::transform::PreparedIvyTransform,
+                    String,
+                )> = Vec::with_capacity(emit_chunk.len());
+
+                for &sf in emit_chunk {
+                    let precomputed_constant_pool = precomputed_pools.remove(&sf);
+                    let prepared = {
+                        let pipeline = self.pipeline.as_mut().expect("pipeline initialized");
+                        let l1 = unsafe { &*pipeline.layer1 };
+                        let extra_imports_borrow = l1
+                            .local_extra_imports_tracker
+                            .as_ref()
+                            .map(|rc| rc.borrow());
+                        crate::transform::transform::prepare_ivy_source_file_transform(
+                            sf,
+                            &mut pipeline.l4_mut().trait_compiler,
+                            &l1.reflector,
+                            precomputed_constant_pool,
+                            extra_imports_borrow.as_deref(),
+                            is_core,
+                            is_closure,
+                            target,
+                        )
+                    };
+                    let js_out_path = compute_js_output_path(sf, &ts_options, self.program);
+                    prepared_jobs.push((sf, prepared, js_out_path));
+                }
+                log_phase("  04b1_prepare_ivy_transforms", &mut emit_t);
+
+                let legacy_i18n = self.options.enable_i18n_legacy_message_id_format;
+                let const_enum_names = &prog_const_enum_names;
+                let program = self.program;
+                let alias_exports = self
+                    .pipeline
+                    .as_ref()
+                    .expect("pipeline initialized")
+                    .l4()
+                    .trait_compiler
+                    .export_statements();
+
+                let mut slots: Vec<FusedJsSlot> = tsrs_compiler::worker_pool().install(|| {
+                    prepared_jobs
+                        .into_par_iter()
+                        .map(|(orig_sf, prepared, js_out_path)| {
+                            tsrs_ast::use_id_blocks();
+                            let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                            crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
+                            crate::transform::transform::clear_tracked_synthetic_comments();
+
+                            let emit_ctx = tsrs_printer::new_emit_context();
+                            let (mut transformed, used_default_imports) =
+                                crate::transform::transform::execute_prepared_ivy_source_file_transform(
+                                    prepared, emit_ctx,
+                                );
+
+                            if !alias_exports.is_empty() {
+                                transformed =
+                                    alias_transform(transformed, alias_exports, Some(emit_ctx));
+                            }
+                            if is_closure {
+                                transformed =
+                                    wrap_closure_metadata_provider_functions(transformed, emit_ctx);
+                            }
+                            if !used_default_imports.is_empty() {
+                                let mut tracker = DefaultImportTracker::new();
+                                for decl in used_default_imports {
+                                    tracker.record_used_import(decl);
+                                }
+                                transformed =
+                                    tracker.preserve_used_imports_in_source_file(transformed, emit_ctx);
+                            }
+
+                            let raw_overrides =
+                                crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                            let drained_comments =
+                                crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
+                            crate::transform::transform::clear_tracked_synthetic_comments();
+
+                            if can_lower_sf_syntactically(
+                                transformed,
+                                &ts_options,
+                                const_enum_names,
+                            ) {
+                                let js_sf = lower_transformed_sf_syntactic(
+                                    program,
+                                    transformed,
+                                    ts_options,
+                                    emit_ctx,
+                                );
+                                let js_text = print_lowered_js_with_comments(
+                                    transformed,
+                                    js_sf,
+                                    ts_options,
+                                    emit_ctx,
+                                    is_closure,
+                                    legacy_i18n,
+                                    &raw_overrides,
+                                    Some(&drained_comments),
+                                );
+                                FusedJsSlot::Printed {
+                                    orig_sf,
+                                    js_out_path,
+                                    js_text,
+                                }
+                            } else {
+                                FusedJsSlot::NeedsChecker(PendingJsEmit {
+                                    orig_sf,
+                                    transformed_sf: transformed,
+                                    emit_ctx,
+                                    raw_overrides,
+                                    recorded_comments: Some(drained_comments),
+                                    js_out_path,
+                                })
+                            }
+                        })
+                        .collect()
+                });
+                log_phase("  04bc_fused_rayon_ivy_lower_print", &mut emit_t);
+
+                // Resolve any rare `NeedsChecker` files (e.g. TypeScript runtime `enum` / `const enum` / `namespace`) in parallel.
+                let checker_slot_indices: Vec<usize> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| matches!(s, FusedJsSlot::NeedsChecker(_)).then_some(i))
+                    .collect();
+
+                if !checker_slot_indices.is_empty() {
+                    let warm_tc_prog_opt = self.pipeline.as_ref().and_then(|pipe| {
+                        let ttc = &*pipe.layer5.template_type_checker;
+                        let tc_prog = ttc.get_type_check_program();
+                        (!std::ptr::eq(tc_prog, self.program)
+                            && !ttc.has_any_inline_type_check_blocks())
+                        .then_some(tc_prog)
+                    });
+                    let mut checker_items: Vec<(usize, PendingJsEmit)> =
+                        Vec::with_capacity(checker_slot_indices.len());
+                    for idx in checker_slot_indices {
+                        let FusedJsSlot::NeedsChecker(p) = std::mem::replace(
+                            &mut slots[idx],
+                            FusedJsSlot::Printed {
+                                orig_sf: emit_chunk[0],
+                                js_out_path: String::new(),
+                                js_text: String::new(),
+                            },
+                        ) else {
+                            unreachable!()
+                        };
+                        checker_items.push((idx, p));
+                    }
+
+                    let lowered_slots: Vec<Mutex<Option<P<SourceFile>>>> =
+                        (0..checker_items.len()).map(|_| Mutex::new(None)).collect();
+                    let chosen_prog = warm_tc_prog_opt.filter(|tc_prog| {
+                        checker_items.iter().all(|(_, p)| {
+                            tc_prog
+                                .get_source_file_by_path(p.orig_sf.path())
+                                .is_some_and(|tc_sf| tc_sf.text() == p.orig_sf.text())
+                        })
+                    });
+                    if let Some(tc_prog) = chosen_prog {
+                        let tc_sfs: Vec<P<SourceFile>> = checker_items
+                            .iter()
+                            .map(|(_, p)| {
+                                tc_prog
+                                    .get_source_file_by_path(p.orig_sf.path())
+                                    .expect("verified above")
+                            })
+                            .collect();
+                        tc_prog.bind_source_files();
+                        tc_prog.for_each_checker_group(&tc_sfs, |checker, group_idx, _| {
+                            tsrs_ast::use_id_blocks();
+                            let p = &checker_items[group_idx].1;
+                            let js_sf = lower_transformed_sf_with_checker(
+                                program,
+                                checker,
+                                p.transformed_sf,
+                                ts_options,
+                                p.emit_ctx,
+                            );
+                            *lowered_slots[group_idx].lock().unwrap() = Some(js_sf);
+                        });
+                    } else {
+                        let orig_sfs: Vec<P<SourceFile>> =
+                            checker_items.iter().map(|(_, p)| p.orig_sf).collect();
+                        program.bind_source_files();
+                        program.for_each_checker_group(&orig_sfs, |checker, group_idx, _| {
+                            tsrs_ast::use_id_blocks();
+                            let p = &checker_items[group_idx].1;
+                            let js_sf = lower_transformed_sf_with_checker(
+                                program,
+                                checker,
+                                p.transformed_sf,
+                                ts_options,
+                                p.emit_ctx,
+                            );
+                            *lowered_slots[group_idx].lock().unwrap() = Some(js_sf);
+                        });
+                    }
+
+                    let printed_checker_items: Vec<(usize, P<SourceFile>, String, String)> =
+                        tsrs_compiler::worker_pool().install(|| {
+                            checker_items
+                                .into_iter()
+                                .zip(lowered_slots)
+                                .collect::<Vec<_>>()
+                                .into_par_iter()
+                                .map(|((orig_idx, p), slot)| {
+                                    tsrs_ast::use_id_blocks();
+                                    let js_sf =
+                                        slot.into_inner().unwrap().unwrap_or(p.transformed_sf);
+                                    let js_text = print_lowered_js_with_comments(
+                                        p.transformed_sf,
+                                        js_sf,
+                                        ts_options,
+                                        p.emit_ctx,
+                                        is_closure,
+                                        legacy_i18n,
+                                        &p.raw_overrides,
+                                        p.recorded_comments.as_ref(),
+                                    );
+                                    (orig_idx, p.orig_sf, p.js_out_path, js_text)
+                                })
+                                .collect()
+                        });
+
+                    for (orig_idx, orig_sf, js_out_path, js_text) in printed_checker_items {
+                        slots[orig_idx] = FusedJsSlot::Printed {
+                            orig_sf,
+                            js_out_path,
+                            js_text,
+                        };
+                    }
+                }
+
+                let mut disk_batch: Vec<(String, String)> = Vec::with_capacity(slots.len());
+                let mut completed: Vec<(P<SourceFile>, String, String)> =
+                    Vec::with_capacity(slots.len());
+                for slot in slots {
+                    if let FusedJsSlot::Printed {
+                        orig_sf,
+                        js_out_path,
+                        js_text,
+                    } = slot
+                    {
+                        disk_batch.push((js_out_path.clone(), js_text.clone()));
+                        completed.push((orig_sf, js_out_path, js_text));
+                    }
+                }
+                let _ = self.adapter.write_files(&disk_batch, true);
+                for (orig_sf, out_path, js_text) in completed {
+                    emitted_files.insert(out_path, js_text);
+                    self.incremental.record_successful_emit(orig_sf);
+                }
+                log_phase("  04c_write_js_files", &mut emit_t);
+                continue;
+            }
+
             let mut pending_js_emits: Vec<PendingJsEmit> = if !emit_declaration_only {
                 Vec::with_capacity(emit_chunk.len())
             } else {
@@ -2480,7 +2782,7 @@ impl NgCompiler {
             // Step 1C: Lower TS -> JS, restore synthetic pure/closure comments, print JS, and write!
             if !pending_js_emits.is_empty() {
                 let legacy_i18n = self.options.enable_i18n_legacy_message_id_format;
-                let prog_has_const_enums = program_declares_const_enum(self.program);
+                let const_enum_names = &prog_const_enum_names;
                 let warm_tc_prog_opt = self.pipeline.as_ref().and_then(|pipe| {
                     let ttc = &*pipe.layer5.template_type_checker;
                     let tc_prog = ttc.get_type_check_program();
@@ -2505,7 +2807,7 @@ impl NgCompiler {
                         if can_lower_sf_syntactically(
                             p.transformed_sf,
                             &ts_options,
-                            prog_has_const_enums,
+                            const_enum_names,
                         ) {
                             syntactic_indices.push(idx);
                         } else {
@@ -2630,7 +2932,7 @@ impl NgCompiler {
                         let js_text = if can_lower_sf_syntactically(
                             p.transformed_sf,
                             &ts_options,
-                            prog_has_const_enums,
+                            const_enum_names,
                         ) {
                             let js_sf = lower_transformed_sf_syntactic(
                                 self.program,
@@ -3788,26 +4090,24 @@ fn remap_ng_diagnostic_files(
     }
 }
 
-fn program_declares_const_enum(program: &Program) -> bool {
+fn collect_program_const_enum_names(program: &Program) -> FxHashSet<&'static str> {
     use tsrs_ast::{Kind, ModifierFlags, Node};
 
-    fn subtree_has_const_enum(node: P<Node>) -> bool {
+    fn collect_rec(node: P<Node>, out: &mut FxHashSet<&'static str>) {
         if node.kind() == Kind::EnumDeclaration
             && tsrs_ast::has_syntactic_modifier(node, ModifierFlags::Const)
+            && let Some(name) = node.name()
+            && tsrs_ast::is_identifier(name)
         {
-            return true;
+            out.insert(name.text());
         }
-        let mut found = false;
         node.for_each_child(&mut |child| {
-            if subtree_has_const_enum(child) {
-                found = true;
-                return true;
-            }
+            collect_rec(child, out);
             false
         });
-        found
     }
 
+    let mut out = FxHashSet::default();
     for &sf in program.get_source_files() {
         if program.is_source_file_default_library(sf.path()) {
             continue;
@@ -3815,26 +4115,34 @@ fn program_declares_const_enum(program: &Program) -> bool {
         if !sf.text().contains("enum") {
             continue;
         }
-        if subtree_has_const_enum(sf.as_node()) {
-            return true;
-        }
+        collect_rec(sf.as_node(), &mut out);
     }
-    false
+    out
 }
 
 fn can_lower_sf_syntactically(
     transformed_sf: P<SourceFile>,
     ts_options: &CompilerOptions,
-    program_has_const_enums: bool,
+    const_enum_names: &FxHashSet<&'static str>,
 ) -> bool {
     use tsrs_ast::{Kind, Node};
     use tsrs_core::ModuleKind;
 
-    fn has_unsupported_or_shadowed_syntax(node: P<Node>, imports: &FxHashSet<&str>) -> bool {
+    fn has_unsupported_or_shadowed_syntax(
+        node: P<Node>,
+        imports: &FxHashSet<&str>,
+        const_enum_names: &FxHashSet<&'static str>,
+    ) -> bool {
         if matches!(
             node.kind(),
             Kind::EnumDeclaration | Kind::ModuleDeclaration | Kind::ImportEqualsDeclaration
         ) {
+            return true;
+        }
+        if !const_enum_names.is_empty()
+            && (tsrs_ast::is_identifier(node) || tsrs_ast::is_string_literal(node))
+            && const_enum_names.contains(node.text())
+        {
             return true;
         }
         if !imports.is_empty()
@@ -3849,7 +4157,7 @@ fn can_lower_sf_syntactically(
         }
         let mut found = false;
         node.for_each_child(&mut |child| {
-            if has_unsupported_or_shadowed_syntax(child, imports) {
+            if has_unsupported_or_shadowed_syntax(child, imports, const_enum_names) {
                 found = true;
                 return true;
             }
@@ -3858,8 +4166,7 @@ fn can_lower_sf_syntactically(
         found
     }
 
-    if program_has_const_enums
-        || ts_options.emit_decorator_metadata.is_true()
+    if ts_options.emit_decorator_metadata.is_true()
         || ts_options.verbatim_module_syntax.is_true()
         || tsrs_ast::is_in_js_file(Some(transformed_sf.as_node()))
     {
@@ -3898,7 +4205,15 @@ fn can_lower_sf_syntactically(
             if let Some(bindings) = ic.named_bindings() {
                 if tsrs_ast::is_named_imports(bindings) {
                     for &el in bindings.as_named_imports().elements().nodes() {
-                        imported_names.insert(el.as_import_specifier().name().text());
+                        let spec = el.as_import_specifier();
+                        let orig_name = spec
+                            .property_name()
+                            .unwrap_or_else(|| spec.name())
+                            .text();
+                        if !const_enum_names.is_empty() && const_enum_names.contains(orig_name) {
+                            return false;
+                        }
+                        imported_names.insert(spec.name().text());
                     }
                 } else if tsrs_ast::is_namespace_import(bindings) {
                     imported_names.insert(bindings.as_namespace_import().name().text());
@@ -3911,7 +4226,7 @@ fn can_lower_sf_syntactically(
         if tsrs_ast::is_import_declaration(stmt) {
             continue;
         }
-        if has_unsupported_or_shadowed_syntax(stmt, &imported_names) {
+        if has_unsupported_or_shadowed_syntax(stmt, &imported_names, const_enum_names) {
             return false;
         }
     }

@@ -2,7 +2,8 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/extended/src/extended_template_checker.ts`.
 
-use ngrs_compiler::render3::r3_ast::{self, TemplateAttr};
+use ngrs_compiler::expression_parser::ast::AST;
+use ngrs_compiler::render3::r3_ast::{self, DeferredTrigger, TemplateAttr};
 
 use crate::core::{DiagnosticCategoryLabel, NgCompilerOptions};
 use crate::diagnostics::{ErrorCode, NgDiagnosticCategory};
@@ -22,6 +23,9 @@ struct TemplatePresenceSummary {
     has_bound_attr: bool,
     has_let_decl: bool,
     has_defer_block: bool,
+    has_bound_text: bool,
+    has_nullish_coalescing: bool,
+    has_optional_chain: bool,
 }
 
 impl TemplatePresenceSummary {
@@ -29,6 +33,104 @@ impl TemplatePresenceSummary {
         let mut s = Self::default();
         s.visit_slice(nodes);
         s
+    }
+
+    fn visit_ast(&mut self, ast: &AST) {
+        if self.has_nullish_coalescing && self.has_optional_chain {
+            return;
+        }
+        match ast {
+            AST::Binary(b) => {
+                if b.operation == "??" {
+                    self.has_nullish_coalescing = true;
+                }
+                self.visit_ast(&b.left);
+                self.visit_ast(&b.right);
+            }
+            AST::SafePropertyRead(s) => {
+                self.has_optional_chain = true;
+                self.visit_ast(&s.receiver);
+            }
+            AST::SafeKeyedRead(s) => {
+                self.has_optional_chain = true;
+                self.visit_ast(&s.receiver);
+                self.visit_ast(&s.key);
+            }
+            AST::SafeCall(s) => {
+                self.has_optional_chain = true;
+                self.visit_ast(&s.receiver);
+                for a in &s.args {
+                    self.visit_ast(a);
+                }
+            }
+            AST::Interpolation(i) => {
+                for e in &i.expressions {
+                    self.visit_ast(e);
+                }
+            }
+            AST::PropertyRead(p) => self.visit_ast(&p.receiver),
+            AST::KeyedRead(k) => {
+                self.visit_ast(&k.receiver);
+                self.visit_ast(&k.key);
+            }
+            AST::Call(c) => {
+                self.visit_ast(&c.receiver);
+                for a in &c.args {
+                    self.visit_ast(a);
+                }
+            }
+            AST::Conditional(c) => {
+                self.visit_ast(&c.condition);
+                self.visit_ast(&c.true_exp);
+                self.visit_ast(&c.false_exp);
+            }
+            AST::BindingPipe(p) => {
+                self.visit_ast(&p.exp);
+                for a in &p.args {
+                    self.visit_ast(a);
+                }
+            }
+            AST::Chain(c) => {
+                for e in &c.expressions {
+                    self.visit_ast(e);
+                }
+            }
+            AST::PrefixNot(n) => self.visit_ast(&n.expression),
+            AST::Unary(u) => self.visit_ast(&u.expr),
+            AST::TypeofExpression(t) => self.visit_ast(&t.expression),
+            AST::VoidExpression(v) => self.visit_ast(&v.expression),
+            AST::NonNullAssert(n) => self.visit_ast(&n.expression),
+            AST::ParenthesizedExpression(p) => self.visit_ast(&p.expression),
+            AST::LiteralArray(a) => {
+                for e in &a.expressions {
+                    self.visit_ast(e);
+                }
+            }
+            AST::SpreadElement(s) => self.visit_ast(&s.expression),
+            AST::LiteralMap(m) => {
+                for v in &m.values {
+                    self.visit_ast(v);
+                }
+            }
+            AST::TemplateLiteral(t) => {
+                for e in &t.expressions {
+                    self.visit_ast(e);
+                }
+            }
+            AST::TaggedTemplateLiteral(t) => {
+                self.visit_ast(&t.tag);
+                for e in &t.template.expressions {
+                    self.visit_ast(e);
+                }
+            }
+            AST::ArrowFunction(f) => self.visit_ast(&f.body),
+            AST::EmptyExpr(_)
+            | AST::ImplicitReceiver(_)
+            | AST::ThisReceiver(_)
+            | AST::LiteralPrimitive(_)
+            | AST::TemplateLiteralElement(_)
+            | AST::RegularExpressionLiteral(_) => {}
+        }
     }
 
     fn visit_text_attr(&mut self, attr: &r3_ast::TextAttribute) {
@@ -46,6 +148,7 @@ impl TemplatePresenceSummary {
         if attr.name == "ngSkipHydration" {
             self.has_skip_hydration_attr = true;
         }
+        self.visit_ast(&attr.value.ast);
     }
 
     fn visit_bound_event(&mut self, ev: &r3_ast::BoundEvent) {
@@ -53,11 +156,22 @@ impl TemplatePresenceSummary {
         if ev.name.starts_with('[') && ev.name.ends_with(']') {
             self.has_banana_candidate = true;
         }
+        self.visit_ast(&ev.handler.ast);
+    }
+
+    fn visit_defer_triggers(&mut self, triggers: &r3_ast::DeferredBlockTriggers) {
+        if let Some(w) = &triggers.when {
+            self.visit_ast(&w.value.ast);
+        }
     }
 
     fn visit_slice(&mut self, nodes: &[r3_ast::Node]) {
         for node in nodes {
             match node {
+                r3_ast::Node::BoundText(bt) => {
+                    self.has_bound_text = true;
+                    self.visit_ast(&bt.value.ast);
+                }
                 r3_ast::Node::Element(el) => {
                     for a in &el.attributes {
                         self.visit_text_attr(a);
@@ -103,6 +217,9 @@ impl TemplatePresenceSummary {
                 r3_ast::Node::ContentBlock(cb) => self.visit_slice(&cb.children),
                 r3_ast::Node::DeferredBlock(d) => {
                     self.has_defer_block = true;
+                    self.visit_defer_triggers(&d.triggers);
+                    self.visit_defer_triggers(&d.prefetch_triggers);
+                    self.visit_defer_triggers(&d.hydrate_triggers);
                     self.visit_slice(&d.children);
                     if let Some(p) = &d.placeholder {
                         self.visit_slice(&p.children);
@@ -114,17 +231,44 @@ impl TemplatePresenceSummary {
                         self.visit_slice(&e.children);
                     }
                 }
-                r3_ast::Node::DeferredTrigger(_) => self.has_defer_block = true,
+                r3_ast::Node::DeferredTrigger(dt) => {
+                    self.has_defer_block = true;
+                    if let DeferredTrigger::Bound(b) = dt {
+                        self.visit_ast(&b.value.ast);
+                    }
+                }
                 r3_ast::Node::DeferredBlockPlaceholder(p) => self.visit_slice(&p.children),
                 r3_ast::Node::DeferredBlockLoading(l) => self.visit_slice(&l.children),
                 r3_ast::Node::DeferredBlockError(e) => self.visit_slice(&e.children),
                 r3_ast::Node::SwitchBlock(sw) => {
+                    self.visit_ast(&sw.expression.ast);
                     for g in &sw.groups {
+                        for c in &g.cases {
+                            if let Some(exp) = &c.expression {
+                                self.visit_ast(&exp.ast);
+                            }
+                        }
                         self.visit_slice(&g.children);
                     }
                 }
-                r3_ast::Node::SwitchBlockCaseGroup(g) => self.visit_slice(&g.children),
+                r3_ast::Node::SwitchBlockCase(c) => {
+                    if let Some(exp) = &c.expression {
+                        self.visit_ast(&exp.ast);
+                    }
+                }
+                r3_ast::Node::SwitchBlockCaseGroup(g) => {
+                    for c in &g.cases {
+                        if let Some(exp) = &c.expression {
+                            self.visit_ast(&exp.ast);
+                        }
+                    }
+                    self.visit_slice(&g.children);
+                }
                 r3_ast::Node::ForLoopBlock(fl) => {
+                    self.visit_ast(&fl.expression.ast);
+                    if let Some(tb) = &fl.track_by {
+                        self.visit_ast(&tb.ast);
+                    }
                     self.visit_slice(&fl.children);
                     if let Some(e) = &fl.empty {
                         self.visit_slice(&e.children);
@@ -133,18 +277,49 @@ impl TemplatePresenceSummary {
                 r3_ast::Node::ForLoopBlockEmpty(e) => self.visit_slice(&e.children),
                 r3_ast::Node::IfBlock(ib) => {
                     for br in &ib.branches {
+                        if let Some(exp) = &br.expression {
+                            self.visit_ast(&exp.ast);
+                        }
                         self.visit_slice(&br.children);
                     }
                 }
-                r3_ast::Node::IfBlockBranch(br) => self.visit_slice(&br.children),
-                r3_ast::Node::LetDeclaration(_) => self.has_let_decl = true,
+                r3_ast::Node::IfBlockBranch(br) => {
+                    if let Some(exp) = &br.expression {
+                        self.visit_ast(&exp.ast);
+                    }
+                    self.visit_slice(&br.children);
+                }
+                r3_ast::Node::LetDeclaration(ld) => {
+                    self.has_let_decl = true;
+                    self.visit_ast(&ld.value.ast);
+                }
+                r3_ast::Node::Icu(icu) => {
+                    for bt in icu.vars.values() {
+                        self.has_bound_text = true;
+                        self.visit_ast(&bt.value.ast);
+                    }
+                    for ph in icu.placeholders.values() {
+                        if let r3_ast::IcuPlaceholderValue::BoundText(bt) = ph {
+                            self.has_bound_text = true;
+                            self.visit_ast(&bt.value.ast);
+                        }
+                    }
+                }
                 r3_ast::Node::BoundaryBlock(bb) => {
                     self.visit_slice(&bb.children);
                     for eb in &bb.error_blocks {
+                        if let Some(exp) = &eb.expression {
+                            self.visit_ast(exp);
+                        }
                         self.visit_slice(&eb.children);
                     }
                 }
-                r3_ast::Node::BoundaryErrorBlock(eb) => self.visit_slice(&eb.children),
+                r3_ast::Node::BoundaryErrorBlock(eb) => {
+                    if let Some(exp) = &eb.expression {
+                        self.visit_ast(exp);
+                    }
+                    self.visit_slice(&eb.children);
+                }
                 r3_ast::Node::HostElement(he) => {
                     for b in &he.bindings {
                         self.visit_bound_attr(b);
@@ -173,6 +348,9 @@ impl TemplatePresenceSummary {
             ErrorCode::UnusedLetDeclaration => self.has_let_decl,
             ErrorCode::SkipHydrationNotStatic => self.has_skip_hydration_attr,
             ErrorCode::DeferTriggerMisconfiguration => self.has_defer_block,
+            ErrorCode::UninvokedFunctionInTextInterpolation => self.has_bound_text,
+            ErrorCode::NullishCoalescingNotNullable => self.has_nullish_coalescing,
+            ErrorCode::OptionalChainNotNullable => self.has_optional_chain,
             _ => true,
         }
     }

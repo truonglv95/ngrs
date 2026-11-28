@@ -755,6 +755,42 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
         if !self.host.should_check_class(&ref_.node) {
             return;
         }
+        if get_source_file_of_node(ref_.node.node).is_none() {
+            return;
+        }
+
+        let target = Target {
+            template: template_context.as_ref().map(|t| t.nodes.clone()),
+            host: host_binding_context.as_ref().map(|h| HostTarget {
+                node: h.node.clone(),
+                directives: h.directives.clone(),
+            }),
+        };
+        let bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync> =
+            Arc::new(binder.bind(target));
+
+        self.add_directive_prebound(
+            ref_,
+            bound_target,
+            schemas,
+            template_context,
+            host_binding_context,
+            is_standalone,
+        );
+    }
+
+    fn add_directive_prebound(
+        &mut self,
+        ref_: Reference<ClassDeclaration>,
+        bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
+        schemas: Vec<SchemaMetadata>,
+        template_context: Option<TemplateContext>,
+        host_binding_context: Option<HostBindingsContext>,
+        is_standalone: bool,
+    ) {
+        if !self.host.should_check_class(&ref_.node) {
+            return;
+        }
 
         let Some(source_file) = get_source_file_of_node(ref_.node.node) else {
             return;
@@ -775,15 +811,6 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
             ));
         }
 
-        let target = Target {
-            template: template_context.as_ref().map(|t| t.nodes.clone()),
-            host: host_binding_context.as_ref().map(|h| HostTarget {
-                node: h.node.clone(),
-                directives: h.directives.clone(),
-            }),
-        };
-        let bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync> =
-            Arc::new(binder.bind(target));
         let used_directives = bound_target.get_used_directives();
 
         if self.inlining == InliningMode::InlineOps {

@@ -637,8 +637,247 @@ impl ParsedTemplateWithSource {
     }
 }
 
-/// Parses an extracted template twice: once for Render3 code emission and once preserving exact
-/// whitespace, line endings, and leading trivia (`diag_nodes`) for accurate diagnostics.
+fn untrim_span_start(span: &ngrs_compiler::util::ParseSourceSpan) -> Option<ngrs_compiler::util::ParseSourceSpan> {
+    if span.start != span.full_start {
+        Some(ngrs_compiler::util::ParseSourceSpan::with_full_start(
+            span.full_start.clone(),
+            span.end.clone(),
+            span.full_start.clone(),
+            span.details.clone(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn untrim_r3_slice(
+    nodes: &[t::Node],
+    source_str: &str,
+    binding_parser: &mut Option<ngrs_compiler::template_parser::binding_parser::BindingParser<'static>>,
+) -> Option<Vec<t::Node>> {
+    let mut out: Option<Vec<t::Node>> = None;
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(replaced) = untrim_r3_node(node, source_str, binding_parser) {
+            let vec = out.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(nodes.len());
+                v.extend_from_slice(&nodes[..idx]);
+                v
+            });
+            vec.push(replaced);
+        } else if let Some(vec) = &mut out {
+            vec.push(node.clone());
+        }
+    }
+    out
+}
+
+fn untrim_r3_node(
+    node: &t::Node,
+    source_str: &str,
+    binding_parser: &mut Option<ngrs_compiler::template_parser::binding_parser::BindingParser<'static>>,
+) -> Option<t::Node> {
+    match node {
+        t::Node::Text(txt) => untrim_span_start(&txt.source_span).map(|new_span| {
+            let mut cloned = txt.clone();
+            cloned.source_span = new_span;
+            t::Node::Text(cloned)
+        }),
+        t::Node::BoundText(bt) => {
+            let new_span_opt = untrim_span_start(&bt.source_span);
+            let full_span_ref = new_span_opt.as_ref().unwrap_or(&bt.source_span);
+            let start_off = full_span_ref.full_start.offset;
+            let end_off = full_span_ref.end.offset;
+            let new_val_opt = if start_off <= end_off
+                && end_off <= source_str.len()
+                && source_str.is_char_boundary(start_off)
+                && source_str.is_char_boundary(end_off)
+            {
+                let raw_slice = &source_str[start_off..end_off];
+                if bt.value.source.as_deref() != Some(raw_slice) {
+                    let bp = binding_parser
+                        .get_or_insert_with(ngrs_compiler::render3::view::template::make_binding_parser);
+                    bp.parse_interpolation(raw_slice, full_span_ref, None)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if new_span_opt.is_some() || new_val_opt.is_some() {
+                let mut cloned = bt.clone();
+                if let Some(sp) = new_span_opt {
+                    cloned.source_span = sp;
+                }
+                if let Some(val) = new_val_opt {
+                    cloned.value = val;
+                }
+                Some(t::Node::BoundText(cloned))
+            } else {
+                None
+            }
+        }
+        t::Node::Element(el) => {
+            untrim_r3_slice(&el.children, source_str, binding_parser).map(|new_children| {
+                let mut cloned = el.clone();
+                cloned.children = new_children;
+                t::Node::Element(cloned)
+            })
+        }
+        t::Node::Template(tpl) => {
+            untrim_r3_slice(&tpl.children, source_str, binding_parser).map(|new_children| {
+                let mut cloned = tpl.clone();
+                cloned.children = new_children;
+                t::Node::Template(cloned)
+            })
+        }
+        t::Node::Content(c) => {
+            untrim_r3_slice(&c.children, source_str, binding_parser).map(|new_children| {
+                let mut cloned = c.clone();
+                cloned.children = new_children;
+                t::Node::Content(cloned)
+            })
+        }
+        t::Node::ContentBlock(cb) => {
+            untrim_r3_slice(&cb.children, source_str, binding_parser).map(|new_children| {
+                let mut cloned = cb.clone();
+                cloned.children = new_children;
+                t::Node::ContentBlock(cloned)
+            })
+        }
+        t::Node::IfBlock(ib) => {
+            let mut new_branches: Option<Vec<t::IfBlockBranch>> = None;
+            for (idx, br) in ib.branches.iter().enumerate() {
+                if let Some(ch) = untrim_r3_slice(&br.children, source_str, binding_parser) {
+                    let mut b = br.clone();
+                    b.children = ch;
+                    let vec = new_branches.get_or_insert_with(|| ib.branches[..idx].to_vec());
+                    vec.push(b);
+                } else if let Some(vec) = &mut new_branches {
+                    vec.push(br.clone());
+                }
+            }
+            new_branches.map(|branches| {
+                let mut cloned = ib.clone();
+                cloned.branches = branches;
+                t::Node::IfBlock(cloned)
+            })
+        }
+        t::Node::ForLoopBlock(fl) => {
+            let new_ch = untrim_r3_slice(&fl.children, source_str, binding_parser);
+            let new_empty = fl.empty.as_ref().and_then(|e| {
+                untrim_r3_slice(&e.children, source_str, binding_parser).map(|ch| {
+                    let mut ec = e.clone();
+                    ec.children = ch;
+                    ec
+                })
+            });
+            if new_ch.is_some() || new_empty.is_some() {
+                let mut cloned = fl.clone();
+                if let Some(ch) = new_ch {
+                    cloned.children = ch;
+                }
+                if let Some(emp) = new_empty {
+                    cloned.empty = Some(emp);
+                }
+                Some(t::Node::ForLoopBlock(cloned))
+            } else {
+                None
+            }
+        }
+        t::Node::SwitchBlock(sw) => {
+            let mut new_groups: Option<Vec<t::SwitchBlockCaseGroup>> = None;
+            for (idx, g) in sw.groups.iter().enumerate() {
+                if let Some(ch) = untrim_r3_slice(&g.children, source_str, binding_parser) {
+                    let mut gc = g.clone();
+                    gc.children = ch;
+                    let vec = new_groups.get_or_insert_with(|| sw.groups[..idx].to_vec());
+                    vec.push(gc);
+                } else if let Some(vec) = &mut new_groups {
+                    vec.push(g.clone());
+                }
+            }
+            new_groups.map(|groups| {
+                let mut cloned = sw.clone();
+                cloned.groups = groups;
+                t::Node::SwitchBlock(cloned)
+            })
+        }
+        t::Node::DeferredBlock(db) => {
+            let new_ch = untrim_r3_slice(&db.children, source_str, binding_parser);
+            let new_ph = db.placeholder.as_ref().and_then(|p| {
+                untrim_r3_slice(&p.children, source_str, binding_parser).map(|ch| {
+                    let mut pc = p.clone();
+                    pc.children = ch;
+                    pc
+                })
+            });
+            let new_ld = db.loading.as_ref().and_then(|l| {
+                untrim_r3_slice(&l.children, source_str, binding_parser).map(|ch| {
+                    let mut lc = l.clone();
+                    lc.children = ch;
+                    lc
+                })
+            });
+            let new_er = db.error.as_ref().and_then(|e| {
+                untrim_r3_slice(&e.children, source_str, binding_parser).map(|ch| {
+                    let mut ec = e.clone();
+                    ec.children = ch;
+                    ec
+                })
+            });
+            if new_ch.is_some() || new_ph.is_some() || new_ld.is_some() || new_er.is_some() {
+                let mut cloned = db.clone();
+                if let Some(ch) = new_ch {
+                    cloned.children = ch;
+                }
+                if let Some(ph) = new_ph {
+                    cloned.placeholder = Some(ph);
+                }
+                if let Some(ld) = new_ld {
+                    cloned.loading = Some(ld);
+                }
+                if let Some(er) = new_er {
+                    cloned.error = Some(er);
+                }
+                Some(t::Node::DeferredBlock(cloned))
+            } else {
+                None
+            }
+        }
+        t::Node::BoundaryBlock(bb) => {
+            let new_ch = untrim_r3_slice(&bb.children, source_str, binding_parser);
+            let mut new_ebs: Option<Vec<t::BoundaryErrorBlock>> = None;
+            for (idx, eb) in bb.error_blocks.iter().enumerate() {
+                if let Some(ch) = untrim_r3_slice(&eb.children, source_str, binding_parser) {
+                    let mut ec = eb.clone();
+                    ec.children = ch;
+                    let vec = new_ebs.get_or_insert_with(|| bb.error_blocks[..idx].to_vec());
+                    vec.push(ec);
+                } else if let Some(vec) = &mut new_ebs {
+                    vec.push(eb.clone());
+                }
+            }
+            if new_ch.is_some() || new_ebs.is_some() {
+                let mut cloned = bb.clone();
+                if let Some(ch) = new_ch {
+                    cloned.children = ch;
+                }
+                if let Some(ebs) = new_ebs {
+                    cloned.error_blocks = ebs;
+                }
+                Some(t::Node::BoundaryBlock(cloned))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parses an extracted template for Render3 code emission and constructs untrimmed `diag_nodes`
+/// for diagnostics (deriving `diag_nodes` directly from `parsed.nodes` in a single pass whenever
+/// there are no escape sequences, `\r` line endings, `i18n` attributes, or parse errors).
 ///
 /// Mirrors `parseExtractedTemplate` in `resources.ts`.
 pub fn parse_extracted_template(
@@ -668,25 +907,35 @@ pub fn parse_extracted_template(
     };
     let parsed = parse_template(source_str, url, primary_options);
 
-    let diag_options = ParseTemplateOptions {
-        preserve_whitespaces: Some(true),
-        preserve_line_endings: Some(true),
-        preserve_significant_whitespace: Some(true),
-        range: source_parse_range,
-        escaped_string: Some(escaped_string),
-        leading_trivia_chars: Some(Vec::new()),
-        enable_i18n_legacy_message_id_format: Some(options.enable_i18n_legacy_message_id_format),
-        i18n_normalize_line_endings_in_icus: Some(i18n_normalize),
-        always_attempt_html_to_r3_ast_conversion: Some(options.use_poisoned_data),
-        collect_comment_nodes: None,
-        enable_block_syntax: Some(options.enable_block_syntax),
-        enable_let_syntax: Some(options.enable_let_syntax),
+    let can_derive_diag_nodes = !escaped_string
+        && !source_str.contains('\r')
+        && !source_str.contains("i18n")
+        && parsed.errors.is_none();
+
+    let diag_nodes = if can_derive_diag_nodes {
+        let mut bp = None;
+        untrim_r3_slice(&parsed.nodes, source_str, &mut bp).unwrap_or_else(|| parsed.nodes.clone())
+    } else {
+        let diag_options = ParseTemplateOptions {
+            preserve_whitespaces: Some(true),
+            preserve_line_endings: Some(true),
+            preserve_significant_whitespace: Some(true),
+            range: source_parse_range,
+            escaped_string: Some(escaped_string),
+            leading_trivia_chars: Some(Vec::new()),
+            enable_i18n_legacy_message_id_format: Some(options.enable_i18n_legacy_message_id_format),
+            i18n_normalize_line_endings_in_icus: Some(i18n_normalize),
+            always_attempt_html_to_r3_ast_conversion: Some(options.use_poisoned_data),
+            collect_comment_nodes: None,
+            enable_block_syntax: Some(options.enable_block_syntax),
+            enable_let_syntax: Some(options.enable_let_syntax),
+        };
+        parse_template(source_str, url, diag_options).nodes
     };
-    let diag_parsed = parse_template(source_str, url, diag_options);
 
     ParsedComponentTemplate {
         parsed,
-        diag_nodes: diag_parsed.nodes,
+        diag_nodes,
         file: Arc::new(ParseSourceFile::new(source_str, url)),
     }
 }
