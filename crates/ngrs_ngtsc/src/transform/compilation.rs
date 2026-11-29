@@ -1402,6 +1402,52 @@ impl<'a> TraitCompiler<'a> {
         &self.reexport_map
     }
 
+    /// Releases type-checking-only data (`diag_nodes`, `host_binding_nodes`, `type_check_meta`,
+    /// `used_directive_decls`, `used_pipe_names`, and `SemanticSymbolRef`s) across all resolved
+    /// traits in one-shot CLI mode once `get_diagnostics()` has finished.
+    pub fn drop_post_typecheck_one_shot_data(&mut self) {
+        for rec in self.classes.values_mut() {
+            rec.meta_diagnostics = None;
+            for tr in &mut rec.traits {
+                tr.analysis_diagnostics = None;
+                tr.resolve_diagnostics = None;
+                tr.symbol = None;
+                tr.prior_symbol = None;
+                tr.prior_resolution = None;
+                if let Some(ref mut analysis) = tr.analysis
+                    && let Some(cmp) =
+                        analysis.downcast_mut::<crate::annotations::ComponentAnalysisData>()
+                {
+                    cmp.template.diag_nodes = std::sync::Arc::clone(&cmp.template.nodes_arc);
+                    cmp.host_binding_nodes = Default::default();
+                    cmp.type_check_meta = Default::default();
+                    cmp.resources = Default::default();
+                    cmp.style_urls = None;
+                    cmp.inline_styles = None;
+                    cmp.resolved_imports = None;
+                    cmp.resolved_deferred_imports = None;
+                    cmp.resolved_deferred_imports_by_block = None;
+                    cmp.decorator_fields = IndexMap::new();
+                }
+                if let Some(ref mut res) = tr.resolution
+                    && let Some(cmp_res) =
+                        res.downcast_mut::<crate::annotations::ComponentResolutionData>()
+                {
+                    cmp_res.used_directive_decls = rustc_hash::FxHashSet::default();
+                    cmp_res.used_pipe_names = Vec::new();
+                }
+            }
+        }
+    }
+
+    /// Drops all analyzed and resolved class records after `04b1_prepare_ivy_transforms` has
+    /// extracted every `PreparedIvyTransform` and `.d.ts` field in one-shot mode, freeing
+    /// `ComponentAnalysisData` + `ComponentResolutionData` before `04bc` parallel JS/`.d.ts` emit!
+    pub fn clear_one_shot_records_after_prepare(&mut self) {
+        self.file_to_classes = IndexMap::new();
+        self.classes = IndexMap::new();
+    }
+
     /// Transfers thread ownership of all [`TraitRecord`]s stored in this [`TraitCompiler`] to the
     /// calling OS thread.
     ///

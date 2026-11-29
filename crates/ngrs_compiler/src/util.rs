@@ -42,8 +42,8 @@ pub struct ParseContext {
 pub struct ParseLocation {
     pub file: Arc<ParseSourceFile>,
     pub offset: usize,
-    pub line: usize,
-    pub col: usize,
+    pub line: u32,
+    pub col: u32,
 }
 
 impl PartialEq for ParseLocation {
@@ -71,12 +71,13 @@ impl std::hash::Hash for ParseLocation {
 
 impl ParseLocation {
     /// Creates a new [`ParseLocation`].
+    #[inline]
     pub fn new(file: Arc<ParseSourceFile>, offset: usize, line: usize, col: usize) -> Self {
         Self {
             file,
             offset,
-            line,
-            col,
+            line: line as u32,
+            col: col as u32,
         }
     }
 
@@ -86,8 +87,8 @@ impl ParseLocation {
         let bytes = self.file.content.as_bytes();
         let len = bytes.len();
         let mut offset = self.offset.min(len);
-        let mut line = self.line;
-        let mut col = self.col;
+        let mut line = self.line as usize;
+        let mut col = self.col as usize;
 
         while offset > 0 && delta < 0 {
             offset -= 1;

@@ -572,7 +572,7 @@ mod tests {
                     source_mapping: TemplateSourceMapping::External {
                         component_class: app_cls_for_adapter.clone(),
                         node: tpl_url_node,
-                        template: html_source.to_owned(),
+                        template: Arc::from(html_source),
                         template_url: "/app.html".to_owned(),
                     },
                     file: parse_file,
@@ -769,7 +769,7 @@ mod tests {
                     source_mapping: TemplateSourceMapping::External {
                         component_class: cmp_for_adapter.clone(),
                         node: cmp_sf.as_node(),
-                        template: html.to_owned(),
+                        template: Arc::from(html),
                         template_url: "/cmp.html".to_owned(),
                     },
                     file: parse_file,

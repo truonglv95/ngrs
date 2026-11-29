@@ -515,7 +515,7 @@ mod tests {
         let exporting_dir: Vec<String> = index
             .get_ng_modules_exporting(&dir_a)
             .into_iter()
-            .map(|r| r.node.name)
+            .map(|r| r.node.name.clone())
             .collect();
         assert_eq!(exporting_dir, vec!["ModInner", "ModOuter"]);
 

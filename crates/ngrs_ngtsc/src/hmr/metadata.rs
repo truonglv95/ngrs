@@ -80,7 +80,7 @@ where
 
     Some(R3HmrMetadata {
         r#type: type_expr,
-        class_name: class_decl.name,
+        class_name: class_decl.name.clone(),
         file_path,
         namespace_dependencies: dependencies.external,
         local_dependencies: dependencies.local,

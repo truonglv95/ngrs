@@ -452,7 +452,7 @@ fn reuse_previous_source_spans(
             assert_single_container_message(msg);
             Some(&msg.nodes[0])
         }
-        Some(i18n::I18nMeta::Node(n)) => Some(n),
+        Some(i18n::I18nMeta::Node(n)) => Some(&**n),
         None => None,
     };
 

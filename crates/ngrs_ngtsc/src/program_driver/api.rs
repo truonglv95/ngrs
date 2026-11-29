@@ -243,4 +243,8 @@ pub trait ProgramDriver: Send + Sync {
         let _ = sf;
         None
     }
+
+    /// Releases retained in-memory `.ngtypecheck.ts` overlay source buffers in one-shot CLI mode
+    /// after `tc_program` has already parsed all overlay `SourceFile`s and completed type-checking.
+    fn drop_one_shot_overlays(&mut self) {}
 }

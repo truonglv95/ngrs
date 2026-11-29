@@ -1339,7 +1339,7 @@ impl From<&Message> for I18nMetaBlock {
 impl From<I18nMeta> for I18nMetaBlock {
     fn from(meta: I18nMeta) -> Self {
         match meta {
-            I18nMeta::Message(msg) => Self::from(&msg),
+            I18nMeta::Message(msg) => Self::from(&*msg),
             I18nMeta::Node(_) => Self::default(),
         }
     }

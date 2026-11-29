@@ -290,13 +290,13 @@ impl SourceMapRange {
             content: span.start.file.content.clone(),
             start: SourceMapLocation {
                 offset: span.start.offset,
-                line: span.start.line,
-                column: span.start.col,
+                line: span.start.line as usize,
+                column: span.start.col as usize,
             },
             end: SourceMapLocation {
                 offset: span.end.offset,
-                line: span.end.line,
-                column: span.end.col,
+                line: span.end.line as usize,
+                column: span.end.col as usize,
             },
         })
     }

@@ -446,6 +446,9 @@ where
             self.get_or_insert_file_data(&sf_path).is_complete = true;
         }
         self.apply_updates(updates);
+        if !self.retain_incremental_state {
+            self.program_driver.drop_one_shot_overlays();
+        }
         crate::core::compiler::log_phase("    03d3_program_driver_update_files", &mut upd_t);
         self.is_complete = true;
     }
@@ -1064,16 +1067,12 @@ where
     fn drop_transient_one_shot_data(&mut self) {
         use rayon::prelude::*;
         self.had_any_inlines_cached = self.has_any_inline_type_check_blocks();
+        self.program_driver.drop_one_shot_overlays();
         let old_state = std::mem::take(&mut self.state);
         let old_scope = std::mem::take(&mut self.scope_cache);
-        if crate::cli::is_fast_cli_process_mode() {
-            std::mem::forget(old_state);
-            std::mem::forget(old_scope);
-            return;
-        }
-        self.completion_cache.clear();
-        self.symbol_builder_cache.clear();
-        self.element_tag_cache.clear();
+        self.completion_cache = FxHashMap::default();
+        self.symbol_builder_cache = FxHashMap::default();
+        self.element_tag_cache = FxHashMap::default();
         if old_state.len() > 16 {
             let state_vec: Vec<_> = old_state.into_iter().collect();
             let scope_vec: Vec<_> = old_scope.into_iter().collect();
@@ -3291,6 +3290,14 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
     }
 
     fn get_owning_ng_module(&self, component: &ClassDeclaration) -> Option<ClassDeclaration> {
+        let ref_ = Reference::new(component.clone());
+        if self
+            .par_tc_scope_reg
+            .get_type_check_directive_metadata(&ref_)
+            .is_some_and(|m| m.is_standalone)
+        {
+            return None;
+        }
         match self.par_scope_reader.get_scope_for_component(component)? {
             ComponentScope::NgModule(m) => Some(m.ng_module),
             ComponentScope::Standalone(_) => None,

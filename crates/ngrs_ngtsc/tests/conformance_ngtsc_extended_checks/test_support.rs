@@ -646,7 +646,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>) -> (&'static Program, Box<dyn Tem
                     source_mapping: TemplateSourceMapping::External {
                         component_class: class_decl.clone(),
                         node: class_decl.name_node,
-                        template: template.clone(),
+                        template: Arc::from(template.as_str()),
                         template_url: template_url.clone(),
                     },
                     file: Arc::new(ParseSourceFile::new(template, &template_url)),

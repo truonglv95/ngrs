@@ -875,7 +875,7 @@ pub struct TaggedTemplateLiteral {
     pub span: ParseSpan,
     pub source_span: AbsoluteSourceSpan,
     pub tag: Box<AST>,
-    pub template: TemplateLiteral,
+    pub template: Box<TemplateLiteral>,
 }
 
 impl TaggedTemplateLiteral {
@@ -889,7 +889,7 @@ impl TaggedTemplateLiteral {
             span,
             source_span,
             tag: Box::new(tag),
-            template,
+            template: Box::new(template),
         }
     }
 }
@@ -1472,7 +1472,7 @@ pub trait RecursiveAstVisitor {
 
     fn visit_tagged_template_literal(&mut self, ast: &TaggedTemplateLiteral) {
         self.visit(&ast.tag);
-        let tpl = AST::TemplateLiteral(ast.template.clone());
+        let tpl = AST::TemplateLiteral((*ast.template).clone());
         self.visit(&tpl);
     }
 
@@ -1592,7 +1592,7 @@ pub fn walk_ast<V: RecursiveAstVisitor + ?Sized>(visitor: &mut V, ast: &AST) {
         }
         AST::TaggedTemplateLiteral(n) => {
             visitor.visit(&n.tag);
-            let tpl = AST::TemplateLiteral(n.template.clone());
+            let tpl = AST::TemplateLiteral((*n.template).clone());
             visitor.visit(&tpl);
         }
         AST::ParenthesizedExpression(n) => visitor.visit(&n.expression),
@@ -1847,7 +1847,7 @@ pub trait AstTransformer {
     fn visit_tagged_template_literal(&mut self, ast: &TaggedTemplateLiteral) -> AST {
         let tpl = match self.visit_template_literal(&ast.template) {
             AST::TemplateLiteral(t) => t,
-            _ => ast.template.clone(),
+            _ => (*ast.template).clone(),
         };
         AST::TaggedTemplateLiteral(TaggedTemplateLiteral::new(
             ast.span,

@@ -269,14 +269,14 @@ pub enum TemplateSourceMapping {
     Indirect {
         component_class: ClassDeclaration,
         node: P<Node>,
-        template: String,
+        template: Arc<str>,
     },
     /// Mapping to an external HTML file referenced via `templateUrl`, where `ParseSourceSpan`
     /// offsets are byte offsets into `template` (`template_url`).
     External {
         component_class: ClassDeclaration,
         node: P<Node>,
-        template: String,
+        template: Arc<str>,
         template_url: String,
     },
 }
@@ -477,7 +477,7 @@ impl TemplateDiagnostic {
     /// Returns `(line, column)` (0-based) of the diagnostic start location, if available.
     pub fn line_and_column(&self) -> Option<(usize, usize)> {
         if let Some(span) = &self.span {
-            return Some((span.start.line, span.start.col));
+            return Some((span.start.line as usize, span.start.col as usize));
         }
         let sf = self.diagnostic.file?;
         let start = self.diagnostic.start?;

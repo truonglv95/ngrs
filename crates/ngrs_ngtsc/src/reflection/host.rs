@@ -39,9 +39,19 @@ pub struct Decorator {
     pub args: Option<Vec<P<Node>>>,
 }
 
+/// Heap-shared string fields of [`ClassDeclaration`] so cloning a [`ClassDeclaration`] across
+/// hash maps, scopes, references, and `R3BoundTarget`s is an O(1) `Arc::clone`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ClassDeclarationStrings {
+    /// Name of the class.
+    pub name: String,
+    /// Path/filename of the containing `SourceFile` (empty if detached).
+    pub source_file_path: String,
+}
+
 /// Validated handle to a class declaration (either a named `ClassDeclaration`
 /// or a `VariableDeclaration` initialized to a `ClassExpression`).
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Debug)]
 pub struct ClassDeclaration {
     /// Underlying AST declaration node (`ClassDeclaration` or `VariableDeclaration`).
     pub node: DeclarationNode,
@@ -49,10 +59,32 @@ pub struct ClassDeclaration {
     pub id: NodeId,
     /// The `Identifier` node naming this class.
     pub name_node: P<Node>,
-    /// Name of the class.
-    pub name: String,
-    /// Path/filename of the containing `SourceFile` (empty if detached).
-    pub source_file_path: String,
+    strings: std::sync::Arc<ClassDeclarationStrings>,
+}
+
+impl std::ops::Deref for ClassDeclaration {
+    type Target = ClassDeclarationStrings;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.strings
+    }
+}
+
+impl PartialEq for ClassDeclaration {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+    }
+}
+
+impl Eq for ClassDeclaration {}
+
+impl std::hash::Hash for ClassDeclaration {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.node.hash(state);
+    }
 }
 
 impl ClassDeclaration {
@@ -81,8 +113,10 @@ impl ClassDeclaration {
             node,
             id,
             name_node,
-            name,
-            source_file_path,
+            strings: std::sync::Arc::new(ClassDeclarationStrings {
+                name,
+                source_file_path,
+            }),
         })
     }
 
@@ -99,8 +133,10 @@ impl ClassDeclaration {
             node,
             id,
             name_node,
-            name,
-            source_file_path,
+            strings: std::sync::Arc::new(ClassDeclarationStrings {
+                name,
+                source_file_path,
+            }),
         })
     }
 

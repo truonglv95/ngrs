@@ -54,12 +54,20 @@ struct OverlayVfs {
     base_host: Arc<dyn CompilerHost>,
     current_directory: String,
     use_case_sensitive: bool,
-    overlays: FxHashMap<Path, Arc<OverlayFile>>,
+    overlays: std::sync::RwLock<FxHashMap<Path, Arc<OverlayFile>>>,
     overlay_dirs: FxHashSet<Path>,
     overlays_by_dir: FxHashMap<Path, Vec<String>>,
 }
 
 impl OverlayVfs {
+    fn clear_overlay_texts(&self) {
+        let mut map = self
+            .overlays
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map = FxHashMap::default();
+    }
+
     fn new(
         original_program: &'static Program,
         base_host: Arc<dyn CompilerHost>,
@@ -107,7 +115,7 @@ impl OverlayVfs {
             base_host,
             current_directory,
             use_case_sensitive,
-            overlays,
+            overlays: std::sync::RwLock::new(overlays),
             overlay_dirs,
             overlays_by_dir,
         }
@@ -134,7 +142,10 @@ impl FS for OverlayVfs {
             return self.base_fs().file_exists(path);
         }
         let key = self.to_path(path);
-        self.overlays.contains_key(&key)
+        self.overlays
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key)
             || self.original_program.get_source_file_by_path(&key).is_some()
             || self.base_fs().file_exists(path)
     }
@@ -144,7 +155,12 @@ impl FS for OverlayVfs {
             return self.base_fs().read_file(path);
         }
         let key = self.to_path(path);
-        if let Some(entry) = self.overlays.get(&key) {
+        if let Some(entry) = self
+            .overlays
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
             return Some(entry.new_text.clone());
         }
         if let Some(sf) = self.original_program.get_source_file_by_path(&key) {
@@ -212,7 +228,12 @@ impl FS for OverlayVfs {
             return self.base_fs().stat(path);
         }
         let key = self.to_path(path);
-        if let Some(entry) = self.overlays.get(&key) {
+        if let Some(entry) = self
+            .overlays
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
             let name = tspath::get_base_file_name(&entry.file_name);
             return Some(FileInfo {
                 name,
@@ -251,7 +272,12 @@ impl FS for OverlayVfs {
             return self.base_fs().realpath(path);
         }
         let key = self.to_path(path);
-        if let Some(entry) = self.overlays.get(&key) {
+        if let Some(entry) = self
+            .overlays
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
             if self.base_fs().file_exists(path) {
                 return self.base_fs().realpath(path);
             }
@@ -476,6 +502,9 @@ pub struct TsCreateProgramDriver {
     inlining_mode: InliningMode,
     /// Active overlay files keyed by insertion-ordered `AbsoluteFsPath`.
     overlays: IndexMap<AbsoluteFsPath, Arc<OverlayFile>>,
+    /// Most recent `OverlayVfs` attached to `self.program` so one-shot mode can release its
+    /// retained `.ngtypecheck.ts` source strings once `tc_program` finishes parsing & checking.
+    last_overlay_vfs: Option<Arc<OverlayVfs>>,
     /// Latest type-checking `Program` incorporating `overlays`.
     program: &'static Program,
     /// When `true`, unchanged user `.ts` `SourceFile` ASTs from `original_program` are shared
@@ -505,6 +534,7 @@ impl TsCreateProgramDriver {
             shim_suffixes,
             inlining_mode: InliningMode::InlineOps,
             overlays: IndexMap::new(),
+            last_overlay_vfs: None,
             program: original_program,
             reuse_original_source_files: false,
         }
@@ -655,6 +685,13 @@ impl ProgramDriver for TsCreateProgramDriver {
         self.program
     }
 
+    fn drop_one_shot_overlays(&mut self) {
+        self.overlays = IndexMap::new();
+        if let Some(vfs) = self.last_overlay_vfs.take() {
+            vfs.clear_overlay_texts();
+        }
+    }
+
     fn update_files(
         &mut self,
         contents: IndexMap<AbsoluteFsPath, FileUpdate>,
@@ -749,11 +786,13 @@ impl ProgramDriver for TsCreateProgramDriver {
 
         let old_program = self.program;
 
-        let overlay_vfs: Arc<dyn FS> = Arc::new(OverlayVfs::new(
+        let overlay_vfs_concrete = Arc::new(OverlayVfs::new(
             self.original_program,
             Arc::clone(&self.original_host),
             overlay_map,
         ));
+        self.last_overlay_vfs = Some(Arc::clone(&overlay_vfs_concrete));
+        let overlay_vfs: Arc<dyn FS> = overlay_vfs_concrete;
         let base_updated_host = tsrs_compiler::new_cached_fs_compiler_host(
             current_dir,
             overlay_vfs,

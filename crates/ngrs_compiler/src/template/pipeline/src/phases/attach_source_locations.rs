@@ -25,8 +25,8 @@ pub fn attach_source_locations(job: &mut ComponentCompilationJob<'_>) {
                     locations.push(ir::ElementSourceLocation {
                         target_slot: el.handle.clone(),
                         offset: start.offset,
-                        line: start.line,
-                        column: start.col,
+                        line: start.line as usize,
+                        column: start.col as usize,
                     });
                 }
                 ir::CreateOp::Element(el) => {
@@ -34,8 +34,8 @@ pub fn attach_source_locations(job: &mut ComponentCompilationJob<'_>) {
                     locations.push(ir::ElementSourceLocation {
                         target_slot: el.handle.clone(),
                         offset: start.offset,
-                        line: start.line,
-                        column: start.col,
+                        line: start.line as usize,
+                        column: start.col as usize,
                     });
                 }
                 _ => {}

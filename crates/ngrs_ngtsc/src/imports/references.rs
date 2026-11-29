@@ -49,14 +49,10 @@ impl ReferenceNode for ClassDeclaration {
     }
 }
 
-/// A TypeScript AST node (`node: P<Node>` by default, or typed such as `Reference<ClassDeclaration>`)
-/// paired with provenance metadata describing how it was discovered and how it can be referenced.
-///
-/// Mirrors `Reference<T>` in `@angular/compiler-cli/src/ngtsc/imports/src/references.ts`.
+/// Heap-shared provenance metadata of a [`Reference`] so cloning [`Reference`] across scopes,
+/// selector matchers, and `R3BoundTarget`s is an O(1) `Arc::clone`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Reference<T: ReferenceNode = P<Node>> {
-    /// Target AST node.
-    pub node: T,
+pub struct ReferenceInner {
     /// Compiler's best guess at an absolute module specifier owning this [`Reference`], or `None`
     /// if the node came from the current program (or via relative imports / ambient context).
     pub best_guess_owning_module: Option<OwningModule>,
@@ -70,6 +66,41 @@ pub struct Reference<T: ReferenceNode = P<Node>> {
     pub is_ambient: bool,
     /// Stable string key identifying `node` within its source file (or synthetic identity).
     pub key: String,
+}
+
+/// A TypeScript AST node (`node: P<Node>` by default, or typed such as `Reference<ClassDeclaration>`)
+/// paired with provenance metadata describing how it was discovered and how it can be referenced.
+///
+/// Mirrors `Reference<T>` in `@angular/compiler-cli/src/ngtsc/imports/src/references.ts`.
+#[derive(Debug, Clone)]
+pub struct Reference<T: ReferenceNode = P<Node>> {
+    /// Target AST node.
+    pub node: T,
+    inner: std::sync::Arc<ReferenceInner>,
+}
+
+impl<T: ReferenceNode> std::ops::Deref for Reference<T> {
+    type Target = ReferenceInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T: ReferenceNode> std::ops::DerefMut for Reference<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.inner)
+    }
+}
+
+impl<T: ReferenceNode + PartialEq> PartialEq for Reference<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && (std::sync::Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner)
+    }
 }
 
 impl<T: ReferenceNode> Reference<T> {
@@ -138,12 +169,14 @@ impl<T: ReferenceNode> Reference<T> {
 
         Self {
             node,
-            best_guess_owning_module: effective_owning,
-            identifiers,
-            synthetic: false,
-            alias: None,
-            is_ambient,
-            key,
+            inner: std::sync::Arc::new(ReferenceInner {
+                best_guess_owning_module: effective_owning,
+                identifiers,
+                synthetic: false,
+                alias: None,
+                is_ambient,
+                key,
+            }),
         }
     }
 
@@ -231,26 +264,20 @@ impl<T: ReferenceNode> Reference<T> {
     /// Clones this [`Reference`] with `alias` attached, preserving all recorded identifiers.
     #[must_use]
     pub fn clone_with_alias(&self, alias: Expression) -> Self {
-        let mut cloned = if self.is_ambient {
-            Self::ambient(self.node.clone())
-        } else {
-            Self::with_owning_module(self.node.clone(), self.best_guess_owning_module.clone())
-        };
-        cloned.identifiers.clone_from(&self.identifiers);
-        cloned.alias = Some(alias);
+        let mut cloned = self.clone();
+        let inner = std::sync::Arc::make_mut(&mut cloned.inner);
+        inner.synthetic = false;
+        inner.alias = Some(alias);
         cloned
     }
 
     /// Clones this [`Reference`] with its identifier list cleared, preserving `alias`.
     #[must_use]
     pub fn clone_with_no_identifiers(&self) -> Self {
-        let mut cloned = if self.is_ambient {
-            Self::ambient(self.node.clone())
-        } else {
-            Self::with_owning_module(self.node.clone(), self.best_guess_owning_module.clone())
-        };
-        cloned.alias.clone_from(&self.alias);
-        cloned.identifiers.clear();
+        let mut cloned = self.clone();
+        let inner = std::sync::Arc::make_mut(&mut cloned.inner);
+        inner.synthetic = false;
+        inner.identifiers.clear();
         cloned
     }
 
@@ -259,12 +286,7 @@ impl<T: ReferenceNode> Reference<T> {
     pub fn to_erased(&self) -> Reference<P<Node>> {
         Reference {
             node: self.node.as_ts_node(),
-            best_guess_owning_module: self.best_guess_owning_module.clone(),
-            identifiers: self.identifiers.clone(),
-            synthetic: self.synthetic,
-            alias: self.alias.clone(),
-            is_ambient: self.is_ambient,
-            key: self.key.clone(),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }

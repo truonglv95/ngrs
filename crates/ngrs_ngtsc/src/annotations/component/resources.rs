@@ -409,12 +409,12 @@ pub enum SourceMapping {
     Indirect {
         component_class: ClassDeclaration,
         node: P<Node>,
-        template: String,
+        template: Arc<str>,
     },
     External {
         component_class: ClassDeclaration,
         node: P<Node>,
-        template: String,
+        template: Arc<str>,
         template_url: String,
     },
 }
@@ -725,7 +725,7 @@ pub struct ParsedTemplateWithSource {
     pub nodes_arc: Arc<[t::Node]>,
     pub diag_nodes: Arc<[t::Node]>,
     pub file: Arc<ParseSourceFile>,
-    pub content: String,
+    pub content: Arc<str>,
     pub source_mapping: SourceMapping,
     pub declaration: TemplateDeclaration,
 }
@@ -1106,13 +1106,20 @@ pub fn extract_template<H: ReflectionHost + ?Sized>(
     match &template {
         TemplateDeclaration::Inline(inline) => {
             let expr = inline.expression;
-            let (source_str, source_parse_range, template_content, source_mapping, escaped_string, source_map_url) =
+            let (source_str, source_parse_range, template_content, source_mapping, escaped_string, source_map_url): (
+                String,
+                Option<LexerRange>,
+                Arc<str>,
+                SourceMapping,
+                bool,
+                Option<String>,
+            ) =
                 if is_string_literal(expr) || is_no_substitution_template_literal(expr) {
                     let sf = get_source_file_of_node(expr)
                         .expect("Inline template literal must belong to a SourceFile");
                     let range = get_template_range(expr, sf);
                     let src_text = sf.text().to_owned();
-                    let content = expr.text().to_owned();
+                    let content: Arc<str> = Arc::from(expr.text());
                     let mapping = SourceMapping::Direct { node: expr };
                     let url = Some(inline.common.resolved_template_url.clone());
                     (src_text, range, content, mapping, true, url)
@@ -1137,13 +1144,13 @@ pub fn extract_template<H: ReflectionHost + ?Sized>(
                             "template must be a string",
                         ));
                     };
-                    let content = s.to_owned();
+                    let content_arc: Arc<str> = Arc::from(s);
                     let mapping = SourceMapping::Indirect {
                         node: expr,
                         component_class: node.clone(),
-                        template: content.clone(),
+                        template: Arc::clone(&content_arc),
                     };
-                    (content.clone(), None, content, mapping, false, None)
+                    (s.to_owned(), None, content_arc, mapping, false, None)
                 };
 
             let parsed_cmp = parse_extracted_template(
@@ -1194,16 +1201,17 @@ pub fn extract_template<H: ReflectionHost + ?Sized>(
 
             let resolved_url = ext.common.resolved_template_url.clone();
             let url_expr = ext.template_url_expression;
+            let content_arc: Arc<str> = template_content.into();
             Ok(ParsedTemplateWithSource {
                 parsed: parsed_cmp.parsed,
                 nodes_arc: parsed_cmp.nodes_arc,
                 diag_nodes: parsed_cmp.diag_nodes,
                 file: parsed_cmp.file,
-                content: template_content.clone(),
+                content: Arc::clone(&content_arc),
                 source_mapping: SourceMapping::External {
                     component_class: node.clone(),
                     node: url_expr,
-                    template: template_content,
+                    template: content_arc,
                     template_url: resolved_url,
                 },
                 declaration: template,
@@ -1428,7 +1436,7 @@ pub fn create_empty_template(
             SourceMapping::External {
                 component_class: component_class.clone(),
                 node: tpl_url_node,
-                template: String::new(),
+                template: Arc::from(""),
                 template_url: "missing.ng.html".to_owned(),
             },
             TemplateDeclaration::External(ExternalTemplateDeclaration {
@@ -1470,7 +1478,7 @@ pub fn create_empty_template(
         nodes_arc: Arc::clone(&empty_arc),
         diag_nodes: empty_arc,
         file: Arc::new(ParseSourceFile::new("", "")),
-        content: String::new(),
+        content: Arc::from(""),
         source_mapping,
         declaration,
     }

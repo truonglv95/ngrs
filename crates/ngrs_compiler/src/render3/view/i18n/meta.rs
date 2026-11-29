@@ -99,7 +99,7 @@ fn apply_i18n_refs(nodes: &mut [html::Node], refs: &HashMap<HtmlNodeSpanKey, i18
                 if let Some(k) = key
                     && let Some(i18n_node) = refs.get(&k)
                 {
-                    el.i18n = Some(i18n::I18nMeta::Node(i18n_node.clone()));
+                    el.i18n = Some(i18n::I18nMeta::Node(std::sync::Arc::new(i18n_node.clone())));
                 }
                 apply_i18n_refs(&mut el.children, refs);
             }
@@ -107,14 +107,14 @@ fn apply_i18n_refs(nodes: &mut [html::Node], refs: &HashMap<HtmlNodeSpanKey, i18
                 if let Some(k) = key
                     && let Some(i18n_node) = refs.get(&k)
                 {
-                    t.i18n = Some(i18n::I18nMeta::Node(i18n_node.clone()));
+                    t.i18n = Some(i18n::I18nMeta::Node(std::sync::Arc::new(i18n_node.clone())));
                 }
             }
             html::Node::Expansion(exp) => {
                 if let Some(k) = key
                     && let Some(i18n_node) = refs.get(&k)
                 {
-                    exp.i18n = Some(i18n::I18nMeta::Node(i18n_node.clone()));
+                    exp.i18n = Some(i18n::I18nMeta::Node(std::sync::Arc::new(i18n_node.clone())));
                 }
                 for case_node in &mut exp.cases {
                     apply_i18n_refs(&mut case_node.expression, refs);
@@ -124,7 +124,7 @@ fn apply_i18n_refs(nodes: &mut [html::Node], refs: &HashMap<HtmlNodeSpanKey, i18
                 if let Some(k) = key
                     && let Some(i18n_node) = refs.get(&k)
                 {
-                    b.i18n = Some(i18n::I18nMeta::Node(i18n_node.clone()));
+                    b.i18n = Some(i18n::I18nMeta::Node(std::sync::Arc::new(i18n_node.clone())));
                 }
                 apply_i18n_refs(&mut b.children, refs);
             }
@@ -257,7 +257,7 @@ impl I18nMetaVisitor {
                                 && let Some(i18n::I18nMeta::Message(prev_msg)) =
                                     existing_i18n.get(&key)
                             {
-                                icu_ph.previous_message = Some(Box::new(prev_msg.clone()));
+                                icu_ph.previous_message = Some(Box::new((**prev_msg).clone()));
                             }
                             captured_refs.insert(key, i18n_node.clone());
                         }
@@ -316,7 +316,7 @@ impl I18nMetaVisitor {
                             meta_input,
                             None,
                         );
-                        attr.i18n = Some(i18n::I18nMeta::Message(attr_msg));
+                        attr.i18n = Some(i18n::I18nMeta::Message(std::sync::Arc::new(attr_msg)));
                     }
                 }
             }
@@ -329,7 +329,7 @@ impl I18nMetaVisitor {
         self.visit_nodes_in_place(&mut node.children, message.as_mut());
 
         if let Some(msg) = message {
-            node.i18n = Some(i18n::I18nMeta::Message(msg));
+            node.i18n = Some(i18n::I18nMeta::Message(std::sync::Arc::new(msg)));
         }
     }
 
@@ -342,8 +342,8 @@ impl I18nMetaVisitor {
         let existing_meta = expansion.i18n.clone();
         let exp_node = html::Node::Expansion(expansion.clone());
 
-        let message = if let Some(i18n::I18nMeta::Node(i18n::Node::IcuPlaceholder(ref icu_ph))) =
-            existing_meta
+        let message = if let Some(i18n::I18nMeta::Node(ref n)) = existing_meta
+            && let i18n::Node::IcuPlaceholder(ref icu_ph) = **n
         {
             let name = icu_ph.name.clone();
             let meta_ref = existing_meta.as_ref().unwrap();
@@ -368,7 +368,7 @@ impl I18nMetaVisitor {
             self.generate_i18n_message(std::slice::from_ref(&exp_node), meta_input, None)
         };
 
-        expansion.i18n = Some(i18n::I18nMeta::Message(message));
+        expansion.i18n = Some(i18n::I18nMeta::Message(std::sync::Arc::new(message)));
     }
 
     fn generate_i18n_message(
@@ -397,7 +397,7 @@ impl I18nMetaVisitor {
     fn parse_metadata(meta: &MetaInput<'_>) -> I18nMeta {
         match meta {
             MetaInput::Raw(s) => parse_i18n_meta(s),
-            MetaInput::AstMeta(i18n::I18nMeta::Message(msg)) => I18nMetaBlock::from(msg),
+            MetaInput::AstMeta(i18n::I18nMeta::Message(msg)) => I18nMetaBlock::from(&**msg),
             MetaInput::Message(msg) => I18nMetaBlock::from(*msg),
             MetaInput::AstMeta(i18n::I18nMeta::Node(_)) | MetaInput::Empty => {
                 I18nMetaBlock::default()
@@ -425,9 +425,10 @@ impl I18nMetaVisitor {
             let prev_msg: Option<&i18n::Message> = match meta {
                 MetaInput::AstMeta(i18n::I18nMeta::Message(m)) => Some(m),
                 MetaInput::Message(m) => Some(m),
-                MetaInput::AstMeta(i18n::I18nMeta::Node(i18n::Node::IcuPlaceholder(ph))) => {
-                    ph.previous_message.as_deref()
-                }
+                MetaInput::AstMeta(i18n::I18nMeta::Node(n)) => match &**n {
+                    i18n::Node::IcuPlaceholder(ph) => ph.previous_message.as_deref(),
+                    _ => None,
+                },
                 _ => None,
             };
             message.legacy_ids = prev_msg.map_or_else(Vec::new, |m| m.legacy_ids.clone());

@@ -1,6 +1,6 @@
 {
   "system": {
-    "timestamp": "2026-11-29T04:05:24.841Z",
+    "timestamp": "2026-11-29T06:53:46.969Z",
     "arch": "arm64",
     "osProductName": "macOS",
     "osVersion": "27.2.1",
@@ -44,36 +44,36 @@
       "emittedDtsFiles": 30,
       "ngrs": {
         "iterations": 5,
-        "medianMs": 42.84,
-        "minMs": 42.15,
-        "maxMs": 45.04,
-        "meanMs": 43.1,
+        "medianMs": 42.8,
+        "minMs": 42.38,
+        "maxMs": 47.35,
+        "meanMs": 43.63,
         "samplesMs": [
-          43.07,
-          42.42,
-          42.84,
-          42.15,
-          45.04
+          42.66,
+          42.38,
+          47.35,
+          42.94,
+          42.8
         ],
-        "peakRssMiB": 65.86
+        "peakRssMiB": 62.22
       },
       "ngc": {
         "iterations": 5,
-        "medianMs": 1143.49,
-        "minMs": 1137.85,
-        "maxMs": 1152.87,
-        "meanMs": 1144.21,
+        "medianMs": 1137.03,
+        "minMs": 1126.52,
+        "maxMs": 1145.21,
+        "meanMs": 1136.99,
         "samplesMs": [
-          1152.87,
-          1137.85,
-          1147.77,
-          1139.08,
-          1143.49
+          1142.66,
+          1126.52,
+          1137.03,
+          1133.51,
+          1145.21
         ],
-        "peakRssMiB": 427.78
+        "peakRssMiB": 428.41
       },
-      "speedup": 26.69,
-      "memoryReduction": 6.5
+      "speedup": 26.57,
+      "memoryReduction": 6.89
     },
     {
       "id": "medium-150",
@@ -93,36 +93,36 @@
       "emittedDtsFiles": 155,
       "ngrs": {
         "iterations": 5,
-        "medianMs": 97.7,
-        "minMs": 95.34,
-        "maxMs": 101.34,
-        "meanMs": 98.05,
+        "medianMs": 96.47,
+        "minMs": 95.23,
+        "maxMs": 103.32,
+        "meanMs": 97.82,
         "samplesMs": [
-          97.7,
-          101.34,
-          95.34,
-          95.49,
-          100.38
+          103.32,
+          98.19,
+          95.23,
+          96.47,
+          95.88
         ],
-        "peakRssMiB": 127.23
+        "peakRssMiB": 106.88
       },
       "ngc": {
         "iterations": 5,
-        "medianMs": 2554.2,
-        "minMs": 2539.47,
-        "maxMs": 2581.35,
-        "meanMs": 2557.57,
+        "medianMs": 2518.76,
+        "minMs": 2504.29,
+        "maxMs": 2549.82,
+        "meanMs": 2524.58,
         "samplesMs": [
-          2563.6,
-          2554.2,
-          2539.47,
-          2549.2,
-          2581.35
+          2549.82,
+          2544.91,
+          2505.11,
+          2504.29,
+          2518.76
         ],
-        "peakRssMiB": 590.53
+        "peakRssMiB": 589.78
       },
-      "speedup": 26.14,
-      "memoryReduction": 4.64
+      "speedup": 26.11,
+      "memoryReduction": 5.52
     },
     {
       "id": "large-500",
@@ -142,36 +142,36 @@
       "emittedDtsFiles": 505,
       "ngrs": {
         "iterations": 5,
-        "medianMs": 243.35,
-        "minMs": 237.68,
-        "maxMs": 256.89,
-        "meanMs": 245.73,
+        "medianMs": 245.78,
+        "minMs": 232.92,
+        "maxMs": 254.17,
+        "meanMs": 244.3,
         "samplesMs": [
-          256.89,
-          243.35,
-          237.68,
-          247.67,
-          243.04
+          245.78,
+          250.75,
+          232.92,
+          237.87,
+          254.17
         ],
-        "peakRssMiB": 276.59
+        "peakRssMiB": 202.5
       },
       "ngc": {
         "iterations": 5,
-        "medianMs": 6071.02,
-        "minMs": 6029.95,
-        "maxMs": 6172.08,
-        "meanMs": 6096.36,
+        "medianMs": 5995.2,
+        "minMs": 5985.28,
+        "maxMs": 6037.97,
+        "meanMs": 6007.36,
         "samplesMs": [
-          6071.02,
-          6042.01,
-          6029.95,
-          6166.72,
-          6172.08
+          6037.97,
+          5985.28,
+          6027.28,
+          5991.09,
+          5995.2
         ],
-        "peakRssMiB": 876.38
+        "peakRssMiB": 888.2
       },
-      "speedup": 24.95,
-      "memoryReduction": 3.17
+      "speedup": 24.39,
+      "memoryReduction": 4.39
     },
     {
       "id": "enterprise-1000",
@@ -191,34 +191,34 @@
       "emittedDtsFiles": 1005,
       "ngrs": {
         "iterations": 5,
-        "medianMs": 450.81,
-        "minMs": 436.86,
-        "maxMs": 521.66,
-        "meanMs": 464.88,
+        "medianMs": 457.94,
+        "minMs": 450.47,
+        "maxMs": 477.81,
+        "meanMs": 460.43,
         "samplesMs": [
-          521.66,
-          436.86,
-          464.32,
-          450.81,
-          450.75
+          457.94,
+          461.97,
+          450.47,
+          453.99,
+          477.81
         ],
-        "peakRssMiB": 480.42
+        "peakRssMiB": 319.23
       },
       "ngc": {
         "iterations": 3,
-        "medianMs": 10972.03,
-        "minMs": 10956.46,
-        "maxMs": 12333.34,
-        "meanMs": 11420.61,
+        "medianMs": 10809.9,
+        "minMs": 10769.18,
+        "maxMs": 10815.53,
+        "meanMs": 10798.2,
         "samplesMs": [
-          10972.03,
-          10956.46,
-          12333.34
+          10815.53,
+          10769.18,
+          10809.9
         ],
-        "peakRssMiB": 1338.78
+        "peakRssMiB": 1439.78
       },
-      "speedup": 24.34,
-      "memoryReduction": 2.79
+      "speedup": 23.61,
+      "memoryReduction": 4.51
     }
   ],
   "suite2_ivy_linking": [
@@ -231,57 +231,57 @@
       "totalBundleMiB": 1.89,
       "ngrs": {
         "iterations": 10,
-        "medianMs": 11.17,
-        "minMs": 10.46,
-        "maxMs": 28.87,
-        "meanMs": 13.75,
+        "medianMs": 10.66,
+        "minMs": 9.87,
+        "maxMs": 15.34,
+        "meanMs": 10.9,
         "samplesMs": [
-          28.87,
-          19.47,
-          12.55,
+          10.86,
+          9.99,
+          10,
+          9.87,
+          10.53,
+          15.34,
+          9.95,
           10.88,
-          11.33,
-          11.31,
-          10.46,
-          10.58,
-          11.01,
-          11.03
+          10.79,
+          10.83
         ],
-        "peakRssMiB": 129
+        "peakRssMiB": 126.09
       },
       "ngrsSingleCore": {
         "iterations": 5,
-        "medianMs": 19.84,
-        "minMs": 19.32,
-        "maxMs": 20.3,
-        "meanMs": 19.83,
+        "medianMs": 18.82,
+        "minMs": 18.75,
+        "maxMs": 18.93,
+        "meanMs": 18.84,
         "samplesMs": [
-          20.3,
-          20.27,
-          19.84,
-          19.42,
-          19.32
+          18.75,
+          18.89,
+          18.93,
+          18.82,
+          18.79
         ],
         "peakRssMiB": null
       },
-      "singleCoreSpeedup": 18.64,
+      "singleCoreSpeedup": 16.28,
       "babel": {
         "iterations": 5,
-        "medianMs": 369.8,
-        "minMs": 316.01,
-        "maxMs": 537.53,
-        "meanMs": 388.88,
+        "medianMs": 306.33,
+        "minMs": 299.45,
+        "maxMs": 357.51,
+        "meanMs": 325.04,
         "samplesMs": [
-          537.53,
-          380.41,
-          316.01,
-          369.8,
-          340.65
+          305.44,
+          357.51,
+          299.45,
+          356.47,
+          306.33
         ],
-        "peakRssMiB": 411.98
+        "peakRssMiB": 410.31
       },
-      "speedup": 33.11,
-      "memoryReduction": 3.19
+      "speedup": 28.74,
+      "memoryReduction": 3.25
     },
     {
       "id": "sourcemap-on",
@@ -292,64 +292,64 @@
       "totalBundleMiB": 1.89,
       "ngrs": {
         "iterations": 10,
-        "medianMs": 15.81,
-        "minMs": 13.78,
-        "maxMs": 23.18,
-        "meanMs": 16.15,
+        "medianMs": 13.6,
+        "minMs": 13.45,
+        "maxMs": 22.35,
+        "meanMs": 15.67,
         "samplesMs": [
-          15.76,
-          15.86,
-          16.36,
-          14.71,
-          13.9,
-          23.18,
-          16.01,
-          17.33,
-          13.78,
-          14.63
+          13.62,
+          13.57,
+          13.47,
+          15.28,
+          13.56,
+          22.35,
+          17.01,
+          13.45,
+          20.81,
+          13.58
         ],
-        "peakRssMiB": 129
+        "peakRssMiB": 126.09
       },
       "ngrsSingleCore": {
         "iterations": 5,
-        "medianMs": 35.45,
-        "minMs": 33.64,
-        "maxMs": 35.98,
-        "meanMs": 35.1,
+        "medianMs": 33.37,
+        "minMs": 33.16,
+        "maxMs": 33.71,
+        "meanMs": 33.41,
         "samplesMs": [
-          33.64,
-          34.97,
-          35.98,
-          35.45,
-          35.47
+          33.46,
+          33.37,
+          33.71,
+          33.32,
+          33.16
         ],
         "peakRssMiB": null
       },
-      "singleCoreSpeedup": 10.69,
+      "singleCoreSpeedup": 11.22,
       "babel": {
         "iterations": 5,
-        "medianMs": 378.98,
-        "minMs": 337.94,
-        "maxMs": 419.59,
-        "meanMs": 375.76,
+        "medianMs": 374.36,
+        "minMs": 337.14,
+        "maxMs": 390.21,
+        "meanMs": 363.31,
         "samplesMs": [
-          351.56,
-          390.71,
-          378.98,
-          337.94,
-          419.59
+          374.36,
+          339.7,
+          337.14,
+          390.21,
+          375.17
         ],
-        "peakRssMiB": 411.98
+        "peakRssMiB": 410.31
       },
-      "speedup": 23.97,
-      "memoryReduction": 3.19
+      "speedup": 27.53,
+      "memoryReduction": 3.25
     }
   ],
   "suite3_incremental_rebuild": {
     "initialOpen": {
-      "ngrsMs": 94.21,
-      "ngtscMs": 2262.77,
-      "speedup": 24.02
+      "ngrsMs": 96.43,
+      "ngtscMs": 2222.11,
+      "speedup": 23.04
     },
     "cases": [
       {
@@ -357,92 +357,92 @@
         "label": "Single Component .html Template Edit (150-Component App)",
         "ngrs": {
           "iterations": 10,
-          "medianMs": 2.04,
-          "minMs": 1.94,
-          "maxMs": 4.27,
-          "meanMs": 2.27,
+          "medianMs": 1.93,
+          "minMs": 1.86,
+          "maxMs": 4.12,
+          "meanMs": 2.17,
           "samplesMs": [
-            2.16,
-            2.16,
-            2.03,
-            2.04,
-            1.97,
-            2.04,
-            2.05,
-            4.27,
-            2.04,
+            2.09,
+            1.99,
+            1.92,
+            1.88,
+            1.89,
+            1.86,
+            1.91,
+            4.12,
+            2.08,
             1.94
           ],
-          "peakRssMiB": 203.33
+          "peakRssMiB": 186.88
         },
         "ngtsc": {
           "iterations": 10,
-          "medianMs": 426.58,
-          "minMs": 414.17,
-          "maxMs": 498.15,
-          "meanMs": 435.65,
+          "medianMs": 417.91,
+          "minMs": 413.11,
+          "maxMs": 437.13,
+          "meanMs": 419.69,
           "samplesMs": [
-            434.45,
-            427.77,
-            471.84,
-            498.15,
-            426.24,
-            426.93,
-            420.23,
-            418.8,
-            417.91,
-            414.17
+            437.13,
+            424.99,
+            422.74,
+            418.77,
+            418.26,
+            417.55,
+            415.26,
+            413.48,
+            413.11,
+            415.58
           ],
-          "peakRssMiB": 620.45
+          "peakRssMiB": 661.94
         },
-        "speedup": 209.11,
-        "memoryReduction": 3.05
+        "speedup": 216.53,
+        "memoryReduction": 3.54
       },
       {
         "id": "component-ts-edit",
         "label": "Single Component .ts Class Edit (150-Component App)",
         "ngrs": {
           "iterations": 10,
-          "medianMs": 9.11,
-          "minMs": 8.92,
-          "maxMs": 10.52,
-          "meanMs": 9.32,
+          "medianMs": 7.73,
+          "minMs": 7.51,
+          "maxMs": 8.14,
+          "meanMs": 7.77,
           "samplesMs": [
-            9.01,
-            9.97,
-            10.52,
-            9.08,
-            9.13,
-            9.14,
-            8.99,
-            8.92,
-            9.29,
-            9.1
+            7.8,
+            7.98,
+            8.14,
+            7.69,
+            7.51,
+            7.65,
+            7.73,
+            7.68,
+            7.73,
+            7.74
           ],
-          "peakRssMiB": 203.33
+          "peakRssMiB": 186.88
         },
         "ngtsc": {
           "iterations": 10,
-          "medianMs": 422.33,
-          "minMs": 416.68,
-          "maxMs": 427.21,
-          "meanMs": 422.44,
+          "medianMs": 421.58,
+          "minMs": 417.79,
+          "maxMs": 431.3,
+          "meanMs": 422.64,
           "samplesMs": [
-            423.19,
-            427.21,
-            422.05,
-            422.17,
-            423.79,
-            421.95,
-            425.39,
-            416.68,
-            419.47,
-            422.49
+            431.11,
+            431.3,
+            423.84,
+            422.15,
+            421.55,
+            421.6,
+            419.83,
+            417.79,
+            418.8,
+            418.43
           ],
-          "peakRssMiB": 620.45
+          "peakRssMiB": 661.94
         },
-        "speedup": 46.36,
-        "memoryReduction": 3.05
+        "speedup": 54.54,
+        "memoryReduction": 3.54
       }
     ]
   },
@@ -463,18 +463,18 @@
     },
     "ngrsBuild": {
       "iterations": 5,
-      "medianMs": 244.43,
-      "minMs": 242.1,
-      "maxMs": 252.05,
-      "meanMs": 245.35,
+      "medianMs": 243.79,
+      "minMs": 239.85,
+      "maxMs": 252.64,
+      "meanMs": 244.5,
       "samplesMs": [
-        246.05,
-        252.05,
-        244.43,
-        242.1,
-        242.15
+        252.64,
+        239.85,
+        244.35,
+        243.79,
+        241.87
       ],
-      "peakRssMiB": 354.95,
+      "peakRssMiB": 345.2,
       "bundles": {
         "jsFiles": 22,
         "cssFiles": 1,
@@ -486,18 +486,18 @@
     },
     "ngrsBuildWarmCache": {
       "iterations": 5,
-      "medianMs": 232.43,
-      "minMs": 228.04,
-      "maxMs": 259.13,
-      "meanMs": 237.15,
+      "medianMs": 227.11,
+      "minMs": 225.37,
+      "maxMs": 230.01,
+      "meanMs": 227.31,
       "samplesMs": [
-        232.43,
-        236.9,
-        228.04,
-        229.23,
-        259.13
+        226.78,
+        227.11,
+        225.37,
+        230.01,
+        227.31
       ],
-      "peakRssMiB": 321.86,
+      "peakRssMiB": 312.59,
       "bundles": {
         "jsFiles": 22,
         "cssFiles": 1,
@@ -509,18 +509,18 @@
     },
     "angularBuild": {
       "iterations": 5,
-      "medianMs": 3292.13,
-      "minMs": 3246.96,
-      "maxMs": 3367.64,
-      "meanMs": 3303.86,
+      "medianMs": 3206.09,
+      "minMs": 3164.49,
+      "maxMs": 3314.77,
+      "meanMs": 3219.19,
       "samplesMs": [
-        3367.64,
-        3292.13,
-        3336.42,
-        3246.96,
-        3276.14
+        3228.53,
+        3164.49,
+        3182.1,
+        3206.09,
+        3314.77
       ],
-      "peakRssMiB": 1507.08,
+      "peakRssMiB": 1548.34,
       "bundles": {
         "jsFiles": 24,
         "cssFiles": 1,
@@ -530,9 +530,9 @@
         "totalGzipKB": 136.74
       }
     },
-    "speedup": 13.47,
-    "warmCacheSpeedup": 14.16,
-    "memoryReduction": 4.25,
+    "speedup": 13.15,
+    "warmCacheSpeedup": 14.12,
+    "memoryReduction": 4.49,
     "cases": [
       {
         "id": "prod-100-css",
@@ -551,18 +551,18 @@
         },
         "ngrsBuild": {
           "iterations": 5,
-          "medianMs": 244.43,
-          "minMs": 242.1,
-          "maxMs": 252.05,
-          "meanMs": 245.35,
+          "medianMs": 243.79,
+          "minMs": 239.85,
+          "maxMs": 252.64,
+          "meanMs": 244.5,
           "samplesMs": [
-            246.05,
-            252.05,
-            244.43,
-            242.1,
-            242.15
+            252.64,
+            239.85,
+            244.35,
+            243.79,
+            241.87
           ],
-          "peakRssMiB": 354.95,
+          "peakRssMiB": 345.2,
           "bundles": {
             "jsFiles": 22,
             "cssFiles": 1,
@@ -574,18 +574,18 @@
         },
         "ngrsBuildWarmCache": {
           "iterations": 5,
-          "medianMs": 232.43,
-          "minMs": 228.04,
-          "maxMs": 259.13,
-          "meanMs": 237.15,
+          "medianMs": 227.11,
+          "minMs": 225.37,
+          "maxMs": 230.01,
+          "meanMs": 227.31,
           "samplesMs": [
-            232.43,
-            236.9,
-            228.04,
-            229.23,
-            259.13
+            226.78,
+            227.11,
+            225.37,
+            230.01,
+            227.31
           ],
-          "peakRssMiB": 321.86,
+          "peakRssMiB": 312.59,
           "bundles": {
             "jsFiles": 22,
             "cssFiles": 1,
@@ -597,18 +597,18 @@
         },
         "angularBuild": {
           "iterations": 5,
-          "medianMs": 3292.13,
-          "minMs": 3246.96,
-          "maxMs": 3367.64,
-          "meanMs": 3303.86,
+          "medianMs": 3206.09,
+          "minMs": 3164.49,
+          "maxMs": 3314.77,
+          "meanMs": 3219.19,
           "samplesMs": [
-            3367.64,
-            3292.13,
-            3336.42,
-            3246.96,
-            3276.14
+            3228.53,
+            3164.49,
+            3182.1,
+            3206.09,
+            3314.77
           ],
-          "peakRssMiB": 1507.08,
+          "peakRssMiB": 1548.34,
           "bundles": {
             "jsFiles": 24,
             "cssFiles": 1,
@@ -618,9 +618,9 @@
             "totalGzipKB": 136.74
           }
         },
-        "speedup": 13.47,
-        "warmCacheSpeedup": 14.16,
-        "memoryReduction": 4.25
+        "speedup": 13.15,
+        "warmCacheSpeedup": 14.12,
+        "memoryReduction": 4.49
       },
       {
         "id": "prod-250-scss",
@@ -639,18 +639,18 @@
         },
         "ngrsBuild": {
           "iterations": 5,
-          "medianMs": 335.01,
-          "minMs": 326.66,
-          "maxMs": 350.32,
-          "meanMs": 335.57,
+          "medianMs": 312.22,
+          "minMs": 306.96,
+          "maxMs": 325.92,
+          "meanMs": 314.99,
           "samplesMs": [
-            350.32,
-            335.01,
-            326.66,
-            328.63,
-            337.2
+            325.92,
+            310.1,
+            319.74,
+            312.22,
+            306.96
           ],
-          "peakRssMiB": 481.22,
+          "peakRssMiB": 441.11,
           "bundles": {
             "jsFiles": 52,
             "cssFiles": 1,
@@ -662,18 +662,18 @@
         },
         "ngrsBuildWarmCache": {
           "iterations": 5,
-          "medianMs": 301.65,
-          "minMs": 290.58,
-          "maxMs": 305.79,
-          "meanMs": 300.29,
+          "medianMs": 292.64,
+          "minMs": 287,
+          "maxMs": 296.26,
+          "meanMs": 292.39,
           "samplesMs": [
-            305.79,
-            303.19,
-            300.26,
-            290.58,
-            301.65
+            287,
+            296.26,
+            292.64,
+            294.46,
+            291.59
           ],
-          "peakRssMiB": 441.16,
+          "peakRssMiB": 407.52,
           "bundles": {
             "jsFiles": 52,
             "cssFiles": 1,
@@ -685,18 +685,18 @@
         },
         "angularBuild": {
           "iterations": 5,
-          "medianMs": 5331.44,
-          "minMs": 5253.09,
-          "maxMs": 5447.77,
-          "meanMs": 5336.25,
+          "medianMs": 5213.64,
+          "minMs": 5191.21,
+          "maxMs": 5240.7,
+          "meanMs": 5211.65,
           "samplesMs": [
-            5447.77,
-            5331.44,
-            5391.49,
-            5257.46,
-            5253.09
+            5191.21,
+            5213.64,
+            5216.94,
+            5195.75,
+            5240.7
           ],
-          "peakRssMiB": 1876.31,
+          "peakRssMiB": 1923,
           "bundles": {
             "jsFiles": 54,
             "cssFiles": 1,
@@ -706,9 +706,9 @@
             "totalGzipKB": 210.19
           }
         },
-        "speedup": 15.91,
-        "warmCacheSpeedup": 17.67,
-        "memoryReduction": 3.9
+        "speedup": 16.7,
+        "warmCacheSpeedup": 17.82,
+        "memoryReduction": 4.36
       }
     ]
   }

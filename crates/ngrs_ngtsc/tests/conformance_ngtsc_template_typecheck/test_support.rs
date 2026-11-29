@@ -2348,7 +2348,7 @@ impl NgtscTestEnvironment {
                 let mapping = TemplateSourceMapping::External {
                     component_class: cls,
                     node: tpl_url_node,
-                    template: html_text.clone(),
+                    template: std::sync::Arc::from(html_text.as_str()),
                     template_url: abs_html.to_string(),
                 };
                 if let Some(errs) = &parsed.errors {

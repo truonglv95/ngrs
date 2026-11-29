@@ -2243,6 +2243,9 @@ impl NgCompiler {
                     );
                 }
             }
+            if one_shot_mode {
+                l3b.standalone_scope_reader.clear_cache();
+            }
         }
 
         // 4. Private export checking (`NG3001`) when a flat-module entry point is configured
@@ -2848,8 +2851,19 @@ impl NgCompiler {
                 .layer5
                 .template_type_checker
                 .drop_transient_one_shot_data();
-            self.ng_file_diagnostics_cache.clear();
-            self.ts_diagnostics_cache.clear();
+            unsafe {
+                let l1 = &*pipeline.layer1;
+                let l3b = &*pipeline.layer3b;
+                l1.dts_meta_reader.clear_cache();
+                l3b.standalone_scope_reader.clear_cache();
+                l3b.type_check_scope_registry.clear_caches();
+            }
+            pipeline
+                .l4_mut()
+                .trait_compiler
+                .drop_post_typecheck_one_shot_data();
+            self.ng_file_diagnostics_cache = FxHashMap::default();
+            self.ts_diagnostics_cache = FxHashMap::default();
         }
         let mut deduped = deduplicate_diagnostics(all);
         deduped.extend(trait_diags);
@@ -3215,20 +3229,6 @@ impl NgCompiler {
                         None
                     };
 
-                let concurrent_dts_map = concurrent_warm_dts.as_ref().and_then(|_| {
-                    self.pipeline.as_ref().map(|pipeline| {
-                        crate::transform::declaration::extract_parallel_dts_fields_map(
-                            &pipeline.l1().dts_transforms,
-                        )
-                    })
-                });
-                let concurrent_captured_dts: Mutex<
-                    Vec<(String, String, Option<P<SourceFile>>)>,
-                > = Mutex::new(Vec::new());
-                let concurrent_tc_map_ref = &concurrent_tc_to_orig_dts;
-                let concurrent_dts_map_ref = concurrent_dts_map.as_ref();
-                let concurrent_flat_id_ref = concurrent_flat_id.as_deref();
-
                 let mut prepared_jobs: Vec<
                     Option<(P<SourceFile>, crate::transform::transform::PreparedIvyTransform)>,
                 > = Vec::with_capacity(emit_chunk.len());
@@ -3255,6 +3255,31 @@ impl NgCompiler {
                     };
                     prepared_jobs.push(Some((sf, prepared)));
                 }
+
+                let concurrent_dts_map = concurrent_warm_dts.as_ref().and_then(|_| {
+                    self.pipeline.as_ref().map(|pipeline| {
+                        crate::transform::declaration::extract_parallel_dts_fields_map(
+                            &pipeline.l1().dts_transforms,
+                        )
+                    })
+                });
+                if self.one_shot_mode
+                    && (!emit_dts || concurrent_dts_map.is_some())
+                    && let Some(pipeline) = &mut self.pipeline
+                {
+                    pipeline
+                        .l4_mut()
+                        .trait_compiler
+                        .clear_one_shot_records_after_prepare();
+                }
+
+                let concurrent_captured_dts: Mutex<
+                    Vec<(String, String, Option<P<SourceFile>>)>,
+                > = Mutex::new(Vec::new());
+                let concurrent_tc_map_ref = &concurrent_tc_to_orig_dts;
+                let concurrent_dts_map_ref = concurrent_dts_map.as_ref();
+                let concurrent_flat_id_ref = concurrent_flat_id.as_deref();
+
                 log_phase("  04b1_prepare_ivy_transforms", &mut emit_t);
 
                 let js_chunk_size = prepared_jobs.len().div_ceil(8).max(1);
@@ -3272,93 +3297,28 @@ impl NgCompiler {
                                 crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
                                 crate::transform::transform::clear_tracked_synthetic_comments();
 
-                                if alias_exports.is_empty() && !is_closure {
-                                    if let Some(mut js_text) =
-                                        crate::transform::fast_js_emit::try_emit_es2022_from_orig_sf_spans(
-                                            &prepared,
-                                            ts_options,
-                                            const_enum_names,
-                                        )
-                                    {
-                                        if !legacy_i18n && js_text.contains('\u{241F}') {
-                                            js_text = strip_spurious_legacy_i18n_ids(&js_text);
-                                        }
-                                        if let Some(ad) = fused_adapter_ref {
-                                            if ad.write_file_prepared(&js_out_path, &js_text).is_err()
-                                            {
-                                                let _ = ad.prepare_output_dirs(&[&js_out_path]);
-                                                let _ =
-                                                    ad.write_file_prepared(&js_out_path, &js_text);
-                                            }
-                                            return Some(FusedJsSlot::Printed {
-                                                orig_sf,
-                                                js_out_path,
-                                                js_text: retain_files.then_some(js_text),
-                                                already_written: true,
-                                            });
-                                        }
-                                        return Some(FusedJsSlot::Printed {
-                                            orig_sf,
-                                            js_out_path,
-                                            js_text: Some(js_text),
-                                            already_written: false,
-                                        });
-                                    }
-                                }
-
-                                let emit_ctx = tsrs_printer::new_emit_context();
-
-                                if alias_exports.is_empty()
-                                    && !is_closure
-                                    && prepared.can_defer_ivy_splice_after_type_erase(const_enum_names)
                                 {
-                                    let stripped_user_sf =
-                                        prepared.strip_decorators_and_signals_only(emit_ctx);
-                                    if let Some(plan) = can_lower_sf_syntactically(
-                                        stripped_user_sf,
-                                        &ts_options,
-                                        const_enum_names,
-                                    ) && plan.fast_es2022_esm
-                                    {
-                                        let pre_comments =
-                                            crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
-                                        let lowered_user_sf = lower_user_sf_fast_es2022(
-                                            program,
-                                            stripped_user_sf,
-                                            ts_options,
-                                            emit_ctx,
-                                            plan.needs_es_tx,
-                                            Some(&pre_comments),
-                                        );
-                                        crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
-                                        crate::transform::transform::clear_tracked_synthetic_comments();
+                                    let scratch_region =
+                                        tsrs_core::arena::Region::new_scratch(32 << 10);
+                                    let _scratch_guard = scratch_region.enter();
 
+                                    if alias_exports.is_empty() && !is_closure {
                                         if let Some(mut js_text) =
-                                            crate::transform::fast_js_emit::try_emit_fast_es2022_ivy_js_direct(
+                                            crate::transform::fast_js_emit::try_emit_es2022_from_orig_sf_spans(
                                                 &prepared,
-                                                lowered_user_sf,
                                                 ts_options,
-                                                emit_ctx,
-                                                |sf, ctx, known| {
-                                                    elide_unused_imports_syntactic_with_known_ivy_idents(
-                                                        sf,
-                                                        ctx,
-                                                        Some(known),
-                                                    )
-                                                },
+                                                const_enum_names,
                                             )
                                         {
                                             if !legacy_i18n && js_text.contains('\u{241F}') {
                                                 js_text = strip_spurious_legacy_i18n_ids(&js_text);
                                             }
                                             if let Some(ad) = fused_adapter_ref {
-                                                if ad
-                                                    .write_file_prepared(&js_out_path, &js_text)
-                                                    .is_err()
+                                                if ad.write_file_prepared(&js_out_path, &js_text).is_err()
                                                 {
                                                     let _ = ad.prepare_output_dirs(&[&js_out_path]);
-                                                    let _ = ad
-                                                        .write_file_prepared(&js_out_path, &js_text);
+                                                    let _ =
+                                                        ad.write_file_prepared(&js_out_path, &js_text);
                                                 }
                                                 return Some(FusedJsSlot::Printed {
                                                     orig_sf,
@@ -3374,62 +3334,133 @@ impl NgCompiler {
                                                 already_written: false,
                                             });
                                         }
+                                    }
 
-                                        let (mut js_sf, used_default_imports, wrapped_ident_names) =
-                                            prepared.splice_ivy_into_lowered_js(lowered_user_sf, emit_ctx);
-                                        if !used_default_imports.is_empty() {
-                                            let mut tracker = DefaultImportTracker::new();
-                                            for decl in used_default_imports {
-                                                tracker.record_used_import(decl);
+                                    let emit_ctx = tsrs_printer::new_emit_context();
+
+                                    if alias_exports.is_empty()
+                                        && !is_closure
+                                        && prepared.can_defer_ivy_splice_after_type_erase(const_enum_names)
+                                    {
+                                        let stripped_user_sf =
+                                            prepared.strip_decorators_and_signals_only(emit_ctx);
+                                        if let Some(plan) = can_lower_sf_syntactically(
+                                            stripped_user_sf,
+                                            &ts_options,
+                                            const_enum_names,
+                                        ) && plan.fast_es2022_esm
+                                        {
+                                            let pre_comments =
+                                                crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
+                                            let lowered_user_sf = lower_user_sf_fast_es2022(
+                                                program,
+                                                stripped_user_sf,
+                                                ts_options,
+                                                emit_ctx,
+                                                plan.needs_es_tx,
+                                                Some(&pre_comments),
+                                            );
+                                            crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
+                                            crate::transform::transform::clear_tracked_synthetic_comments();
+
+                                            if let Some(mut js_text) =
+                                                crate::transform::fast_js_emit::try_emit_fast_es2022_ivy_js_direct(
+                                                    &prepared,
+                                                    lowered_user_sf,
+                                                    ts_options,
+                                                    emit_ctx,
+                                                    |sf, ctx, known| {
+                                                        elide_unused_imports_syntactic_with_known_ivy_idents(
+                                                            sf,
+                                                            ctx,
+                                                            Some(known),
+                                                        )
+                                                    },
+                                                )
+                                            {
+                                                if !legacy_i18n && js_text.contains('\u{241F}') {
+                                                    js_text = strip_spurious_legacy_i18n_ids(&js_text);
+                                                }
+                                                if let Some(ad) = fused_adapter_ref {
+                                                    if ad
+                                                        .write_file_prepared(&js_out_path, &js_text)
+                                                        .is_err()
+                                                    {
+                                                        let _ = ad.prepare_output_dirs(&[&js_out_path]);
+                                                        let _ = ad
+                                                            .write_file_prepared(&js_out_path, &js_text);
+                                                    }
+                                                    return Some(FusedJsSlot::Printed {
+                                                        orig_sf,
+                                                        js_out_path,
+                                                        js_text: retain_files.then_some(js_text),
+                                                        already_written: true,
+                                                    });
+                                                }
+                                                return Some(FusedJsSlot::Printed {
+                                                    orig_sf,
+                                                    js_out_path,
+                                                    js_text: Some(js_text),
+                                                    already_written: false,
+                                                });
                                             }
-                                            js_sf = tracker
-                                                .preserve_used_imports_in_source_file(js_sf, emit_ctx);
-                                        }
-                                        js_sf = elide_unused_imports_syntactic_with_known_ivy_idents(
-                                            js_sf,
-                                            emit_ctx,
-                                            Some(&wrapped_ident_names),
-                                        );
 
-                                        let raw_overrides =
-                                            crate::translator::typescript_ast_factory::take_raw_template_overrides();
-                                        let _ = crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
-                                        crate::transform::transform::clear_tracked_synthetic_comments();
+                                            let (mut js_sf, used_default_imports, wrapped_ident_names) =
+                                                prepared.splice_ivy_into_lowered_js(lowered_user_sf, emit_ctx);
+                                            if !used_default_imports.is_empty() {
+                                                let mut tracker = DefaultImportTracker::new();
+                                                for decl in used_default_imports {
+                                                    tracker.record_used_import(decl);
+                                                }
+                                                js_sf = tracker
+                                                    .preserve_used_imports_in_source_file(js_sf, emit_ctx);
+                                            }
+                                            js_sf = elide_unused_imports_syntactic_with_known_ivy_idents(
+                                                js_sf,
+                                                emit_ctx,
+                                                Some(&wrapped_ident_names),
+                                            );
 
-                                        let empty_comments =
-                                            crate::translator::typescript_ast_factory::RecordedSyntheticComments::default();
-                                        let js_text = print_lowered_js_with_comments(
-                                            js_sf,
-                                            js_sf,
-                                            ts_options,
-                                            emit_ctx,
-                                            false,
-                                            legacy_i18n,
-                                            &raw_overrides,
-                                            Some(&empty_comments),
-                                        );
-                                        if let Some(ad) = fused_adapter_ref {
-                                            if ad.write_file_prepared(&js_out_path, &js_text).is_err() {
-                                                let _ = ad.prepare_output_dirs(&[&js_out_path]);
-                                                let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                                            let raw_overrides =
+                                                crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                                            let _ = crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
+                                            crate::transform::transform::clear_tracked_synthetic_comments();
+
+                                            let empty_comments =
+                                                crate::translator::typescript_ast_factory::RecordedSyntheticComments::default();
+                                            let js_text = print_lowered_js_with_comments(
+                                                js_sf,
+                                                js_sf,
+                                                ts_options,
+                                                emit_ctx,
+                                                false,
+                                                legacy_i18n,
+                                                &raw_overrides,
+                                                Some(&empty_comments),
+                                            );
+                                            if let Some(ad) = fused_adapter_ref {
+                                                if ad.write_file_prepared(&js_out_path, &js_text).is_err() {
+                                                    let _ = ad.prepare_output_dirs(&[&js_out_path]);
+                                                    let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                                                }
+                                                return Some(FusedJsSlot::Printed {
+                                                    orig_sf,
+                                                    js_out_path,
+                                                    js_text: retain_files.then_some(js_text),
+                                                    already_written: true,
+                                                });
                                             }
                                             return Some(FusedJsSlot::Printed {
                                                 orig_sf,
                                                 js_out_path,
-                                                js_text: retain_files.then_some(js_text),
-                                                already_written: true,
+                                                js_text: Some(js_text),
+                                                already_written: false,
                                             });
                                         }
-                                        return Some(FusedJsSlot::Printed {
-                                            orig_sf,
-                                            js_out_path,
-                                            js_text: Some(js_text),
-                                            already_written: false,
-                                        });
+                                        let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                                        crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
+                                        crate::transform::transform::clear_tracked_synthetic_comments();
                                     }
-                                    let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
-                                    crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
-                                    crate::transform::transform::clear_tracked_synthetic_comments();
                                 }
 
                                 let emit_ctx = tsrs_printer::new_emit_context();
@@ -3517,99 +3548,93 @@ impl NgCompiler {
                         .collect()
                 };
 
-                let (mut slots, concurrent_dts_res) =
+                let mut slots = tsrs_compiler::worker_pool().install(run_js_jobs);
+                drop(prepared_jobs);
+                let concurrent_dts_res =
                     if let Some((tc_prog, mapped_dts_targets)) = concurrent_warm_dts {
-                        tsrs_compiler::worker_pool().install(|| {
-                            rayon::join(run_js_jobs, || {
-                                let capture_fn = |file_name: &str,
-                                                  text: &str,
-                                                  data: &mut WriteFileData|
-                                 -> Result<(), String> {
-                                    if is_dts_path(file_name) {
-                                        let orig_sf = data.source_file.map(|sf| {
-                                            concurrent_tc_map_ref
-                                                .get(&sf)
-                                                .copied()
-                                                .unwrap_or(sf)
-                                        });
-                                        if let (Some(ad), Some(p_map)) =
-                                            (fused_adapter_ref, concurrent_dts_map_ref)
-                                        {
-                                            let write_dts_now = |path: &str, content: &str| {
-                                                if ad.write_file_prepared(path, content).is_err() {
-                                                    let _ = ad.prepare_output_dirs(&[path]);
-                                                    let _ = ad.write_file_prepared(path, content);
-                                                }
-                                            };
-                                            let logical_name = orig_sf
-                                                .as_ref()
-                                                .map_or(file_name, |sf| sf.file_name());
-                                            let key =
-                                                crate::transform::declaration::dts_lookup_key_for_file(
-                                                    logical_name,
+                        let capture_fn = |file_name: &str,
+                                          text: &str,
+                                          data: &mut WriteFileData|
+                         -> Result<(), String> {
+                            if is_dts_path(file_name) {
+                                let orig_sf = data.source_file.map(|sf| {
+                                    concurrent_tc_map_ref
+                                        .get(&sf)
+                                        .copied()
+                                        .unwrap_or(sf)
+                                });
+                                if let (Some(ad), Some(p_map)) =
+                                    (fused_adapter_ref, concurrent_dts_map_ref)
+                                {
+                                    let write_dts_now = |path: &str, content: &str| {
+                                        if ad.write_file_prepared(path, content).is_err() {
+                                            let _ = ad.prepare_output_dirs(&[path]);
+                                            let _ = ad.write_file_prepared(path, content);
+                                        }
+                                    };
+                                    let logical_name = orig_sf
+                                        .as_ref()
+                                        .map_or(file_name, |sf| sf.file_name());
+                                    let key =
+                                        crate::transform::declaration::dts_lookup_key_for_file(
+                                            logical_name,
+                                        );
+                                    let needs_amd = concurrent_flat_id_ref.is_some()
+                                        && concurrent_flat_ts.is_some_and(|ft| {
+                                            orig_sf.is_some_and(|sf| sf.file_name() == ft.as_str())
+                                        })
+                                        && !text.contains("<amd-module");
+                                    match p_map.get(&key) {
+                                        None => {
+                                            if needs_amd {
+                                                let flat_id = concurrent_flat_id_ref.unwrap();
+                                                let final_text = format!(
+                                                    "/// <amd-module name=\"{flat_id}\" />\n{text}"
                                                 );
-                                            let needs_amd = concurrent_flat_id_ref.is_some()
-                                                && concurrent_flat_ts.is_some_and(|ft| {
-                                                    orig_sf.is_some_and(|sf| {
-                                                        sf.file_name() == ft.as_str()
-                                                    })
-                                                })
-                                                && !text.contains("<amd-module");
-                                            match p_map.get(&key) {
-                                                None => {
-                                                    if needs_amd {
-                                                        let flat_id =
-                                                            concurrent_flat_id_ref.unwrap();
-                                                        let final_text = format!(
-                                                            "/// <amd-module name=\"{flat_id}\" />\n{text}"
-                                                        );
-                                                        write_dts_now(file_name, &final_text);
-                                                    } else {
-                                                        write_dts_now(file_name, text);
-                                                    }
-                                                    return Ok(());
+                                                write_dts_now(file_name, &final_text);
+                                            } else {
+                                                write_dts_now(file_name, text);
+                                            }
+                                            return Ok(());
+                                        }
+                                        Some(Some(fields)) => {
+                                            if let Some(mut spliced) =
+                                                crate::transform::fast_js_emit::try_splice_parallel_dts_text(
+                                                    text, fields,
+                                                )
+                                            {
+                                                if needs_amd {
+                                                    let flat_id = concurrent_flat_id_ref.unwrap();
+                                                    spliced = format!(
+                                                        "/// <amd-module name=\"{flat_id}\" />\n{spliced}"
+                                                    );
                                                 }
-                                                Some(Some(fields)) => {
-                                                    if let Some(mut spliced) =
-                                                        crate::transform::fast_js_emit::try_splice_parallel_dts_text(
-                                                            text, fields,
-                                                        )
-                                                    {
-                                                        if needs_amd {
-                                                            let flat_id =
-                                                                concurrent_flat_id_ref.unwrap();
-                                                            spliced = format!(
-                                                                "/// <amd-module name=\"{flat_id}\" />\n{spliced}"
-                                                            );
-                                                        }
-                                                        write_dts_now(file_name, &spliced);
-                                                        return Ok(());
-                                                    }
-                                                }
-                                                Some(None) => {}
+                                                write_dts_now(file_name, &spliced);
+                                                return Ok(());
                                             }
                                         }
-                                        concurrent_captured_dts.lock().unwrap().push((
-                                            file_name.to_owned(),
-                                            text.to_owned(),
-                                            orig_sf,
-                                        ));
+                                        Some(None) => {}
                                     }
-                                    Ok(())
-                                };
-                                Some(tc_prog.emit(
-                                    &Context::default(),
-                                    &EmitOptions {
-                                        target_source_files: Some(mapped_dts_targets),
-                                        emit_only: EmitOnly::EmitOnlyDts,
-                                        force_emit: true,
-                                        write_file: Some(&capture_fn),
-                                    },
-                                ))
-                            })
-                        })
+                                }
+                                concurrent_captured_dts.lock().unwrap().push((
+                                    file_name.to_owned(),
+                                    text.to_owned(),
+                                    orig_sf,
+                                ));
+                            }
+                            Ok(())
+                        };
+                        Some(tc_prog.emit(
+                            &Context::default(),
+                            &EmitOptions {
+                                target_source_files: Some(mapped_dts_targets),
+                                emit_only: EmitOnly::EmitOnlyDts,
+                                force_emit: true,
+                                write_file: Some(&capture_fn),
+                            },
+                        ))
                     } else {
-                        (tsrs_compiler::worker_pool().install(run_js_jobs), None)
+                        None
                     };
 
                 if let Some(ts_emit_res) = concurrent_dts_res {

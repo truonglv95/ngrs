@@ -41,7 +41,7 @@ use ngrs_compiler::render3::view::compiler::{
 use ngrs_compiler::render3::view::t2_api::{
     BoundTarget, MatchSource, Target, TargetBinder,
 };
-use ngrs_compiler::render3::view::t2_binder::{R3BoundTarget, R3TargetBinder};
+use ngrs_compiler::render3::view::t2_binder::R3TargetBinder;
 use ngrs_compiler::render3::view::template::make_binding_parser;
 use ngrs_compiler::schema::{DomElementSchemaRegistry, ElementSchemaRegistry};
 use tsrs_ast::{
@@ -339,7 +339,10 @@ pub struct ComponentDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn Reflec
     preanalyze_template_cache: RefCell<HashMap<DeclarationNode, ParsedTemplateWithSource>>,
     preanalyze_styles_cache: RefCell<HashMap<DeclarationNode, Option<Vec<String>>>>,
     preanalyzed_full_cache: RefCell<
-        HashMap<DeclarationNode, Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError>>,
+        HashMap<
+            DeclarationNode,
+            Box<Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError>>,
+        >,
     >,
     preresolved_deps_cache: RefCell<
         HashMap<
@@ -631,8 +634,14 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
     ) -> Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError> {
         self.perf.event_count(PerfEvent::AnalyzeComponent);
 
-        if let Some(pre) = self.preanalyzed_full_cache.borrow_mut().remove(&node.node) {
-            return pre;
+        {
+            let mut full_cache = self.preanalyzed_full_cache.borrow_mut();
+            if let Some(pre) = full_cache.remove(&node.node) {
+                if full_cache.is_empty() {
+                    *full_cache = HashMap::new();
+                }
+                return *pre;
+            }
         }
 
         let containing_file = get_source_file(node.node)
@@ -1387,7 +1396,14 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         }
 
         // 3. Resolve compilation scope & bind template
-        let mut cached_preresolved = self.preresolved_deps_cache.borrow_mut().remove(node);
+        let mut cached_preresolved = {
+            let mut deps_cache = self.preresolved_deps_cache.borrow_mut();
+            let entry = deps_cache.remove(node);
+            if deps_cache.is_empty() {
+                *deps_cache = HashMap::new();
+            }
+            entry
+        };
         let scope = match cached_preresolved.as_mut().and_then(|c| c.0.take()) {
             Some(s) => Some(s),
             None => self.scope_reader.get_scope_for_component(node),
@@ -1741,7 +1757,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         };
 
         let template_info = DeclareComponentTemplateInfo {
-            content: analysis.template.content.clone(),
+            content: analysis.template.content.to_string(),
             source_url: analysis.template.declaration.resolved_template_url().to_owned(),
             is_inline: analysis.template.declaration.is_inline(),
             inline_template_literal_expression: inline_literal_expr,
@@ -2324,7 +2340,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
     fn resolve_defer_blocks(
         &self,
         component_class_decl: &ClassDeclaration,
-        defer_blocks: &[(DeferredBlock, R3BoundTarget<DirectiveMeta>)],
+        defer_blocks: &[ResolvedDeferBlockDeps],
         deferrable_decls: &ComponentDeclarations,
         resolution_data: &mut ComponentResolutionData,
         analysis_data: &ComponentAnalysisData,
@@ -2334,13 +2350,12 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         let mut all_deferred_decls: IndexSet<ClassDeclaration> = IndexSet::new();
         let has_block_specific = analysis_data.resolved_deferred_imports_by_block.is_some();
 
-        for (defer_block, bound) in defer_blocks {
-            let used_directives: IndexSet<ClassDeclaration> = bound
-                .get_eagerly_used_directives()
-                .into_iter()
-                .map(|d| d.r#ref.node)
-                .collect();
-            let used_pipes: IndexSet<String> = bound.get_eagerly_used_pipes().into_iter().collect();
+        for ResolvedDeferBlockDeps {
+            block: defer_block,
+            used_directives,
+            used_pipes,
+        } in defer_blocks
+        {
 
             let mut deps: Vec<DeferredComponentDependency> = Vec::new();
             let block_name = defer_block.defined_name.as_deref();
@@ -2854,11 +2869,17 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
     }
 }
 
+struct ResolvedDeferBlockDeps {
+    block: DeferredBlock,
+    used_directives: IndexSet<ClassDeclaration>,
+    used_pipes: IndexSet<String>,
+}
+
 struct ResolvedComponentDeps {
     all_dependencies: Vec<AnyScopeDep>,
     eagerly_used: IndexSet<ClassDeclaration>,
     whole_template_used: IndexSet<ClassDeclaration>,
-    defer_blocks: Vec<(DeferredBlock, R3BoundTarget<DirectiveMeta>)>,
+    defer_blocks: Vec<ResolvedDeferBlockDeps>,
     pipes: IndexMap<String, PipeMeta>,
 }
 
@@ -2970,13 +2991,6 @@ fn compute_component_dependencies_pure(
         None => R3TargetBinder::new(Some(&scope_matcher), t2_foreign_matcher.as_ref()),
     };
 
-    let mut defer_blocks: Vec<(DeferredBlock, R3BoundTarget<DirectiveMeta>)> = Vec::new();
-    for defer_block in bound.get_defer_blocks() {
-        let block_bound =
-            defer_block_binder.bind(Target::from_template(defer_block.children.clone()));
-        defer_blocks.push((defer_block.clone(), block_bound));
-    }
-
     let mut eagerly_used: IndexSet<ClassDeclaration> = IndexSet::new();
     if enable_hmr {
         for dep in &dependencies {
@@ -3002,7 +3016,11 @@ fn compute_component_dependencies_pure(
     }
 
     let mut whole_template_used = eagerly_used.clone();
-    for (_, block_bound) in &defer_blocks {
+    let raw_defer_blocks = bound.get_defer_blocks();
+    let mut defer_blocks: Vec<ResolvedDeferBlockDeps> = Vec::with_capacity(raw_defer_blocks.len());
+    for defer_block in raw_defer_blocks {
+        let block_bound =
+            defer_block_binder.bind(Target::from_template(defer_block.children.clone()));
         for dir in block_bound.get_used_directives() {
             whole_template_used.insert(dir.r#ref.node.clone());
         }
@@ -3011,6 +3029,18 @@ fn compute_component_dependencies_pure(
                 whole_template_used.insert(pipe_meta.r#ref.node.clone());
             }
         }
+        let used_directives: IndexSet<ClassDeclaration> = block_bound
+            .get_eagerly_used_directives()
+            .into_iter()
+            .map(|d| d.r#ref.node)
+            .collect();
+        let used_pipes: IndexSet<String> =
+            block_bound.get_eagerly_used_pipes().into_iter().collect();
+        defer_blocks.push(ResolvedDeferBlockDeps {
+            block: defer_block.clone(),
+            used_directives,
+            used_pipes,
+        });
     }
 
     let all_dependencies = deferred_combined.unwrap_or(dependencies);
@@ -3301,7 +3331,15 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             return;
         };
 
-        if let Some(prebound) = self.prebound_tcb_cache.borrow_mut().remove(node) {
+        let prebound_opt = {
+            let mut tcb_cache = self.prebound_tcb_cache.borrow_mut();
+            let entry = tcb_cache.remove(node);
+            if tcb_cache.is_empty() {
+                *tcb_cache = HashMap::new();
+            }
+            entry
+        };
+        if let Some(prebound) = prebound_opt {
             let parse_errors = analysis.template.errors().map(<[_]>::to_vec);
             let tpl_ctx = crate::typecheck::api::TemplateContext {
                 nodes: std::sync::Arc::clone(&analysis.template.diag_nodes),
@@ -3596,7 +3634,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             range: Option<ngrs_compiler::ml_parser::lexer::LexerRange>,
             escaped_string: bool,
             source_map_url: Option<String>,
-            content: String,
+            content: std::sync::Arc<str>,
             extract_opts: ExtractTemplateOptions,
             can_full_analyze: bool,
         }
@@ -3626,7 +3664,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             TemplateOnly(DeclarationNode, ParsedTemplateWithSource),
             FullAnalysis(
                 DeclarationNode,
-                Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError>,
+                Box<Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError>>,
             ),
         }
 
@@ -3812,10 +3850,12 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                             template_url_expression: expr,
                                         },
                                     );
+                                    let content_arc: std::sync::Arc<str> =
+                                        template_content.into();
                                     let mapping = SourceMapping::External {
                                         component_class: item.clazz.clone(),
                                         node: expr,
-                                        template: template_content.clone(),
+                                        template: std::sync::Arc::clone(&content_arc),
                                         template_url: resolved_url.clone(),
                                     };
                                     (
@@ -3825,7 +3865,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                         None,
                                         false,
                                         Some(resolved_url),
-                                        template_content,
+                                        content_arc,
                                     )
                                 }
                                 PendingTemplateKind::Inline {
@@ -3852,13 +3892,13 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                         range,
                                         true,
                                         Some(item.containing_file.clone()),
-                                        content,
+                                        std::sync::Arc::from(content),
                                     )
                                 }
                             };
 
                             let src_ref = if source_str.is_empty() {
-                                content.as_str()
+                                &*content
                             } else {
                                 source_str.as_str()
                             };
@@ -3907,7 +3947,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                             );
                             chunk_out.push(PreparseWorkerOutput::FullAnalysis(
                                 item.clazz.node,
-                                full_res,
+                                Box::new(full_res),
                             ));
                         }
                         chunk_out
@@ -3992,10 +4032,11 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                             template_url_expression: expr,
                         },
                     );
+                    let content_arc: std::sync::Arc<str> = template_content.into();
                     let mapping = SourceMapping::External {
                         component_class: item.clazz.clone(),
                         node: expr,
-                        template: template_content.clone(),
+                        template: std::sync::Arc::clone(&content_arc),
                         template_url: resolved_url.clone(),
                     };
                     jobs.push(PreparseJob {
@@ -4009,7 +4050,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                         range: None,
                         escaped_string: false,
                         source_map_url: Some(resolved_url),
-                        content: template_content,
+                        content: content_arc,
                         extract_opts,
                         can_full_analyze: item.can_full_analyze,
                     });
@@ -4042,7 +4083,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                         range,
                         escaped_string: true,
                         source_map_url: Some(item.containing_file),
-                        content,
+                        content: std::sync::Arc::from(content),
                         extract_opts,
                         can_full_analyze: item.can_full_analyze,
                     });
@@ -4075,7 +4116,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                 continue;
                             };
                             let src_ref = if job.source_str.is_empty() {
-                                job.content.as_str()
+                                &*job.content
                             } else {
                                 job.source_str.as_str()
                             };
@@ -4122,8 +4163,10 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                 default_selector,
                                 tpl_with_source,
                             );
-                            chunk_out
-                                .push(PreparseWorkerOutput::FullAnalysis(job.class_node, full_res));
+                            chunk_out.push(PreparseWorkerOutput::FullAnalysis(
+                                job.class_node,
+                                Box::new(full_res),
+                            ));
                         }
                         chunk_out
                     })
@@ -4132,7 +4175,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 jobs.into_par_iter()
                     .map(|job| {
                         let src_ref = if job.source_str.is_empty() {
-                            job.content.as_str()
+                            &*job.content
                         } else {
                             job.source_str.as_str()
                         };
@@ -4442,8 +4485,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                     );
                                     let can_derive_deps_from_tcb = !has_explicit_defer
                                         && !prepared_scope.is_poisoned
-                                        && analysis.template.parsed.errors.is_none()
-                                        && bound_concrete.get_defer_blocks().is_empty();
+                                        && analysis.template.parsed.errors.is_none();
 
                                     if can_derive_deps_from_tcb
                                         && let Some(re) = ref_emitter_opt.as_ref()
@@ -4451,7 +4493,8 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                     {
                                         // Zero-clone fast path: borrow `&DirectiveMeta` / `&PipeMeta`
                                         // directly from `&scope` without cloning `Box<DirectiveMeta>`
-                                        // or `PipeMeta` maps!
+                                        // or `PipeMeta` maps, and handle `@defer` blocks in-place
+                                        // reusing the already-built `binder`!
                                         let mut pipes_ref: IndexMap<&str, &PipeMeta> =
                                             IndexMap::new();
                                         match &scope {
@@ -4527,6 +4570,55 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                             }
                                         }
 
+                                        let mut whole_template_used = eagerly_used.clone();
+                                        let mut defer_blocks: Vec<ResolvedDeferBlockDeps> =
+                                            Vec::new();
+                                        if !bound_concrete.get_defer_blocks().is_empty() {
+                                            let located = Self::locate_defer_blocks_without_scope(
+                                                &analysis.meta.template.nodes,
+                                            );
+                                            defer_blocks.reserve(located.len());
+                                            for (defer_block, _) in located {
+                                                let block_bound = binder.bind(
+                                                    Target::from_template(
+                                                        defer_block.children.clone(),
+                                                    ),
+                                                );
+                                                for dir in block_bound.get_used_directives() {
+                                                    if dir.match_source == MatchSource::Selector {
+                                                        whole_template_used
+                                                            .insert(dir.r#ref.node.clone());
+                                                    }
+                                                }
+                                                for pipe_name in block_bound.get_used_pipes() {
+                                                    if let Some(pipe_meta) =
+                                                        pipes_ref.get(pipe_name.as_str())
+                                                    {
+                                                        whole_template_used
+                                                            .insert(pipe_meta.r#ref.node.clone());
+                                                    }
+                                                }
+                                                let used_directives: IndexSet<ClassDeclaration> =
+                                                    block_bound
+                                                        .get_eagerly_used_directives()
+                                                        .into_iter()
+                                                        .filter(|d| {
+                                                            d.match_source == MatchSource::Selector
+                                                        })
+                                                        .map(|d| d.r#ref.node)
+                                                        .collect();
+                                                let used_pipes: IndexSet<String> = block_bound
+                                                    .get_eagerly_used_pipes()
+                                                    .into_iter()
+                                                    .collect();
+                                                defer_blocks.push(ResolvedDeferBlockDeps {
+                                                    block: defer_block,
+                                                    used_directives,
+                                                    used_pipes,
+                                                });
+                                            }
+                                        }
+
                                         let mut has_dir_deps = !analysis.meta.directive.is_standalone;
                                         let mut emit_decls = || -> Result<
                                             ComponentDeclarations,
@@ -4538,7 +4630,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                                             declarations: &mut ComponentDeclarations,
                                                             has_dir_deps: &mut bool|
                                              -> Result<(), FatalDiagnosticError> {
-                                                if !eagerly_used.contains(&d.r#ref.node) {
+                                                if !whole_template_used.contains(&d.r#ref.node) {
                                                     return Ok(());
                                                 }
                                                 *has_dir_deps = true;
@@ -4604,7 +4696,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                                                 )?;
                                                             }
                                                             StandaloneScopeDependency::NgModule(m) => {
-                                                                if eagerly_used.contains(&m.r#ref.node) {
+                                                                if whole_template_used.contains(&m.r#ref.node) {
                                                                     has_dir_deps = true;
                                                                 }
                                                                 if declarations.contains_key(&m.r#ref.node) {
@@ -4637,7 +4729,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                                 }
                                             }
                                             for (&local_name, &pipe_meta) in &pipes_ref {
-                                                if !eagerly_used.contains(&pipe_meta.r#ref.node)
+                                                if !whole_template_used.contains(&pipe_meta.r#ref.node)
                                                     || declarations.contains_key(&pipe_meta.r#ref.node)
                                                 {
                                                     continue;
@@ -4671,7 +4763,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                             all_dependencies: Vec::new(),
                                             eagerly_used,
                                             whole_template_used: IndexSet::new(),
-                                            defer_blocks: Vec::new(),
+                                            defer_blocks,
                                             pipes: IndexMap::new(),
                                         };
                                         let bound_target: std::sync::Arc<

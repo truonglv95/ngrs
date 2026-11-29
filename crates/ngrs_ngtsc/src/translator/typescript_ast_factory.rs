@@ -161,6 +161,9 @@ pub(crate) fn unwrap_node_from_wrapped(wrapped: &WrappedNode) -> Option<P<Node>>
     if let Some(ref_) = wrapped.downcast_ref::<Reference<P<Node>>>() {
         return Some(ref_.node);
     }
+    if let Some(ref_) = wrapped.downcast_ref::<Reference<ClassDeclaration>>() {
+        return Some(ref_.node.name_node);
+    }
 
     let dbg = format!("{wrapped:?}");
     if let Some(direct) = parse_p_node_token(dbg.trim()) {

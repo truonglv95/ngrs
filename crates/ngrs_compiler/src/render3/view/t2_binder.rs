@@ -40,8 +40,14 @@ use crate::util::ParseSourceSpan;
 // ============================================================================
 
 #[derive(Debug, Clone)]
+enum BucketEntry<K, V> {
+    One(K, V),
+    Many(Vec<(K, V)>),
+}
+
+#[derive(Debug, Clone)]
 struct BucketMap<H, K, V> {
-    buckets: FxHashMap<H, Vec<(K, V)>>,
+    buckets: FxHashMap<H, BucketEntry<K, V>>,
 }
 
 impl<H, K, V> Default for BucketMap<H, K, V> {
@@ -54,20 +60,44 @@ impl<H, K, V> Default for BucketMap<H, K, V> {
 
 impl<H: std::hash::Hash + Eq, K: PartialEq, V> BucketMap<H, K, V> {
     fn insert(&mut self, hash_key: H, key: K, value: V) {
-        let bucket = self.buckets.entry(hash_key).or_default();
-        if let Some(existing) = bucket.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = value;
-        } else {
-            bucket.push((key, value));
+        use std::collections::hash_map::Entry;
+        match self.buckets.entry(hash_key) {
+            Entry::Vacant(vac) => {
+                vac.insert(BucketEntry::One(key, value));
+            }
+            Entry::Occupied(mut occ) => match occ.get_mut() {
+                BucketEntry::One(k, v) => {
+                    if *k == key {
+                        *v = value;
+                    } else {
+                        let prev = std::mem::replace(
+                            occ.get_mut(),
+                            BucketEntry::Many(Vec::with_capacity(2)),
+                        );
+                        if let (BucketEntry::One(pk, pv), BucketEntry::Many(vec)) =
+                            (prev, occ.get_mut())
+                        {
+                            vec.push((pk, pv));
+                            vec.push((key, value));
+                        }
+                    }
+                }
+                BucketEntry::Many(vec) => {
+                    if let Some(existing) = vec.iter_mut().find(|(k, _)| *k == key) {
+                        existing.1 = value;
+                    } else {
+                        vec.push((key, value));
+                    }
+                }
+            },
         }
     }
 
     fn get(&self, hash_key: &H, key: &K) -> Option<&V> {
-        self.buckets
-            .get(hash_key)?
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+        match self.buckets.get(hash_key)? {
+            BucketEntry::One(k, v) => (k == key).then_some(v),
+            BucketEntry::Many(vec) => vec.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        }
     }
 }
 

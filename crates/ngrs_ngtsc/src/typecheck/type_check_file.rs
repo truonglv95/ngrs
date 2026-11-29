@@ -273,6 +273,8 @@ impl ParallelShimJob {
         )>,
     ) -> ParallelShimResult {
         tsrs_ast::use_id_blocks();
+        let scratch_region = tsrs_core::arena::Region::new_scratch(32 << 10);
+        let _scratch_guard = scratch_region.enter();
         let dummy_emitter = ReferenceEmitter::new(Vec::new());
         let ref_emitter = match &par_ctx {
             Some((_, emitter, _)) => *emitter,

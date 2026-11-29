@@ -45,7 +45,7 @@ where
 
     Some(R3ClassDebugInfo {
         r#type: Expression::WrappedNode(WrappedNodeExpr::new(cls_decl.name_node)),
-        class_name: literal(cls_decl.name),
+        class_name: literal(cls_decl.name.clone()),
         file_path: rel_path.map(literal),
         line_number: literal(line_one_based),
         forbid_orphan_rendering,

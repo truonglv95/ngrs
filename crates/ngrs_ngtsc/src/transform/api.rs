@@ -139,6 +139,18 @@ impl TraitData {
         self.inner.downcast_ref::<T>()
     }
 
+    /// Mutably downcasts the stored payload when uniquely owned (`Arc::strong_count == 1`).
+    #[inline]
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        assert_eq!(
+            current_trait_thread_token(),
+            self.owner_token.load(Ordering::Acquire),
+            "TraitData<{}> accessed from a thread other than its owner",
+            self.type_name
+        );
+        Arc::get_mut(&mut self.inner)?.downcast_mut::<T>()
+    }
+
     /// Returns the Rust type name of the wrapped value for diagnostics and debug formatting.
     #[inline]
     pub const fn type_name(&self) -> &'static str {

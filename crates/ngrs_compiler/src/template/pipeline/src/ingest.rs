@@ -398,10 +398,10 @@ fn ingest_element(
     }
     let i18n_tag_placeholder = match &element.i18n {
         None | Some(i18n::I18nMeta::Message(_)) => None,
-        Some(i18n::I18nMeta::Node(i18n::Node::TagPlaceholder(tp))) => Some(tp.clone()),
-        Some(other) => {
-            panic!("Unhandled i18n metadata type for element: {other:?}");
-        }
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::TagPlaceholder(tp) => Some(tp.clone()),
+            other => panic!("Unhandled i18n metadata type for element: {other:?}"),
+        },
     };
 
     let id = job.allocate_xref_id();
@@ -453,7 +453,7 @@ fn ingest_element(
             .create
             .push(ir::create_i18n_start_op(
                 block_id,
-                msg.clone(),
+                (**msg).clone(),
                 None,
                 Some(element.start_source_span.clone()),
             ));
@@ -564,12 +564,10 @@ fn ingest_template(
     }
     let i18n_placeholder = match &tmpl.i18n {
         None | Some(i18n::I18nMeta::Message(_)) => None,
-        Some(i18n::I18nMeta::Node(i18n::Node::TagPlaceholder(tp))) => {
-            Some(ir::TemplateI18nPlaceholder::Tag(tp.clone()))
-        }
-        Some(other) => {
-            panic!("Unhandled i18n metadata type for template: {other:?}");
-        }
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::TagPlaceholder(tp) => Some(ir::TemplateI18nPlaceholder::Tag(tp.clone())),
+            other => panic!("Unhandled i18n metadata type for template: {other:?}"),
+        },
     };
 
     let child_view_xref = job.allocate_view(view_xref);
@@ -652,7 +650,7 @@ fn ingest_template(
             head,
             ir::create_i18n_start_op(
                 id,
-                msg.clone(),
+                (**msg).clone(),
                 None,
                 Some(tmpl.start_source_span.clone()),
             ),
@@ -674,7 +672,10 @@ fn ingest_content(
     }
     let i18n_placeholder = match &content.i18n {
         None => None,
-        Some(i18n::I18nMeta::Node(i18n::Node::TagPlaceholder(tp))) => Some(tp.clone()),
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::TagPlaceholder(tp) => Some(tp.clone()),
+            other => panic!("Unhandled i18n metadata type for element: {other:?}"),
+        },
         Some(other) => {
             panic!("Unhandled i18n metadata type for element: {other:?}");
         }
@@ -771,14 +772,17 @@ fn ingest_bound_text(
     }
     let i18n_placeholders: Vec<String> = match &text.i18n {
         None => Vec::new(),
-        Some(i18n::I18nMeta::Node(i18n::Node::Container(container))) => container
-            .children
-            .iter()
-            .filter_map(|node| match node {
-                i18n::Node::Placeholder(ph) => Some(ph.name.clone()),
-                _ => None,
-            })
-            .collect(),
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::Container(container) => container
+                .children
+                .iter()
+                .filter_map(|node| match node {
+                    i18n::Node::Placeholder(ph) => Some(ph.name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("Unhandled i18n metadata type for text interpolation: {other:?}"),
+        },
         Some(other) => {
             panic!("Unhandled i18n metadata type for text interpolation: {other:?}");
         }
@@ -840,9 +844,10 @@ fn ingest_if_block(
         }
         let if_case_i18n_meta = match &if_case.i18n {
             None => None,
-            Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => {
-                Some(ir::TemplateI18nPlaceholder::Block(bp.clone()))
-            }
+            Some(i18n::I18nMeta::Node(n)) => match &**n {
+                i18n::Node::BlockPlaceholder(bp) => Some(ir::TemplateI18nPlaceholder::Block(bp.clone())),
+                other => panic!("Unhandled i18n metadata type for if block: {other:?}"),
+            },
             Some(other) => {
                 panic!("Unhandled i18n metadata type for if block: {other:?}");
             }
@@ -1058,9 +1063,10 @@ fn ingest_switch_block(
         }
         let switch_case_i18n_meta = match &switch_case_group.i18n {
             None => None,
-            Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => {
-                Some(ir::TemplateI18nPlaceholder::Block(bp.clone()))
-            }
+            Some(i18n::I18nMeta::Node(n)) => match &**n {
+                i18n::Node::BlockPlaceholder(bp) => Some(ir::TemplateI18nPlaceholder::Block(bp.clone())),
+                other => panic!("Unhandled i18n metadata type for switch block: {other:?}"),
+            },
             Some(other) => {
                 panic!("Unhandled i18n metadata type for switch block: {other:?}");
             }
@@ -1150,9 +1156,10 @@ fn ingest_defer_view(
     }
     let i18n_block = match i18n_meta {
         None => None,
-        Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => {
-            Some(ir::TemplateI18nPlaceholder::Block(bp.clone()))
-        }
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::BlockPlaceholder(bp) => Some(ir::TemplateI18nPlaceholder::Block(bp.clone())),
+            _ => panic!("Unhandled i18n metadata type for defer block"),
+        },
         Some(_) => panic!("Unhandled i18n metadata type for defer block"),
     };
 
@@ -1545,12 +1552,18 @@ fn ingest_for_block(
     }
     let i18n_placeholder = match &for_block.i18n {
         None => None,
-        Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => Some(bp.clone()),
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::BlockPlaceholder(bp) => Some(bp.clone()),
+            _ => panic!("AssertionError: Unhandled i18n metadata type or @for"),
+        },
         Some(_) => panic!("AssertionError: Unhandled i18n metadata type or @for"),
     };
     let empty_i18n_placeholder = match for_block.empty.as_ref().and_then(|e| e.i18n.as_ref()) {
         None => None,
-        Some(i18n::I18nMeta::Node(i18n::Node::BlockPlaceholder(bp))) => Some(bp.clone()),
+        Some(i18n::I18nMeta::Node(n)) => match &**n {
+            i18n::Node::BlockPlaceholder(bp) => Some(bp.clone()),
+            _ => panic!("AssertionError: Unhandled i18n metadata type or @empty"),
+        },
         Some(_) => panic!("AssertionError: Unhandled i18n metadata type or @empty"),
     };
 
@@ -1977,7 +1990,7 @@ fn is_plain_template(tmpl: &t::Template) -> bool {
 fn as_message(i18n_meta: Option<&i18n::I18nMeta>) -> Option<i18n::Message> {
     match i18n_meta {
         None => None,
-        Some(i18n::I18nMeta::Message(msg)) => Some(msg.clone()),
+        Some(i18n::I18nMeta::Message(msg)) => Some((**msg).clone()),
         Some(other) => panic!("Expected i18n meta to be a Message, but got: {other:?}"),
     }
 }

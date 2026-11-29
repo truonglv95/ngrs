@@ -199,8 +199,8 @@ impl EmitterVisitorContext {
                     .as_ref()
                     .expect("span at span_idx was verified to be Some");
                 let source = &span.start.file;
-                let source_line = span.start.line;
-                let source_col = span.start.col;
+                let source_line = span.start.line as usize;
+                let source_col = span.start.col as usize;
 
                 map.add_source(source.url.clone(), Some(source.content.clone()));
                 let _ = map.add_mapping(

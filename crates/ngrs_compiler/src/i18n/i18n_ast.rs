@@ -72,10 +72,10 @@ impl Message {
             let last_span = last.source_span();
             vec![MessageSpan {
                 file_path: first_span.start.file.url.clone(),
-                start_line: first_span.start.line + 1,
-                start_col: first_span.start.col + 1,
-                end_line: last_span.end.line + 1,
-                end_col: first_span.start.col + 1,
+                start_line: first_span.start.line as usize + 1,
+                start_col: first_span.start.col as usize + 1,
+                end_line: last_span.end.line as usize + 1,
+                end_col: first_span.start.col as usize + 1,
             }]
         } else {
             Vec::new()
@@ -341,8 +341,8 @@ impl Node {
 /// or a [`Node`], which indicates it is part of a containing [`Message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum I18nMeta {
-    Message(Message),
-    Node(Node),
+    Message(std::sync::Arc<Message>),
+    Node(std::sync::Arc<Node>),
 }
 
 /// Visitor over i18n AST [`Node`]s.

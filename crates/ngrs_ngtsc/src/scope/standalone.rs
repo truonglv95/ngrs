@@ -303,6 +303,14 @@ where
         self.get_standalone_scope_arc(clazz).map(|s| (*s).clone())
     }
 
+    /// Clears all cached [`StandaloneScope`]s and import diagnostics across all 16 shards.
+    pub fn clear_cache(&self) {
+        for shard in &self.cache.shards {
+            let mut guard = shard.write().unwrap();
+            *guard = StandaloneScopeCacheShard::default();
+        }
+    }
+
     /// Returns any [`NgDiagnostic`]s produced when resolving the standalone scope of `clazz`, or
     /// `None` if there were no import errors.
     pub fn get_diagnostics_for_component(

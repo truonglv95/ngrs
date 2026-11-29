@@ -50,6 +50,11 @@ pub struct DtsMetadataReader<R> {
 }
 
 impl<R> DtsMetadataReader<R> {
+    /// Clears all cached `.d.ts` directive, pipe, and `NgModule` metadata entries.
+    pub fn clear_cache(&self) {
+        *self.cache.write().unwrap() = DtsMetadataCache::default();
+    }
+
     /// Creates a sibling [`DtsMetadataReader`] backed by `reflector` that shares the exact same
     /// thread-safe `.d.ts` metadata cache (`Arc<RwLock<...>>`).
     pub fn with_shared_cache<R2>(&self, reflector: R2) -> DtsMetadataReader<R2> {

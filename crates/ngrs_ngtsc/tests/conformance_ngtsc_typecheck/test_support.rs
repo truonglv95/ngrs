@@ -1668,12 +1668,12 @@ pub fn setup(targets: Vec<TypeCheckingTarget>, overrides: SetupOverrides) -> Set
                     Some(SourceMappingKind::Indirect) => TemplateSourceMapping::Indirect {
                         component_class: class_decl.clone(),
                         node: class_decl.name_node,
-                        template: template.clone(),
+                        template: Arc::from(template.as_str()),
                     },
                     None | Some(SourceMappingKind::External) => TemplateSourceMapping::External {
                         component_class: class_decl.clone(),
                         node: class_decl.name_node,
-                        template: template.clone(),
+                        template: Arc::from(template.as_str()),
                         template_url: template_url.clone(),
                     },
                 };

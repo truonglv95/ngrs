@@ -115,6 +115,13 @@ pub struct TypeCheckScopeRegistry<S, M, H> {
 }
 
 impl<S, M, H> TypeCheckScopeRegistry<S, M, H> {
+    /// Clears all cached flattened directive metadata, selector matcher entries, and module scopes.
+    pub fn clear_caches(&self) {
+        *self.flattened_directive_meta_cache.write().unwrap() = FxHashMap::default();
+        *self.directive_matcher_entry_cache.write().unwrap() = FxHashMap::default();
+        *self.scope_cache.write().unwrap() = FxHashMap::default();
+    }
+
     /// Creates a sibling [`TypeCheckScopeRegistry`] sharing `self`'s thread-safe caches
     /// (`Arc<RwLock<...>>`) with parallel reader backends.
     pub fn with_shared_cache<S2, Reader2>(
@@ -564,45 +571,67 @@ where
             };
         };
 
-        let all_dependencies: Vec<StandaloneScopeDependency> = match &scope {
-            ComponentScope::NgModule(ng_scope) => ng_scope
-                .compilation
-                .dependencies
-                .iter()
-                .cloned()
-                .map(StandaloneScopeDependency::from)
-                .collect(),
-            ComponentScope::Standalone(st_scope) => {
-                let mut deps = st_scope.dependencies.clone();
-                if !st_scope.deferred_dependencies.is_empty() {
-                    let mut seen: FxHashSet<P<Node>> =
-                        deps.iter().map(|d| d.ref_().node.node).collect();
-                    for def_dep in &st_scope.deferred_dependencies {
-                        if seen.insert(def_dep.ref_().node.node) {
-                            deps.push(StandaloneScopeDependency::from(def_dep.clone()));
-                        }
-                    }
-                }
-                deps
-            }
-        };
-
         let mut matcher_entries = Vec::new();
         let mut pipes = IndexMap::new();
 
-        for dep in all_dependencies {
-            match dep {
-                StandaloneScopeDependency::Directive(meta) => {
-                    if let Some(entry) = self.get_cached_matcher_entry(&meta) {
-                        matcher_entries.push(entry);
+        match &scope {
+            ComponentScope::NgModule(ng_scope) => {
+                matcher_entries.reserve(ng_scope.compilation.dependencies.len());
+                for dep in &ng_scope.compilation.dependencies {
+                    match dep {
+                        super::api::ScopeDependency::Directive(meta) => {
+                            if let Some(entry) = self.get_cached_matcher_entry(meta) {
+                                matcher_entries.push(entry);
+                            }
+                        }
+                        super::api::ScopeDependency::Pipe(pipe) => {
+                            if let Some(name) = &pipe.name {
+                                pipes.insert(name.clone(), pipe.clone());
+                            }
+                        }
                     }
                 }
-                StandaloneScopeDependency::Pipe(pipe) => {
-                    if let Some(name) = &pipe.name {
-                        pipes.insert(name.clone(), pipe);
+            }
+            ComponentScope::Standalone(st_scope) => {
+                matcher_entries.reserve(
+                    st_scope.dependencies.len() + st_scope.deferred_dependencies.len(),
+                );
+                for dep in &st_scope.dependencies {
+                    match dep {
+                        StandaloneScopeDependency::Directive(meta) => {
+                            if let Some(entry) = self.get_cached_matcher_entry(meta) {
+                                matcher_entries.push(entry);
+                            }
+                        }
+                        StandaloneScopeDependency::Pipe(pipe) => {
+                            if let Some(name) = &pipe.name {
+                                pipes.insert(name.clone(), pipe.clone());
+                            }
+                        }
+                        StandaloneScopeDependency::NgModule(_) => {}
                     }
                 }
-                StandaloneScopeDependency::NgModule(_) => {}
+                if !st_scope.deferred_dependencies.is_empty() {
+                    let mut seen: FxHashSet<P<Node>> =
+                        st_scope.dependencies.iter().map(|d| d.ref_().node.node).collect();
+                    for def_dep in &st_scope.deferred_dependencies {
+                        if !seen.insert(def_dep.ref_().node.node) {
+                            continue;
+                        }
+                        match def_dep {
+                            super::api::ScopeDependency::Directive(meta) => {
+                                if let Some(entry) = self.get_cached_matcher_entry(meta) {
+                                    matcher_entries.push(entry);
+                                }
+                            }
+                            super::api::ScopeDependency::Pipe(pipe) => {
+                                if let Some(name) = &pipe.name {
+                                    pipes.insert(name.clone(), pipe.clone());
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
