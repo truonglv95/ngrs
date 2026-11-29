@@ -70,6 +70,10 @@ use tsrs_core::{
 };
 use tsrs_tsoptions::outputpaths::{self, ForceEmitPaths};
 
+#[cfg(not(any(feature = "system-alloc", miri)))]
+#[global_allocator]
+static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
 const CONTENT_ATTR_PLACEHOLDER: &str = "_ngcontent-%COMP%";
 const HOST_ATTR_PLACEHOLDER: &str = "_nghost-%COMP%";
 

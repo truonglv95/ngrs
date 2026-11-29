@@ -95,11 +95,33 @@ function main() {
     ...(targetTriple ? ['--target', targetTriple] : []),
   ];
 
+  const childEnv = { ...process.env };
+  if (
+    process.platform === 'darwin' &&
+    !childEnv.SDKROOT &&
+    !childEnv.CMAKE_OSX_SYSROOT &&
+    (!targetTriple || targetTriple.includes('apple-darwin'))
+  ) {
+    try {
+      const sdkPath = execFileSync('xcrun', ['--sdk', 'macosx', '--show-sdk-path'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (sdkPath && fs.existsSync(sdkPath)) {
+        childEnv.SDKROOT = sdkPath;
+        childEnv.CMAKE_OSX_SYSROOT = sdkPath;
+      }
+    } catch {
+      // Ignore if xcrun is unavailable
+    }
+  }
+
   console.log(
     `[build-napi] Running @napi-rs/cli (${release ? 'release' : 'debug'}${targetTriple ? `, target=${targetTriple}` : ''})...`,
   );
   execFileSync(process.execPath, cliArgs, {
     cwd: REPO_ROOT,
+    env: childEnv,
     stdio: 'inherit',
   });
 

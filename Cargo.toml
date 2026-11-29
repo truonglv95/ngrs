@@ -49,6 +49,7 @@ napi = { version = "3", features = ["serde-json"] }
 napi-derive = "3"
 napi-build = "2"
 grass_compiler = "0.13.4"
+mimalloc-safe = { version = "0.1.71", features = ["v3", "no_thp", "skip_collect_on_exit"] }
 
 # Testing
 insta = "1.43"

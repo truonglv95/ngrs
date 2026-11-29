@@ -12,9 +12,14 @@ rust-version.workspace = true
 name = "ngrs"
 path = "src/main.rs"
 
+[features]
+system-alloc = []
+
 [dependencies]
 ngrs_compiler = { workspace = true }
 ngrs_ngtsc = { workspace = true }
+tsrs_core = { workspace = true }
+mimalloc-safe = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
