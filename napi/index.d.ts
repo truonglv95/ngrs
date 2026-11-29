@@ -244,7 +244,7 @@ export interface LinkResult {
  */
 export declare function needsLinking(path: string, source: string): boolean
 
-/** Compiler or template diagnostic returned across the N-API boundary. */
+/** Compiler, template, or stylesheet diagnostic returned across the N-API boundary. */
 export interface NgrsDiagnostic {
   code: number
   category: string
@@ -254,6 +254,11 @@ export interface NgrsDiagnostic {
   length?: number
   line?: number
   column?: number
+  character?: number
+  lineText?: string
+  source?: string
+  plugin?: string
+  relatedInformation?: Array<NgrsRelatedInformation>
 }
 
 /** Options controlling stateful project compilation via [`NgrsProgram::open`]. */
@@ -273,6 +278,20 @@ export interface NgrsProgramOptions {
   inlineStyleLanguage?: string
   styleIncludePaths?: Array<string>
   disableNativeExternalSass?: boolean
+  emitOnError?: boolean
+  silenceSassDeprecations?: Array<string>
+}
+
+/** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */
+export interface NgrsRelatedInformation {
+  message: string
+  file?: string
+  start?: number
+  length?: number
+  line?: number
+  column?: number
+  character?: number
+  lineText?: string
 }
 
 /** Output of [`extract_i18n_for_project`]. */
@@ -293,6 +312,7 @@ export interface RebuildResult {
 export interface SassResult {
   css: string
   loadedFiles: Array<string>
+  warnings: Array<NgrsDiagnostic>
 }
 
 /**

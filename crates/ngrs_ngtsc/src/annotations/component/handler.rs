@@ -1454,17 +1454,8 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 )?,
             };
 
-            for decl in declarations.values() {
-                match decl {
-                    AnyUsedType::Directive(d) => {
-                        data.used_directive_decls.insert(d.r#ref.node.clone());
-                    }
-                    AnyUsedType::Pipe(p) => {
-                        data.used_pipe_names.push(p.meta.name.clone());
-                    }
-                    AnyUsedType::NgModule(_) => {}
-                }
-            }
+            data.used_directive_decls = resolved_deps.template_used_directives;
+            data.used_pipe_names = resolved_deps.template_used_pipes;
 
             if let Some(updater) = self.semantic_dep_graph_updater {
                 let mut updater_mut = updater.borrow_mut();
@@ -2879,6 +2870,8 @@ struct ResolvedComponentDeps {
     all_dependencies: Vec<AnyScopeDep>,
     eagerly_used: IndexSet<ClassDeclaration>,
     whole_template_used: IndexSet<ClassDeclaration>,
+    template_used_directives: rustc_hash::FxHashSet<ClassDeclaration>,
+    template_used_pipes: Vec<String>,
     defer_blocks: Vec<ResolvedDeferBlockDeps>,
     pipes: IndexMap<String, PipeMeta>,
 }
@@ -3015,6 +3008,20 @@ fn compute_component_dependencies_pure(
         }
     }
 
+    let mut template_used_directives: rustc_hash::FxHashSet<ClassDeclaration> =
+        rustc_hash::FxHashSet::default();
+    let mut template_used_pipes_set: IndexSet<String> = IndexSet::new();
+    for dir in bound.get_used_directives() {
+        if dir.match_source == MatchSource::Selector {
+            template_used_directives.insert(dir.r#ref.node.clone());
+        }
+    }
+    for pipe_name in bound.get_used_pipes() {
+        if pipes.contains_key(&pipe_name) {
+            template_used_pipes_set.insert(pipe_name);
+        }
+    }
+
     let mut whole_template_used = eagerly_used.clone();
     let raw_defer_blocks = bound.get_defer_blocks();
     let mut defer_blocks: Vec<ResolvedDeferBlockDeps> = Vec::with_capacity(raw_defer_blocks.len());
@@ -3023,10 +3030,14 @@ fn compute_component_dependencies_pure(
             defer_block_binder.bind(Target::from_template(defer_block.children.clone()));
         for dir in block_bound.get_used_directives() {
             whole_template_used.insert(dir.r#ref.node.clone());
+            if dir.match_source == MatchSource::Selector {
+                template_used_directives.insert(dir.r#ref.node.clone());
+            }
         }
         for pipe_name in block_bound.get_used_pipes() {
             if let Some(pipe_meta) = pipes.get(&pipe_name) {
                 whole_template_used.insert(pipe_meta.r#ref.node.clone());
+                template_used_pipes_set.insert(pipe_name);
             }
         }
         let used_directives: IndexSet<ClassDeclaration> = block_bound
@@ -3050,6 +3061,8 @@ fn compute_component_dependencies_pure(
             all_dependencies,
             eagerly_used,
             whole_template_used,
+            template_used_directives,
+            template_used_pipes: template_used_pipes_set.into_iter().collect(),
             defer_blocks,
             pipes,
         },
@@ -3799,7 +3812,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             let chunk_size = (pending_components.len() / 8).max(1);
             let mut item_slots: Vec<Option<PendingComponent>> =
                 pending_components.into_iter().map(Some).collect();
-            let outputs: Vec<PreparseWorkerOutput> = tsrs_compiler::worker_pool().install(|| {
+            let outputs: Vec<PreparseWorkerOutput> = crate::worker_pool().install(|| {
                 item_slots
                     .par_chunks_mut(chunk_size)
                     .flat_map_iter(|chunk| {
@@ -4097,7 +4110,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
 
         crate::core::compiler::log_phase("    03a3_prepare_jobs", &mut prep_t);
 
-        let outputs: Vec<PreparseWorkerOutput> = tsrs_compiler::worker_pool().install(|| {
+        let outputs: Vec<PreparseWorkerOutput> = crate::worker_pool().install(|| {
             if let Some(pctx) = par_ctx {
                 let noop_refs = super::super::ng_module::handler::NoopReferencesRegistry;
                 let chunk_size = (jobs.len() / 8).max(1);
@@ -4406,7 +4419,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                     Option<bool>,
                 ),
                 Option<PreboundTcbEntry>,
-            )> = tsrs_compiler::worker_pool().install(|| {
+            )> = crate::worker_pool().install(|| {
                 items
                     .par_chunks(chunk_size)
                     .flat_map_iter(|chunk| {
@@ -4570,6 +4583,23 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                             }
                                         }
 
+                                        let mut template_used_directives: rustc_hash::FxHashSet<
+                                            ClassDeclaration,
+                                        > = rustc_hash::FxHashSet::default();
+                                        let mut template_used_pipes_set: IndexSet<String> =
+                                            IndexSet::new();
+                                        for dir in bound_concrete.get_used_directives() {
+                                            if dir.match_source == MatchSource::Selector {
+                                                template_used_directives
+                                                    .insert(dir.r#ref.node.clone());
+                                            }
+                                        }
+                                        for pipe_name in bound_concrete.get_used_pipes() {
+                                            if pipes_ref.contains_key(pipe_name.as_str()) {
+                                                template_used_pipes_set.insert(pipe_name);
+                                            }
+                                        }
+
                                         let mut whole_template_used = eagerly_used.clone();
                                         let mut defer_blocks: Vec<ResolvedDeferBlockDeps> =
                                             Vec::new();
@@ -4588,6 +4618,8 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                                     if dir.match_source == MatchSource::Selector {
                                                         whole_template_used
                                                             .insert(dir.r#ref.node.clone());
+                                                        template_used_directives
+                                                            .insert(dir.r#ref.node.clone());
                                                     }
                                                 }
                                                 for pipe_name in block_bound.get_used_pipes() {
@@ -4596,6 +4628,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                                     {
                                                         whole_template_used
                                                             .insert(pipe_meta.r#ref.node.clone());
+                                                        template_used_pipes_set.insert(pipe_name);
                                                     }
                                                 }
                                                 let used_directives: IndexSet<ClassDeclaration> =
@@ -4763,6 +4796,10 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                             all_dependencies: Vec::new(),
                                             eagerly_used,
                                             whole_template_used: IndexSet::new(),
+                                            template_used_directives,
+                                            template_used_pipes: template_used_pipes_set
+                                                .into_iter()
+                                                .collect(),
                                             defer_blocks,
                                             pipes: IndexMap::new(),
                                         };
@@ -4949,7 +4986,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 Option<Result<ComponentDeclarations, FatalDiagnosticError>>,
                 Option<bool>,
             ),
-        )> = tsrs_compiler::worker_pool().install(|| {
+        )> = crate::worker_pool().install(|| {
             jobs.into_par_iter()
                 .map(|job| {
                     tsrs_ast::use_id_blocks();
@@ -5015,7 +5052,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         let computed: Vec<(ClassDeclaration, PreboundTcbEntry)> =
             if let Some(par_tc_reg) = par_tc_scope_reg {
                 let type_check_host_bindings = self.options.type_check_host_bindings;
-                tsrs_compiler::worker_pool().install(|| {
+                crate::worker_pool().install(|| {
                     items
                         .par_iter()
                         .filter_map(|(clazz, analysis)| {
@@ -5124,7 +5161,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 if jobs.len() <= 4 {
                     return;
                 }
-                tsrs_compiler::worker_pool().install(|| {
+                crate::worker_pool().install(|| {
                     jobs.into_par_iter()
                         .map(|job| {
                             tsrs_ast::use_id_blocks();

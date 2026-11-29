@@ -1133,7 +1133,7 @@ fn link_directory_tree(
     if js_files.len() > 1 {
         use rayon::prelude::*;
         let outcomes: Vec<(Result<Option<String>, ()>, Vec<u8>)> =
-            tsrs_compiler::worker_pool().install(|| {
+            crate::worker_pool().install(|| {
                 js_files
                     .par_iter()
                     .map(|(src_file, dst_file)| {

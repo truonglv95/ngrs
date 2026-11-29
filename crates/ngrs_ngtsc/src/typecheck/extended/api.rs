@@ -188,6 +188,13 @@ pub trait TemplateCheckWithVisitor {
     /// Unique Angular [`ErrorCode`] emitted by this check.
     fn code(&self) -> ErrorCode;
 
+    /// Whether [`TemplateVisitor`] should visit desugared structural directive `templateAttrs` on
+    /// non-`<ng-template>` elements (mirrors `canVisitStructuralAttributes = true` in Angular).
+    #[inline]
+    fn can_visit_structural_attributes(&self) -> bool {
+        true
+    }
+
     /// Visits a single Render3 template node or expression AST node.
     fn visit_node(
         &mut self,
@@ -335,10 +342,12 @@ impl<C: TemplateCheckWithVisitor> TemplateVisitor<'_, '_, C> {
                         self.visit_bound_event(out);
                     }
                 }
-                for ta in &tpl.template_attrs {
-                    match ta {
-                        TemplateAttr::Text(t) => self.visit_text_attr(t),
-                        TemplateAttr::Bound(b) => self.visit_bound_attr(b),
+                if self.check.can_visit_structural_attributes() || is_inline_template {
+                    for ta in &tpl.template_attrs {
+                        match ta {
+                            TemplateAttr::Text(t) => self.visit_text_attr(t),
+                            TemplateAttr::Bound(b) => self.visit_bound_attr(b),
+                        }
                     }
                 }
                 for v in &tpl.variables {

@@ -30,11 +30,14 @@ impl VisitorContextFlag {
     pub const InArrowFunctionOperation: Self = Self(0b0010);
     #[allow(non_upper_case_globals)]
     pub const InSafeNavigationMigration: Self = Self(0b0100);
+    #[allow(non_upper_case_globals)]
+    pub const InAssignmentTarget: Self = Self(0b1000);
 
     pub const NONE: Self = Self(0b0000);
     pub const IN_CHILD_OPERATION: Self = Self(0b0001);
     pub const IN_ARROW_FUNCTION_OPERATION: Self = Self(0b0010);
     pub const IN_SAFE_NAVIGATION_MIGRATION: Self = Self(0b0100);
+    pub const IN_ASSIGNMENT_TARGET: Self = Self(0b1000);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -2210,68 +2213,111 @@ pub fn transform_expressions_in_expression<F>(
 where
     F: FnMut(o::Expression, VisitorContextFlag) -> o::Expression,
 {
+    let non_lhs_flags = VisitorContextFlag(flags.0 & !VisitorContextFlag::InAssignmentTarget.0);
     match &mut expr {
         o::Expression::WrappedNode(wrapped) => {
             if let Some(ir_mut) = wrapped.node.as_ir_mut() {
-                ir_mut.transform_internal_expressions(transform, flags);
+                ir_mut.transform_internal_expressions(transform, non_lhs_flags);
                 wrapped.source_span = ir_mut.source_span().cloned();
             }
         }
         o::Expression::BinaryOperator(b) => {
-            *b.lhs = transform_expressions_in_expression(take_expr(&mut b.lhs), transform, flags);
-            *b.rhs = transform_expressions_in_expression(take_expr(&mut b.rhs), transform, flags);
+            let lhs_flags = if b.is_assignment() {
+                non_lhs_flags | VisitorContextFlag::InAssignmentTarget
+            } else {
+                non_lhs_flags
+            };
+            *b.lhs =
+                transform_expressions_in_expression(take_expr(&mut b.lhs), transform, lhs_flags);
+            *b.rhs = transform_expressions_in_expression(
+                take_expr(&mut b.rhs),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::UnaryOperator(u) => {
-            *u.expr = transform_expressions_in_expression(take_expr(&mut u.expr), transform, flags);
+            *u.expr =
+                transform_expressions_in_expression(take_expr(&mut u.expr), transform, non_lhs_flags);
         }
         o::Expression::ReadProp(p) => {
-            *p.receiver =
-                transform_expressions_in_expression(take_expr(&mut p.receiver), transform, flags);
+            *p.receiver = transform_expressions_in_expression(
+                take_expr(&mut p.receiver),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::ReadKey(k) => {
-            *k.receiver =
-                transform_expressions_in_expression(take_expr(&mut k.receiver), transform, flags);
-            *k.index =
-                transform_expressions_in_expression(take_expr(&mut k.index), transform, flags);
+            *k.receiver = transform_expressions_in_expression(
+                take_expr(&mut k.receiver),
+                transform,
+                non_lhs_flags,
+            );
+            *k.index = transform_expressions_in_expression(
+                take_expr(&mut k.index),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::WriteVar(w) => {
-            *w.value =
-                transform_expressions_in_expression(take_expr(&mut w.value), transform, flags);
+            *w.value = transform_expressions_in_expression(
+                take_expr(&mut w.value),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::WriteProp(w) => {
-            *w.receiver =
-                transform_expressions_in_expression(take_expr(&mut w.receiver), transform, flags);
-            *w.value =
-                transform_expressions_in_expression(take_expr(&mut w.value), transform, flags);
+            *w.receiver = transform_expressions_in_expression(
+                take_expr(&mut w.receiver),
+                transform,
+                non_lhs_flags,
+            );
+            *w.value = transform_expressions_in_expression(
+                take_expr(&mut w.value),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::WriteKey(w) => {
-            *w.receiver =
-                transform_expressions_in_expression(take_expr(&mut w.receiver), transform, flags);
-            *w.index =
-                transform_expressions_in_expression(take_expr(&mut w.index), transform, flags);
-            *w.value =
-                transform_expressions_in_expression(take_expr(&mut w.value), transform, flags);
+            *w.receiver = transform_expressions_in_expression(
+                take_expr(&mut w.receiver),
+                transform,
+                non_lhs_flags,
+            );
+            *w.index = transform_expressions_in_expression(
+                take_expr(&mut w.index),
+                transform,
+                non_lhs_flags,
+            );
+            *w.value = transform_expressions_in_expression(
+                take_expr(&mut w.value),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::InvokeFunction(call) => {
-            *call.fn_expr =
-                transform_expressions_in_expression(take_expr(&mut call.fn_expr), transform, flags);
+            *call.fn_expr = transform_expressions_in_expression(
+                take_expr(&mut call.fn_expr),
+                transform,
+                non_lhs_flags,
+            );
             for arg in &mut call.args {
-                *arg = transform_expressions_in_expression(take_expr(arg), transform, flags);
+                *arg = transform_expressions_in_expression(take_expr(arg), transform, non_lhs_flags);
             }
         }
         o::Expression::Instantiate(inst) => {
             *inst.class_expr = transform_expressions_in_expression(
                 take_expr(&mut inst.class_expr),
                 transform,
-                flags,
+                non_lhs_flags,
             );
             for arg in &mut inst.args {
-                *arg = transform_expressions_in_expression(take_expr(arg), transform, flags);
+                *arg = transform_expressions_in_expression(take_expr(arg), transform, non_lhs_flags);
             }
         }
         o::Expression::LiteralArray(arr) => {
             for entry in &mut arr.entries {
-                *entry = transform_expressions_in_expression(take_expr(entry), transform, flags);
+                *entry =
+                    transform_expressions_in_expression(take_expr(entry), transform, non_lhs_flags);
             }
         }
         o::Expression::LiteralMap(map) => {
@@ -2281,51 +2327,63 @@ where
                         s.expression = transform_expressions_in_expression(
                             take_expr(&mut s.expression),
                             transform,
-                            flags,
+                            non_lhs_flags,
                         );
                     }
                     o::LiteralMapEntry::Property(p) => {
                         p.value = transform_expressions_in_expression(
                             take_expr(&mut p.value),
                             transform,
-                            flags,
+                            non_lhs_flags,
                         );
                     }
                 }
             }
         }
         o::Expression::Conditional(c) => {
-            *c.condition =
-                transform_expressions_in_expression(take_expr(&mut c.condition), transform, flags);
-            *c.true_case =
-                transform_expressions_in_expression(take_expr(&mut c.true_case), transform, flags);
+            *c.condition = transform_expressions_in_expression(
+                take_expr(&mut c.condition),
+                transform,
+                non_lhs_flags,
+            );
+            *c.true_case = transform_expressions_in_expression(
+                take_expr(&mut c.true_case),
+                transform,
+                non_lhs_flags,
+            );
             if let Some(fc) = &mut c.false_case {
-                **fc = transform_expressions_in_expression(take_expr(fc), transform, flags);
+                **fc = transform_expressions_in_expression(take_expr(fc), transform, non_lhs_flags);
             }
         }
         o::Expression::Typeof(t) => {
-            *t.expr = transform_expressions_in_expression(take_expr(&mut t.expr), transform, flags);
+            *t.expr =
+                transform_expressions_in_expression(take_expr(&mut t.expr), transform, non_lhs_flags);
         }
         o::Expression::Void(v) => {
-            *v.expr = transform_expressions_in_expression(take_expr(&mut v.expr), transform, flags);
+            *v.expr =
+                transform_expressions_in_expression(take_expr(&mut v.expr), transform, non_lhs_flags);
         }
         o::Expression::Localized(loc) => {
             for e in &mut loc.expressions {
-                *e = transform_expressions_in_expression(take_expr(e), transform, flags);
+                *e = transform_expressions_in_expression(take_expr(e), transform, non_lhs_flags);
             }
         }
         o::Expression::Not(n) => {
-            *n.condition =
-                transform_expressions_in_expression(take_expr(&mut n.condition), transform, flags);
+            *n.condition = transform_expressions_in_expression(
+                take_expr(&mut n.condition),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::TaggedTemplateLiteral(t) => {
-            *t.tag = transform_expressions_in_expression(take_expr(&mut t.tag), transform, flags);
+            *t.tag =
+                transform_expressions_in_expression(take_expr(&mut t.tag), transform, non_lhs_flags);
             for e in &mut t.template.expressions {
-                *e = transform_expressions_in_expression(take_expr(e), transform, flags);
+                *e = transform_expressions_in_expression(take_expr(e), transform, non_lhs_flags);
             }
         }
         o::Expression::ArrowFunction(arrow) => {
-            let child_flags = flags | VisitorContextFlag::InChildOperation;
+            let child_flags = non_lhs_flags | VisitorContextFlag::InChildOperation;
             match &mut arrow.body {
                 o::ArrowFunctionBody::Statements(stmts) => {
                     for stmt in stmts {
@@ -2340,30 +2398,37 @@ where
         }
         o::Expression::TemplateLiteral(tpl) => {
             for e in &mut tpl.expressions {
-                *e = transform_expressions_in_expression(take_expr(e), transform, flags);
+                *e = transform_expressions_in_expression(take_expr(e), transform, non_lhs_flags);
             }
         }
         o::Expression::Parenthesized(p) => {
             *p.expr = transform_expressions_in_expression(take_expr(&mut p.expr), transform, flags);
         }
         o::Expression::SpreadElement(s) => {
-            *s.expression =
-                transform_expressions_in_expression(take_expr(&mut s.expression), transform, flags);
+            *s.expression = transform_expressions_in_expression(
+                take_expr(&mut s.expression),
+                transform,
+                non_lhs_flags,
+            );
         }
         o::Expression::Comma(c) => {
             for part in &mut c.parts {
-                *part = transform_expressions_in_expression(take_expr(part), transform, flags);
+                *part =
+                    transform_expressions_in_expression(take_expr(part), transform, non_lhs_flags);
             }
         }
         o::Expression::DynamicImport(d) => {
             if let o::DynamicImportUrl::Expr(url_expr) = &mut d.url {
-                **url_expr =
-                    transform_expressions_in_expression(take_expr(url_expr), transform, flags);
+                **url_expr = transform_expressions_in_expression(
+                    take_expr(url_expr),
+                    transform,
+                    non_lhs_flags,
+                );
             }
         }
         o::Expression::Function(f) => {
             for stmt in &mut f.statements {
-                transform_expressions_in_statement(stmt, transform, flags);
+                transform_expressions_in_statement(stmt, transform, non_lhs_flags);
             }
         }
         o::Expression::ReadVar(_)

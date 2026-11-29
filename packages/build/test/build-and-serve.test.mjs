@@ -598,7 +598,7 @@ test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) c
   assert.match(stdout, /Lazy chunk files\s*\|\s*Names\s*\|\s*Raw size\s*\|\s*Estimated transfer size/);
   assert.match(
     stdout,
-    /Application bundle generation complete\. \[\d+\.\d{3} seconds\] - \d{4}-\d{2}-\d{2}T/,
+    /Application bundle generation complete\. \[\d+\.\d{3} seconds\]/,
   );
   assert.match(stdout, /Output location: .*dist[\\/]modern-app/);
   assert.doesNotMatch(stdout, /vite v\d+/i, 'Must not print raw Vite build banner');
@@ -772,7 +772,7 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
     assert.match(joinedServeStartup, /\|\s*Initial total\s*\|/);
     assert.match(
       joinedServeStartup,
-      /Application bundle generation complete\. \[\d+\.\d{3} seconds\] - \d{4}-\d{2}-\d{2}T/,
+      /Application bundle generation complete\. \[\d+\.\d{3} seconds\]/,
     );
     assert.match(joinedServeStartup, /Watch mode enabled\. Watching for file changes\.\.\./);
     assert.match(
@@ -1276,4 +1276,350 @@ export async function startVitest(mode, cliFilters, cliOptions, viteServerOverri
   const initCompilerCode = setupPlugin.load('\0ngrs:vitest-init-compiler.mjs');
   assert.match(initCompilerCode, /zone\.js/);
   assert.match(initCompilerCode, /zone\.js\/testing/);
+});
+
+test('Dev-server (`@ngrs/build:dev-server`) matches `@angular/build` terminal output, code frames, warnings, and failed-to-clean recovery', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-serve-terminal-parity-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await createAngularWorkspaceFixture(dir);
+
+  // Simulate Angular 19 `@angular/core` package version so NG8107 is active
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'package.json'),
+    JSON.stringify({
+      name: '@angular/core',
+      version: '19.2.15',
+      type: 'module',
+      main: './index.mjs',
+      module: './index.mjs',
+      types: './index.d.ts',
+    }),
+    'utf8',
+  );
+
+  // Add an unused standalone component + optional chaining on non-nullable prop + Sass darken() + initial TS2322 error
+  await writeFile(
+    path.join(dir, 'src', 'app', 'unused.component.ts'),
+    `import { Component } from '@angular/core';
+@Component({ selector: 'app-unused', standalone: true, template: '<span>u</span>' })
+export class UnusedComponent {}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.html'),
+    `<main><lib-banner></lib-banner>{{ selectedImage?.id }}</main>\n`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.scss'),
+    `$primary: #0252c6;\n.btn {\n  background: darken($primary, 8%);\n}\n`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'app.component.ts'),
+    `import { Component } from '@angular/core';
+import { LibBannerComponent } from 'my-ng-lib';
+import { UnusedComponent } from './unused.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [LibBannerComponent, UnusedComponent],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = 'dev';
+  selectedImage!: { id: string };
+  badAssign: string = 123;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(dir, 'tsconfig.app.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ES2022',
+        moduleResolution: 'bundler',
+        experimentalDecorators: true,
+        strict: true,
+      },
+      angularCompilerOptions: {
+        strictTemplates: true,
+      },
+      files: ['src/main.ts'],
+    }),
+    'utf8',
+  );
+
+  const infoLogs = [];
+  const warnLogs = [];
+  const errorLogs = [];
+  const progressWrites = [];
+  const wsPayloads = [];
+  const captureLogger = {
+    _progressStream: {
+      isTTY: false,
+      write(chunk) {
+        progressWrites.push(String(chunk));
+      },
+    },
+    createChild() {
+      return this;
+    },
+    info(m) {
+      infoLogs.push(String(m));
+    },
+    warn(m) {
+      warnLogs.push(String(m));
+    },
+    error(m) {
+      errorLogs.push(String(m));
+    },
+    debug() {},
+  };
+
+  let step = 0;
+  let wsHooked = false;
+  for await (const srv of serveApplication(
+    { port: 0, colors: false, progress: true },
+    {
+      workspaceRoot: dir,
+      target: { project: 'modern-app', target: 'serve', configuration: 'development' },
+      logger: captureLogger,
+    },
+  )) {
+    if (!wsHooked && srv.server?.ws?.send) {
+      wsHooked = true;
+      const origSend = srv.server.ws.send.bind(srv.server.ws);
+      srv.server.ws.send = (...args) => {
+        wsPayloads.push(args[0]);
+        return origSend(...args);
+      };
+    }
+
+    step += 1;
+    if (step === 1) {
+      // 1. Initial build failed: spinner `Building...` ran, NO chunk table, NO `NOTE: Raw file sizes...`, `success: false`
+      assert.equal(srv.success, false);
+      assert.equal(srv.baseUrl, '');
+      assert.match(progressWrites.join(''), /❯ Building\.\.\./);
+      assert.match(progressWrites.join(''), /✔ Building\.\.\./);
+      assert.match(
+        warnLogs.join('\n'),
+        /Component HMR has been enabled, see https:\/\/angular\.dev\/hmr for more info\./,
+      );
+      assert.match(warnLogs.join('\n'), /▲ \[WARNING\] TS-998113: UnusedComponent is not used/);
+      assert.match(warnLogs.join('\n'), /▲ \[WARNING\] NG8107:.*\[plugin angular-compiler\]/);
+      assert.match(warnLogs.join('\n'), /occurs in the template of component AppComponent\./);
+      assert.match(warnLogs.join('\n'), /▲ \[WARNING\] Deprecation \[plugin angular-sass\]/);
+      assert.match(errorLogs.join('\n'), /✘ \[ERROR\] TS2322:.*\[plugin angular-compiler\]/);
+      assert.doesNotMatch(infoLogs.join('\n'), /Initial chunk files/);
+      assert.doesNotMatch(
+        infoLogs.join('\n'),
+        /NOTE: Raw file sizes do not reflect development server per-request transformations\./,
+      );
+      assert.match(infoLogs.join('\n'), /Application bundle generation failed\. \[\d+\.\d{3} seconds\]/);
+      assert.match(infoLogs.join('\n'), /Watch mode enabled\. Watching for file changes\.\.\./);
+
+      progressWrites.length = 0;
+      wsPayloads.length = 0;
+
+      // Fix the TS2322 error and save!
+      await new Promise((r) => setTimeout(r, 120));
+      await writeFile(
+        path.join(dir, 'src', 'app', 'app.component.ts'),
+        `import { Component } from '@angular/core';
+import { LibBannerComponent } from 'my-ng-lib';
+import { UnusedComponent } from './unused.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [LibBannerComponent, UnusedComponent],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = 'dev';
+  selectedImage!: { id: string };
+  badAssign: string = 'fixed';
+}
+`,
+        'utf8',
+      );
+    } else if (step === 2) {
+      // 2. Clean recovery: shows `Changes detected. Rebuilding...` spinner -> prints full chunk table + `NOTE: Raw file sizes...` + `Local:` URL!
+      assert.equal(
+        srv.success,
+        true,
+        `Unexpected rebuild failure:\nINFO:\n${infoLogs.join('\n')}\nERRORS:\n${errorLogs.join('\n')}`,
+      );
+      assert.ok(srv.baseUrl.startsWith('http://localhost:'));
+      assert.match(progressWrites.join(''), /❯ Changes detected\. Rebuilding\.\.\./);
+      assert.match(progressWrites.join(''), /✔ Changes detected\. Rebuilding\.\.\./);
+      const joinedInfo = infoLogs.join('\n');
+      assert.match(joinedInfo, /Initial chunk files\s*\|\s*Names\s*\|\s*Raw size/);
+      assert.match(joinedInfo, /Initial total/);
+      assert.match(joinedInfo, /Application bundle generation complete\. \[\d+\.\d{3} seconds\]/);
+      assert.match(
+        joinedInfo,
+        /NOTE: Raw file sizes do not reflect development server per-request transformations\./,
+      );
+      assert.ok(wsPayloads.some((p) => p?.type === 'full-reload'));
+
+      infoLogs.length = 0;
+      progressWrites.length = 0;
+      wsPayloads.length = 0;
+
+      // 3. Edit `.ts` runtime value (`env = 'dev-v2'`): only `main.js` changed!
+      await new Promise((r) => setTimeout(r, 120));
+      await writeFile(
+        path.join(dir, 'src', 'app', 'app.component.ts'),
+        `import { Component } from '@angular/core';
+import { LibBannerComponent } from 'my-ng-lib';
+import { UnusedComponent } from './unused.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [LibBannerComponent, UnusedComponent],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = 'dev-v2';
+  selectedImage!: { id: string };
+  badAssign: string = 'fixed';
+}
+`,
+        'utf8',
+      );
+    } else if (step === 3) {
+      assert.equal(srv.success, true);
+      assert.match(progressWrites.join(''), /❯ Changes detected\. Rebuilding\.\.\./);
+      assert.match(progressWrites.join(''), /✔ Changes detected\. Rebuilding\.\.\./);
+      const joinedInfo = infoLogs.join('\n');
+      assert.match(joinedInfo, /main\.js\s*\|\s*main/);
+      assert.doesNotMatch(joinedInfo, /polyfills\.js/);
+      assert.doesNotMatch(joinedInfo, /Initial total/);
+      assert.match(joinedInfo, /Application bundle generation complete\. \[\d+\.\d{3} seconds\]/);
+      assert.match(joinedInfo, /Page reload sent to client\(s\)\./);
+      assert.equal(
+        wsPayloads.filter((p) => p?.type === 'full-reload').length,
+        1,
+        'Expected exactly one full-reload WS message',
+      );
+
+      infoLogs.length = 0;
+      progressWrites.length = 0;
+      wsPayloads.length = 0;
+
+      // 4. Edit `.ts` with a type-only change at EOF (`export interface TypeOnlyCheck`): `No output file changes.` & NO browser reload!
+      await new Promise((r) => setTimeout(r, 120));
+      await writeFile(
+        path.join(dir, 'src', 'app', 'app.component.ts'),
+        `import { Component } from '@angular/core';
+import { LibBannerComponent } from 'my-ng-lib';
+import { UnusedComponent } from './unused.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [LibBannerComponent, UnusedComponent],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = 'dev-v2';
+  selectedImage!: { id: string };
+  badAssign: string = 'fixed';
+}
+
+export interface TypeOnlyCheck {
+  ready: boolean;
+}
+`,
+        'utf8',
+      );
+    } else if (step === 4) {
+      assert.equal(srv.success, true);
+      assert.match(progressWrites.join(''), /❯ Changes detected\. Rebuilding\.\.\./);
+      const joinedInfo = infoLogs.join('\n');
+      assert.match(joinedInfo, /No output file changes\./);
+      assert.match(joinedInfo, /Application bundle generation complete\. \[\d+\.\d{3} seconds\]/);
+      assert.doesNotMatch(joinedInfo, /Page reload sent to client\(s\)\./);
+      assert.equal(wsPayloads.filter((p) => p?.type === 'full-reload').length, 0);
+
+      infoLogs.length = 0;
+      progressWrites.length = 0;
+      wsPayloads.length = 0;
+
+      // 5. Edit `.html` template (HMR): shows spinner -> changed `main.js` -> `Component update sent to client(s).` + WS `angular:component-update`!
+      await new Promise((r) => setTimeout(r, 120));
+      await writeFile(
+        path.join(dir, 'src', 'app', 'app.component.html'),
+        `<main><lib-banner></lib-banner>{{ selectedImage.id }} live-hmr</main>\n`,
+        'utf8',
+      );
+    } else if (step === 5) {
+      assert.equal(srv.success, true);
+      assert.match(progressWrites.join(''), /❯ Changes detected\. Rebuilding\.\.\./);
+      const joinedInfo = infoLogs.join('\n');
+      assert.match(joinedInfo, /main\.js\s*\|\s*main/);
+      assert.match(joinedInfo, /Application bundle generation complete\. \[\d+\.\d{3} seconds\]/);
+      assert.match(joinedInfo, /Component update sent to client\(s\)\./);
+      assert.ok(
+        wsPayloads.some((p) => p?.type === 'custom' && p?.event === 'angular:component-update'),
+      );
+      assert.equal(wsPayloads.filter((p) => p?.type === 'full-reload').length, 0);
+
+      infoLogs.length = 0;
+      errorLogs.length = 0;
+      progressWrites.length = 0;
+      wsPayloads.length = 0;
+
+      // 6. Introduce a `.ts` error: pushes WS `error` overlay and NEVER sends `full-reload` on top of it!
+      await new Promise((r) => setTimeout(r, 120));
+      await writeFile(
+        path.join(dir, 'src', 'app', 'app.component.ts'),
+        `import { Component } from '@angular/core';
+import { LibBannerComponent } from 'my-ng-lib';
+import { UnusedComponent } from './unused.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [LibBannerComponent, UnusedComponent],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = 'dev-v2';
+  selectedImage!: { id: string };
+  badAssign: string = 999;
+}
+`,
+        'utf8',
+      );
+    } else if (step === 6) {
+      assert.equal(srv.success, false);
+      assert.match(progressWrites.join(''), /❯ Changes detected\. Rebuilding\.\.\./);
+      assert.match(infoLogs.join('\n'), /Application bundle generation failed\. \[\d+\.\d{3} seconds\]/);
+      assert.match(errorLogs.join('\n'), /✘ \[ERROR\] TS2322:.*\[plugin angular-compiler\]/);
+      assert.ok(wsPayloads.some((p) => p?.type === 'error'));
+      assert.equal(
+        wsPayloads.filter((p) => p?.type === 'full-reload').length,
+        0,
+        'Must not send full-reload over Vite error overlay',
+      );
+      await srv.close();
+      break;
+    }
+  }
+  assert.equal(step, 6);
 });

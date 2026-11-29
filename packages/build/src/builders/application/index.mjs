@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { formatEsbuildDiagnostics } from '@ngrs/vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
 import { transformIndexHtmlContent } from '../../index-html.mjs';
@@ -101,37 +103,8 @@ function stripQueryAndHash(id) {
   return hIdx === -1 ? withoutQuery : withoutQuery.slice(0, hIdx);
 }
 
-function formatCompilerDiagnostics(diagnostics, rootDir = process.cwd()) {
-  const warnings = [];
-  const errors = [];
-  let firstError;
-  for (const diag of diagnostics || []) {
-    if (diag.code === 5101 || diag.code === 5107) {
-      continue;
-    }
-    const codePrefix =
-      diag.code < 0 ? `NG${Math.abs(diag.code)}` : diag.code > 0 ? `TS${diag.code}` : 'NGRS';
-    let location = '';
-    if (diag.file) {
-      const rel = path.isAbsolute(diag.file) ? path.relative(rootDir, diag.file) : diag.file;
-      const displayFile = rel.startsWith('..') ? diag.file : rel;
-      if (diag.line && diag.column) {
-        location = `${toPosixPath(displayFile)}:${diag.line}:${diag.column} - `;
-      } else {
-        location = `${toPosixPath(displayFile)} - `;
-      }
-    }
-    const formatted = `${location}${diag.category} ${codePrefix}: ${diag.message}`;
-    if (diag.category === 'error') {
-      errors.push(formatted);
-      if (!firstError) {
-        firstError = diag;
-      }
-    } else {
-      warnings.push(formatted);
-    }
-  }
-  return { warnings, errors, firstError };
+function formatCompilerDiagnostics(diagnostics, rootDir = process.cwd(), colors = false) {
+  return formatEsbuildDiagnostics(diagnostics, { rootDir, colors });
 }
 
 let cachedDirectRolldownPromise = null;
@@ -283,7 +256,7 @@ function createVirtualEntryPlugin(appOptions) {
   };
 }
 
-export async function compileGlobalStyleBundle(bundle, appOptions) {
+export async function compileGlobalStyleBundle(bundle, appOptions, onStyleDiagnostics) {
   const parts = [];
   for (const rawFile of bundle.files) {
     const absFile = resolvePolyfillImportSpecifier(
@@ -297,18 +270,69 @@ export async function compileGlobalStyleBundle(bundle, appOptions) {
     const lower = absFile.toLowerCase();
     if (lower.endsWith('.scss') || lower.endsWith('.sass')) {
       const sassCustomOpts = appOptions.stylePreprocessorOptions.sass;
+      const sassLoadPaths = [
+        ...new Set(
+          [
+            ...(appOptions.stylePreprocessorOptions.includePaths || []),
+            appOptions.projectRoot ? path.join(appOptions.projectRoot, 'src') : null,
+            appOptions.projectRoot,
+            appOptions.workspaceRoot,
+          ].filter(Boolean),
+        ),
+      ];
       const hasJsSassCallbacks =
         sassCustomOpts &&
         (sassCustomOpts.functions !== undefined || sassCustomOpts.importers !== undefined);
       let compiledCss = null;
       let nativeError = null;
-      if (!hasJsSassCallbacks && typeof nativeCompileSass === 'function') {
+      if (
+        !hasJsSassCallbacks &&
+        (typeof compileSassWithDeps === 'function' || typeof nativeCompileSass === 'function')
+      ) {
         try {
-          compiledCss = nativeCompileSass(
-            absFile,
-            appOptions.stylePreprocessorOptions.includePaths,
-            Boolean(appOptions.optimization.styles.minify),
-          );
+          if (typeof compileSassWithDeps === 'function') {
+            const nativeRes = compileSassWithDeps(
+              absFile,
+              sassLoadPaths,
+              Boolean(appOptions.optimization.styles.minify),
+            );
+            compiledCss = nativeRes.css;
+            if (Array.isArray(nativeRes.warnings) && nativeRes.warnings.length > 0) {
+              const silenced = Array.isArray(sassCustomOpts?.silenceDeprecations)
+                ? new Set(sassCustomOpts.silenceDeprecations.map(String))
+                : null;
+              const filteredWarnings = silenced
+                ? nativeRes.warnings.filter((w) => {
+                    const noteText =
+                      w.relatedInformation?.[0]?.message ||
+                      w.related_information?.[0]?.message ||
+                      '';
+                    if (
+                      (silenced.has('global-builtin') || silenced.has('import')) &&
+                      noteText.includes('Global built-in functions are deprecated')
+                    ) {
+                      return false;
+                    }
+                    if (
+                      silenced.has('color-functions') &&
+                      noteText.includes('https://sass-lang.com/d/color-functions')
+                    ) {
+                      return false;
+                    }
+                    return true;
+                  })
+                : nativeRes.warnings;
+              if (filteredWarnings.length > 0) {
+                onStyleDiagnostics?.(filteredWarnings);
+              }
+            }
+          } else {
+            compiledCss = nativeCompileSass(
+              absFile,
+              sassLoadPaths,
+              Boolean(appOptions.optimization.styles.minify),
+            );
+          }
         } catch (err) {
           nativeError = err;
           compiledCss = null;
@@ -329,12 +353,56 @@ export async function compileGlobalStyleBundle(bundle, appOptions) {
             `Global stylesheet "${absFile}" uses Sass/SCSS, and native compilation is unavailable.`,
           );
         }
+        const jsSassWarnings = [];
+        const userLogger = sassCustomOpts?.logger;
         const compiled = sass.compile(absFile, {
-          loadPaths: appOptions.stylePreprocessorOptions.includePaths,
+          loadPaths: sassLoadPaths,
           syntax: lower.endsWith('.sass') ? 'indented' : 'scss',
           style: appOptions.optimization.styles.minify ? 'compressed' : 'expanded',
+          quietDeps: true,
           ...(sassCustomOpts || {}),
+          logger: {
+            ...(userLogger || {}),
+            warn(text, warnOpts) {
+              userLogger?.warn?.(text, warnOpts);
+              const span = warnOpts?.span;
+              let warnFile;
+              if (span?.url && span.url.protocol === 'file:') {
+                try {
+                  warnFile = toPosixPath(fileURLToPath(span.url));
+                } catch {
+                  warnFile = undefined;
+                }
+              }
+              const notes = [];
+              if (warnOpts?.deprecation) {
+                notes.push({ message: String(text || '').trimEnd() });
+              } else if (warnOpts?.stack && !span) {
+                notes.push({ message: String(warnOpts.stack).trimEnd() });
+              }
+              jsSassWarnings.push({
+                code: 0,
+                category: 'warning',
+                message: warnOpts?.deprecation ? 'Deprecation' : String(text || '').trimEnd(),
+                file: warnFile || toPosixPath(absFile),
+                length: 1,
+                line: span?.start ? span.start.line + 1 : undefined,
+                column: span?.start ? span.start.column + 1 : undefined,
+                character: span?.start ? span.start.column : undefined,
+                lineText:
+                  typeof span?.context === 'string'
+                    ? span.context.replace(/\r?\n$/, '')
+                    : undefined,
+                source: 'sass',
+                plugin: 'angular-sass',
+                relatedInformation: notes.length > 0 ? notes : undefined,
+              });
+            },
+          },
         });
+        if (jsSassWarnings.length > 0) {
+          onStyleDiagnostics?.(jsSassWarnings);
+        }
         compiledCss = compiled.css;
       }
       parts.push(compiledCss);
@@ -907,7 +975,7 @@ export async function executeApplicationBuild(
   const compilerErrors = [];
 
   const recordDiagnostics = (diags) => {
-    const formatted = formatCompilerDiagnostics(diags, appOptions.workspaceRoot);
+    const formatted = formatCompilerDiagnostics(diags, appOptions.workspaceRoot, colors);
     for (const w of formatted.warnings) {
       if (!compilerWarnings.includes(w)) compilerWarnings.push(w);
     }
@@ -978,7 +1046,7 @@ export async function executeApplicationBuild(
 
         const prebuildGlobalStylesPromise = Promise.all(
           appOptions.globalStyles.map((styleBundle) =>
-            compileGlobalStyleBundle(styleBundle, appOptions),
+            compileGlobalStyleBundle(styleBundle, appOptions, recordDiagnostics),
           ),
         );
         const prebuildGlobalScriptsPromise = Promise.all(
@@ -1439,9 +1507,7 @@ export async function executeApplicationBuild(
   } catch (err) {
     const durationSec = ((performance.now() - startTime) / 1000).toFixed(3);
     const rawMsg = err instanceof Error ? err.message : String(err);
-    logger.info(
-      `Application bundle generation failed. [${durationSec} seconds] - ${new Date().toISOString()}\n`,
-    );
+    logger.info(`Application bundle generation failed. [${durationSec} seconds]\n`);
     const allErrors = compilerErrors.length > 0 ? compilerErrors : [rawMsg];
     if (compilerWarnings.length > 0) {
       logger.warn(compilerWarnings.map((w) => formatBuildMessage(w, 'warning', colors)).join('\n'));
@@ -1485,22 +1551,24 @@ export async function executeApplicationBuild(
       return sum + (asset?.size ?? 0);
     }, 0);
 
-  const tableText = generateEsbuildBuildStatsTable(
-    [browserStats, serverStats],
-    colors,
-    true,
-    showTransferSizes,
-    budgetResults,
-    appOptions.verbose,
-  );
-
   const hasError = hasBudgetError || errors.length > 0;
+  const tableText = hasError
+    ? ''
+    : generateEsbuildBuildStatsTable(
+        [browserStats, serverStats],
+        colors,
+        true,
+        showTransferSizes,
+        budgetResults,
+        appOptions.verbose,
+      );
+
   const logs = [];
   if (tableText) {
     logs.push(tableText + '\n');
   }
   logs.push(
-    `Application bundle generation ${hasError ? 'failed' : 'complete'}. [${durationSec} seconds] - ${new Date().toISOString()}\n`,
+    `Application bundle generation ${hasError ? 'failed' : 'complete'}. [${durationSec} seconds]\n`,
   );
   logger.info(logs.join('\n'));
 

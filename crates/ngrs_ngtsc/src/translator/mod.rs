@@ -36,8 +36,9 @@ pub use translator::{
 pub use type_emitter::{TypeEmitter, TypeReferenceTranslator, can_emit_type};
 pub use type_translator::{translate_type, try_translate_type};
 pub use typescript_ast_factory::{
-    AttachedSourceMapRange, ExternalSourceMapSource, PureAnnotation, SourceMapLineAndCharacter,
-    TypeScriptAstFactory, attach_comments, create_template_middle, create_template_tail,
+    AttachedSourceMapRange, ExternalSourceMapSource, PureAnnotation,
+    ScopedTranslatorEmitContextGuard, SourceMapLineAndCharacter, TypeScriptAstFactory,
+    attach_comments, create_template_middle, create_template_tail,
     default_translator_emit_context, ts_int_expression, ts_numeric_expression,
 };
 pub use typescript_translator::{

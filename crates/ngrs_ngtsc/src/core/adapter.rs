@@ -383,7 +383,7 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
                     fs.ensure_dir(&parent).map_err(|e| e.to_string())?;
                 }
             }
-            tsrs_compiler::worker_pool().install(|| {
+            crate::worker_pool().install(|| {
                 files
                     .par_iter()
                     .try_for_each(|(file_name, data)| {

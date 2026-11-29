@@ -75,3 +75,40 @@ pub mod extract_i18n;
 pub mod linker;
 pub mod perform_compile;
 pub mod perform_watch;
+
+/// Dedicated Rayon worker pool for `ngrs` parallel analysis, template compilation, Sass/resource
+/// loading, and JS/DTS emission.
+///
+/// **Why separate from `tsrs_compiler::worker_pool()`?**
+/// `tsrs_compiler`'s `CheckerPoolImpl::create_checkers()` initializes a `OnceLock<PoolState>` and,
+/// while holding that `OnceLock`, calls `tsrs_compiler::worker_pool().broadcast(...)`. If `ngrs`
+/// runs parallel jobs on `tsrs_compiler::worker_pool()` and two worker threads simultaneously
+/// trigger lazy `CheckerPoolImpl` initialization on `orig_program` (e.g. while reflecting `.d.ts`
+/// `NgModule` exports), the second worker blocks inside `OnceLock::get_or_init` while the first
+/// worker's `broadcast(...)` waits for all `tsrs_compiler` workers to join — causing an AB-BA
+/// deadlock. Running `ngrs` tasks on a separate `ThreadPool` keeps `tsrs_compiler::worker_pool()`
+/// free to service internal `broadcast` / `run_work_group` calls at all times.
+pub fn worker_pool() -> &'static rayon::ThreadPool {
+    static NGRS_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    if tsrs_core::NO_THREADS {
+        return tsrs_compiler::worker_pool();
+    }
+    NGRS_POOL.get_or_init(|| {
+        const THREAD_CAP: usize = 32;
+        let threads = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZero::get)
+                    .min(THREAD_CAP)
+            });
+        rayon::ThreadPoolBuilder::new()
+            .thread_name(|idx| format!("ngrs-worker-{idx}"))
+            .num_threads(threads)
+            .stack_size(64 << 20)
+            .build()
+            .expect("failed to build ngrs_ngtsc Rayon worker pool")
+    })
+}

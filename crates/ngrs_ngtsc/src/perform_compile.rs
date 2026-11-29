@@ -432,6 +432,7 @@ pub fn read_configuration_with_cache_and_overrides(
             .as_str()
             .clone_into(&mut ts_options.config_file_path);
     }
+    normalize_legacy_ts5_base_url_and_paths(&mut ts_options, &mut errors);
 
     // Parse JSONC and recursively merge `"angularCompilerOptions"` from base -> leaf!
     let mut visited = FxHashSet::default();
@@ -524,6 +525,9 @@ pub fn read_configuration_with_cache_and_overrides(
     {
         ts_options.single_threaded = existing_ng_options.unwrap().ts_options.single_threaded;
     }
+    if ng_options.angular_core_version.is_none() {
+        ng_options.angular_core_version = detect_angular_core_version(&base_path, fs.as_ref());
+    }
     ng_options.skip_metadata_emit = flags_meta.skip_metadata_emit;
     ng_options.skip_template_codegen = flags_meta.skip_template_codegen;
     ng_options.ts_options = P::new(ts_options.clone());
@@ -556,6 +560,87 @@ pub fn read_configuration_with_cache_and_overrides(
 struct ExtraEmitFlagsConfig {
     skip_metadata_emit: bool,
     skip_template_codegen: bool,
+}
+
+/// Translates legacy TypeScript 5 `compilerOptions.baseUrl` (and non-relative `paths` targets)
+/// into TypeScript 7's `paths_base_path` + relative `./` `paths` substitutions, preventing
+/// spurious `TS5102` (`Option 'baseUrl' has been removed`) and `TS5090` (`Non-relative paths are
+/// not allowed`) errors on Angular 16–20 `tsconfig.json` files.
+fn normalize_legacy_ts5_base_url_and_paths(
+    ts_options: &mut CompilerOptions,
+    errors: &mut Vec<NgDiagnostic>,
+) {
+    if ts_options.base_url.is_empty() {
+        return;
+    }
+    let base_url = std::mem::take(&mut ts_options.base_url);
+    ts_options.paths_base_path = base_url;
+
+    let mut next_paths = ts_options
+        .paths
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| tsrs_core::collections::new_ordered_map_with_size_hint(4));
+
+    for (_pattern, targets_opt) in &mut next_paths {
+        if let Some(targets) = targets_opt {
+            for subst in targets.iter_mut() {
+                if !tspath::path_is_relative(subst) && !tspath::path_is_absolute(subst) {
+                    *subst = format!("./{subst}");
+                }
+            }
+        }
+    }
+
+    if !next_paths.contains_key("*") {
+        next_paths.insert("*".to_owned(), Some(vec!["./*".to_owned()]));
+    }
+
+    ts_options.paths = Some(Arc::new(next_paths));
+
+    errors.retain(|d| {
+        if d.code == 5090 {
+            return false;
+        }
+        if d.code == 5102 && d.flatten_message().contains("'baseUrl'") {
+            return false;
+        }
+        true
+    });
+}
+
+/// Auto-detects the installed `@angular/core` package version by walking `start_dir` and its
+/// ancestor directories looking for `node_modules/@angular/core/package.json`.
+///
+/// Stops at the nearest `node_modules/@angular/core` directory and treats `"0.0.0-PLACEHOLDER"`
+/// (used by Angular's internal conformance test harness) or missing `package.json` as `None`
+/// (latest unversioned Angular).
+pub(crate) fn detect_angular_core_version(
+    start_dir: &AbsoluteFsPath,
+    fs: &dyn FileSystem,
+) -> Option<String> {
+    let mut cur = start_dir.clone();
+    loop {
+        let pkg_path = fs.resolve(&[cur.as_str(), "node_modules/@angular/core/package.json"]);
+        if let Ok(raw) = fs.read_file(&pkg_path) {
+            let parsed: JsonValue = serde_json::from_str(&raw).ok()?;
+            let ver = parsed.get("version").and_then(JsonValue::as_str)?.trim();
+            if ver.is_empty() || ver.starts_with("0.0.0") {
+                return None;
+            }
+            return Some(ver.to_owned());
+        }
+        let dts_path = fs.resolve(&[cur.as_str(), "node_modules/@angular/core/index.d.ts"]);
+        if fs.exists(&dts_path) {
+            return None;
+        }
+        let parent_str = fs.dirname_str(cur.as_str());
+        if parent_str.is_empty() || parent_str == cur.as_str() {
+            break;
+        }
+        cur = AbsoluteFsPath::new_unchecked(parent_str);
+    }
+    None
 }
 
 /// Recursively merges `"angularCompilerOptions"` (or `"bazelOptions.angularCompilerOptions"`)

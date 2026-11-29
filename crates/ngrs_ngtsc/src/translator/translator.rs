@@ -483,7 +483,12 @@ where
         context: &mut Self::Context,
     ) -> Self::Result {
         let mut expr_ctx = context.with_expression_mode();
-        let receiver = ast.receiver.visit_expression(self, &mut expr_ctx);
+        let raw_receiver = ast.receiver.visit_expression(self, &mut expr_ctx);
+        let receiver = if is_safe_access(&ast.receiver) {
+            self.factory.create_parenthesized_expression(raw_receiver)
+        } else {
+            raw_receiver
+        };
         let index = ast.index.visit_expression(self, &mut expr_ctx);
         let value = ast.value.visit_expression(self, &mut expr_ctx);
         let target = self.factory.create_element_access(receiver, index);
@@ -505,7 +510,12 @@ where
         context: &mut Self::Context,
     ) -> Self::Result {
         let mut expr_ctx = context.with_expression_mode();
-        let receiver = ast.receiver.visit_expression(self, &mut expr_ctx);
+        let raw_receiver = ast.receiver.visit_expression(self, &mut expr_ctx);
+        let receiver = if is_safe_access(&ast.receiver) {
+            self.factory.create_parenthesized_expression(raw_receiver)
+        } else {
+            raw_receiver
+        };
         let value = ast.value.visit_expression(self, &mut expr_ctx);
         let target = self.factory.create_property_access(receiver, &ast.name);
         let assign = self
@@ -799,7 +809,28 @@ where
         context: &mut Self::Context,
     ) -> Self::Result {
         let mut expr_ctx = context.with_expression_mode();
-        let lhs = ast.lhs.visit_expression(self, &mut expr_ctx);
+        let lhs = if ast.is_assignment() {
+            match &*ast.lhs {
+                Expression::ReadProp(rp) if !rp.is_optional && is_safe_access(&rp.receiver) => {
+                    let raw_recv = rp.receiver.visit_expression(self, &mut expr_ctx);
+                    let recv = self.factory.create_parenthesized_expression(raw_recv);
+                    let prop = self.factory.create_property_access(recv, &rp.name);
+                    let mapped_prop = self.set_expr_source_map_range(prop, rp.source_span.as_ref());
+                    self.attach_expr_comments(mapped_prop, &rp.leading_comments)
+                }
+                Expression::ReadKey(rk) if !rk.is_optional && is_safe_access(&rk.receiver) => {
+                    let raw_recv = rk.receiver.visit_expression(self, &mut expr_ctx);
+                    let recv = self.factory.create_parenthesized_expression(raw_recv);
+                    let index = rk.index.visit_expression(self, &mut expr_ctx);
+                    let elem = self.factory.create_element_access(recv, index);
+                    let mapped_elem = self.set_expr_source_map_range(elem, rk.source_span.as_ref());
+                    self.attach_expr_comments(mapped_elem, &rk.leading_comments)
+                }
+                _ => ast.lhs.visit_expression(self, &mut expr_ctx),
+            }
+        } else {
+            ast.lhs.visit_expression(self, &mut expr_ctx)
+        };
         let rhs = ast.rhs.visit_expression(self, &mut expr_ctx);
         let op = AstBinaryOperator::from(ast.operator);
         let node = if ast.is_assignment() {

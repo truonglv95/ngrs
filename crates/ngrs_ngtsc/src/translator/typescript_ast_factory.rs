@@ -100,8 +100,41 @@ pub(crate) fn apply_raw_template_overrides(js: String) -> String {
 pub fn default_translator_emit_context() -> P<EmitContext> {
     DEFAULT_EMIT_CONTEXT.with(|slot| {
         let mut borrow = slot.borrow_mut();
-        *borrow.get_or_insert_with(new_emit_context)
+        *borrow.get_or_insert_with(|| {
+            let _arena_guard = tsrs_core::arena::enter_thread_arena();
+            new_emit_context()
+        })
     })
+}
+
+/// RAII guard that temporarily binds [`DEFAULT_EMIT_CONTEXT`] on the current thread to a fresh
+/// [`EmitContext`] allocated in the active arena/scratch scope, restoring the previous context on
+/// drop (before an enclosing [`tsrs_core::arena::ScratchScope`] is exited and freed).
+pub struct ScopedTranslatorEmitContextGuard {
+    prev: Option<P<EmitContext>>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ScopedTranslatorEmitContextGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        let fresh = new_emit_context();
+        let prev = DEFAULT_EMIT_CONTEXT.with(|slot| slot.borrow_mut().replace(fresh));
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ScopedTranslatorEmitContextGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = DEFAULT_EMIT_CONTEXT.try_with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
 }
 
 fn parse_p_node_token(s: &str) -> Option<P<Node>> {

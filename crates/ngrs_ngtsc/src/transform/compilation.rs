@@ -1051,7 +1051,7 @@ impl<'a> TraitCompiler<'a> {
         if file_jobs.is_empty() {
             return Vec::new();
         }
-        tsrs_compiler::worker_pool().install(|| {
+        crate::worker_pool().install(|| {
             file_jobs
                 .into_par_iter()
                 .map(|(sf, comps)| {

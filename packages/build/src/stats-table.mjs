@@ -65,16 +65,17 @@ export async function withProgress(text, enabled, colors, logger, action) {
     return action();
   }
 
+  const outStream = logger?._progressStream || process.stdout;
   const y = (s) => (colors ? ansiColors.yellow(s) : s);
   const g = (s) => (colors ? ansiColors.green(s) : s);
   const r = (s) => (colors ? ansiColors.redBright(s) : s);
 
-  if (process.stdout.isTTY) {
+  if (outStream.isTTY) {
     let frameIdx = 0;
     const renderFrame = () => {
       const frame = SPINNER_FRAMES[frameIdx % SPINNER_FRAMES.length];
       frameIdx += 1;
-      process.stdout.write(`\r\x1b[2K${y(frame)} ${text}`);
+      outStream.write(`\r\x1b[2K${y(frame)} ${text}`);
     };
     renderFrame();
     const timer = setInterval(renderFrame, 80);
@@ -83,17 +84,17 @@ export async function withProgress(text, enabled, colors, logger, action) {
       return await action();
     } finally {
       clearInterval(timer);
-      process.stdout.write('\r\x1b[2K');
+      outStream.write('\r\x1b[2K');
     }
   }
 
-  process.stdout.write(`${y('❯')} ${text}\n`);
+  outStream.write(`${y('❯')} ${text}\n`);
   try {
     const res = await action();
-    process.stdout.write(`${g('✔')} ${text}\n`);
+    outStream.write(`${g('✔')} ${text}\n`);
     return res;
   } catch (err) {
-    process.stdout.write(`${r('✖')} ${text}\n`);
+    outStream.write(`${r('✖')} ${text}\n`);
     throw err;
   }
 }
@@ -394,7 +395,12 @@ export function generateEsbuildBuildStatsTable(
  * Formats warning or error messages in Angular CLI / esbuild format (`▲ [WARNING]` / `✘ [ERROR]`).
  */
 export function formatBuildMessage(text, kind, colors) {
-  const clean = String(text).trim();
+  const raw = String(text);
+  const plain = stripVTControlCharacters(raw).trimStart();
+  if (plain.startsWith('▲ [WARNING]') || plain.startsWith('✘ [ERROR]')) {
+    return raw.endsWith('\n') ? raw : `${raw}\n`;
+  }
+  const clean = raw.trim();
   const isError = kind === 'error';
   const badge = isError ? '✘ [ERROR]' : '▲ [WARNING]';
   const colorBadge = colors

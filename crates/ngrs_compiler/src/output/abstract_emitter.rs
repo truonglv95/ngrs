@@ -21,6 +21,16 @@ use crate::util::ParseSourceSpan;
 
 const INDENT_WITH: &str = "  ";
 
+fn expr_is_optional_chain(expr: &Expression) -> bool {
+    match expr {
+        Expression::Fixup(f) => expr_is_optional_chain(&f.resolved()),
+        Expression::ReadProp(rp) => rp.is_optional || expr_is_optional_chain(&rp.receiver),
+        Expression::ReadKey(rk) => rk.is_optional || expr_is_optional_chain(&rk.receiver),
+        Expression::InvokeFunction(inv) => inv.is_optional || expr_is_optional_chain(&inv.fn_expr),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct EmittedLine {
     indent: usize,
@@ -488,7 +498,14 @@ pub trait AbstractEmitter:
         if !line_was_empty {
             ctx.print(ast.source_span.as_ref(), "(", false);
         }
+        let opt_recv = expr_is_optional_chain(&ast.receiver);
+        if opt_recv {
+            ctx.print(ast.source_span.as_ref(), "(", false);
+        }
         ast.receiver.visit_expression(self, ctx);
+        if opt_recv {
+            ctx.print(ast.source_span.as_ref(), ")", false);
+        }
         ctx.print(ast.source_span.as_ref(), "[", false);
         ast.index.visit_expression(self, ctx);
         ctx.print(ast.source_span.as_ref(), "] = ", false);
@@ -504,7 +521,14 @@ pub trait AbstractEmitter:
         if !line_was_empty {
             ctx.print(ast.source_span.as_ref(), "(", false);
         }
+        let opt_recv = expr_is_optional_chain(&ast.receiver);
+        if opt_recv {
+            ctx.print(ast.source_span.as_ref(), "(", false);
+        }
         ast.receiver.visit_expression(self, ctx);
+        if opt_recv {
+            ctx.print(ast.source_span.as_ref(), ")", false);
+        }
         ctx.print(
             ast.source_span.as_ref(),
             &format!(".{} = ", ast.name),
@@ -777,7 +801,39 @@ pub trait AbstractEmitter:
         if parens {
             ctx.print(ast.source_span.as_ref(), "(", false);
         }
-        ast.lhs.visit_expression(self, ctx);
+        if ast.is_assignment() {
+            match &*ast.lhs {
+                Expression::ReadProp(rp)
+                    if !rp.is_optional && expr_is_optional_chain(&rp.receiver) =>
+                {
+                    self.print_leading_comments(
+                        &rp.leading_comments,
+                        rp.source_span.as_ref(),
+                        ctx,
+                    );
+                    ctx.print(rp.source_span.as_ref(), "(", false);
+                    rp.receiver.visit_expression(self, ctx);
+                    ctx.print(rp.source_span.as_ref(), &format!(").{}", rp.name), false);
+                }
+                Expression::ReadKey(rk)
+                    if !rk.is_optional && expr_is_optional_chain(&rk.receiver) =>
+                {
+                    self.print_leading_comments(
+                        &rk.leading_comments,
+                        rk.source_span.as_ref(),
+                        ctx,
+                    );
+                    ctx.print(rk.source_span.as_ref(), "(", false);
+                    rk.receiver.visit_expression(self, ctx);
+                    ctx.print(rk.source_span.as_ref(), ")[", false);
+                    rk.index.visit_expression(self, ctx);
+                    ctx.print(rk.source_span.as_ref(), "]", false);
+                }
+                _ => ast.lhs.visit_expression(self, ctx),
+            }
+        } else {
+            ast.lhs.visit_expression(self, ctx);
+        }
         ctx.print(ast.source_span.as_ref(), &format!(" {op_str} "), false);
         ast.rhs.visit_expression(self, ctx);
         if parens {

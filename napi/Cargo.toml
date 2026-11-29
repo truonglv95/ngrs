@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_napi"
-version = "0.3.5"
+version = "0.3.6"
 description = "Node.js N-API bindings for the ngrs Angular compiler"
 authors.workspace = true
 repository.workspace = true
@@ -33,6 +33,7 @@ rustc-hash = { workspace = true }
 napi = { workspace = true }
 napi-derive = { workspace = true }
 grass_compiler = { workspace = true }
+codemap = "0.1.3"
 mimalloc-safe = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

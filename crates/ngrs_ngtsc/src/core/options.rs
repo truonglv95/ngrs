@@ -430,7 +430,10 @@ impl NgCompilerOptions {
             control_flow_preventing_content_projection,
             unused_standalone_imports,
             allow_signals_in_two_way_bindings: true,
-            allow_dom_event_assertion: !strict_templates,
+            allow_dom_event_assertion: !strict_templates
+                && self.angular_core_version.as_deref().is_none_or(|ver| {
+                    super::feature_detection::core_version_supports_feature(ver, ">= 20.2.0")
+                }),
             check_unknown_elements: check_template_bodies,
             check_type_of_ng_template_bindings: strict_templates,
         }

@@ -9,7 +9,9 @@ pub mod invalid_banana_in_box;
 pub mod missing_control_flow_directive;
 pub mod missing_ngforof_let;
 pub mod missing_structural_directive;
+pub mod nullish_coalescing_not_nullable;
 pub mod numeric_css_property_requires_unit;
+pub mod optional_chain_not_nullable;
 pub mod skip_hydration_not_static;
 pub mod suffix_not_supported;
 pub mod text_attribute_not_binding;
@@ -18,6 +20,13 @@ pub mod unparenthesized_nullish_coalescing;
 pub mod unused_let_declaration;
 
 use super::api::TemplateCheckFactory;
+
+/// Built-in Angular extended template check factories active in Angular `< 21.0.0` (or when
+/// explicitly enabled in `angularCompilerOptions.extendedDiagnostics.checks`).
+pub static LEGACY_NG20_DIAGNOSTIC_FACTORIES: &[TemplateCheckFactory] = &[
+    nullish_coalescing_not_nullable::FACTORY,
+    optional_chain_not_nullable::FACTORY,
+];
 
 /// All 13 built-in Angular extended template check factories in canonical registration order.
 ///

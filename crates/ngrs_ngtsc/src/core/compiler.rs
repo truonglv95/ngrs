@@ -248,6 +248,7 @@ export type ɵUnwrapDirectiveSignalInputs<Dir, Fields extends keyof Dir> = {
     [P in Fields]: Dir[P] extends InputSignalWithTransform<any, infer WriteT> ? WriteT : Dir[P];
 };
 export type ɵUnwrapWritableSignal<T> = T extends WritableSignal<infer U> ? U : T;
+export declare function ɵassertType<T>(value: unknown): asserts value is T;
 export declare function signal<T>(initialValue: T, options?: any): WritableSignal<T>;
 export declare function computed<T>(computation: () => T, options?: any): Signal<T>;
 export declare const input: {
@@ -1126,7 +1127,11 @@ impl CompilationPipeline {
         let implicit_standalone = options.implicit_standalone_value.unwrap_or_else(|| {
             core_ver.is_none_or(|ver| core_version_supports_feature(ver, ">= 19.0.0"))
         });
-        let type_check_host_bindings = options.type_check_host_bindings.unwrap_or(true);
+        let type_check_host_bindings = options.type_check_host_bindings.unwrap_or_else(|| {
+            core_ver.is_none_or(|ver| core_version_supports_feature(ver, ">= 20.0.0"))
+        });
+        let legacy_optional_chaining = options.legacy_optional_chaining
+            || core_ver.is_some_and(|ver| !core_version_supports_feature(ver, ">= 22.0.0"));
         let include_class_metadata = options.support_test_bed;
         let cycle_strategy = options.cycle_handling_strategy.unwrap_or({
             if options.flat_module_out_file.is_some()
@@ -1192,7 +1197,7 @@ impl CompilationPipeline {
                 implicit_standalone_value: implicit_standalone,
                 type_check_host_bindings,
                 emit_declaration_only,
-                legacy_optional_chaining: options.legacy_optional_chaining,
+                legacy_optional_chaining,
                 enable_template_source_locations: options.enable_template_source_locations,
             },
         )
@@ -1222,7 +1227,7 @@ impl CompilationPipeline {
                 use_poisoned_data: options.use_poisoned_data,
                 type_check_host_bindings,
                 emit_declaration_only,
-                legacy_optional_chaining: options.legacy_optional_chaining,
+                legacy_optional_chaining,
             },
         )
         .with_scope_registry(scope_reg_ref)
@@ -3300,7 +3305,9 @@ impl NgCompiler {
                                 {
                                     let scratch_region =
                                         tsrs_core::arena::Region::new_scratch(32 << 10);
-                                    let _scratch_guard = scratch_region.enter();
+                                    let _scratch_guard = scratch_region.enter_scratch();
+                                    let _emit_ctx_guard =
+                                        crate::translator::ScopedTranslatorEmitContextGuard::enter();
 
                                     if alias_exports.is_empty() && !is_closure {
                                         if let Some(mut js_text) =
@@ -3548,7 +3555,7 @@ impl NgCompiler {
                         .collect()
                 };
 
-                let mut slots = tsrs_compiler::worker_pool().install(run_js_jobs);
+                let mut slots = crate::worker_pool().install(run_js_jobs);
                 drop(prepared_jobs);
                 let concurrent_dts_res =
                     if let Some((tc_prog, mapped_dts_targets)) = concurrent_warm_dts {
@@ -3746,7 +3753,7 @@ impl NgCompiler {
                     }
 
                     let printed_checker_items: Vec<(usize, P<SourceFile>, String, String)> =
-                        tsrs_compiler::worker_pool().install(|| {
+                        crate::worker_pool().install(|| {
                             checker_items
                                 .into_iter()
                                 .zip(lowered_slots)
@@ -4083,7 +4090,7 @@ impl NgCompiler {
                     };
 
                     let js_writes: Vec<(P<SourceFile>, String, Option<String>)> =
-                        tsrs_compiler::worker_pool().install(|| {
+                        crate::worker_pool().install(|| {
                             work_items
                                 .into_par_iter()
                                 .map(|(p, plan, prelowered)| {
@@ -4468,7 +4475,7 @@ impl NgCompiler {
                         });
 
                     let printed_dts: Vec<(String, Option<String>, Option<P<SourceFile>>)> =
-                        tsrs_compiler::worker_pool().install(|| {
+                        crate::worker_pool().install(|| {
                             plan_items
                                 .into_par_iter()
                                 .map(|item| {

@@ -262,4 +262,98 @@ mod tests {
             .expect("Expected NG8119 NumericCssPropertyRequiresUnit");
         assert_eq!(unit_diag.category, NgDiagnosticCategory::Error);
     }
+
+    #[test]
+    fn ng19_optional_chain_and_nullish_coalescing_not_nullable_and_hmr_unused_imports() {
+        let files = &[
+            (
+                "/src/ng19.component.ts",
+                r#"
+                import { Component } from '@angular/core';
+
+                @Component({
+                    selector: 'used-child',
+                    standalone: true,
+                    template: '<span>used</span>',
+                })
+                export class UsedChild {}
+
+                @Component({
+                    selector: 'unused-child',
+                    standalone: true,
+                    template: '<span>child</span>',
+                })
+                export class UnusedChild {}
+
+                @Component({
+                    selector: 'app-ng19',
+                    standalone: true,
+                    imports: [UsedChild, UnusedChild],
+                    template: `
+                        <used-child></used-child>
+                        <div>{{ nonNullObj?.id }}</div>
+                        <div>{{ nonNullMap?.[key] }}</div>
+                        <div>{{ nullableObj?.id }}</div>
+                        <div>{{ nonNullText ?? 'fallback' }}</div>
+                    `,
+                })
+                export class Ng19Component {
+                    nonNullObj!: { id: string };
+                    nonNullMap: { [k: string]: string } = {};
+                    key: string = 'a';
+                    nullableObj: { id: string } | null = null;
+                    nonNullText: string = 'ok';
+                }
+                "#,
+            ),
+        ];
+
+        let mut opts = strict_options();
+        opts.angular_core_version = Some("19.2.0".to_owned());
+        opts.enable_hmr = true;
+
+        let (mut compiler, _fs) = NgCompiler::from_files_in_memory(files, opts);
+        let diags = compiler.get_diagnostics();
+
+        let unused_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == ng_error_code(ErrorCode::UnusedStandaloneImports))
+            .collect();
+        assert_eq!(
+            unused_diags.len(),
+            1,
+            "Expected NG8113 even with enable_hmr=true, got: {diags:#?}"
+        );
+        assert!(unused_diags[0].flatten_message().contains("UnusedChild"));
+
+        let opt_chain_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == ng_error_code(ErrorCode::OptionalChainNotNullable))
+            .collect();
+        assert_eq!(
+            opt_chain_diags.len(),
+            2,
+            "Expected 2 NG8107 warnings (nonNullObj?.id and nonNullMap?.[key], NOT nullableObj?.id), got: {diags:#?}"
+        );
+        assert!(
+            opt_chain_diags[0]
+                .flatten_message()
+                .contains("can be replaced with the '.' operator")
+        );
+        assert!(
+            opt_chain_diags[1]
+                .flatten_message()
+                .contains("can be safely removed")
+        );
+
+        let nullish_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == ng_error_code(ErrorCode::NullishCoalescingNotNullable))
+            .collect();
+        assert_eq!(
+            nullish_diags.len(),
+            1,
+            "Expected 1 NG8102 warning on nonNullText ?? 'fallback', got: {diags:#?}"
+        );
+    }
 }

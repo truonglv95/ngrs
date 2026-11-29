@@ -1723,6 +1723,23 @@ pub trait TemplateTypeChecker {
         false
     }
 
+    /// Returns `true` if `ts_type.getNonNullableType() === ts_type` (i.e. `ts_type` does not
+    /// include `null` or `undefined`), reusing any worker-held [`tsrs_checker::Checker`] without
+    /// re-locking `CheckerPool`.
+    fn is_non_nullable_type(&mut self, ts_type: P<TsType>, location: &TcbLocation) -> bool {
+        let program = self.get_type_check_program();
+        let ctx = tsrs_compiler::Context::default();
+        let mut checker = if let Some(prog_sf) = program
+            .get_source_file(location.tcb_path.as_str())
+            .and_then(|sf| program.get_source_file_by_path(sf.path()))
+        {
+            program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            program.get_type_checker(&ctx)
+        };
+        checker.get_non_nullable_type(ts_type) == ts_type
+    }
+
     /// Computes per-file Angular validation, template type-checking, template semantics, and
     /// extended template diagnostics in parallel across Rayon worker threads after
     /// [`Self::generate_all_type_check_blocks`] has completed.

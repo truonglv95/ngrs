@@ -81,7 +81,21 @@ const HOST_ATTR_PLACEHOLDER: &str = "_nghost-%COMP%";
 // N-API Data Structures
 // ============================================================================
 
-/// Compiler or template diagnostic returned across the N-API boundary.
+/// Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`].
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NgrsRelatedInformation {
+    pub message: String,
+    pub file: Option<String>,
+    pub start: Option<u32>,
+    pub length: Option<u32>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub character: Option<u32>,
+    pub line_text: Option<String>,
+}
+
+/// Compiler, template, or stylesheet diagnostic returned across the N-API boundary.
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NgrsDiagnostic {
@@ -93,6 +107,11 @@ pub struct NgrsDiagnostic {
     pub length: Option<u32>,
     pub line: Option<u32>,
     pub column: Option<u32>,
+    pub character: Option<u32>,
+    pub line_text: Option<String>,
+    pub source: Option<String>,
+    pub plugin: Option<String>,
+    pub related_information: Option<Vec<NgrsRelatedInformation>>,
 }
 
 /// Options controlling standalone HTML template compilation via [`compile_template`].
@@ -184,6 +203,7 @@ pub struct LinkerOptions {
 pub struct SassResult {
     pub css: String,
     pub loaded_files: Vec<String>,
+    pub warnings: Vec<NgrsDiagnostic>,
 }
 
 /// Output of [`link_file`].
@@ -223,6 +243,8 @@ pub struct NgrsProgramOptions {
     pub inline_style_language: Option<String>,
     pub style_include_paths: Option<Vec<String>>,
     pub disable_native_external_sass: Option<bool>,
+    pub emit_on_error: Option<bool>,
+    pub silence_sass_deprecations: Option<Vec<String>>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -615,6 +637,11 @@ pub fn extract_i18n_from_template(
                     length: None,
                     line: None,
                     column: None,
+                    character: None,
+                    line_text: None,
+                    source: Some("ngtsc".to_owned()),
+                    plugin: Some("angular-compiler".to_owned()),
+                    related_information: None,
                 }],
             };
         }
@@ -666,6 +693,11 @@ pub fn extract_i18n_from_template(
                 length: None,
                 line: None,
                 column: None,
+                character: None,
+                line_text: None,
+                source: Some("ngtsc".to_owned()),
+                plugin: Some("angular-compiler".to_owned()),
+                related_information: None,
             });
             I18nResult {
                 bundle_content: String::new(),
@@ -799,6 +831,11 @@ pub fn link_file(
                     length: None,
                     line: None,
                     column: None,
+                    character: None,
+                    line_text: None,
+                    source: None,
+                    plugin: None,
+                    related_information: None,
                 }],
             };
         }
@@ -849,6 +886,11 @@ pub fn link_file(
             length: None,
             line: None,
             column: None,
+            character: None,
+            line_text: None,
+            source: None,
+            plugin: None,
+            related_information: None,
         });
     }
     for err_parts in recorded_logs.error {
@@ -861,6 +903,11 @@ pub fn link_file(
             length: None,
             line: None,
             column: None,
+            character: None,
+            line_text: None,
+            source: None,
+            plugin: None,
+            related_information: None,
         });
     }
 
@@ -884,6 +931,11 @@ pub fn link_file(
                 length,
                 line,
                 column,
+                character: column.map(|c| c.saturating_sub(1)),
+                line_text: None,
+                source: None,
+                plugin: None,
+                related_information: None,
             });
             LinkResult {
                 code: source,
@@ -953,7 +1005,7 @@ pub fn link_files(
     }
     let mut indexed: Vec<(usize, VirtualFile)> = files.into_iter().enumerate().collect();
     indexed.sort_unstable_by(|a, b| b.1.content.len().cmp(&a.1.content.len()));
-    let mut ordered_results: Vec<(usize, LinkResult)> = tsrs_compiler::worker_pool().install(|| {
+    let mut ordered_results: Vec<(usize, LinkResult)> = ngrs_ngtsc::worker_pool().install(|| {
         indexed
             .into_par_iter()
             .with_max_len(1)
@@ -1382,46 +1434,187 @@ struct TrackingSassFs {
     shared_cache: Option<Arc<SharedSassFsCache>>,
     track_partials: bool,
     root_dir: Option<PathBuf>,
+    load_paths: Vec<PathBuf>,
+    known_import_dirs: Mutex<Vec<PathBuf>>,
     entry_override: Option<(PathBuf, Vec<u8>)>,
 }
 
 impl TrackingSassFs {
-    fn with_root_dir(root_dir: Option<PathBuf>) -> Self {
-        Self {
-            loaded: Mutex::new(IndexSet::new()),
-            shared_cache: None,
-            track_partials: true,
-            root_dir,
-            entry_override: None,
+    fn seed_known_dirs(
+        root_dir: Option<&Path>,
+        shared_cache: Option<&SharedSassFsCache>,
+    ) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(dir) = root_dir {
+            if !dir.as_os_str().is_empty() {
+                push_unique_path(&mut dirs, dir.to_path_buf());
+                let canon_res = if let Some(c) = shared_cache {
+                    c.canonicalize_cached(dir)
+                } else {
+                    std::fs::canonicalize(dir)
+                };
+                if let Ok(canon) = canon_res {
+                    push_unique_path(&mut dirs, canon);
+                }
+            }
+        }
+        dirs.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+        dirs
+    }
+
+    fn canonicalize_dir_with_ancestor(
+        dir: &Path,
+        shared_cache: Option<&SharedSassFsCache>,
+    ) -> PathBuf {
+        let mut cur = dir;
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            let res = if let Some(c) = shared_cache {
+                c.canonicalize_cached(cur)
+            } else {
+                std::fs::canonicalize(cur)
+            };
+            if let Ok(mut real) = res {
+                for comp in suffix.into_iter().rev() {
+                    real.push(comp);
+                }
+                return real;
+            }
+            let Some(name) = cur.file_name() else {
+                return dir.to_path_buf();
+            };
+            suffix.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                return dir.to_path_buf();
+            };
+            if parent.as_os_str().is_empty() {
+                return dir.to_path_buf();
+            }
+            cur = parent;
         }
     }
 
-    fn with_entry_override(
-        entry_path: PathBuf,
-        entry_bytes: Vec<u8>,
-        root_dir: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            loaded: Mutex::new(IndexSet::new()),
-            shared_cache: None,
-            track_partials: true,
-            root_dir,
-            entry_override: Some((entry_path, entry_bytes)),
-        }
-    }
-
-    fn with_cache(
-        shared_cache: Arc<SharedSassFsCache>,
+    fn new_configured(
+        shared_cache: Option<Arc<SharedSassFsCache>>,
         track_partials: bool,
         root_dir: Option<PathBuf>,
+        load_paths: Vec<PathBuf>,
+        entry_override: Option<(PathBuf, Vec<u8>)>,
     ) -> Self {
+        let canon_root_dir = root_dir
+            .as_deref()
+            .map(|d| Self::canonicalize_dir_with_ancestor(d, shared_cache.as_deref()));
+        let mut known = Self::seed_known_dirs(root_dir.as_deref(), shared_cache.as_deref());
+        if let Some(ref cr) = canon_root_dir {
+            push_unique_path(&mut known, cr.clone());
+            known.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+        }
         Self {
             loaded: Mutex::new(IndexSet::new()),
-            shared_cache: Some(shared_cache),
+            shared_cache,
             track_partials,
-            root_dir,
-            entry_override: None,
+            root_dir: canon_root_dir,
+            load_paths,
+            known_import_dirs: Mutex::new(known),
+            entry_override,
         }
+    }
+
+    fn record_import_dir(&self, dir_opt: Option<&Path>) {
+        let Some(dir) = dir_opt else {
+            return;
+        };
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let mut guard = self.known_import_dirs.lock().unwrap();
+        if guard.iter().any(|d| d == dir) {
+            return;
+        }
+        let len = dir.as_os_str().len();
+        let pos = guard
+            .iter()
+            .position(|d| d.as_os_str().len() < len)
+            .unwrap_or(guard.len());
+        guard.insert(pos, dir.to_path_buf());
+    }
+
+    fn check_file_direct(&self, path: &Path) -> bool {
+        if let Some(ref c) = self.shared_cache {
+            c.check_is_file(path)
+        } else {
+            path.is_file()
+        }
+    }
+
+    fn resolve_file_path<'a>(&self, raw_path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        let norm_path = normalize_sass_fs_path(raw_path);
+        if let Some((ref entry_path, _)) = self.entry_override {
+            if norm_path.as_ref() == entry_path.as_path() {
+                return norm_path;
+            }
+        }
+        if self.check_file_direct(norm_path.as_ref()) {
+            self.record_import_dir(norm_path.parent());
+            return norm_path;
+        }
+
+        // `grass_compiler` 0.13.4 omits `load_paths` lookup when an `@use` / `@forward` / `@import`
+        // specifier carries an explicit `.css`, `.scss`, or `.sass` extension (`visitor.rs:829-838`).
+        // Fallback through `self.load_paths` here so `@use 'primeicons/primeicons.css'`,
+        // `@use 'primeflex/primeflex.scss'`, and `@use 'node_modules/ckeditor5/dist/ckeditor5.css'`
+        // resolve identically to `sass-embedded`!
+        if !self.load_paths.is_empty()
+            && norm_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("css")
+                        || ext.eq_ignore_ascii_case("scss")
+                        || ext.eq_ignore_ascii_case("sass")
+                })
+            && !norm_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("..import"))
+        {
+            let mut rel_candidates: Vec<PathBuf> = Vec::new();
+            if !norm_path.is_absolute() {
+                rel_candidates.push(norm_path.as_ref().to_path_buf());
+            } else {
+                let dirs = self.known_import_dirs.lock().unwrap().clone();
+                for dir in dirs {
+                    if let Ok(rel) = norm_path.strip_prefix(&dir) {
+                        if !rel.as_os_str().is_empty() {
+                            push_unique_path(&mut rel_candidates, rel.to_path_buf());
+                        }
+                    }
+                }
+            }
+
+            for rel in rel_candidates {
+                let rel_lossy = rel.to_string_lossy();
+                let trimmed_rel: &Path = if let Some(after_tilde) = rel_lossy.strip_prefix('~') {
+                    Path::new(after_tilde.trim_start_matches(['/', '\\']))
+                } else {
+                    rel.as_path()
+                };
+                if trimmed_rel.as_os_str().is_empty() {
+                    continue;
+                }
+                for lp in &self.load_paths {
+                    let cand = lp.join(trimmed_rel);
+                    let norm_cand = normalize_sass_fs_path(&cand);
+                    if self.check_file_direct(norm_cand.as_ref()) {
+                        let owned = norm_cand.into_owned();
+                        self.record_import_dir(owned.parent());
+                        return std::borrow::Cow::Owned(owned);
+                    }
+                }
+            }
+        }
+
+        norm_path
     }
 }
 
@@ -1441,22 +1634,19 @@ impl grass_compiler::Fs for TrackingSassFs {
     }
 
     fn is_file(&self, raw_path: &Path) -> bool {
-        let norm_path = normalize_sass_fs_path(raw_path);
-        let path = norm_path.as_ref();
+        let resolved = self.resolve_file_path(raw_path);
+        let path = resolved.as_ref();
         if let Some((ref entry_path, _)) = self.entry_override {
             if path == entry_path.as_path() {
                 return true;
             }
         }
-        if let Some(ref c) = self.shared_cache {
-            return c.check_is_file(path);
-        }
-        path.is_file()
+        self.check_file_direct(path)
     }
 
     fn read(&self, raw_path: &Path) -> std::io::Result<Vec<u8>> {
-        let norm_path = normalize_sass_fs_path(raw_path);
-        let path = norm_path.as_ref();
+        let resolved_path = self.resolve_file_path(raw_path);
+        let path = resolved_path.as_ref();
         if let Some((ref entry_path, ref entry_bytes)) = self.entry_override {
             if path == entry_path.as_path() {
                 return Ok(entry_bytes.clone());
@@ -1468,17 +1658,20 @@ impl grass_compiler::Fs for TrackingSassFs {
         } else {
             std::fs::read(path)?
         };
+        let resolved = if let Some(ref c) = self.shared_cache {
+            c.canonicalize_cached(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        self.record_import_dir(resolved.parent());
         if self.track_partials || self.shared_cache.is_none() {
-            let resolved = if let Some(ref c) = self.shared_cache {
-                c.canonicalize_cached(path).unwrap_or_else(|_| path.to_path_buf())
-            } else {
-                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-            };
             let norm = normalize_forward_slashes(&resolved.to_string_lossy());
             self.loaded.lock().unwrap().insert(norm);
         }
 
-        if let (Some(root_dir), Some(partial_dir)) = (&self.root_dir, path.parent()) {
+        let partial_parent = resolved.parent().or_else(|| path.parent());
+        if let (Some(root_dir), Some(partial_dir)) = (&self.root_dir, partial_parent) {
             if partial_dir != root_dir.as_path() && contains_ascii_url_call(&bytes) {
                 if let Ok(src) = std::str::from_utf8(&bytes) {
                     if let Some(rebased) = rebase_sass_partial_urls(src, partial_dir, root_dir) {
@@ -1492,20 +1685,26 @@ impl grass_compiler::Fs for TrackingSassFs {
     }
 
     fn canonicalize(&self, raw_path: &Path) -> std::io::Result<PathBuf> {
-        let norm_path = normalize_sass_fs_path(raw_path);
-        let path = norm_path.as_ref();
+        let resolved = self.resolve_file_path(raw_path);
+        let path = resolved.as_ref();
         if let Some((ref entry_path, _)) = self.entry_override {
             if path == entry_path.as_path() {
                 return Ok(entry_path.clone());
             }
         }
-        if let Some(ref c) = self.shared_cache {
+        let canon = if let Some(ref c) = self.shared_cache {
             if !self.track_partials && path.is_absolute() {
-                return Ok(path.to_path_buf());
+                Ok(path.to_path_buf())
+            } else {
+                c.canonicalize_cached(path)
             }
-            return c.canonicalize_cached(path);
+        } else {
+            std::fs::canonicalize(path)
+        };
+        if let Ok(ref real) = canon {
+            self.record_import_dir(real.parent());
         }
-        std::fs::canonicalize(path)
+        canon
     }
 }
 
@@ -1519,19 +1718,19 @@ pub fn compile_sass(
     minify: Option<bool>,
 ) -> napi::Result<String> {
     let entry_path = Path::new(&file_path);
-    let tracking_fs = TrackingSassFs {
-        loaded: Mutex::new(IndexSet::new()),
-        shared_cache: None,
-        track_partials: false,
-        root_dir: entry_path.parent().map(Path::to_path_buf),
-        entry_override: None,
-    };
+    let resolved_load_paths = collect_sass_load_paths(Some(entry_path), load_paths.as_deref());
+    let tracking_fs = TrackingSassFs::new_configured(
+        None,
+        false,
+        entry_path.parent().map(Path::to_path_buf),
+        resolved_load_paths.clone(),
+        None,
+    );
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
     } else {
         grass_compiler::OutputStyle::Expanded
     };
-    let resolved_load_paths = collect_sass_load_paths(Some(entry_path), load_paths.as_deref());
     let opts = grass_compiler::Options::default()
         .fs(&tracking_fs)
         .style(style)
@@ -1539,6 +1738,361 @@ pub fn compile_sass(
         .load_paths(resolved_load_paths.as_slice());
     grass_compiler::from_path(&file_path, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+#[derive(Debug, Default)]
+struct CollectingSassLogger {
+    warnings: Mutex<Vec<NgrsDiagnostic>>,
+}
+
+impl grass_compiler::Logger for CollectingSassLogger {
+    fn debug(&self, _location: codemap::SpanLoc, _message: &str) {}
+
+    fn warn(&self, location: codemap::SpanLoc, message: &str) {
+        let file_name = location.file.name().to_owned();
+        let norm_file = normalize_forward_slashes(&file_name);
+        if norm_file.contains("/node_modules/") {
+            return;
+        }
+        let line_0 = location.begin.line;
+        let col_0 = location.begin.column as u32;
+        let line_text = Some(location.file.source_line(line_0).trim_end_matches(['\r', '\n']).to_owned());
+        self.warnings.lock().unwrap().push(NgrsDiagnostic {
+            code: DEFAULT_ERROR_CODE,
+            category: "warning".to_owned(),
+            message: message.to_owned(),
+            file: (!file_name.is_empty()).then_some(norm_file),
+            start: None,
+            length: Some(1),
+            line: Some((line_0 as u32).saturating_add(1)),
+            column: Some(col_0.saturating_add(1)),
+            character: Some(col_0),
+            line_text,
+            source: Some("sass".to_owned()),
+            plugin: Some("angular-sass".to_owned()),
+            related_information: None,
+        });
+    }
+}
+
+fn find_matching_call_args<'a>(rest_after_open_paren: &'a str) -> Option<&'a str> {
+    let mut depth = 1usize;
+    let bytes = rest_after_open_paren.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest_after_open_paren[..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_comma_args(args_src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = args_src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(args_src[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = args_src[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn collect_sass_deprecation_warnings_for_source(
+    file_path: &str,
+    source: &str,
+    silence_deprecations: &[String],
+) -> Vec<NgrsDiagnostic> {
+    let norm_file = normalize_forward_slashes(file_path);
+    if norm_file.is_empty() || norm_file.contains("/node_modules/") {
+        return Vec::new();
+    }
+    let silence_global = silence_deprecations
+        .iter()
+        .any(|s| s == "global-builtin" || s == "import");
+    let silence_color = silence_deprecations
+        .iter()
+        .any(|s| s == "color-functions");
+    if silence_global && silence_color {
+        return Vec::new();
+    }
+
+    const DEPRECATED_COLOR_FNS: &[(&str, &str)] = &[
+        ("darken", "color.adjust"),
+        ("lighten", "color.adjust"),
+        ("saturate", "color.adjust"),
+        ("desaturate", "color.adjust"),
+        ("adjust-hue", "color.adjust"),
+        ("opacify", "color.adjust"),
+        ("fade-in", "color.adjust"),
+        ("transparentize", "color.adjust"),
+        ("fade-out", "color.adjust"),
+        ("mix", "color.mix"),
+    ];
+
+    // Skip files defining custom `@function` overrides for the same name.
+    let mut warnings = Vec::new();
+    let line_starts = compute_ecma_line_starts(source);
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        if in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if bytes[i].is_ascii_alphabetic() {
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+            let valid_boundary = !prev.is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'$' | b'@' | b'#')
+            });
+            let ident_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let ident = &source[ident_start..i];
+            if valid_boundary
+                && i < bytes.len()
+                && bytes[i] == b'('
+                && let Some(&(_, replacement)) =
+                    DEPRECATED_COLOR_FNS.iter().find(|&&(name, _)| name == ident)
+                && !source.contains(&format!("@function {ident}"))
+                && let Some(args_raw) = find_matching_call_args(&source[i + 1..])
+            {
+                let args = split_top_level_comma_args(args_raw);
+                // Require >= 2 arguments so 1-arg CSS `filter: saturate(50%)` is never flagged!
+                if args.len() >= 2 {
+                    let (line_idx, col_byte) =
+                        position_to_line_and_byte_offset(ident_start as u32, &line_starts);
+                    let line_start_byte = line_starts[line_idx] as usize;
+                    let line_end_byte = line_starts
+                        .get(line_idx + 1)
+                        .map_or(source.len(), |&s| s as usize);
+                    let raw_line = &source[line_start_byte..line_end_byte];
+                    let clean_line = raw_line.trim_end_matches(['\r', '\n']).to_owned();
+                    let char_col0 = source
+                        [line_start_byte..line_start_byte + col_byte as usize]
+                        .encode_utf16()
+                        .count() as u32;
+                    let line_1 = (line_idx as u32).saturating_add(1);
+
+                    if !silence_global {
+                        let global_note = format!(
+                            "Global built-in functions are deprecated and will be removed in Dart Sass 3.0.0.\nUse {replacement} instead.\n\nMore info and automated migrator: https://sass-lang.com/d/import"
+                        );
+                        warnings.push(NgrsDiagnostic {
+                            code: DEFAULT_ERROR_CODE,
+                            category: "warning".to_owned(),
+                            message: "Deprecation".to_owned(),
+                            file: Some(norm_file.clone()),
+                            start: Some(ident_start as u32),
+                            length: Some(1),
+                            line: Some(line_1),
+                            column: Some(char_col0.saturating_add(1)),
+                            character: Some(char_col0),
+                            line_text: Some(clean_line.clone()),
+                            source: Some("sass".to_owned()),
+                            plugin: Some("angular-sass".to_owned()),
+                            related_information: Some(vec![NgrsRelatedInformation {
+                                message: global_note,
+                                file: None,
+                                start: None,
+                                length: None,
+                                line: None,
+                                column: None,
+                                character: None,
+                                line_text: None,
+                            }]),
+                        });
+                    }
+
+                    if !silence_color && ident != "mix" {
+                        let amount_arg = args[1];
+                        let suggestion_lines = match ident {
+                            "darken" => format!(
+                                "color.scale($color, $lightness: -{amount_arg})\ncolor.adjust($color, $lightness: -{amount_arg})"
+                            ),
+                            "lighten" => format!(
+                                "color.scale($color, $lightness: {amount_arg})\ncolor.adjust($color, $lightness: {amount_arg})"
+                            ),
+                            "saturate" => format!(
+                                "color.scale($color, $saturation: {amount_arg})\ncolor.adjust($color, $saturation: {amount_arg})"
+                            ),
+                            "desaturate" => format!(
+                                "color.scale($color, $saturation: -{amount_arg})\ncolor.adjust($color, $saturation: -{amount_arg})"
+                            ),
+                            "adjust-hue" => format!("color.adjust($color, $hue: {amount_arg})"),
+                            "opacify" | "fade-in" => format!(
+                                "color.scale($color, $alpha: {amount_arg})\ncolor.adjust($color, $alpha: {amount_arg})"
+                            ),
+                            "transparentize" | "fade-out" => format!(
+                                "color.scale($color, $alpha: -{amount_arg})\ncolor.adjust($color, $alpha: -{amount_arg})"
+                            ),
+                            _ => format!("{replacement}($color, {amount_arg})"),
+                        };
+                        let color_note = format!(
+                            "{ident}() is deprecated. Suggestions:\n\n{suggestion_lines}\n\nMore info: https://sass-lang.com/d/color-functions"
+                        );
+                        warnings.push(NgrsDiagnostic {
+                            code: DEFAULT_ERROR_CODE,
+                            category: "warning".to_owned(),
+                            message: "Deprecation".to_owned(),
+                            file: Some(norm_file.clone()),
+                            start: Some(ident_start as u32),
+                            length: Some(1),
+                            line: Some(line_1),
+                            column: Some(char_col0.saturating_add(1)),
+                            character: Some(char_col0),
+                            line_text: Some(clean_line),
+                            source: Some("sass".to_owned()),
+                            plugin: Some("angular-sass".to_owned()),
+                            related_information: Some(vec![NgrsRelatedInformation {
+                                message: color_note,
+                                file: None,
+                                start: None,
+                                length: None,
+                                line: None,
+                                column: None,
+                                character: None,
+                                line_text: None,
+                            }]),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    warnings
+}
+
+fn collect_all_sass_warnings_for_compilation(
+    entry_file: &str,
+    entry_source_opt: Option<&str>,
+    loaded_files: &[String],
+    logger_warnings: Vec<NgrsDiagnostic>,
+    silence_deprecations: &[String],
+) -> Vec<NgrsDiagnostic> {
+    let mut out = logger_warnings;
+    let mut scanned = FxHashSet::default();
+    let norm_entry = normalize_forward_slashes(entry_file);
+    if !norm_entry.is_empty() && scanned.insert(norm_entry.clone()) {
+        if let Some(src) = entry_source_opt {
+            out.extend(collect_sass_deprecation_warnings_for_source(
+                &norm_entry,
+                src,
+                silence_deprecations,
+            ));
+        } else if let Ok(src) = std::fs::read_to_string(entry_file) {
+            out.extend(collect_sass_deprecation_warnings_for_source(
+                &norm_entry,
+                &src,
+                silence_deprecations,
+            ));
+        }
+    }
+    for loaded in loaded_files {
+        let norm_loaded = normalize_forward_slashes(loaded);
+        if !norm_loaded.contains("/node_modules/")
+            && scanned.insert(norm_loaded.clone())
+            && let Ok(src) = std::fs::read_to_string(loaded)
+        {
+            out.extend(collect_sass_deprecation_warnings_for_source(
+                &norm_loaded,
+                &src,
+                silence_deprecations,
+            ));
+        }
+    }
+    out
 }
 
 /// Compiles a `.scss` or `.sass` stylesheet file on disk to CSS and returns all resolved file
@@ -1551,22 +2105,40 @@ pub fn compile_sass_with_deps(
     minify: Option<bool>,
 ) -> napi::Result<SassResult> {
     let entry_path = Path::new(&file_path);
-    let tracking_fs = TrackingSassFs::with_root_dir(entry_path.parent().map(Path::to_path_buf));
+    let resolved_load_paths = collect_sass_load_paths(Some(entry_path), load_paths.as_deref());
+    let tracking_fs = TrackingSassFs::new_configured(
+        None,
+        true,
+        entry_path.parent().map(Path::to_path_buf),
+        resolved_load_paths.clone(),
+        None,
+    );
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
     } else {
         grass_compiler::OutputStyle::Expanded
     };
-    let resolved_load_paths = collect_sass_load_paths(Some(entry_path), load_paths.as_deref());
+    let sass_logger = CollectingSassLogger::default();
     let opts = grass_compiler::Options::default()
         .fs(&tracking_fs)
         .style(style)
-        .logger(&grass_compiler::NullLogger)
+        .logger(&sass_logger)
         .load_paths(resolved_load_paths.as_slice());
     let css = grass_compiler::from_path(&file_path, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))?;
-    let loaded_files = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
-    Ok(SassResult { css, loaded_files })
+    let loaded_files: Vec<String> = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
+    let warnings = collect_all_sass_warnings_for_compilation(
+        &file_path,
+        None,
+        &loaded_files,
+        sass_logger.warnings.into_inner().unwrap(),
+        &[],
+    );
+    Ok(SassResult {
+        css,
+        loaded_files,
+        warnings,
+    })
 }
 
 /// Compiles an in-memory `.scss` or `.sass` source string associated with `file_path` (supporting
@@ -1597,10 +2169,13 @@ pub fn compile_sass_source_with_deps(
         PathBuf::from(format!("{file_path}.{expected_ext}"))
     };
     let root_dir = orig_path.parent().map(Path::to_path_buf);
-    let tracking_fs = TrackingSassFs::with_entry_override(
-        effective_entry.clone(),
-        source.into_bytes(),
+    let resolved_load_paths = collect_sass_load_paths(Some(orig_path), load_paths.as_deref());
+    let tracking_fs = TrackingSassFs::new_configured(
+        None,
+        true,
         root_dir,
+        resolved_load_paths.clone(),
+        Some((effective_entry.clone(), source.clone().into_bytes())),
     );
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
@@ -1612,17 +2187,28 @@ pub fn compile_sass_source_with_deps(
     } else {
         grass_compiler::InputSyntax::Scss
     };
-    let resolved_load_paths = collect_sass_load_paths(Some(orig_path), load_paths.as_deref());
+    let sass_logger = CollectingSassLogger::default();
     let opts = grass_compiler::Options::default()
         .fs(&tracking_fs)
         .style(style)
         .input_syntax(syntax)
-        .logger(&grass_compiler::NullLogger)
+        .logger(&sass_logger)
         .load_paths(resolved_load_paths.as_slice());
     let css = grass_compiler::from_path(&effective_entry, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))?;
-    let loaded_files = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
-    Ok(SassResult { css, loaded_files })
+    let loaded_files: Vec<String> = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
+    let warnings = collect_all_sass_warnings_for_compilation(
+        &file_path,
+        Some(&source),
+        &loaded_files,
+        sass_logger.warnings.into_inner().unwrap(),
+        &[],
+    );
+    Ok(SassResult {
+        css,
+        loaded_files,
+        warnings,
+    })
 }
 
 /// Compiles an inline `.scss` or `.sass` stylesheet string to CSS using pure-Rust `grass_compiler`.
@@ -1634,13 +2220,14 @@ pub fn compile_sass_string(
     minify: Option<bool>,
     indented: Option<bool>,
 ) -> napi::Result<String> {
-    let tracking_fs = TrackingSassFs {
-        loaded: Mutex::new(IndexSet::new()),
-        shared_cache: None,
-        track_partials: false,
-        root_dir: None,
-        entry_override: None,
-    };
+    let resolved_load_paths = collect_sass_load_paths(None, load_paths.as_deref());
+    let tracking_fs = TrackingSassFs::new_configured(
+        None,
+        false,
+        None,
+        resolved_load_paths.clone(),
+        None,
+    );
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
     } else {
@@ -1651,7 +2238,6 @@ pub fn compile_sass_string(
     } else {
         grass_compiler::InputSyntax::Scss
     };
-    let resolved_load_paths = collect_sass_load_paths(None, load_paths.as_deref());
     let opts = grass_compiler::Options::default()
         .fs(&tracking_fs)
         .style(style)
@@ -1804,6 +2390,8 @@ pub struct NgrsProgram {
     tsconfig_path: String,
     project_file: AbsoluteFsPath,
     base_path: AbsoluteFsPath,
+    base_norm: String,
+    canon_base_norm: String,
     project_options: NgrsProgramOptions,
     os_fs: Arc<OsFileSystem>,
     overlay_fs: Arc<ProjectOverlayFileSystem>,
@@ -1820,6 +2408,7 @@ pub struct NgrsProgram {
     cached_maps: HashMap<String, Arc<str>>,
     compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
     sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
+    sass_warnings: Arc<Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>>,
     failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
     emitted_by_output_path: IndexMap<String, EmittedFile>,
     source_to_output_path: HashMap<String, String>,
@@ -1915,11 +2504,17 @@ impl NgrsProgram {
         );
 
         let defer_active = project_options.defer_typecheck == Some(true);
+        let base_norm = normalize_forward_slashes(resolved_paths.base_path.as_str());
+        let canon_base_norm = normalize_forward_slashes(
+            canonicalize_with_existing_ancestor(&resolved_paths.base_path, &os_fs).as_str(),
+        );
 
         let mut instance = Self {
             tsconfig_path,
             project_file: resolved_paths.project_file,
             base_path: resolved_paths.base_path,
+            base_norm,
+            canon_base_norm,
             project_options,
             os_fs,
             overlay_fs,
@@ -1936,6 +2531,7 @@ impl NgrsProgram {
             cached_maps: HashMap::new(),
             compiled_styles: Arc::new(Mutex::new(FxHashMap::default())),
             sass_partials: Arc::new(Mutex::new(FxHashMap::default())),
+            sass_warnings: Arc::new(Mutex::new(IndexMap::new())),
             failed_external_sass: Arc::new(Mutex::new(FxHashSet::default())),
             emitted_by_output_path: IndexMap::new(),
             source_to_output_path: HashMap::new(),
@@ -2477,7 +3073,13 @@ impl NgrsProgram {
         };
 
         push_unique_string(&mut out, resolved_norm);
-        push_unique_string(&mut out, canonical_norm);
+        push_unique_string(&mut out, canonical_norm.clone());
+        if self.base_norm != self.canon_base_norm
+            && let Some(rest) = canonical_norm.strip_prefix(self.canon_base_norm.as_str())
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            push_unique_string(&mut out, format!("{}{rest}", self.base_norm));
+        }
 
         out
     }
@@ -2540,7 +3142,7 @@ impl NgrsProgram {
 
         if missing.len() > 4 && self.project_options.single_threaded != Some(true) {
             let fs_dyn = &*self.fs_dyn;
-            let entries: Vec<(AbsoluteFsPath, String)> = tsrs_compiler::worker_pool().install(|| {
+            let entries: Vec<(AbsoluteFsPath, String)> = ngrs_ngtsc::worker_pool().install(|| {
                 missing
                     .par_iter()
                     .filter_map(|abs| {
@@ -2629,6 +3231,10 @@ impl NgrsProgram {
                     .style_include_paths
                     .as_deref()
                     .unwrap_or(&[]),
+                self.project_options
+                    .silence_sass_deprecations
+                    .as_deref()
+                    .unwrap_or(&[]),
                 &self.base_path,
                 self.project_options.disable_native_external_sass == Some(true),
                 !is_one_shot && self.project_options.hmr != Some(false),
@@ -2636,6 +3242,7 @@ impl NgrsProgram {
                 Arc::clone(&self.overlay_fs),
                 Arc::clone(&self.compiled_styles),
                 Arc::clone(&self.sass_partials),
+                Arc::clone(&self.sass_warnings),
                 Arc::clone(&self.failed_external_sass),
             );
             let mut host = NgCompilerHost::wrap_with_resources(
@@ -2805,7 +3412,14 @@ impl NgrsProgram {
                 }
                 outputs
             };
-            let diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
+            let mut diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
+            for sw in self.sass_warnings.lock().unwrap().values() {
+                for w in sw {
+                    if !diagnostics.contains(w) {
+                        diagnostics.push(w.clone());
+                    }
+                }
+            }
             self.diagnostics.clone_from(&diagnostics);
             self.prior_program = (!is_one_shot || has_failed_sass).then(|| compiler.program());
             self.prior_state = None;
@@ -2832,7 +3446,10 @@ impl NgrsProgram {
             }
         }
 
+        let allow_emit_on_error = self.project_options.emit_on_error == Some(true)
+            && !config.ts_options.no_emit_on_error.is_true();
         let has_blocking_error = config.ng_options.compilation_mode != CompilationMode::Local
+            && !allow_emit_on_error
             && raw_diags
                 .iter()
                 .any(|d| d.category == NgDiagnosticCategory::Error);
@@ -2869,7 +3486,14 @@ impl NgrsProgram {
             .iter()
             .any(|d| d.category == NgDiagnosticCategory::Error);
         let exit_code = i32::from(has_any_error);
-        let diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
+        let mut diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
+        for sw in self.sass_warnings.lock().unwrap().values() {
+            for w in sw {
+                if !diagnostics.contains(w) {
+                    diagnostics.push(w.clone());
+                }
+            }
+        }
         self.diagnostics.clone_from(&diagnostics);
 
         if is_one_shot && !has_failed_sass {
@@ -3752,6 +4376,13 @@ fn normalize_legacy_tsconfig_json(file_path: &str, raw: String) -> String {
         }
     };
 
+    if base_url_opt.is_some() && !compiler_opts.contains_key("paths") {
+        compiler_opts.insert(
+            "paths".to_owned(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+    }
+
     if let Some(paths_obj) = compiler_opts
         .get_mut("paths")
         .and_then(serde_json::Value::as_object_mut)
@@ -3776,6 +4407,15 @@ fn normalize_legacy_tsconfig_json(file_path: &str, raw: String) -> String {
                 *item = serde_json::Value::String(rewritten);
                 changed = true;
             }
+        }
+        if base_url_opt.is_some() && !paths_obj.contains_key("*") {
+            let wildcard_target = if base_prefix.is_empty() {
+                "./*".to_owned()
+            } else {
+                format!("{base_prefix}/*")
+            };
+            paths_obj.insert("*".to_owned(), serde_json::json!([wildcard_target]));
+            changed = true;
         }
     }
 
@@ -4064,6 +4704,7 @@ fn load_project_configuration(
 fn build_native_sass_resource_transform(
     inline_style_language: Option<&str>,
     include_paths: &[String],
+    silence_deprecations: &[String],
     base_path: &AbsoluteFsPath,
     disable_external_sass: bool,
     track_partials: bool,
@@ -4071,8 +4712,10 @@ fn build_native_sass_resource_transform(
     overlay_fs: Arc<ProjectOverlayFileSystem>,
     compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
     sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
+    sass_warnings: Arc<Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>>,
     failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
 ) -> Option<Arc<ngrs_ngtsc::core::ResourceTransformFn>> {
+    let silence_owned: Vec<String> = silence_deprecations.to_vec();
     let inline_syntax = inline_style_language
         .map(|s| s.trim().to_ascii_lowercase())
         .and_then(|lang| match lang.as_str() {
@@ -4122,37 +4765,55 @@ fn build_native_sass_resource_transform(
                     return Ok(None);
                 }
 
-                let tracking_fs = TrackingSassFs::with_cache(
-                    Arc::clone(&shared_sass_cache),
-                    track_partials,
+                let mut file_load_paths = Vec::with_capacity(extra_paths.len() + 1);
+                if let Some(parent) = Path::new(res_file).parent() {
+                    file_load_paths.push(parent.to_path_buf());
+                }
+                file_load_paths.extend(extra_paths.iter().cloned());
+                let tracking_fs = TrackingSassFs::new_configured(
+                    Some(Arc::clone(&shared_sass_cache)),
+                    true,
                     Path::new(res_file).parent().map(Path::to_path_buf),
+                    file_load_paths.clone(),
+                    None,
                 );
-                let mut opts = grass_compiler::Options::default()
+                let sass_logger = CollectingSassLogger::default();
+                let opts = grass_compiler::Options::default()
                     .fs(&tracking_fs)
                     .style(grass_compiler::OutputStyle::Expanded)
-                    .logger(&grass_compiler::NullLogger);
-                if let Some(parent) = Path::new(res_file).parent() {
-                    opts = opts.load_path(parent);
-                }
-                for p in &extra_paths {
-                    opts = opts.load_path(p);
-                }
+                    .logger(&sass_logger)
+                    .load_paths(file_load_paths.as_slice());
 
                 match grass_compiler::from_path(res_file, &opts) {
                     Ok(css) => {
+                        let norm_style = normalize_forward_slashes(res_file);
+                        let canon_style = shared_sass_cache
+                            .canonicalize_cached(Path::new(res_file))
+                            .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
+                            .unwrap_or_else(|_| norm_style.clone());
+                        let partials: Vec<String> = tracking_fs
+                            .loaded
+                            .into_inner()
+                            .unwrap()
+                            .into_iter()
+                            .filter(|p| p != &norm_style && p != &canon_style)
+                            .collect();
+                        let style_warnings = collect_all_sass_warnings_for_compilation(
+                            res_file,
+                            Some(data),
+                            &partials,
+                            sass_logger.warnings.into_inner().unwrap(),
+                            &silence_owned,
+                        );
+                        {
+                            let mut warn_guard = sass_warnings.lock().unwrap();
+                            if style_warnings.is_empty() {
+                                warn_guard.shift_remove(&canon_style);
+                            } else {
+                                warn_guard.insert(canon_style.clone(), style_warnings);
+                            }
+                        }
                         if track_partials {
-                            let norm_style = normalize_forward_slashes(res_file);
-                            let canon_style = shared_sass_cache
-                                .canonicalize_cached(Path::new(res_file))
-                                .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
-                                .unwrap_or_else(|_| norm_style.clone());
-                            let partials: Vec<String> = tracking_fs
-                                .loaded
-                                .into_inner()
-                                .unwrap()
-                                .into_iter()
-                                .filter(|p| p != &norm_style && p != &canon_style)
-                                .collect();
                             {
                                 let mut styles_guard = compiled_styles.lock().unwrap();
                                 styles_guard.insert(norm_style.clone(), css.clone());
@@ -4168,7 +4829,6 @@ fn build_native_sass_resource_transform(
                                 }
                             }
                         } else if store_compiled_styles {
-                            let norm_style = normalize_forward_slashes(res_file);
                             compiled_styles
                                 .lock()
                                 .unwrap()
@@ -4188,23 +4848,25 @@ fn build_native_sass_resource_transform(
                 let Some(syntax) = inline_syntax else {
                     return Ok(None);
                 };
-                let tracking_fs = TrackingSassFs::with_cache(
-                    Arc::clone(&shared_sass_cache),
+                let mut file_load_paths = Vec::with_capacity(extra_paths.len() + 1);
+                if let Some(parent) = Path::new(&ctx.containing_file).parent() {
+                    file_load_paths.push(parent.to_path_buf());
+                }
+                file_load_paths.extend(extra_paths.iter().cloned());
+                let tracking_fs = TrackingSassFs::new_configured(
+                    Some(Arc::clone(&shared_sass_cache)),
                     false,
                     Path::new(&ctx.containing_file)
                         .parent()
                         .map(Path::to_path_buf),
+                    file_load_paths.clone(),
+                    None,
                 );
-                let mut opts = grass_compiler::Options::default()
+                let opts = grass_compiler::Options::default()
                     .fs(&tracking_fs)
                     .input_syntax(syntax)
-                    .logger(&grass_compiler::NullLogger);
-                if let Some(parent) = Path::new(&ctx.containing_file).parent() {
-                    opts = opts.load_path(parent);
-                }
-                for p in &extra_paths {
-                    opts = opts.load_path(p);
-                }
+                    .logger(&grass_compiler::NullLogger)
+                    .load_paths(file_load_paths.as_slice());
                 match grass_compiler::from_string(data.to_owned(), &opts) {
                     Ok(css) => Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css))),
                     Err(err) => Err(err.to_string()),
@@ -4565,6 +5227,7 @@ fn deduplicate_napi_diagnostics(
             converted.start,
             converted.length,
             converted.message.clone(),
+            converted.related_information.clone(),
         );
         if seen.insert(dedup_key) {
             diagnostics.push(converted);
@@ -4659,15 +5322,109 @@ fn napi_diagnostic_from_parse_error(err: &ParseError, code: i32) -> NgrsDiagnost
     };
     let file = (!err.span.start.file.url.is_empty()).then(|| err.span.start.file.url.clone());
 
+    let src_text = &err.span.start.file.content;
+    let line_starts = compute_ecma_line_starts(src_text);
+    let (_, _, character, char_len, line_text) =
+        compute_source_line_details(src_text, &line_starts, start, Some(length));
+
     NgrsDiagnostic {
         code,
         category,
         message,
         file,
         start: Some(start),
-        length: Some(length),
+        length: char_len.or(Some(length)),
         line: Some((err.span.start.line as u32).saturating_add(1)),
         column: Some((err.span.start.col as u32).saturating_add(1)),
+        character,
+        line_text,
+        source: Some("ngtsc".to_owned()),
+        plugin: Some("angular-compiler".to_owned()),
+        related_information: None,
+    }
+}
+
+fn compute_source_line_details(
+    text: &str,
+    line_starts: &[u32],
+    start_byte: u32,
+    byte_length: Option<u32>,
+) -> (
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<String>,
+) {
+    let text_len = text.len() as u32;
+    let clamped = start_byte.min(text_len) as usize;
+    let mut safe_start = clamped;
+    while safe_start > 0 && !text.is_char_boundary(safe_start) {
+        safe_start -= 1;
+    }
+    let (line_idx, _) = position_to_line_and_byte_offset(safe_start as u32, line_starts);
+    let line_start_byte = (line_starts[line_idx] as usize).min(text.len());
+    let line_end_byte = line_starts
+        .get(line_idx + 1)
+        .map_or(text.len(), |&s| (s as usize).min(text.len()));
+    let line_slice = &text[line_start_byte..line_end_byte];
+    let clean_line = line_slice.trim_end_matches(['\r', '\n']);
+    let prefix_end = safe_start.clamp(line_start_byte, line_start_byte + clean_line.len());
+    let char_col0 = text[line_start_byte..prefix_end].encode_utf16().count() as u32;
+    let char_len = byte_length.map(|bl| {
+        if bl == 0 {
+            return 0;
+        }
+        let raw_end = (safe_start + bl as usize).min(line_start_byte + clean_line.len());
+        let mut safe_end = raw_end;
+        while safe_end > prefix_end && !text.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        let u16_len = text[prefix_end..safe_end].encode_utf16().count() as u32;
+        u16_len.max(1)
+    });
+    (
+        Some((line_idx as u32).saturating_add(1)),
+        Some(char_col0.saturating_add(1)),
+        Some(char_col0),
+        char_len,
+        Some(clean_line.to_owned()),
+    )
+}
+
+fn napi_related_info_from_ng(
+    rel: &ngrs_ngtsc::diagnostics::NgRelatedInformation,
+    fs: &dyn FileSystem,
+) -> NgrsRelatedInformation {
+    let file = rel
+        .file
+        .map(|sf| sf.file_name().to_owned())
+        .or_else(|| rel.file_name.clone());
+    let (line, column, character, char_len, line_text) = if let Some(sf) = rel.file {
+        compute_source_line_details(
+            sf.text(),
+            sf.ecma_line_map(),
+            rel.start,
+            Some(rel.length),
+        )
+    } else if let Some(file_name) = &file
+        && let Ok(text) = fs.read_file(&fs.resolve(&[file_name.as_str()]))
+    {
+        let starts = compute_ecma_line_starts(&text);
+        compute_source_line_details(&text, &starts, rel.start, Some(rel.length))
+    } else {
+        (None, None, None, Some(rel.length), None)
+    };
+
+    NgrsRelatedInformation {
+        message: rel.message_text.clone(),
+        file,
+        start: Some(rel.start),
+        length: char_len.or(Some(rel.length)),
+        line,
+        column,
+        character,
+        line_text,
     }
 }
 
@@ -4677,32 +5434,29 @@ fn napi_diagnostic_from_ng(diag: &NgDiagnostic, fs: &dyn FileSystem) -> NgrsDiag
         .map(|sf| sf.file_name().to_owned())
         .or_else(|| diag.file_name.clone());
 
-    let (line, column) = match diag.start {
+    let (line, column, character, char_len, line_text) = match diag.start {
         Some(pos) => {
             if let Some(sf) = diag.file {
-                let text_len = sf.text().len() as u32;
-                let clamped = pos.min(text_len);
-                let (l, c) = position_to_line_and_byte_offset(clamped, sf.ecma_line_map());
-                (
-                    Some((l as u32).saturating_add(1)),
-                    Some(c.saturating_add(1)),
-                )
+                compute_source_line_details(sf.text(), sf.ecma_line_map(), pos, diag.length)
             } else if let Some(file_name) = &file
                 && let Ok(text) = fs.read_file(&fs.resolve(&[file_name.as_str()]))
             {
                 let starts = compute_ecma_line_starts(&text);
-                let clamped = pos.min(text.len() as u32);
-                let (l, c) = position_to_line_and_byte_offset(clamped, &starts);
-                (
-                    Some((l as u32).saturating_add(1)),
-                    Some(c.saturating_add(1)),
-                )
+                compute_source_line_details(&text, &starts, pos, diag.length)
             } else {
-                (None, None)
+                (None, None, None, diag.length, None)
             }
         }
-        None => (None, None),
+        None => (None, None, None, diag.length, None),
     };
+
+    let related_information = (!diag.related_information.is_empty()).then(|| {
+        diag.related_information
+            .iter()
+            .map(|r| napi_related_info_from_ng(r, fs))
+            .collect()
+    });
+    let source = (!diag.source.is_empty()).then(|| diag.source.to_owned());
 
     NgrsDiagnostic {
         code: diag.code,
@@ -4710,9 +5464,14 @@ fn napi_diagnostic_from_ng(diag: &NgDiagnostic, fs: &dyn FileSystem) -> NgrsDiag
         message: diag.flatten_message(),
         file,
         start: diag.start,
-        length: diag.length,
+        length: char_len.or(diag.length),
         line,
         column,
+        character,
+        line_text,
+        source,
+        plugin: Some("angular-compiler".to_owned()),
+        related_information,
     }
 }
 
@@ -6070,5 +6829,619 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             "in-memory entry_override should not duplicate entry path in loaded_files: {:?}",
             res.loaded_files
         );
+    }
+
+    #[test]
+    fn compile_sass_source_with_deps_resolves_explicit_css_and_scss_extensions_via_load_paths() {
+        let proj = TempProjectGuard::new("sass_explicit_ext_load_paths");
+        proj.write("node_modules/primeicons/fonts/primeicons.woff2", "FAKEWOFF2");
+        let primeicons_css = proj.write(
+            "node_modules/primeicons/primeicons.css",
+            "@font-face { font-family: 'primeicons'; src: url('./fonts/primeicons.woff2?v=7') format('woff2'); }\n.pi { speak: none; }\n",
+        );
+        proj.write(
+            "node_modules/primeflex/src/_variables.scss",
+            "$pf-gap: 12px;\n",
+        );
+        let primeflex_scss = proj.write(
+            "node_modules/primeflex/primeflex.scss",
+            "@import './src/variables';\n.flex-gap { gap: $pf-gap; }\n",
+        );
+        let ckeditor_css = proj.write(
+            "node_modules/ckeditor5/dist/ckeditor5.css",
+            ".ck-editor__editable { min-height: 120px; }\n",
+        );
+        let local_ck_scss = proj.write(
+            "src/app/shared/ui/ck-editor/ck-editor.scss",
+            ".ck-wrapper { border-radius: 6px; }\n",
+        );
+        let styles_entry = proj.os_fs.join_str(proj.dir.as_str(), &["src/styles.scss"]);
+
+        let source = r#"
+            @use 'primeicons/primeicons.css';
+            @use 'primeflex/primeflex.scss';
+            @use 'node_modules/ckeditor5/dist/ckeditor5.css';
+            @use 'src/app/shared/ui/ck-editor/ck-editor.scss';
+        "#;
+
+        let res = compile_sass_source_with_deps(
+            source.to_owned(),
+            styles_entry.as_str().to_owned(),
+            Some(vec![proj.dir.as_str().to_owned()]),
+            Some(false),
+            Some(false),
+        )
+        .expect("compile_sass_source_with_deps should resolve explicit .css/.scss via load_paths");
+
+        assert!(res.css.contains(".pi"), "expected primeicons CSS: {}", res.css);
+        assert!(
+            res.css.contains("../node_modules/primeicons/fonts/primeicons.woff2?v=7"),
+            "expected primeicons.woff2 url() rebased relative to src/styles.scss: {}",
+            res.css
+        );
+        assert!(res.css.contains("gap: 12px"), "expected primeflex SCSS: {}", res.css);
+        assert!(res.css.contains(".ck-editor__editable"), "expected ckeditor5 CSS: {}", res.css);
+        assert!(res.css.contains(".ck-wrapper"), "expected workspace-relative SCSS: {}", res.css);
+
+        for expected_file in [primeicons_css, primeflex_scss, ckeditor_css, local_ck_scss] {
+            let canon = normalize_forward_slashes(
+                &std::fs::canonicalize(expected_file.as_str())
+                    .unwrap()
+                    .to_string_lossy(),
+            );
+            assert!(
+                res.loaded_files.contains(&canon),
+                "expected {canon} in loaded_files, got: {:?}",
+                res.loaded_files
+            );
+        }
+    }
+
+    #[test]
+    fn ngrs_program_auto_detects_angular_19_and_supports_emit_on_error_for_dev_server() {
+        let proj = TempProjectGuard::new("ng19_compat_and_emit_on_error");
+        let core_v19_dts = DEFAULT_ANGULAR_CORE_DTS.replace(
+            "export declare function ɵassertType<T>(value: unknown): asserts value is T;",
+            "",
+        );
+        proj.write("node_modules/@angular/core/index.d.ts", &core_v19_dts);
+        proj.write(
+            "node_modules/@angular/core/package.json",
+            r#"{"name": "@angular/core", "version": "19.2.21", "typings": "./index.d.ts"}"#,
+        );
+        proj.write(
+            "__dom_stub.d.ts",
+            r#"
+            interface Event { target: EventTarget | null; }
+            interface EventTarget {}
+            interface KeyboardEvent extends Event { key: string; }
+            interface HTMLElementEventMap { input: Event; keyup: KeyboardEvent; }
+            interface HTMLElement extends EventTarget {
+                addEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: (ev: HTMLElementEventMap[K]) => any): void;
+                addEventListener(type: string, listener: (ev: Event) => void): void;
+            }
+            interface HTMLInputElement extends HTMLElement { value: string; }
+            interface HTMLElementTagNameMap { input: HTMLInputElement; }
+            declare var document: { createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K]; createElement(tag: string): HTMLElement; };
+            "#,
+        );
+        let app_ts = proj.write(
+            "src/app/app.component.ts",
+            r#"
+            import { Component, Directive, HostListener } from '@angular/core';
+
+            @Directive({ selector: '[appEnter]' })
+            export class EnterDirective {
+                @HostListener('keyup.enter', ['$event'])
+                onEnter(event: KeyboardEvent) {}
+            }
+
+            @Component({
+                selector: 'app-root',
+                imports: [EnterDirective],
+                template: `<input appEnter (input)="onInput($event)" />`,
+            })
+            export class AppComponent {
+                onInput(_ev: Event) {}
+            }
+            "#,
+        );
+        let broken_svc_ts = proj.write(
+            "src/app/broken.service.ts",
+            r#"
+            import { Injectable } from '@angular/core';
+
+            @Injectable({ providedIn: 'root' })
+            export class BrokenService {
+                getItem<T>(): T {
+                    return 'not-assignable-to-T';
+                }
+            }
+            "#,
+        );
+        let tsconfig = proj.write(
+            "tsconfig.json",
+            r#"{
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "ES2022",
+                    "moduleResolution": "bundler",
+                    "strict": true,
+                    "noLib": true,
+                    "experimentalDecorators": true
+                },
+                "angularCompilerOptions": {
+                    "strictTemplates": true
+                },
+                "files": ["__dom_stub.d.ts", "src/app/app.component.ts", "src/app/broken.service.ts"]
+            }"#,
+        );
+
+        let mut compiler = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                hmr: Some(true),
+                emit_dts: Some(false),
+                emit_on_error: Some(true),
+                single_threaded: Some(true),
+                ..NgrsProgramOptions::default()
+            }),
+            false,
+        )
+        .expect("NgrsProgram::open_internal should succeed on Angular 19 project");
+
+        let diags = compiler.get_diagnostics();
+        // Zero false-positive `ɵassertType` or `@HostListener('keyup.enter')` diagnostics!
+        assert!(
+            !diags.iter().any(|d| d.message.contains("ɵassertType")),
+            "Angular 19 project must NOT emit ɵassertType errors, got: {diags:#?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.message.contains("KeyboardEvent")),
+            "Angular 19 project must NOT type-check host bindings by default, got: {diags:#?}"
+        );
+        // Real user TS2322 error in `broken.service.ts` IS still reported!
+        assert!(
+            diags.iter().any(|d| d.code == 2322),
+            "expected TS2322 from BrokenService, got: {diags:#?}"
+        );
+
+        // And with `emit_on_error: Some(true)`, Ivy JS IS still emitted for dev-server!
+        let app_js = compiler
+            .get_emitted_js(app_ts.as_str().to_owned())
+            .expect("AppComponent Ivy JS should still be emitted when emit_on_error is true");
+        assert!(app_js.contains("ɵcmp"), "expected compiled Ivy ɵcmp in AppComponent JS:\n{app_js}");
+        let svc_js = compiler
+            .get_emitted_js(broken_svc_ts.as_str().to_owned())
+            .expect("BrokenService Ivy JS should still be emitted when emit_on_error is true");
+        assert!(svc_js.contains("ɵprov"), "expected compiled Ivy ɵprov in BrokenService JS:\n{svc_js}");
+    }
+
+    #[test]
+    fn two_way_binding_with_safe_navigation_emits_valid_lhs_for_ng19_and_ng22() {
+        for (version, expect_legacy) in [("19.2.21", true), ("22.0.0", false)] {
+            let proj = TempProjectGuard::new(&format!("safe_twoway_{version}"));
+            proj.write("node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS);
+            proj.write(
+                "node_modules/@angular/core/package.json",
+                &format!(
+                    r#"{{"name": "@angular/core", "version": "{version}", "typings": "./index.d.ts"}}"#
+                ),
+            );
+            proj.write(
+                "__dom_stub.d.ts",
+                r#"
+                interface Event {}
+                interface HTMLElement {}
+                "#,
+            );
+            let step_ts = proj.write(
+                "src/app/step.component.ts",
+                r#"
+                import { Component, Directive, EventEmitter, Input, Output } from '@angular/core';
+
+                @Directive({ selector: '[appModel]' })
+                export class ModelDirective {
+                    @Input() appModel: string = '';
+                    @Output() appModelChange = new EventEmitter<string>();
+                }
+
+                export interface StepModel {
+                    restApiInfo?: { _headers: string; _body: string };
+                }
+
+                @Component({
+                    selector: 'app-step',
+                    imports: [ModelDirective],
+                    template: `
+                        @if (step) {
+                            <input [(appModel)]="step?.restApiInfo!._headers" (click)="step?.restApiInfo!._body = 'x'" />
+                        }
+                    `,
+                })
+                export class StepComponent {
+                    step?: StepModel;
+                }
+                "#,
+            );
+            let tsconfig = proj.write(
+                "tsconfig.json",
+                r#"{
+                    "compilerOptions": {
+                        "target": "ES2022",
+                        "module": "ES2022",
+                        "moduleResolution": "bundler",
+                        "strict": true,
+                        "noLib": true,
+                        "experimentalDecorators": true
+                    },
+                    "angularCompilerOptions": {
+                        "strictTemplates": true
+                    },
+                    "files": ["__dom_stub.d.ts", "src/app/step.component.ts"]
+                }"#,
+            );
+
+            let compiler = NgrsProgram::open_internal(
+                tsconfig.as_str().to_owned(),
+                Some(NgrsProgramOptions {
+                    hmr: Some(false),
+                    emit_dts: Some(false),
+                    emit_on_error: Some(true),
+                    single_threaded: Some(true),
+                    ..NgrsProgramOptions::default()
+                }),
+                false,
+            )
+            .expect("NgrsProgram::open_internal should succeed");
+
+            let step_js = compiler
+                .get_emitted_js(step_ts.as_str().to_owned())
+                .expect("StepComponent JS should be emitted");
+
+            // Must NEVER emit invalid JS optional chain on assignment LHS (`?.restApiInfo._headers =`)!
+            assert!(
+                !step_js.contains("?.restApiInfo._headers =")
+                    && !step_js.contains("?.restApiInfo._body ="),
+                "must never emit unparenthesized optional chain on assignment LHS:\n{step_js}"
+            );
+            if expect_legacy {
+                assert!(
+                    step_js.contains("== null ? null :") && step_js.contains(")._headers = $event)"),
+                    "expected legacy null-safe ternary parenthesized receiver on Ng 19:\n{step_js}"
+                );
+                assert!(
+                    step_js.contains(")._body = \"x\""),
+                    "expected parenthesized legacy receiver for click assignment on Ng 19:\n{step_js}"
+                );
+            } else {
+                assert!(
+                    step_js.contains("?.restApiInfo)._headers = $event)"),
+                    "expected parenthesized optional-chain receiver `(x?.restApiInfo)._headers = $event` on Ng 22:\n{step_js}"
+                );
+                assert!(
+                    step_js.contains("?.restApiInfo)._body = \"x\""),
+                    "expected parenthesized optional-chain receiver `(x?.restApiInfo)._body = \"x\"` on Ng 22:\n{step_js}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_threaded_watch_rebuild_stress_never_dangles_scratch_arenas() {
+        let proj = TempProjectGuard::new("mt_watch_rebuild_scratch_stress");
+        proj.write("node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS);
+        proj.write(
+            "node_modules/@angular/core/package.json",
+            r#"{"name": "@angular/core", "version": "19.2.21", "typings": "./index.d.ts"}"#,
+        );
+        proj.write(
+            "__dom_stub.d.ts",
+            r#"
+            interface Event {}
+            interface HTMLElement {}
+            "#,
+        );
+
+        // Shared generic directive exercising `SharedTcbAdapterCache` + `TransplantedType` + `temp_print`
+        // across parallel worker chunks (`jobs.len() > 2`).
+        proj.write(
+            "src/app/shared.directive.ts",
+            r#"
+            import { Directive, Input } from '@angular/core';
+
+            export interface BadgeConfig<T> {
+                label: string;
+                payload: T;
+            }
+
+            @Directive({ selector: '[appBadge]' })
+            export class BadgeDirective<T = number> {
+                @Input() appBadge!: BadgeConfig<T>;
+            }
+            "#,
+        );
+
+        let broken_svc = proj.write(
+            "src/app/broken.service.ts",
+            r#"
+            import { Injectable } from '@angular/core';
+
+            @Injectable({ providedIn: 'root' })
+            export class BrokenService {
+                read<T>(): T {
+                    return 'broken-initial-return';
+                }
+            }
+            "#,
+        );
+
+        let mut comp_ts_paths = Vec::new();
+        let mut comp_html_paths = Vec::new();
+        let mut files_json = vec![
+            "\"__dom_stub.d.ts\"".to_owned(),
+            "\"src/app/shared.directive.ts\"".to_owned(),
+            "\"src/app/broken.service.ts\"".to_owned(),
+        ];
+
+        for idx in 0..12 {
+            let rel_html = format!("src/app/cmp_{idx}.component.html");
+            let rel_ts = format!("src/app/cmp_{idx}.component.ts");
+            let abs_html = proj.write(
+                &rel_html,
+                &format!(
+                    r#"<div [appBadge]="{{ label: title, payload: {idx} }}">{{{{ title }}}}</div>"#
+                ),
+            );
+            let abs_ts = proj.write(
+                &rel_ts,
+                &format!(
+                    r#"
+                    import {{ Component }} from '@angular/core';
+                    import {{ BadgeDirective }} from './shared.directive';
+
+                    @Component({{
+                        selector: 'app-cmp-{idx}',
+                        imports: [BadgeDirective],
+                        templateUrl: './cmp_{idx}.component.html',
+                    }})
+                    export class Cmp{idx}Component {{
+                        title = 'init-{idx}';
+                    }}
+                    "#
+                ),
+            );
+            comp_html_paths.push(abs_html);
+            comp_ts_paths.push(abs_ts);
+            files_json.push(format!("\"{rel_ts}\""));
+        }
+
+        let tsconfig = proj.write(
+            "tsconfig.json",
+            &format!(
+                r#"{{
+                    "compilerOptions": {{
+                        "target": "ES2022",
+                        "module": "ES2022",
+                        "moduleResolution": "bundler",
+                        "strict": true,
+                        "noLib": true,
+                        "experimentalDecorators": true
+                    }},
+                    "angularCompilerOptions": {{
+                        "strictTemplates": true
+                    }},
+                    "files": [{}]
+                }}"#,
+                files_json.join(", ")
+            ),
+        );
+
+        let mut compiler = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                hmr: Some(true),
+                emit_dts: Some(false),
+                emit_on_error: Some(true),
+                single_threaded: Some(false),
+                ..NgrsProgramOptions::default()
+            }),
+            false,
+        )
+        .expect("initial multi-threaded open should succeed");
+
+        assert!(
+            compiler.get_diagnostics().iter().any(|d| d.code == 2322),
+            "expected initial TS2322 from BrokenService"
+        );
+
+        // Hammer 10 consecutive multi-threaded incremental rebuilds across `.ts` and `.html` edits!
+        for round in 0..10 {
+            let idx = round % comp_ts_paths.len();
+            if round % 2 == 0 {
+                std::fs::write(
+                    comp_ts_paths[idx].as_str(),
+                    format!(
+                        r#"
+                        import {{ Component }} from '@angular/core';
+                        import {{ BadgeDirective }} from './shared.directive';
+
+                        @Component({{
+                            selector: 'app-cmp-{idx}',
+                            imports: [BadgeDirective],
+                            templateUrl: './cmp_{idx}.component.html',
+                        }})
+                        export class Cmp{idx}Component {{
+                            title = 'round-{round}';
+                        }}
+                        "#
+                    ),
+                )
+                .unwrap();
+                let res = compiler.rebuild(vec![comp_ts_paths[idx].as_str().to_owned()]);
+                assert!(
+                    compiler
+                        .get_emitted_js(comp_ts_paths[idx].as_str().to_owned())
+                        .is_some_and(|js| js.contains(&format!("round-{round}"))),
+                    "round {round}: expected updated JS for Cmp{idx}Component, diags={:?}",
+                    res.diagnostics
+                );
+            } else {
+                std::fs::write(
+                    comp_html_paths[idx].as_str(),
+                    format!(
+                        r#"<div [appBadge]="{{ label: title, payload: {round} }}">round-{round}: {{{{ title }}}}</div>"#
+                    ),
+                )
+                .unwrap();
+                let res = compiler.rebuild(vec![comp_html_paths[idx].as_str().to_owned()]);
+                assert!(
+                    compiler
+                        .get_emitted_js(comp_ts_paths[idx].as_str().to_owned())
+                        .is_some_and(|js| js.contains(&format!("round-{round}:"))),
+                    "round {round}: expected updated template JS for Cmp{idx}Component, diags={:?}",
+                    res.diagnostics
+                );
+            }
+        }
+
+        // Finally fix `broken.service.ts` and verify clean `exit_code == 0` recovery!
+        std::fs::write(
+            broken_svc.as_str(),
+            r#"
+            import { Injectable } from '@angular/core';
+
+            @Injectable({ providedIn: 'root' })
+            export class BrokenService {
+                read<T>(fallback: T): T {
+                    return fallback;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let recovered = compiler.rebuild(vec![broken_svc.as_str().to_owned()]);
+        assert_eq!(
+            recovered.exit_code, 0,
+            "expected clean recovery after fixing BrokenService, got: {:#?}",
+            recovered.diagnostics
+        );
+    }
+
+    #[test]
+    fn napi_diagnostics_expose_related_info_source_line_text_and_sass_deprecation_warnings() {
+        let dir = TempProjectGuard::new("napi-rich-diags");
+        dir.write("node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS);
+        dir.write(
+            "node_modules/@angular/core/package.json",
+            r#"{ "name": "@angular/core", "version": "19.2.15", "typings": "./index.d.ts" }"#,
+        );
+        let tsconfig = dir.write(
+            "tsconfig.json",
+            r#"{
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "ES2022",
+                    "moduleResolution": "bundler",
+                    "experimentalDecorators": true,
+                    "strict": true
+                },
+                "angularCompilerOptions": {
+                    "strictTemplates": true
+                },
+                "files": ["src/app.ts"]
+            }"#,
+        );
+        dir.write(
+            "src/app.html",
+            "<div><used-cmp></used-cmp>{{ selectedImage?.id }}</div>\n",
+        );
+        dir.write(
+            "src/app.scss",
+            "$primary: #0252c6;\n.btn {\n  background: darken($primary, 8%);\n}\n",
+        );
+        dir.write(
+            "src/app.ts",
+            r#"import { Component } from '@angular/core';
+
+@Component({
+  selector: 'used-cmp',
+  standalone: true,
+  template: '<span>ok</span>',
+})
+export class UsedCmp {}
+
+@Component({
+  selector: 'unused-cmp',
+  standalone: true,
+  template: '<span>unused</span>',
+})
+export class UnusedCmp {}
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [UsedCmp, UnusedCmp],
+  templateUrl: './app.html',
+  styleUrl: './app.scss',
+})
+export class AppComponent {
+  selectedImage!: { id: string };
+}
+"#,
+        );
+
+        let mut prog = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                hmr: Some(true),
+                track_resources: Some(true),
+                emit_on_error: Some(true),
+                ..NgrsProgramOptions::default()
+            }),
+            false,
+        )
+        .expect("NgrsProgram::open_internal succeeded");
+
+        let diags = prog.get_diagnostics();
+
+        // 1. TS-998113 (`source != "ngtsc"`)
+        let unused = diags
+            .iter()
+            .find(|d| d.code == -998113)
+            .expect("expected -998113 UnusedStandaloneImports");
+        assert_ne!(unused.source.as_deref(), Some("ngtsc"));
+        assert!(
+            unused
+                .line_text
+                .as_deref()
+                .is_some_and(|l| l.contains("UnusedCmp"))
+        );
+
+        // 2. NG8107 (`source == "ngtsc"`, with `relatedInformation` pointing to `templateUrl: './app.html'`)
+        let opt_chain = diags
+            .iter()
+            .find(|d| d.code == -998107)
+            .expect("expected -998107 OptionalChainNotNullable");
+        assert_eq!(opt_chain.source.as_deref(), Some("ngtsc"));
+        let rel = opt_chain
+            .related_information
+            .as_ref()
+            .expect("expected relatedInformation on external template NG8107");
+        assert!(
+            rel.iter()
+                .any(|r| r.message.contains("occurs in the template of component AppComponent.")),
+            "expected template relatedInformation, got: {rel:#?}"
+        );
+
+        // 3. Two `[plugin angular-sass]` Deprecation warnings on `darken($primary, 8%)`
+        let sass_warns: Vec<_> = diags
+            .iter()
+            .filter(|d| d.plugin.as_deref() == Some("angular-sass"))
+            .collect();
+        assert_eq!(sass_warns.len(), 2, "expected 2 sass deprecation warnings, got: {diags:#?}");
+        assert_eq!(sass_warns[0].message, "Deprecation");
+        assert_eq!(sass_warns[0].line, Some(3));
+        assert_eq!(sass_warns[0].character, Some(14));
     }
 }

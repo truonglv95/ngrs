@@ -30,6 +30,7 @@ fn linker_synthetic_source_file() -> P<SourceFile> {
     LINKER_SYNTHETIC_SOURCE_FILE.with(|slot| {
         let mut borrow = slot.borrow_mut();
         *borrow.get_or_insert_with(|| {
+            let _arena_guard = tsrs_core::arena::enter_thread_arena();
             let opts = SourceFileParseOptions {
                 file_name: "/__ngrs_linker_synthetic__.js".to_owned(),
                 path: tsrs_core::tspath::Path::new("/__ngrs_linker_synthetic__.js"),

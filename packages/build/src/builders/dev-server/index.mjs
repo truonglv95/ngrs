@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { angular, formatDiagnostics } from '@ngrs/vite';
+import { angular, formatEsbuildDiagnostics, isRolldownVite } from '@ngrs/vite';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { lookup as lookupMimeType } from 'mrmime';
 import { createLogger as createViteLogger, createServer } from 'vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
@@ -36,13 +38,196 @@ const RESOLVED_POLYFILLS_ID = '\0ngrs:dev-polyfills.js';
 const RESOLVED_ENTRY_ID = '\0ngrs:dev-entry.js';
 
 const STATIC_IMPORT_RE =
-  /(?:^|[\n;])\s*(?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
-const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  /(?:^|[\n;])\s*(?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 const INLINE_MAP_TAIL_RE =
   /\n?\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,[A-Za-z0-9+/=]+\s*$/;
+const IGNORED_BASEURL_DIRS = new Set(['node_modules', 'dist', 'out-tsc', 'coverage', '.git']);
 
 function shortHash(text) {
   return createHash('sha256').update(text).digest('hex').slice(0, 8).toUpperCase();
+}
+
+function resolveExtendedTsconfigFile(fromConfigPath, extendsSpec) {
+  if (!extendsSpec || typeof extendsSpec !== 'string') return null;
+  const fromDir = path.dirname(fromConfigPath);
+  if (extendsSpec.startsWith('.') || path.isAbsolute(extendsSpec)) {
+    const base = path.resolve(fromDir, extendsSpec);
+    for (const candidate of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+  try {
+    const req = createRequire(fromConfigPath);
+    return req.resolve(extendsSpec);
+  } catch {
+    return null;
+  }
+}
+
+function loadDevServerTsconfigPathMappings(tsconfigFile, visited = new Set()) {
+  if (!tsconfigFile) return [];
+  const absConfig = path.resolve(tsconfigFile);
+  if (visited.has(absConfig) || !fs.existsSync(absConfig)) {
+    return [];
+  }
+  visited.add(absConfig);
+
+  let parsed;
+  try {
+    parsed = parseJsonc(fs.readFileSync(absConfig, 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return [];
+  }
+
+  let inherited = [];
+  if (typeof parsed.extends === 'string') {
+    const parent = resolveExtendedTsconfigFile(absConfig, parsed.extends);
+    if (parent) inherited = loadDevServerTsconfigPathMappings(parent, visited);
+  } else if (Array.isArray(parsed.extends)) {
+    for (const ext of parsed.extends) {
+      const parent = resolveExtendedTsconfigFile(absConfig, ext);
+      if (parent) inherited.push(...loadDevServerTsconfigPathMappings(parent, visited));
+    }
+  }
+
+  const configDir = path.dirname(absConfig);
+  const opts = parsed.compilerOptions || {};
+  const hasExplicitBaseUrl = typeof opts.baseUrl === 'string' && opts.baseUrl.length > 0;
+  const rawPaths = opts.paths;
+  if ((!rawPaths || typeof rawPaths !== 'object') && !hasExplicitBaseUrl) {
+    return inherited;
+  }
+
+  const baseDir = hasExplicitBaseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
+  const own = [];
+  if (rawPaths && typeof rawPaths === 'object') {
+    for (const [pattern, targets] of Object.entries(rawPaths)) {
+      if (!Array.isArray(targets) || targets.length === 0) continue;
+      const starIdx = pattern.indexOf('*');
+      own.push({
+        pattern,
+        hasWildcard: starIdx !== -1,
+        prefix: starIdx === -1 ? pattern : pattern.slice(0, starIdx),
+        suffix: starIdx === -1 ? '' : pattern.slice(starIdx + 1),
+        targets: targets
+          .filter((t) => typeof t === 'string')
+          .map((t) => path.resolve(baseDir, t)),
+      });
+    }
+  }
+
+  if (hasExplicitBaseUrl && fs.existsSync(baseDir)) {
+    try {
+      for (const dirent of fs.readdirSync(baseDir, { withFileTypes: true })) {
+        if (!dirent.isDirectory()) continue;
+        const dirName = dirent.name;
+        if (dirName.startsWith('.') || IGNORED_BASEURL_DIRS.has(dirName)) continue;
+        own.push({
+          pattern: `${dirName}/*`,
+          hasWildcard: true,
+          prefix: `${dirName}/`,
+          suffix: '',
+          targets: [path.resolve(baseDir, dirName, '*')],
+        });
+      }
+    } catch {
+      // Ignore unreadable baseUrl directory
+    }
+  }
+
+  return [...own, ...inherited];
+}
+
+function resolveCandidateTargetFile(absCandidate, replacementMap) {
+  const candidates = [absCandidate];
+  if (/\.[cm]?js$/.test(absCandidate)) {
+    candidates.push(absCandidate.replace(/\.[cm]?js$/, '.ts'));
+    candidates.push(absCandidate.replace(/\.[cm]?js$/, '.mts'));
+  } else if (!path.extname(absCandidate) || !/\.[cm]?[jt]sx?$/.test(absCandidate)) {
+    candidates.push(
+      `${absCandidate}.ts`,
+      `${absCandidate}.tsx`,
+      `${absCandidate}.mts`,
+      `${absCandidate}.js`,
+      `${absCandidate}.mjs`,
+      path.join(absCandidate, 'index.ts'),
+      path.join(absCandidate, 'index.js'),
+    );
+  }
+  for (const cand of candidates) {
+    const replaced = replacementMap.get(cand) ?? cand;
+    if (fs.existsSync(replaced) && fs.statSync(replaced).isFile()) {
+      return replaced;
+    }
+  }
+  return null;
+}
+
+function resolveProjectImportSpecifier(fromFile, specifier, replacementMap, tsconfigMappings) {
+  if (!specifier || specifier.startsWith('\0')) {
+    return null;
+  }
+  if (specifier.startsWith('.')) {
+    return resolveCandidateTargetFile(
+      path.resolve(path.dirname(fromFile), specifier),
+      replacementMap,
+    );
+  }
+  for (const entry of tsconfigMappings) {
+    if (!entry.hasWildcard) {
+      if (specifier !== entry.pattern) continue;
+      for (const targetAbs of entry.targets) {
+        const hit = resolveCandidateTargetFile(targetAbs, replacementMap);
+        if (hit) return hit;
+      }
+    } else if (
+      specifier.startsWith(entry.prefix) &&
+      specifier.endsWith(entry.suffix) &&
+      specifier.length >= entry.prefix.length + entry.suffix.length
+    ) {
+      const matchedWildcard = specifier.slice(
+        entry.prefix.length,
+        specifier.length - entry.suffix.length,
+      );
+      for (const targetPattern of entry.targets) {
+        const substituted = targetPattern.replace('*', matchedWildcard);
+        const hit = resolveCandidateTargetFile(substituted, replacementMap);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveNodeModulesPolyfillBytes(specifier, workspaceRoot, projectRoot, seenFiles) {
+  const anchorFiles = [
+    projectRoot ? path.join(projectRoot, 'package.json') : null,
+    path.join(workspaceRoot, 'package.json'),
+  ].filter((p) => p && fs.existsSync(p));
+
+  for (const anchor of anchorFiles) {
+    try {
+      const req = createRequire(anchor);
+      const resolved = req.resolve(specifier);
+      if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        if (seenFiles.has(resolved)) {
+          return 0;
+        }
+        seenFiles.add(resolved);
+        return fs.statSync(resolved).size;
+      }
+    } catch {
+      // Try next anchor
+    }
+  }
+  return 0;
 }
 
 function pathnameWithoutBasePath(rawUrl, basePath) {
@@ -95,15 +280,38 @@ function resolveLocalModulePath(fromFile, specifier, replacementMap) {
   return null;
 }
 
+function hashOrderedModules(modules, inspectModule) {
+  const hasher = createHash('sha1');
+  const sorted = [...modules].sort();
+  for (let i = 0; i < sorted.length; i++) {
+    const mod = sorted[i];
+    hasher.update(mod).update('\0').update(inspectModule(mod).hash).update('\n');
+  }
+  return hasher.digest('hex');
+}
+
 /**
- * Computes initial dev-mode bundle statistics (`Initial chunk files` + `Lazy chunk files`) in
- * sub-millisecond time directly from `NgrsProgram`'s warm emitted JS graph + global entries.
+ * Computes dev-mode bundle statistics (`Initial chunk files` + `Lazy chunk files`) along with
+ * deterministic SHA-1 chunk content hashes directly from `NgrsProgram`'s warm emitted JS graph +
+ * global entries. When `statsOptions.cachedGlobalStyleStats` is provided, skips recompiling global
+ * stylesheets so incremental `.ts` / `.html` diffing runs in ~0.5–1.5ms.
  */
-async function collectDevServerInitialStats(compiler, appOptions) {
+async function collectDevServerInitialStats(
+  compiler,
+  appOptions,
+  onStyleDiagnostics,
+  statsOptions = {},
+) {
   const replacementMap = new Map();
   for (const rep of appOptions.fileReplacements || []) {
     replacementMap.set(path.resolve(rep.replace), path.resolve(rep.with));
   }
+  const tsconfigMappings =
+    statsOptions.tsconfigMappings ||
+    loadDevServerTsconfigPathMappings(
+      appOptions.tsconfigPath || path.join(appOptions.workspaceRoot, 'tsconfig.app.json'),
+    );
+  const polyfillPkgBytesCache = statsOptions.polyfillPkgBytesCache || null;
 
   const moduleInfoCache = new Map();
   function inspectModule(absFile) {
@@ -121,22 +329,39 @@ async function collectDevServerInitialStats(compiler, appOptions) {
     }
     const cleanCode = (rawCode || '').replace(INLINE_MAP_TAIL_RE, '\n');
     const size = Buffer.byteLength(cleanCode, 'utf8');
+    const hash = createHash('sha1').update(cleanCode).digest('hex');
     const staticImports = [];
     const dynamicImports = [];
+    const bareImports = [];
 
     STATIC_IMPORT_RE.lastIndex = 0;
     let m;
     while ((m = STATIC_IMPORT_RE.exec(cleanCode)) !== null) {
-      const target = resolveLocalModulePath(resolved, m[1], replacementMap);
-      if (target) staticImports.push(target);
+      const spec = m[1];
+      const target = resolveProjectImportSpecifier(
+        resolved,
+        spec,
+        replacementMap,
+        tsconfigMappings,
+      );
+      if (target) {
+        staticImports.push(target);
+      } else if (!spec.startsWith('.') && !path.isAbsolute(spec)) {
+        bareImports.push(spec);
+      }
     }
     DYNAMIC_IMPORT_RE.lastIndex = 0;
     while ((m = DYNAMIC_IMPORT_RE.exec(cleanCode)) !== null) {
-      const target = resolveLocalModulePath(resolved, m[1], replacementMap);
+      const target = resolveProjectImportSpecifier(
+        resolved,
+        m[1],
+        replacementMap,
+        tsconfigMappings,
+      );
       if (target) dynamicImports.push(target);
     }
 
-    const info = { file: resolved, size, staticImports, dynamicImports };
+    const info = { file: resolved, size, hash, staticImports, dynamicImports, bareImports };
     moduleInfoCache.set(resolved, info);
     return info;
   }
@@ -213,11 +438,29 @@ async function collectDevServerInitialStats(compiler, appOptions) {
     browserStats.push({
       initial: true,
       stats: ['main.js', 'main', mainBytes, '-'],
+      hash: hashOrderedModules(mainModules, inspectModule),
     });
   }
 
   if (appOptions.polyfills.length > 0) {
     let polyBytes = 0;
+    const polyHasher = createHash('sha1');
+    const seenPolyPkgFiles = new Set();
+    const resolveCachedPolyPkg = (bareSpec) => {
+      if (polyfillPkgBytesCache?.has(bareSpec)) {
+        return polyfillPkgBytesCache.get(bareSpec);
+      }
+      const bytes = resolveNodeModulesPolyfillBytes(
+        bareSpec,
+        appOptions.workspaceRoot,
+        appOptions.projectRoot,
+        seenPolyPkgFiles,
+      );
+      if (polyfillPkgBytesCache && seenPolyPkgFiles.size <= 1) {
+        polyfillPkgBytesCache.set(bareSpec, bytes);
+      }
+      return bytes;
+    };
     for (const spec of appOptions.polyfills) {
       const resolved = resolvePolyfillImportSpecifier(
         spec,
@@ -225,44 +468,64 @@ async function collectDevServerInitialStats(compiler, appOptions) {
         appOptions.projectRoot,
       );
       if (
-        !resolved.includes('/node_modules/') &&
+        !/[\\/]node_modules[\\/]/.test(resolved) &&
         fs.existsSync(resolved) &&
         fs.statSync(resolved).isFile()
       ) {
-        polyBytes += inspectModule(resolved).size || fs.statSync(resolved).size;
+        const info = inspectModule(resolved);
+        polyBytes += info.size || fs.statSync(resolved).size;
+        polyHasher.update(resolved).update(':').update(info.hash).update('\n');
+        for (const bareSpec of info.bareImports || []) {
+          const b = resolveCachedPolyPkg(bareSpec);
+          polyBytes += b;
+          polyHasher.update(bareSpec).update(':').update(String(b)).update('\n');
+        }
       } else {
-        polyBytes += Buffer.byteLength(`import ${JSON.stringify(spec)};\n`, 'utf8');
+        const pkgSize = resolveCachedPolyPkg(spec);
+        const eff = pkgSize || Buffer.byteLength(`import ${JSON.stringify(spec)};\n`, 'utf8');
+        polyBytes += eff;
+        polyHasher.update(spec).update(':').update(String(eff)).update('\n');
       }
     }
     browserStats.push({
       initial: true,
       stats: ['polyfills.js', 'polyfills', polyBytes, '-'],
+      hash: polyHasher.digest('hex'),
     });
   }
 
-  // Global styles (compiled in dev mode without minification)
-  const devAppOpts = {
-    ...appOptions,
-    optimization: {
-      ...appOptions.optimization,
-      scripts: false,
-      styles: { ...appOptions.optimization.styles, minify: false },
-    },
-  };
-  for (const styleBundle of appOptions.globalStyles) {
-    try {
-      const css = await compileGlobalStyleBundle(styleBundle, devAppOpts);
-      browserStats.push({
-        initial: styleBundle.initial,
-        stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(css, 'utf8'), '-'],
-      });
-    } catch {
-      // Style error will surface on request/diagnostics
+  // Global styles (compiled in dev mode without minification, or reused from cache when unchanged)
+  if (Array.isArray(statsOptions.cachedGlobalStyleStats)) {
+    browserStats.push(...statsOptions.cachedGlobalStyleStats);
+  } else {
+    const devAppOpts = {
+      ...appOptions,
+      optimization: {
+        ...appOptions.optimization,
+        scripts: false,
+        styles: { ...appOptions.optimization.styles, minify: false },
+      },
+    };
+    for (const styleBundle of appOptions.globalStyles) {
+      try {
+        const css = await compileGlobalStyleBundle(styleBundle, devAppOpts, onStyleDiagnostics);
+        browserStats.push({
+          initial: styleBundle.initial,
+          stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(css, 'utf8'), '-'],
+          hash: createHash('sha1').update(css).digest('hex'),
+          isGlobalStyle: true,
+        });
+      } catch (err) {
+        if (statsOptions.styleErrors) {
+          statsOptions.styleErrors.push(err instanceof Error ? err.message : String(err));
+        }
+      }
     }
   }
 
   for (const scriptBundle of appOptions.globalScripts) {
     let scriptBytes = 0;
+    const scriptHasher = createHash('sha1');
     for (const rawFile of scriptBundle.files) {
       const abs = resolvePolyfillImportSpecifier(
         rawFile,
@@ -270,7 +533,9 @@ async function collectDevServerInitialStats(compiler, appOptions) {
         appOptions.projectRoot,
       );
       try {
-        scriptBytes += fs.statSync(abs).size;
+        const st = fs.statSync(abs);
+        scriptBytes += st.size;
+        scriptHasher.update(abs).update(':').update(`${st.size}-${st.mtimeMs}`).update('\n');
       } catch {
         // Ignore missing file here
       }
@@ -278,6 +543,7 @@ async function collectDevServerInitialStats(compiler, appOptions) {
     browserStats.push({
       initial: scriptBundle.initial,
       stats: [`${scriptBundle.name}.js`, scriptBundle.name, scriptBytes, '-'],
+      hash: scriptHasher.digest('hex'),
     });
   }
 
@@ -303,6 +569,7 @@ async function collectDevServerInitialStats(compiler, appOptions) {
       browserStats.push({
         initial: false,
         stats: [`chunk-${shortHash(key)}.js`, '-', bytes, '-'],
+        hash: hashOrderedModules(mods, inspectModule),
       });
     }
   }
@@ -310,9 +577,11 @@ async function collectDevServerInitialStats(compiler, appOptions) {
   // Named lazy route chunks
   for (const [lazyEntry, sub] of lazySubgraphs.entries()) {
     let bytes = 0;
+    const exclusiveMods = [];
     for (const mod of sub) {
       if (!sharedModuleSet.has(mod)) {
         bytes += inspectModule(mod).size;
+        exclusiveMods.push(mod);
       }
     }
     if (bytes > 0) {
@@ -321,6 +590,7 @@ async function collectDevServerInitialStats(compiler, appOptions) {
       browserStats.push({
         initial: false,
         stats: [chunkFile, chunkName, bytes, '-'],
+        hash: hashOrderedModules(exclusiveMods, inspectModule),
       });
     }
   }
@@ -686,19 +956,107 @@ export async function startDevServer(
   const clearScreen = Boolean(serveOptions.clearScreen ?? appOptions.clearScreen ?? false);
   const startTime = performance.now();
 
+  if (
+    appOptions.aot !== false &&
+    serveOptions.liveReload !== false &&
+    serveOptions.hmr !== false
+  ) {
+    logger.warn('Component HMR has been enabled, see https://angular.dev/hmr for more info.');
+  }
+
   let activeCompiler = null;
   let initialDiagnostics = [];
+  let globalStyleDiagnostics = [];
   let serverReady = false;
+  let serverAnnounced = false;
+  let hadError = false;
+  let resolvedServerUrl = '';
+  let resolvedPort = serveOptions.port;
+  let activeViteServer = null;
 
   const logFormattedDiagnostics = (diags) => {
-    const { warnings, errors } = formatDiagnostics(diags, appOptions.workspaceRoot);
+    const { warnings, errors, firstError } = formatEsbuildDiagnostics(diags, {
+      rootDir: appOptions.workspaceRoot,
+      colors,
+    });
     if (warnings.length > 0) {
-      logger.warn(warnings.map((w) => formatBuildMessage(w, 'warning', colors)).join('\n'));
+      logger.warn(warnings.join('\n'));
     }
     if (errors.length > 0) {
-      logger.error(errors.map((e) => formatBuildMessage(e, 'error', colors)).join('\n'));
+      logger.error(errors.join('\n'));
     }
-    return { warnings, errors };
+    return { warnings, errors, firstError };
+  };
+
+  const announceServerUrlsAndShortcuts = (srv) => {
+    logger.info(
+      'NOTE: Raw file sizes do not reflect development server per-request transformations.',
+    );
+    srv.printUrls();
+
+    if (
+      process.stdin.isTTY &&
+      process.stdout.isTTY &&
+      isInteractiveLogger(logger) &&
+      typeof srv.bindCLIShortcuts === 'function'
+    ) {
+      srv.bindCLIShortcuts({
+        print: true,
+        customShortcuts: [
+          {
+            key: 'r',
+            description: 'force reload browser',
+            action(s) {
+              s.ws.send({
+                type: 'full-reload',
+                path: '*',
+              });
+            },
+          },
+        ],
+      });
+    }
+  };
+
+  const recordGlobalStyleDiags = (diags) => {
+    for (const d of diags || []) {
+      globalStyleDiagnostics.push(d);
+    }
+  };
+
+  let previousChunkHashes = new Map();
+  let cachedGlobalStyleStats = null;
+  const polyfillPkgBytesCache = new Map();
+  let cachedTsconfigMappings = loadDevServerTsconfigPathMappings(
+    appOptions.tsconfigPath || path.join(appOptions.workspaceRoot, 'tsconfig.app.json'),
+  );
+
+  const updateBaselineStats = (stats) => {
+    previousChunkHashes = new Map(stats.map((s) => [s.stats[0], s.hash]));
+    cachedGlobalStyleStats = stats.filter((s) => s.isGlobalStyle);
+  };
+
+  const diffStatsAgainstBaseline = (freshStats) => {
+    const changedStats = [];
+    let unchangedCount = 0;
+    for (const item of freshStats) {
+      const file = item.stats[0];
+      const prevHash = previousChunkHashes.get(file);
+      if (prevHash === undefined || prevHash !== item.hash) {
+        changedStats.push(item);
+      } else {
+        unchangedCount += 1;
+      }
+    }
+    let removedCount = 0;
+    const freshFiles = new Set(freshStats.map((s) => s.stats[0]));
+    for (const prevFile of previousChunkHashes.keys()) {
+      if (!freshFiles.has(prevFile)) {
+        removedCount += 1;
+      }
+    }
+    updateBaselineStats(freshStats);
+    return { changedStats, unchangedCount, removedCount };
   };
 
   const { server, browserStats } = await withProgress(
@@ -787,8 +1145,19 @@ export async function startDevServer(
           })),
           ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
         },
+        ...(isRolldownVite
+          ? {
+              dev: {
+                sourcemap: {
+                  css: Boolean(appOptions.sourceMap.styles ?? true),
+                },
+              },
+            }
+          : {}),
         css: {
-          devSourcemap: Boolean(appOptions.sourceMap.styles ?? true),
+          ...(!isRolldownVite
+            ? { devSourcemap: Boolean(appOptions.sourceMap.styles ?? true) }
+            : {}),
           preprocessorOptions: {
             scss: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
             sass: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
@@ -814,32 +1183,334 @@ export async function startDevServer(
             stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
             jit: !appOptions.aot,
             suppressViteDiagnosticsLog: true,
+            devServerControlsReload: true,
             onCompilerReady(compiler) {
               activeCompiler = compiler;
             },
             onDiagnostics(diags) {
               if (!serverReady) {
                 initialDiagnostics = diags || [];
-              } else {
-                logFormattedDiagnostics(diags || []);
               }
             },
-            onDevServerUpdate(event) {
-              if (!serverReady) return;
-              if (event.kind === 'component-update') {
-                logger.info('Component update sent to client(s).');
-              } else if (event.kind === 'style-update') {
-                logger.info('Stylesheet update sent to client(s).');
-              } else if (event.kind === 'reload') {
-                const rebuildSec = ((event.durationMs ?? 0) / 1000).toFixed(3);
+            wrapDevServerRebuild(info, action) {
+              if (!serverReady) {
+                return action();
+              }
+              if (clearScreen) {
+                console.clear();
+              }
+              if (serveOptions.verbose && info?.file) {
                 logger.info(
-                  `Application bundle generation complete. [${rebuildSec} seconds] - ${new Date().toISOString()}\n`,
+                  `Changes detected in ${toPosixPath(path.relative(appOptions.workspaceRoot, info.file))}`,
                 );
-                if (serveOptions.liveReload !== false) {
-                  logger.info('Page reload sent to client(s).');
+              }
+              if (info?.kind === 'tsconfig') {
+                cachedTsconfigMappings = null;
+              }
+              return withProgress(
+                'Changes detected. Rebuilding...',
+                progressEnabled,
+                colors,
+                logger,
+                action,
+              );
+            },
+            async prepareDevServerUpdate(event) {
+              if (!serverReady) {
+                return null;
+              }
+              cachedTsconfigMappings ??= loadDevServerTsconfigPathMappings(
+                appOptions.tsconfigPath || path.join(appOptions.workspaceRoot, 'tsconfig.app.json'),
+              );
+
+              if (event.kind === 'style-update') {
+                const nextGlobalDiags = [];
+                const styleErrors = [];
+                const freshStats = await collectDevServerInitialStats(
+                  activeCompiler,
+                  appOptions,
+                  (ds) => {
+                    for (const d of ds || []) nextGlobalDiags.push(d);
+                  },
+                  {
+                    tsconfigMappings: cachedTsconfigMappings,
+                    polyfillPkgBytesCache,
+                    styleErrors,
+                  },
+                );
+                if (styleErrors.length > 0) {
+                  return {
+                    hasErrors: true,
+                    styleErrors,
+                    diagnostics: nextGlobalDiags,
+                  };
+                }
+                globalStyleDiagnostics = nextGlobalDiags;
+                const compilerDiags = activeCompiler?.getDiagnostics?.() || [];
+                if (compilerDiags.some((d) => d.category === 'error')) {
+                  return {
+                    hasErrors: true,
+                    compilerDiags,
+                  };
+                }
+                if (!serverAnnounced) {
+                  updateBaselineStats(freshStats);
+                  return { hasErrors: false, freshStats, compilerDiags };
+                }
+                return {
+                  hasErrors: false,
+                  ...diffStatsAgainstBaseline(freshStats),
+                  compilerDiags,
+                };
+              }
+
+              if (event.hasErrors) {
+                return null;
+              }
+
+              const needFreshGlobalStyles =
+                !serverAnnounced || Boolean(event.alsoUpdatedGlobalStyles) || !cachedGlobalStyleStats;
+              if (needFreshGlobalStyles) {
+                globalStyleDiagnostics = [];
+              }
+              const freshStats = await collectDevServerInitialStats(
+                activeCompiler,
+                appOptions,
+                needFreshGlobalStyles ? recordGlobalStyleDiags : undefined,
+                {
+                  tsconfigMappings: cachedTsconfigMappings,
+                  polyfillPkgBytesCache,
+                  cachedGlobalStyleStats: needFreshGlobalStyles ? null : cachedGlobalStyleStats,
+                },
+              );
+              if (!serverAnnounced) {
+                updateBaselineStats(freshStats);
+                return { freshStats };
+              }
+              return diffStatsAgainstBaseline(freshStats);
+            },
+            onDevServerUpdate(event, prepared) {
+              if (!serverReady) return;
+              const rebuildSec = ((event.durationMs ?? 0) / 1000).toFixed(3);
+
+              // First clean build after an initial failed startup (`!serverAnnounced && !hasErrors`)
+              const recoveredFromUnannounced =
+                !serverAnnounced &&
+                !event.hasErrors &&
+                event.kind !== 'error' &&
+                !prepared?.hasErrors;
+              if (recoveredFromUnannounced) {
+                hadError = false;
+                serverAnnounced = true;
+                activeViteServer?.ws?.send({ type: 'update', updates: [] });
+                const freshStats = prepared?.freshStats || [];
+                const allCleanDiags = [
+                  ...(event.diagnostics ||
+                    prepared?.compilerDiags ||
+                    activeCompiler?.getDiagnostics?.() ||
+                    []),
+                  ...globalStyleDiagnostics,
+                ];
+                const tableStr = generateEsbuildBuildStatsTable(
+                  [freshStats, []],
+                  colors,
+                  true,
+                  false,
+                  undefined,
+                  serveOptions.verbose,
+                );
+                const logsOut = [];
+                if (tableStr) {
+                  logsOut.push(tableStr + '\n');
+                }
+                logsOut.push(`Application bundle generation complete. [${rebuildSec} seconds]\n`);
+                logger.info(logsOut.join('\n'));
+                logFormattedDiagnostics(allCleanDiags);
+                if (activeViteServer) {
+                  announceServerUrlsAndShortcuts(activeViteServer);
+                  if (serveOptions.liveReload !== false) {
+                    activeViteServer.ws?.send({ type: 'full-reload', path: '*' });
+                  }
+                }
+                extensions?._onWatchBuildResult?.({
+                  success: true,
+                  port: resolvedPort,
+                  baseUrl: resolvedServerUrl,
+                });
+                return;
+              }
+
+              if (event.kind === 'component-update') {
+                const changedStats = prepared?.changedStats || [];
+                const unchangedCount = prepared?.unchangedCount ?? 0;
+                const logsOut = [];
+                if (changedStats.length > 0) {
+                  const tableStr = generateEsbuildBuildStatsTable(
+                    [changedStats, []],
+                    colors,
+                    unchangedCount === 0,
+                    false,
+                    undefined,
+                    serveOptions.verbose,
+                  );
+                  if (tableStr) {
+                    logsOut.push(tableStr + '\n');
+                  }
+                } else if (event.isStylesheetResource) {
+                  logsOut.push('\nComponent stylesheet(s) changed.\n');
+                }
+                logsOut.push(`Application bundle generation complete. [${rebuildSec} seconds]\n`);
+                logger.info(logsOut.join('\n'));
+                logFormattedDiagnostics([
+                  ...(event.diagnostics || []),
+                  ...globalStyleDiagnostics,
+                ]);
+                if (hadError && activeViteServer?.ws) {
+                  hadError = false;
+                  activeViteServer.ws.send({ type: 'update', updates: [] });
+                }
+                logger.info('Component update sent to client(s).');
+                if (event.alsoUpdatedGlobalStyles) {
+                  logger.info('Stylesheet update sent to client(s).');
+                }
+                extensions?._onWatchBuildResult?.({
+                  success: true,
+                  port: resolvedPort,
+                  baseUrl: resolvedServerUrl,
+                });
+              } else if (event.kind === 'style-update') {
+                if (prepared?.hasErrors) {
+                  hadError = true;
+                  logger.info(`Application bundle generation failed. [${rebuildSec} seconds]\n`);
+                  if (prepared.compilerDiags) {
+                    logFormattedDiagnostics([
+                      ...prepared.compilerDiags,
+                      ...globalStyleDiagnostics,
+                    ]);
+                  } else {
+                    if (prepared.diagnostics?.length) {
+                      logFormattedDiagnostics(prepared.diagnostics);
+                    }
+                    const errText = (prepared.styleErrors || [])
+                      .map((m) => formatBuildMessage(m, 'error', colors))
+                      .join('\n');
+                    if (errText) {
+                      logger.error(errText);
+                    }
+                    activeViteServer?.ws?.send({
+                      type: 'error',
+                      err: {
+                        message: errText || 'Stylesheet compilation failed.',
+                        stack: '',
+                        id: event.file,
+                        plugin: 'angular-sass',
+                      },
+                    });
+                  }
+                  extensions?._onWatchBuildResult?.({
+                    success: false,
+                    port: resolvedPort,
+                    baseUrl: serverAnnounced ? resolvedServerUrl : '',
+                  });
+                  return;
+                }
+
+                const changedStats = prepared?.changedStats || [];
+                const unchangedCount = prepared?.unchangedCount ?? 0;
+                const logsOut = [];
+                if (changedStats.length > 0) {
+                  const tableStr = generateEsbuildBuildStatsTable(
+                    [changedStats, []],
+                    colors,
+                    unchangedCount === 0,
+                    false,
+                    undefined,
+                    serveOptions.verbose,
+                  );
+                  if (tableStr) {
+                    logsOut.push(tableStr + '\n');
+                  }
+                } else {
+                  logsOut.push('\nNo output file changes.\n');
+                }
+                logsOut.push(`Application bundle generation complete. [${rebuildSec} seconds]\n`);
+                logger.info(logsOut.join('\n'));
+                logFormattedDiagnostics([
+                  ...(prepared?.compilerDiags || activeCompiler?.getDiagnostics?.() || []),
+                  ...globalStyleDiagnostics,
+                ]);
+                if (hadError && activeViteServer?.ws) {
+                  hadError = false;
+                  activeViteServer.ws.send({ type: 'update', updates: [] });
+                }
+                logger.info('Stylesheet update sent to client(s).');
+                extensions?._onWatchBuildResult?.({
+                  success: true,
+                  port: resolvedPort,
+                  baseUrl: resolvedServerUrl,
+                });
+              } else if (event.kind === 'reload') {
+                const rebuildDiags = [
+                  ...(event.diagnostics || activeCompiler?.getDiagnostics?.() || []),
+                  ...globalStyleDiagnostics,
+                ];
+                if (event.hasErrors) {
+                  hadError = true;
+                  logger.info(`Application bundle generation failed. [${rebuildSec} seconds]\n`);
+                  logFormattedDiagnostics(rebuildDiags);
+                  extensions?._onWatchBuildResult?.({
+                    success: false,
+                    port: resolvedPort,
+                    baseUrl: serverAnnounced ? resolvedServerUrl : '',
+                  });
+                } else {
+                  const wasInErrorState = hadError;
+                  const changedStats = prepared?.changedStats || [];
+                  const unchangedCount = prepared?.unchangedCount ?? 0;
+                  const removedCount = prepared?.removedCount ?? 0;
+                  const hasOutputChanges = changedStats.length > 0 || removedCount > 0;
+                  const logsOut = [];
+                  if (changedStats.length > 0) {
+                    const tableStr = generateEsbuildBuildStatsTable(
+                      [changedStats, []],
+                      colors,
+                      unchangedCount === 0,
+                      false,
+                      undefined,
+                      serveOptions.verbose,
+                    );
+                    if (tableStr) {
+                      logsOut.push(tableStr + '\n');
+                    }
+                  } else {
+                    logsOut.push('\nNo output file changes.\n');
+                  }
+                  logsOut.push(`Application bundle generation complete. [${rebuildSec} seconds]\n`);
+                  logger.info(logsOut.join('\n'));
+                  logFormattedDiagnostics(rebuildDiags);
+                  if (wasInErrorState && activeViteServer?.ws) {
+                    hadError = false;
+                    activeViteServer.ws.send({ type: 'update', updates: [] });
+                  }
+                  if ((wasInErrorState || hasOutputChanges) && serveOptions.liveReload !== false) {
+                    activeViteServer?.ws?.send({ type: 'full-reload', path: '*' });
+                    logger.info('Page reload sent to client(s).');
+                  }
+                  extensions?._onWatchBuildResult?.({
+                    success: true,
+                    port: resolvedPort,
+                    baseUrl: resolvedServerUrl,
+                  });
                 }
               } else if (event.kind === 'error' && event.message) {
+                hadError = true;
+                logger.info(`Application bundle generation failed. [${rebuildSec} seconds]\n`);
                 logger.error(formatBuildMessage(event.message, 'error', colors));
+                extensions?._onWatchBuildResult?.({
+                  success: false,
+                  port: resolvedPort,
+                  baseUrl: serverAnnounced ? resolvedServerUrl : '',
+                });
               }
             },
           }),
@@ -872,11 +1543,40 @@ export async function startDevServer(
       });
 
       await viteServer.listen();
-      const stats = await collectDevServerInitialStats(activeCompiler, appOptions);
+      const hasInitError = (initialDiagnostics || []).some((d) => d.category === 'error');
+      let stats = [];
+      if (!hasInitError) {
+        stats = await collectDevServerInitialStats(
+          activeCompiler,
+          appOptions,
+          recordGlobalStyleDiags,
+          {
+            tsconfigMappings: cachedTsconfigMappings,
+            polyfillPkgBytesCache,
+          },
+        );
+      } else {
+        const devAppOpts = {
+          ...appOptions,
+          optimization: {
+            ...appOptions.optimization,
+            scripts: false,
+            styles: { ...appOptions.optimization.styles, minify: false },
+          },
+        };
+        for (const styleBundle of appOptions.globalStyles) {
+          try {
+            await compileGlobalStyleBundle(styleBundle, devAppOpts, recordGlobalStyleDiags);
+          } catch {
+            // Ignore missing/invalid style error during failed initial compile
+          }
+        }
+      }
       return { server: viteServer, browserStats: stats };
     },
   );
 
+  activeViteServer = server;
   serverReady = true;
 
   // Browser client logging & HMR invalidation handlers (1:1 with `@angular/build` `dev-server/vite/index.ts`)
@@ -911,45 +1611,6 @@ export async function startDevServer(
     logger.info('Page reload sent to client(s).');
   });
 
-  const durationSec = ((performance.now() - startTime) / 1000).toFixed(3);
-  const { warnings: initWarnings, errors: initErrors } = formatDiagnostics(
-    initialDiagnostics,
-    appOptions.workspaceRoot,
-  );
-  const hasError = initErrors.length > 0;
-
-  const tableText = generateEsbuildBuildStatsTable(
-    [browserStats, []],
-    colors,
-    true,
-    false,
-    undefined,
-    serveOptions.verbose,
-  );
-
-  const logs = [];
-  if (tableText) {
-    logs.push(tableText + '\n');
-  }
-  logs.push(
-    `Application bundle generation ${hasError ? 'failed' : 'complete'}. [${durationSec} seconds] - ${new Date().toISOString()}\n`,
-  );
-  logger.info(logs.join('\n'));
-
-  if (initWarnings.length > 0) {
-    logger.warn(initWarnings.map((w) => formatBuildMessage(w, 'warning', colors)).join('\n'));
-  }
-  if (initErrors.length > 0) {
-    logger.error(initErrors.map((e) => formatBuildMessage(e, 'error', colors)).join('\n'));
-  }
-
-  if (serveOptions.watch !== false && progressEnabled) {
-    logger.info('Watch mode enabled. Watching for file changes...');
-  }
-  logger.info(
-    'NOTE: Raw file sizes do not reflect development server per-request transformations.',
-  );
-
   const baseServePath = serveOptions.servePath || appOptions.baseHref || '/';
   const normalizedBase = baseServePath.startsWith('/') ? baseServePath : `/${baseServePath}`;
   const addressInfo = server.httpServer?.address();
@@ -968,36 +1629,90 @@ export async function startDevServer(
     `${protocol}://${displayHost}:${actualPort}${
       normalizedBase.endsWith('/') ? normalizedBase : `${normalizedBase}/`
     }`;
+  resolvedPort = actualPort;
+  resolvedServerUrl = baseUrl;
 
-  server.printUrls();
+  const durationSec = ((performance.now() - startTime) / 1000).toFixed(3);
+  const mergedInitDiagnostics = [...initialDiagnostics, ...globalStyleDiagnostics];
+  const { warnings: initWarnings, errors: initErrors, firstError } = formatEsbuildDiagnostics(
+    mergedInitDiagnostics,
+    {
+      rootDir: appOptions.workspaceRoot,
+      colors,
+    },
+  );
+  const hasError = initErrors.length > 0;
+  hadError = hasError;
 
-  if (
-    process.stdin.isTTY &&
-    process.stdout.isTTY &&
-    isInteractiveLogger(logger) &&
-    typeof server.bindCLIShortcuts === 'function'
-  ) {
-    server.bindCLIShortcuts({
-      print: true,
-      customShortcuts: [
-        {
-          key: 'r',
-          description: 'force reload browser',
-          action(srv) {
-            srv.ws.send({
-              type: 'full-reload',
-              path: '*',
-            });
-          },
+  if (hasError) {
+    serverAnnounced = false;
+    logger.info(`Application bundle generation failed. [${durationSec} seconds]\n`);
+    if (initWarnings.length > 0) {
+      logger.warn(initWarnings.join('\n'));
+    }
+    logger.error(initErrors.join('\n'));
+    if (serveOptions.watch !== false && progressEnabled) {
+      logger.info('Watch mode enabled. Watching for file changes...');
+    }
+    if (server.ws) {
+      server.ws.send({
+        type: 'error',
+        err: {
+          message: initErrors.join('\n'),
+          stack: '',
+          id: firstError?.file,
+          loc:
+            firstError?.file && firstError?.line
+              ? {
+                  file: firstError.file,
+                  line: firstError.line,
+                  column: firstError.column ?? 1,
+                }
+              : undefined,
+          plugin: 'angular-compiler',
         },
-      ],
-    });
+      });
+    }
+    return {
+      server,
+      port: actualPort,
+      baseUrl: '',
+      success: false,
+    };
   }
+
+  serverAnnounced = true;
+  updateBaselineStats(browserStats);
+  const tableText = generateEsbuildBuildStatsTable(
+    [browserStats, []],
+    colors,
+    true,
+    false,
+    undefined,
+    serveOptions.verbose,
+  );
+
+  const logs = [];
+  if (tableText) {
+    logs.push(tableText + '\n');
+  }
+  logs.push(`Application bundle generation complete. [${durationSec} seconds]\n`);
+  logger.info(logs.join('\n'));
+
+  if (initWarnings.length > 0) {
+    logger.warn(initWarnings.join('\n'));
+  }
+
+  if (serveOptions.watch !== false && progressEnabled) {
+    logger.info('Watch mode enabled. Watching for file changes...');
+  }
+  announceServerUrlsAndShortcuts(server);
 
   return {
     server,
     port: actualPort,
     baseUrl,
+    success: true,
   };
 }
 
@@ -1081,39 +1796,78 @@ export async function* executeDevServerBuilder(options = {}, context = {}, exten
     normalizedServe.buildTarget.project,
   );
 
-  const started = await startDevServer(normalizedServe, normalizedApp, logger, extensions);
+  const watchQueue = [];
+  let watchWake = null;
+  const pushWatchResult = (res) => {
+    watchQueue.push(res);
+    if (watchWake) {
+      const wake = watchWake;
+      watchWake = null;
+      wake();
+    }
+  };
 
-  let closed = false;
-  let stopResolve;
-  const stopPromise = new Promise((resolve) => {
-    stopResolve = resolve;
+  const started = await startDevServer(normalizedServe, normalizedApp, logger, {
+    ...(extensions || {}),
+    _onWatchBuildResult: pushWatchResult,
   });
 
+  let closed = false;
   const closeServer = async () => {
     if (closed) {
       return;
     }
     closed = true;
     await started.server.close();
-    stopResolve();
+    if (watchWake) {
+      const wake = watchWake;
+      watchWake = null;
+      wake();
+    }
   };
 
   context?.addTeardown?.(closeServer);
   started.server.httpServer?.once('close', () => {
     closed = true;
-    stopResolve();
+    if (watchWake) {
+      const wake = watchWake;
+      watchWake = null;
+      wake();
+    }
   });
 
-  try {
-    yield {
-      success: true,
-      port: started.port,
-      baseUrl: started.baseUrl,
-      server: started.server,
-      close: closeServer,
+  const decorateYieldOutput = (raw) => {
+    const output = {
+      success: Boolean(raw.success),
+      port: raw.port,
+      baseUrl: raw.baseUrl ?? '',
     };
+    // Define `server` and `close` as non-enumerable so `@angular-devkit/architect`'s JSON schema
+    // validator does not recursively traverse Vite's cyclic `ViteDevServer` object graph!
+    Object.defineProperties(output, {
+      server: { value: started.server, enumerable: false, configurable: true },
+      close: { value: closeServer, enumerable: false, configurable: true },
+    });
+    return output;
+  };
 
-    await stopPromise;
+  try {
+    yield decorateYieldOutput(started);
+
+    if (normalizedServe.watch === false) {
+      return;
+    }
+
+    while (!closed) {
+      if (watchQueue.length === 0) {
+        await new Promise((resolve) => {
+          watchWake = resolve;
+        });
+      }
+      while (watchQueue.length > 0 && !closed) {
+        yield decorateYieldOutput(watchQueue.shift());
+      }
+    }
   } finally {
     await closeServer();
   }

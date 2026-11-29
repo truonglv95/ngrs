@@ -19,6 +19,22 @@ export interface AngularLinkerOptions {
   optimizeForBundling?: boolean;
 }
 
+export interface DevServerRebuildInfo {
+  file: string;
+  kind: 'resource' | 'style' | 'ts' | 'tsconfig';
+}
+
+export interface DevServerUpdateEvent {
+  kind: 'component-update' | 'style-update' | 'reload' | 'error';
+  file: string;
+  durationMs?: number;
+  hasErrors?: boolean;
+  diagnostics?: NgrsDiagnostic[];
+  message?: string;
+  isStylesheetResource?: boolean;
+  alsoUpdatedGlobalStyles?: boolean;
+}
+
 export interface AngularVitePluginOptions {
   /**
    * Path to `tsconfig.app.json` or `tsconfig.json` (defaults to `tsconfig.app.json` if present,
@@ -78,6 +94,26 @@ export interface AngularVitePluginOptions {
    */
   onComponentStylesCollected?: (styles: CollectedComponentStyle[]) => void;
   /**
+   * Optional wrapper invoked around genuine watch-mode rebuilds (e.g. to render an interactive
+   * `Changes detected. Rebuilding...` terminal spinner before logging the rebuild result).
+   */
+  wrapDevServerRebuild?: <T>(info: DevServerRebuildInfo, action: () => Promise<T>) => Promise<T>;
+  /**
+   * Optional async preparation hook invoked inside `wrapDevServerRebuild` right before the
+   * spinner clears (e.g. to compute incremental chunk diffs or recompile global stylesheets).
+   */
+  prepareDevServerUpdate?: (event: DevServerUpdateEvent) => unknown | Promise<unknown>;
+  /**
+   * Optional observer callback invoked after `wrapDevServerRebuild` completes to log rebuild
+   * output and coordinate client notifications.
+   */
+  onDevServerUpdate?: (event: DevServerUpdateEvent, prepared?: unknown) => void | Promise<void>;
+  /**
+   * When `true`, `@ngrs/build:dev-server` coordinates browser `full-reload` WebSocket events
+   * directly so `handleHotUpdate` suppresses duplicate or no-op reloads.
+   */
+  devServerControlsReload?: boolean;
+  /**
    * Emit `.d.ts` declaration files in `NgrsProgram` (defaults to `false` for bundler builds).
    */
   emitDts?: boolean;
@@ -110,6 +146,15 @@ export declare const isRolldownVite: boolean;
 export declare function formatDiagnostics(
   diagnostics: NgrsDiagnostic[],
   rootDir?: string,
+): {
+  warnings: string[];
+  errors: string[];
+  firstError?: NgrsDiagnostic;
+};
+
+export declare function formatEsbuildDiagnostics(
+  diagnostics: NgrsDiagnostic[],
+  options?: { rootDir?: string; colors?: boolean },
 ): {
   warnings: string[];
   errors: string[];

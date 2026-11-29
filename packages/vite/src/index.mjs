@@ -138,6 +138,15 @@ function stripJsoncSimple(text) {
     .replace(/,(\s*[}\]])/g, '$1');
 }
 
+const IGNORED_BASEURL_DIRS = new Set([
+  'node_modules',
+  'dist',
+  'coverage',
+  'out-tsc',
+  'tmp',
+  'e2e',
+]);
+
 function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
   const absFile = path.resolve(tsconfigFile);
   if (visited.has(absFile) || !fs.existsSync(absFile)) {
@@ -167,24 +176,46 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
 
   const opts = parsed?.compilerOptions || {};
   const rawPaths = opts.paths;
-  if (!rawPaths || typeof rawPaths !== 'object') {
+  const hasExplicitBaseUrl = typeof opts.baseUrl === 'string' && opts.baseUrl.length > 0;
+  if ((!rawPaths || typeof rawPaths !== 'object') && !hasExplicitBaseUrl) {
     return inherited;
   }
 
-  const baseDir = opts.baseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
+  const baseDir = hasExplicitBaseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
   const own = [];
-  for (const [pattern, targets] of Object.entries(rawPaths)) {
-    if (!Array.isArray(targets) || targets.length === 0) continue;
-    const starIdx = pattern.indexOf('*');
-    own.push({
-      pattern,
-      hasWildcard: starIdx !== -1,
-      prefix: starIdx === -1 ? pattern : pattern.slice(0, starIdx),
-      suffix: starIdx === -1 ? '' : pattern.slice(starIdx + 1),
-      targets: targets
-        .filter((t) => typeof t === 'string')
-        .map((t) => path.resolve(baseDir, t)),
-    });
+  if (rawPaths && typeof rawPaths === 'object') {
+    for (const [pattern, targets] of Object.entries(rawPaths)) {
+      if (!Array.isArray(targets) || targets.length === 0) continue;
+      const starIdx = pattern.indexOf('*');
+      own.push({
+        pattern,
+        hasWildcard: starIdx !== -1,
+        prefix: starIdx === -1 ? pattern : pattern.slice(0, starIdx),
+        suffix: starIdx === -1 ? '' : pattern.slice(starIdx + 1),
+        targets: targets
+          .filter((t) => typeof t === 'string')
+          .map((t) => path.resolve(baseDir, t)),
+      });
+    }
+  }
+
+  if (hasExplicitBaseUrl && fs.existsSync(baseDir)) {
+    try {
+      for (const dirent of fs.readdirSync(baseDir, { withFileTypes: true })) {
+        if (!dirent.isDirectory()) continue;
+        const dirName = dirent.name;
+        if (dirName.startsWith('.') || IGNORED_BASEURL_DIRS.has(dirName)) continue;
+        own.push({
+          pattern: `${dirName}/*`,
+          hasWildcard: true,
+          prefix: `${dirName}/`,
+          suffix: '',
+          targets: [path.resolve(baseDir, dirName, '*')],
+        });
+      }
+    } catch {
+      // Ignore unreadable baseUrl directory
+    }
   }
 
   return [...own, ...inherited];
@@ -615,6 +646,7 @@ async function compileSassResource(filePath, includePaths, sassOptions, workspac
       return {
         css: nativeRes.css,
         loadedFiles: (nativeRes.loadedFiles || []).map((p) => toPosixPath(p)),
+        warnings: nativeRes.warnings || [],
       };
     } catch (err) {
       nativeError = err;
@@ -636,11 +668,49 @@ async function compileSassResource(filePath, includePaths, sassOptions, workspac
     );
   }
   const isIndented = filePath.toLowerCase().endsWith('.sass');
+  const jsSassWarnings = [];
+  const userLogger = sassOptions?.logger;
   const result = sass.compile(filePath, {
     loadPaths: includePaths,
     syntax: isIndented ? 'indented' : 'scss',
     style: 'expanded',
+    quietDeps: true,
     ...(sassOptions || {}),
+    logger: {
+      ...(userLogger || {}),
+      warn(text, warnOpts) {
+        userLogger?.warn?.(text, warnOpts);
+        const span = warnOpts?.span;
+        let warnFile;
+        if (span?.url && span.url.protocol === 'file:') {
+          try {
+            warnFile = toPosixPath(fileURLToPath(span.url));
+          } catch {
+            warnFile = undefined;
+          }
+        }
+        const notes = [];
+        if (warnOpts?.deprecation) {
+          notes.push({ message: String(text || '').trimEnd() });
+        } else if (warnOpts?.stack && !span) {
+          notes.push({ message: String(warnOpts.stack).trimEnd() });
+        }
+        jsSassWarnings.push({
+          code: 0,
+          category: 'warning',
+          message: warnOpts?.deprecation ? 'Deprecation' : String(text || '').trimEnd(),
+          file: warnFile || toPosixPath(filePath),
+          length: 1,
+          line: span?.start ? span.start.line + 1 : undefined,
+          column: span?.start ? span.start.column + 1 : undefined,
+          character: span?.start ? span.start.column : undefined,
+          lineText: typeof span?.context === 'string' ? span.context.replace(/\r?\n$/, '') : undefined,
+          source: 'sass',
+          plugin: 'angular-sass',
+          relatedInformation: notes.length > 0 ? notes : undefined,
+        });
+      },
+    },
   });
 
   const loadedFiles = [];
@@ -659,7 +729,230 @@ async function compileSassResource(filePath, includePaths, sassOptions, workspac
   return {
     css: result.css,
     loadedFiles,
+    warnings: jsSassWarnings,
   };
+}
+
+function relativizeDiagnosticPath(rawFile, rootDir) {
+  if (!rawFile) return '';
+  const rel = path.isAbsolute(rawFile) ? path.relative(rootDir, rawFile) : rawFile;
+  const display = rel.startsWith('..') ? rawFile : rel;
+  return toPosixPath(display);
+}
+
+function resolveDiagnosticLineText(file, line1, providedLineText) {
+  if (typeof providedLineText === 'string') {
+    return providedLineText.replace(/\r?\n$/, '');
+  }
+  if (!file || !line1 || line1 < 1) {
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    const lines = raw.split(/\r?\n/);
+    return line1 <= lines.length ? lines[line1 - 1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderEsbuildCodeFrame(rawLineText, line1, rawCol0, rawLen, kind, colors) {
+  let expandedLine = '';
+  let adjCol0 = Math.max(0, rawCol0 || 0);
+  let adjLen = Math.max(0, rawLen ?? 1);
+  const rawChars = String(rawLineText);
+
+  for (let i = 0; i < rawChars.length; i++) {
+    if (rawChars[i] === '\t') {
+      expandedLine += '  ';
+      if (i < rawCol0) {
+        adjCol0 += 1;
+      } else if (i < rawCol0 + (rawLen ?? 1)) {
+        adjLen += 1;
+      }
+    } else {
+      expandedLine += rawChars[i];
+    }
+  }
+
+  const maxLineWidth = 70;
+  let visibleLine = expandedLine;
+  let visCol = Math.min(adjCol0, expandedLine.length);
+  let visLen = adjLen;
+
+  if (expandedLine.length > maxLineWidth) {
+    let sliceStart = Math.max(0, visCol - 24);
+    let sliceEnd = Math.min(expandedLine.length, sliceStart + maxLineWidth);
+    if (sliceEnd - sliceStart < maxLineWidth) {
+      sliceStart = Math.max(0, sliceEnd - maxLineWidth);
+    }
+    const prefixDots = sliceStart > 0 ? '...' : '';
+    const suffixDots = sliceEnd < expandedLine.length ? '...' : '';
+    visibleLine = prefixDots + expandedLine.slice(sliceStart, sliceEnd) + suffixDots;
+    visCol = visCol - sliceStart + prefixDots.length;
+    const maxVisLen = Math.max(1, sliceEnd - sliceStart - (visCol - prefixDots.length));
+    visLen = Math.min(visLen, maxVisLen);
+  } else if (visCol + visLen > visibleLine.length) {
+    visLen = Math.max(1, visibleLine.length - visCol);
+  }
+
+  const lineNumStr = String(line1);
+  const codeIndent = '      ';
+  const barIndent = ' '.repeat(codeIndent.length + lineNumStr.length);
+  const underlineStr = visLen <= 1 ? '^' : '~'.repeat(visLen);
+  const padSpaces = ' '.repeat(Math.max(0, visCol));
+
+  if (!colors) {
+    return (
+      `${codeIndent}${lineNumStr} │ ${visibleLine}\n` +
+      `${barIndent} ╵ ${padSpaces}${underlineStr}`
+    );
+  }
+
+  const underlineColor =
+    kind === 'error' ? '\x1b[31m' : kind === 'warning' ? '\x1b[33m' : '\x1b[32m';
+  const beforeSpan = visibleLine.slice(0, visCol);
+  const spanSlice = visibleLine.slice(visCol, visCol + Math.max(1, visLen));
+  const afterSpan = visibleLine.slice(visCol + Math.max(1, visLen));
+  return (
+    `\x1b[37m${codeIndent}${lineNumStr} │ ${beforeSpan}\x1b[0m${underlineColor}${spanSlice}\x1b[37m${afterSpan}\x1b[0m\n` +
+    `\x1b[37m${barIndent} ╵ \x1b[0m${padSpaces}${underlineColor}${underlineStr}\x1b[0m`
+  );
+}
+
+function formatSingleEsbuildDiagnostic(diag, kind, rootDir, colors) {
+  const isSass = diag.plugin === 'angular-sass' || diag.source === 'sass';
+  const pluginName = diag.plugin || (isSass ? 'angular-sass' : 'angular-compiler');
+
+  let headlineText;
+  if (isSass) {
+    headlineText = String(diag.message || 'Warning').trimEnd();
+  } else {
+    let codeLabel = '';
+    if (diag.source === 'ngtsc' && typeof diag.code === 'number' && diag.code < 0) {
+      codeLabel = `NG${String(diag.code).slice(3)}`;
+    } else if (typeof diag.code === 'number' && diag.code !== 0) {
+      codeLabel = `TS${diag.code}`;
+    }
+    const cleanMsg = String(diag.message || '').trimEnd();
+    headlineText = codeLabel ? `${codeLabel}: ${cleanMsg}` : cleanMsg;
+  }
+
+  const isError = kind === 'error';
+  let headerLine;
+  if (colors) {
+    const badge = isError
+      ? '\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m'
+      : '\x1b[33m▲ \x1b[43;33m[\x1b[43;30mWARNING\x1b[43;33m]\x1b[0m';
+    headerLine = `${badge} \x1b[1m${headlineText}\x1b[0m \x1b[35m[plugin ${pluginName}]\x1b[0m`;
+  } else {
+    const badge = isError ? '✘ [ERROR]' : '▲ [WARNING]';
+    headerLine = `${badge} ${headlineText} [plugin ${pluginName}]`;
+  }
+
+  const outLines = [headerLine];
+
+  if (diag.file) {
+    const displayFile = relativizeDiagnosticPath(diag.file, rootDir);
+    const col0 =
+      diag.character ??
+      (typeof diag.column === 'number' ? Math.max(0, diag.column - 1) : undefined);
+    outLines.push('');
+    if (diag.line !== undefined && col0 !== undefined) {
+      outLines.push(`    ${displayFile}:${diag.line}:${col0}:`);
+      const lineStr = resolveDiagnosticLineText(
+        diag.file,
+        diag.line,
+        diag.lineText ?? diag.line_text,
+      );
+      if (lineStr !== null) {
+        outLines.push(
+          renderEsbuildCodeFrame(lineStr, diag.line, col0, diag.length ?? 1, kind, colors),
+        );
+      }
+    } else {
+      outLines.push(`    ${displayFile}:`);
+    }
+  }
+
+  const related = diag.relatedInformation ?? diag.related_information;
+  if (Array.isArray(related) && related.length > 0) {
+    for (const rel of related) {
+      const relMsg = String(rel.message || '').replace(/\r\n/g, '\n').trimEnd();
+      if (rel.file && rel.line !== undefined) {
+        outLines.push('');
+        for (const msgLine of relMsg.split('\n')) {
+          outLines.push(colors ? `  ${msgLine}` : `  ${msgLine}`);
+        }
+        const relDisplay = relativizeDiagnosticPath(rel.file, rootDir);
+        const relCol0 =
+          rel.character ??
+          (typeof rel.column === 'number' ? Math.max(0, rel.column - 1) : 0);
+        outLines.push('');
+        outLines.push(`    ${relDisplay}:${rel.line}:${relCol0}:`);
+        const relLineStr = resolveDiagnosticLineText(
+          rel.file,
+          rel.line,
+          rel.lineText ?? rel.line_text,
+        );
+        if (relLineStr !== null) {
+          outLines.push(
+            renderEsbuildCodeFrame(
+              relLineStr,
+              rel.line,
+              relCol0,
+              rel.length ?? 1,
+              'note',
+              colors,
+            ),
+          );
+        }
+      } else if (relMsg.length > 0) {
+        outLines.push('');
+        if (isSass) {
+          outLines.push('');
+        }
+        for (const msgLine of relMsg.split('\n')) {
+          outLines.push(msgLine.length > 0 ? `  ${msgLine}` : '  ');
+        }
+      }
+    }
+  }
+
+  return outLines.join('\n') + '\n';
+}
+
+/**
+ * Formats `@ngrs/compiler` diagnostics in 1:1 `@angular/build` / `esbuild.formatMessages` style
+ * with `▲ [WARNING]` / `✘ [ERROR]` badges, `[plugin angular-compiler]` / `[plugin angular-sass]`,
+ * code frames (`line │ ...` + `╵ ~~~` / `^`), and `relatedInformation` notes.
+ *
+ * @param {import('@ngrs/compiler').NgrsDiagnostic[]} diagnostics
+ * @param {{ rootDir?: string, colors?: boolean }} [opts]
+ * @returns {{ warnings: string[], errors: string[], firstError?: import('@ngrs/compiler').NgrsDiagnostic }}
+ */
+export function formatEsbuildDiagnostics(diagnostics, opts = {}) {
+  const rootDir = opts.rootDir || process.cwd();
+  const colors = Boolean(opts.colors);
+  const warnings = [];
+  const errors = [];
+  let firstError;
+
+  for (const diag of diagnostics || []) {
+    if (diag.code === 5101 || diag.code === 5107) {
+      continue;
+    }
+    if (diag.category === 'error') {
+      errors.push(formatSingleEsbuildDiagnostic(diag, 'error', rootDir, colors));
+      if (!firstError) {
+        firstError = diag;
+      }
+    } else {
+      warnings.push(formatSingleEsbuildDiagnostic(diag, 'warning', rootDir, colors));
+    }
+  }
+
+  return { warnings, errors, firstError };
 }
 
 /**
@@ -854,7 +1147,9 @@ export function angularCompilerPlugin(options = {}) {
   const partialToComponentStyles = new Map();
   /** @type {Map<string, Set<string>>} componentScssPath -> Set<partialPath> */
   const componentStyleToPartials = new Map();
-  /** @type {Map<string, string>} componentStylePath -> compiled CSS text */
+  /** @type {Map<string, import('@ngrs/compiler').NgrsDiagnostic[]>} normStylePath -> JS Sass warnings */
+  const jsFallbackSassWarnings = new Map();
+  let hadDevServerErrorOverlay = false;
   const compiledComponentStyleCss = new Map();
   /** @type {Map<string, string>} encodedHmrId -> active HMR update ESM module */
   const activeHmrUpdates = new Map();
@@ -880,6 +1175,17 @@ export function angularCompilerPlugin(options = {}) {
   let pendingDeferredTypecheck = false;
   let pendingHandledComponentHtmlCount = 0;
   let hasSeenHotUpdate = false;
+  let compilerOpenStartMs = 0;
+  let compilerMutex = Promise.resolve();
+
+  function withCompilerLock(fn) {
+    const next = compilerMutex.then(fn, fn);
+    compilerMutex = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   function resolveWorkspaceFileCandidates(rawFilePath) {
     const abs = path.resolve(rawFilePath);
@@ -940,6 +1246,12 @@ export function angularCompilerPlugin(options = {}) {
     const text = readDiskTextSafe(norm);
     if (text !== null) {
       fileContentSnapshots.set(norm, text);
+      try {
+        const realNorm = toPosixPath(fs.realpathSync(norm));
+        fileContentSnapshots.set(realNorm, text);
+      } catch {
+        // Ignore missing realpath
+      }
     }
   }
 
@@ -984,45 +1296,47 @@ export function angularCompilerPlugin(options = {}) {
   }
 
   async function syncOnDiskChangesForTs(tsAbsPath, server) {
-    const { changedTs, changedResources } = collectChangedDepsOnDisk(tsAbsPath);
-    if (!changedTs && changedResources.length === 0) {
-      return false;
-    }
-
-    const scssTargets = changedResources.filter((r) => SASS_FILE_RE.test(r));
-    if (scssTargets.length > 0) {
-      const overrides = await preprocessComponentStyles(scssTargets);
-      if (overrides.length > 0) {
-        compiler.setResourceOverrides(overrides);
+    return withCompilerLock(async () => {
+      const { changedTs, changedResources } = collectChangedDepsOnDisk(tsAbsPath);
+      if (!changedTs && changedResources.length === 0) {
+        return false;
       }
-    }
 
-    const rebuildTargets = [...(changedTs ? [tsAbsPath] : []), ...changedResources];
-    const rebuildResult = compiler.rebuild(rebuildTargets);
-    surfaceDiagnostics(rebuildResult.diagnostics, null, server);
-
-    recordSnapshot(tsAbsPath);
-    for (const r of changedResources) {
-      recordSnapshot(r);
-      const partials = componentStyleToPartials.get(r);
-      if (partials) {
-        for (const p of partials) {
-          recordSnapshot(p);
+      const scssTargets = changedResources.filter((r) => SASS_FILE_RE.test(r));
+      if (scssTargets.length > 0) {
+        const overrides = await preprocessComponentStyles(scssTargets);
+        if (overrides.length > 0) {
+          compiler.setResourceOverrides(overrides);
         }
       }
-    }
 
-    for (const hmrId of compiler.getHmrIdsForFile(tsAbsPath)) {
-      const updateCode = compiler.getHmrUpdateModule(hmrId);
-      if (updateCode) {
-        activeHmrUpdates.set(hmrId, updateCode);
+      const rebuildTargets = [...(changedTs ? [tsAbsPath] : []), ...changedResources];
+      const rebuildResult = compiler.rebuild(rebuildTargets);
+      surfaceDiagnostics(rebuildResult.diagnostics, null, server);
+
+      recordSnapshot(tsAbsPath);
+      for (const r of changedResources) {
+        recordSnapshot(r);
+        const partials = componentStyleToPartials.get(r);
+        if (partials) {
+          for (const p of partials) {
+            recordSnapshot(p);
+          }
+        }
       }
-    }
 
-    if (server) {
-      invalidateOwnerModules(server, [tsAbsPath]);
-    }
-    return true;
+      for (const hmrId of compiler.getHmrIdsForFile(tsAbsPath)) {
+        const updateCode = compiler.getHmrUpdateModule(hmrId);
+        if (updateCode) {
+          activeHmrUpdates.set(hmrId, updateCode);
+        }
+      }
+
+      if (server) {
+        invalidateOwnerModules(server, [tsAbsPath]);
+      }
+      return true;
+    });
   }
 
   function resolveIncludePaths(rootDir, viteConfig) {
@@ -1076,12 +1390,17 @@ export function angularCompilerPlugin(options = {}) {
         }
       }
 
-      const { css, loadedFiles } = await compileSassResource(
+      const { css, loadedFiles, warnings: styleWarnings } = await compileSassResource(
         absStylePath,
         includePaths,
         options.stylePreprocessorOptions?.sass,
         workspaceRoot,
       );
+      if (Array.isArray(styleWarnings) && styleWarnings.length > 0) {
+        jsFallbackSassWarnings.set(normStylePath, styleWarnings);
+      } else {
+        jsFallbackSassWarnings.delete(normStylePath);
+      }
 
       const nextPartials = new Set();
       for (const loaded of loadedFiles) {
@@ -1139,16 +1458,29 @@ export function angularCompilerPlugin(options = {}) {
     options.onComponentStylesCollected(collected);
   }
 
-  function surfaceDiagnostics(diagnostics, pluginContext, viteServer) {
+  function mergeWithJsSassWarnings(diagnostics) {
+    if (jsFallbackSassWarnings.size === 0) {
+      return diagnostics || [];
+    }
+    const extra = [];
+    for (const list of jsFallbackSassWarnings.values()) {
+      extra.push(...list);
+    }
+    return [...(diagnostics || []), ...extra];
+  }
+
+  function surfaceDiagnostics(rawDiagnostics, pluginContext, viteServer) {
+    const diagnostics = mergeWithJsSassWarnings(rawDiagnostics);
     options.onDiagnostics?.(diagnostics);
-    const { warnings, errors, firstError } = formatDiagnostics(diagnostics, workspaceRoot);
+    const { warnings, errors, firstError } = formatEsbuildDiagnostics(diagnostics, {
+      rootDir: workspaceRoot,
+      colors: false,
+    });
     const logger = resolvedConfig?.logger ?? console;
     const suppressLog = Boolean(options.suppressViteDiagnosticsLog);
 
-    if (!suppressLog) {
-      for (const warn of warnings) {
-        logger.warn(warn);
-      }
+    if (!suppressLog && warnings.length > 0) {
+      logger.warn(warnings.join('\n'));
     }
 
     if (errors.length > 0) {
@@ -1171,6 +1503,7 @@ export function angularCompilerPlugin(options = {}) {
           logger.error(combined);
         }
         if (viteServer?.ws) {
+          hadDevServerErrorOverlay = true;
           viteServer.ws.send({
             type: 'error',
             err: {
@@ -1185,12 +1518,19 @@ export function angularCompilerPlugin(options = {}) {
                       column: firstError.column ?? 1,
                     }
                   : undefined,
-              plugin: 'ngrs:angular-compiler',
+              plugin: 'angular-compiler',
             },
           });
         }
       }
+    } else if (hadDevServerErrorOverlay && viteServer?.ws) {
+      hadDevServerErrorOverlay = false;
+      viteServer.ws.send({
+        type: 'update',
+        updates: [],
+      });
     }
+    return { warnings, errors };
   }
 
   function invalidateOwnerModules(server, ownerFiles) {
@@ -1421,6 +1761,8 @@ export function angularCompilerPlugin(options = {}) {
       partialToComponentStyles.clear();
       componentStyleToPartials.clear();
       compiledComponentStyleCss.clear();
+      jsFallbackSassWarnings.clear();
+      hadDevServerErrorOverlay = false;
       fileContentSnapshots.clear();
       servedViaLoad.clear();
       compiler = null;
@@ -1450,6 +1792,12 @@ export function angularCompilerPlugin(options = {}) {
         typeof NgrsProgram.prototype.getUncompiledExternalSassFiles === 'function';
       const needCollectedComponentStyles = typeof options.onComponentStylesCollected === 'function';
 
+      const silenceSassDeprecations = Array.isArray(
+        options.stylePreprocessorOptions?.sass?.silenceDeprecations,
+      )
+        ? options.stylePreprocessorOptions.sass.silenceDeprecations.map(String)
+        : undefined;
+
       const programOptions = {
         fileReplacements: normalizedReplacements,
         hmr: enableHmr,
@@ -1462,6 +1810,8 @@ export function angularCompilerPlugin(options = {}) {
         inlineStyleLanguage: options.inlineStyleLanguage,
         styleIncludePaths: includePaths,
         disableNativeExternalSass: hasCustomJsSass,
+        emitOnError: !oneShotExec,
+        ...(silenceSassDeprecations ? { silenceSassDeprecations } : {}),
         ...(isTestMode
           ? {
               supportTestBed: options.supportTestBed ?? true,
@@ -1475,11 +1825,12 @@ export function angularCompilerPlugin(options = {}) {
               : {}),
       };
 
+      compilerOpenStartMs = Date.now();
       const prewarmed = pendingPrewarmedCompilerPromise;
       pendingPrewarmedCompilerPromise = null;
       const openPromise =
         prewarmed ??
-        (oneShotExec && !isTestMode && typeof NgrsProgram.openAsync === 'function'
+        (!isTestMode && typeof NgrsProgram.openAsync === 'function'
           ? NgrsProgram.openAsync(tsconfigPath, programOptions)
           : Promise.resolve().then(() => NgrsProgram.open(tsconfigPath, programOptions)));
 
@@ -1493,8 +1844,19 @@ export function angularCompilerPlugin(options = {}) {
         const allResources = needAllResources ? opened.getAllResources() : [];
 
         if (!oneShotExec) {
+          recordSnapshot(tsconfigPath);
+          recordSnapshot(path.join(workspaceRoot, 'tsconfig.json'));
           for (const res of allResources) {
             recordSnapshot(res);
+          }
+          for (const em of opened.getAllEmittedFiles?.() || []) {
+            if (em?.path) {
+              recordSnapshot(em.path);
+              const candidateTs = em.path.replace(/\.(?:m?js|cjs)$/i, '.ts');
+              if (candidateTs !== em.path) {
+                recordSnapshot(candidateTs);
+              }
+            }
           }
         }
 
@@ -1713,7 +2075,7 @@ export function angularCompilerPlugin(options = {}) {
               },
             },
             async handler(_code, id) {
-              if (!compiler || id.startsWith('\0')) {
+              if ((!compiler && !compilerReadyPromise) || id.startsWith('\0')) {
                 return null;
               }
               const query = getQueryString(id);
@@ -1733,18 +2095,23 @@ export function angularCompilerPlugin(options = {}) {
                 return null;
               }
 
+              const activeCompiler = compiler || (await compilerReadyPromise);
+              if (!activeCompiler) {
+                return null;
+              }
+
               if (resolvedConfig?.command === 'serve' && (!isTestEnvironment() || hasSeenHotUpdate)) {
                 await syncOnDiskChangesForTs(cleanId, null);
               }
 
-              const modOut = loadEmittedModuleFromCompiler(compiler, cleanId, enableSourceMap);
+              const modOut = loadEmittedModuleFromCompiler(activeCompiler, cleanId, enableSourceMap);
               if (!modOut) {
                 return null;
               }
 
               if (!isOneShotExecution()) {
                 recordSnapshot(cleanId);
-                const resourceDeps = compiler.getResourceDependencies(cleanId);
+                const resourceDeps = activeCompiler.getResourceDependencies(cleanId);
                 for (const dep of resourceDeps) {
                   recordSnapshot(dep);
                   this.addWatchFile(dep);
@@ -1780,7 +2147,42 @@ export function angularCompilerPlugin(options = {}) {
         }),
   };
 
+  async function runWithDevServerRebuild(info, action) {
+    if (typeof options.wrapDevServerRebuild === 'function') {
+      return options.wrapDevServerRebuild(info, action);
+    }
+    return action();
+  }
+
+  function isUnchangedOrStaleStartupFile(normTarget) {
+    const diskNow = readDiskTextSafe(normTarget);
+    if (diskNow === null) {
+      return false;
+    }
+    if (fileContentSnapshots.has(normTarget)) {
+      return fileContentSnapshots.get(normTarget) === diskNow;
+    }
+    if (compilerOpenStartMs > 0) {
+      try {
+        if (fs.statSync(normTarget).mtimeMs <= compilerOpenStartMs) {
+          recordSnapshot(normTarget);
+          return true;
+        }
+      } catch {
+        // Ignore stat race
+      }
+    }
+    return false;
+  }
+
   async function processHotUpdate(ctx) {
+    return withCompilerLock(() => processHotUpdateUnlocked(ctx));
+  }
+
+  async function processHotUpdateUnlocked(ctx) {
+    if (!compiler && compilerReadyPromise) {
+      await compilerReadyPromise;
+    }
     if (!compiler || ctx.type === 'delete') {
       return undefined;
     }
@@ -1838,9 +2240,34 @@ export function angularCompilerPlugin(options = {}) {
             : [];
 
       if (rebuildTargets.length === 0) {
-        // Global stylesheet or unrelated static HTML file — let Vite handle natively
+        // Global stylesheet or unrelated static HTML file
         if (/\.(?:css|scss|sass|less)$/i.test(normFile)) {
-          options.onDevServerUpdate?.({ kind: 'style-update', file: cleanFile });
+          if (isUnchangedOrStaleStartupFile(normFile)) {
+            return undefined;
+          }
+          recordSnapshot(cleanFile);
+          const { styleEvent, prepared } = await runWithDevServerRebuild(
+            { file: cleanFile, kind: 'style' },
+            async () => {
+              const styleStart = performance.now();
+              const ev = {
+                kind: 'style-update',
+                file: cleanFile,
+                durationMs: 0,
+                hasErrors: false,
+              };
+              const prep = await options.prepareDevServerUpdate?.(ev);
+              ev.durationMs = performance.now() - styleStart;
+              if (prep && typeof prep === 'object' && 'hasErrors' in prep) {
+                ev.hasErrors = Boolean(prep.hasErrors);
+              }
+              return { styleEvent: ev, prepared: prep };
+            },
+          );
+          await options.onDevServerUpdate?.(styleEvent, prepared);
+          if (styleEvent.hasErrors) {
+            return [];
+          }
         }
         return undefined;
       }
@@ -1883,65 +2310,99 @@ export function angularCompilerPlugin(options = {}) {
       }
       const passthroughCssMods = [...passthroughCssSet];
 
-      // Deduplicate duplicate OS watcher events (e.g. macOS FSEvents firing for both symlinked
-      // `/var/folders/...` and canonical `/private/var/folders/...`) when content is unchanged.
-      const diskContentNow = readDiskTextSafe(matchedNormFile);
-      if (
-        enableHmr &&
-        diskContentNow !== null &&
-        fileContentSnapshots.get(matchedNormFile) === diskContentNow
-      ) {
-        const ownerHasActiveHmr = directOwners.some((owner) =>
-          compiler.getHmrIdsForFile(owner).some((id) => activeHmrUpdates.has(id)),
-        );
-        if (ownerHasActiveHmr) {
-          if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
-            pendingHandledComponentHtmlCount++;
-          }
-          return passthroughCssMods;
+      // Deduplicate duplicate or buffered OS watcher events (e.g. macOS FSEvents firing for files
+      // written right before server startup or for both symlinked `/var/folders/...` and canonical
+      // `/private/var/folders/...`) when content on disk is unchanged.
+      if (isUnchangedOrStaleStartupFile(matchedNormFile)) {
+        if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
+          pendingHandledComponentHtmlCount++;
         }
+        return passthroughCssMods;
       }
 
-      const resourceRebuildStart = performance.now();
-      if (affectedStylePaths.size > 0) {
-        try {
-          const overrides = await preprocessComponentStyles([...affectedStylePaths]);
-          if (overrides.length > 0) {
-            compiler.setResourceOverrides(overrides);
+      const resourceOutcome = await runWithDevServerRebuild(
+        { file: matchedResourceFile, kind: 'resource' },
+        async () => {
+          const resourceRebuildStart = performance.now();
+          if (affectedStylePaths.size > 0) {
+            try {
+              const overrides = await preprocessComponentStyles([...affectedStylePaths]);
+              if (overrides.length > 0) {
+                compiler.setResourceOverrides(overrides);
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              return {
+                sassErrorMsg: msg,
+                durationMs: performance.now() - resourceRebuildStart,
+              };
+            }
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!options.suppressViteDiagnosticsLog) {
-            resolvedConfig?.logger?.error(msg);
+
+          const rebuildResult = compiler.rebuild(rebuildTargets);
+          for (const target of rebuildTargets) {
+            recordSnapshot(target);
           }
-          ctx.server.ws.send({
-            type: 'error',
-            err: { message: msg, stack: '', id: cleanFile, plugin: 'ngrs:angular-compiler' },
-          });
-          options.onDevServerUpdate?.({ kind: 'error', file: cleanFile, message: msg });
-          if (supportsEnvironmentHotUpdate && isHtmlTemplateFile) {
-            pendingHandledComponentHtmlCount++;
+          recordSnapshot(matchedResourceFile);
+          recordSnapshot(cleanFile);
+
+          const allOwners = new Set(directOwners);
+          for (const target of rebuildTargets) {
+            for (const owner of compiler.getAffectedComponentsForResource(target)) {
+              allOwners.add(owner);
+            }
           }
-          return [];
+          const ownerList = [...allOwners];
+          const canSendLiveHmr =
+            enableHmr &&
+            rebuildResult.exitCode === 0 &&
+            ownerList.some((owner) => compiler.getHmrIdsForFile(owner).length > 0);
+          const mergedResourceDiags = mergeWithJsSassWarnings(rebuildResult.diagnostics);
+          const draftEvent = {
+            kind: canSendLiveHmr ? 'component-update' : 'reload',
+            file: canSendLiveHmr ? matchedResourceFile : cleanFile,
+            durationMs: performance.now() - resourceRebuildStart,
+            hasErrors: rebuildResult.exitCode !== 0,
+            diagnostics: mergedResourceDiags,
+            isStylesheetResource: isStylesheetFile,
+            alsoUpdatedGlobalStyles: passthroughCssMods.length > 0,
+          };
+          const prepared = await options.prepareDevServerUpdate?.(draftEvent);
+          draftEvent.durationMs = performance.now() - resourceRebuildStart;
+          return {
+            rebuildResult,
+            ownerList,
+            draftEvent,
+            prepared,
+          };
+        },
+      );
+
+      if (resourceOutcome.sassErrorMsg) {
+        const msg = resourceOutcome.sassErrorMsg;
+        if (!options.suppressViteDiagnosticsLog) {
+          resolvedConfig?.logger?.error(msg);
         }
+        hadDevServerErrorOverlay = true;
+        ctx.server.ws.send({
+          type: 'error',
+          err: { message: msg, stack: '', id: cleanFile, plugin: 'angular-sass' },
+        });
+        await options.onDevServerUpdate?.({
+          kind: 'error',
+          file: cleanFile,
+          durationMs: resourceOutcome.durationMs,
+          hasErrors: true,
+          message: msg,
+        });
+        if (supportsEnvironmentHotUpdate && isHtmlTemplateFile) {
+          pendingHandledComponentHtmlCount++;
+        }
+        return [];
       }
 
-      const rebuildResult = compiler.rebuild(rebuildTargets);
-      const resourceRebuildMs = performance.now() - resourceRebuildStart;
-      for (const target of rebuildTargets) {
-        recordSnapshot(target);
-      }
-      recordSnapshot(matchedResourceFile);
-      recordSnapshot(cleanFile);
+      const { rebuildResult, ownerList, draftEvent, prepared } = resourceOutcome;
       surfaceDiagnostics(rebuildResult.diagnostics, null, ctx.server);
-
-      const allOwners = new Set(directOwners);
-      for (const target of rebuildTargets) {
-        for (const owner of compiler.getAffectedComponentsForResource(target)) {
-          allOwners.add(owner);
-        }
-      }
-      const ownerList = [...allOwners];
       const invalidatedOwnerMods = invalidateOwnerModules(ctx.server, ownerList);
 
       if (enableHmr && rebuildResult.exitCode === 0) {
@@ -1963,14 +2424,7 @@ export function angularCompilerPlugin(options = {}) {
           }
         }
         if (sentLiveHmr) {
-          options.onDevServerUpdate?.({
-            kind: 'component-update',
-            file: matchedResourceFile,
-            durationMs: resourceRebuildMs,
-          });
-          if (passthroughCssMods.length > 0) {
-            options.onDevServerUpdate?.({ kind: 'style-update', file: cleanFile });
-          }
+          await options.onDevServerUpdate?.(draftEvent, prepared);
           if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
             pendingHandledComponentHtmlCount++;
           }
@@ -1978,20 +2432,31 @@ export function angularCompilerPlugin(options = {}) {
         }
       }
 
+      const resourceHasErrors = rebuildResult.exitCode !== 0;
+      draftEvent.kind = 'reload';
+      draftEvent.file = cleanFile;
+      draftEvent.hasErrors = resourceHasErrors;
+      await options.onDevServerUpdate?.(draftEvent, prepared);
+
+      if (resourceHasErrors) {
+        // Keep browser error overlay intact; do not trigger a full-page reload on top of it!
+        if (supportsEnvironmentHotUpdate && isHtmlTemplateFile) {
+          pendingHandledComponentHtmlCount++;
+        }
+        return [];
+      }
+
+      if (options.devServerControlsReload) {
+        if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
+          pendingHandledComponentHtmlCount++;
+        }
+        return passthroughCssMods;
+      }
+
       if (invalidatedOwnerMods.length > 0) {
-        options.onDevServerUpdate?.({
-          kind: 'reload',
-          file: cleanFile,
-          durationMs: resourceRebuildMs,
-        });
         return [...invalidatedOwnerMods, ...passthroughCssMods];
       }
       ctx.server.ws.send({ type: 'full-reload', path: '*' });
-      options.onDevServerUpdate?.({
-        kind: 'reload',
-        file: cleanFile,
-        durationMs: resourceRebuildMs,
-      });
       if (supportsEnvironmentHotUpdate && isHtmlTemplateFile) {
         pendingHandledComponentHtmlCount++;
       }
@@ -1999,34 +2464,58 @@ export function angularCompilerPlugin(options = {}) {
     }
 
     // 2. Handle .ts / fileReplacements / tsconfig.json changes
-    if (isTsconfigChange) {
-      refreshTsconfigMappings(tsconfigPath);
-    }
     const matchedTsFile =
       candidates.find((c) => compiler.getEmittedModule?.(c) || compiler.getEmittedJs?.(c)) ||
       cleanFile;
-    const tsRebuildStart = performance.now();
-    compiler.rebuild([matchedTsFile]);
-    recordSnapshot(matchedTsFile);
-    recordSnapshot(cleanFile);
-
-    // Check if newly added/edited component introduced new .scss resources
-    const postResources = compiler.getAllResources();
-    const uncompiledScss = postResources.filter((r) => {
-      if (!SASS_FILE_RE.test(r)) return false;
-      const norm = toPosixPath(path.resolve(workspaceRoot, r));
-      return !compiledComponentStyleCss.has(norm);
-    });
-    if (uncompiledScss.length > 0) {
-      const extraOverrides = await preprocessComponentStyles(uncompiledScss);
-      if (extraOverrides.length > 0) {
-        compiler.setResourceOverrides(extraOverrides);
-        compiler.rebuild(extraOverrides.map((o) => o.path));
-      }
+    const normSnapshotTarget = toPosixPath(
+      path.resolve(workspaceRoot, isTsconfigChange ? cleanFile : matchedTsFile),
+    );
+    if (isUnchangedOrStaleStartupFile(normSnapshotTarget)) {
+      return [];
     }
 
-    const tsRebuildMs = performance.now() - tsRebuildStart;
-    surfaceDiagnostics(compiler.getDiagnostics(), null, ctx.server);
+    const { currentDiags, tsEvent, prepared } = await runWithDevServerRebuild(
+      { file: matchedTsFile, kind: isTsconfigChange ? 'tsconfig' : 'ts' },
+      async () => {
+        if (isTsconfigChange) {
+          refreshTsconfigMappings(tsconfigPath);
+        }
+        const tsRebuildStart = performance.now();
+        compiler.rebuild([matchedTsFile]);
+        recordSnapshot(matchedTsFile);
+        recordSnapshot(cleanFile);
+
+        // Check if newly added/edited component introduced new .scss resources
+        const postResources = compiler.getAllResources();
+        const uncompiledScss = postResources.filter((r) => {
+          if (!SASS_FILE_RE.test(r)) return false;
+          const norm = toPosixPath(path.resolve(workspaceRoot, r));
+          return !compiledComponentStyleCss.has(norm);
+        });
+        if (uncompiledScss.length > 0) {
+          const extraOverrides = await preprocessComponentStyles(uncompiledScss);
+          if (extraOverrides.length > 0) {
+            compiler.setResourceOverrides(extraOverrides);
+            compiler.rebuild(extraOverrides.map((o) => o.path));
+          }
+        }
+
+        const diags = compiler.getDiagnostics();
+        const mergedTsDiags = mergeWithJsSassWarnings(diags);
+        const ev = {
+          kind: 'reload',
+          file: matchedTsFile,
+          durationMs: performance.now() - tsRebuildStart,
+          hasErrors: mergedTsDiags.some((d) => d.category === 'error'),
+          diagnostics: mergedTsDiags,
+        };
+        const prep = await options.prepareDevServerUpdate?.(ev);
+        ev.durationMs = performance.now() - tsRebuildStart;
+        return { currentDiags: diags, tsEvent: ev, prepared: prep };
+      },
+    );
+
+    surfaceDiagnostics(currentDiags, null, ctx.server);
 
     // Refresh HMR cache for modified .ts components if applicable and invalidate Vite moduleGraph
     const changedTsPaths = [matchedTsFile];
@@ -2044,13 +2533,15 @@ export function angularCompilerPlugin(options = {}) {
       }
     }
 
-    options.onDevServerUpdate?.({
-      kind: 'reload',
-      file: matchedTsFile,
-      durationMs: tsRebuildMs,
-    });
-
     const invalidated = invalidateOwnerModules(ctx.server, changedTsPaths);
+    await options.onDevServerUpdate?.(tsEvent, prepared);
+
+    if (tsEvent.hasErrors) {
+      return [];
+    }
+    if (options.devServerControlsReload) {
+      return [];
+    }
     if (invalidated.length > 0) {
       return invalidated;
     }

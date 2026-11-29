@@ -11,10 +11,41 @@ use crate::reflection::ClassDeclaration;
 use crate::typecheck::api::{OptimizeFor, TemplateDiagnostic, TemplateTypeChecker};
 
 use super::api::{ExtendedTemplateChecker, TemplateCheck, TemplateCheckFactory, TemplateContext};
-use super::checks::all_diagnostic_factories;
+use super::checks::{LEGACY_NG20_DIAGNOSTIC_FACTORIES, all_diagnostic_factories};
 use super::checks::interpolated_signal_not_invoked::{
     ast_has_signal_property_read, bound_attr_has_signal_candidate,
 };
+use crate::core::feature_detection::core_version_supports_feature;
+use crate::diagnostics::ExtendedTemplateDiagnosticName;
+
+fn should_enable_legacy_ng20_factory(
+    factory: &TemplateCheckFactory,
+    options: &NgCompilerOptions,
+) -> bool {
+    let is_pre_ng21 = options
+        .angular_core_version
+        .as_deref()
+        .is_some_and(|ver| !core_version_supports_feature(ver, ">= 21.0.0"));
+    if is_pre_ng21 {
+        return true;
+    }
+    if let Some(ext) = &options.extended_diagnostics {
+        let explicit = match factory.name {
+            ExtendedTemplateDiagnosticName::NullishCoalescingNotNullable => {
+                ext.checks.nullish_coalescing_not_nullable
+            }
+            ExtendedTemplateDiagnosticName::OptionalChainNotNullable => {
+                ext.checks.optional_chain_not_nullable
+            }
+            _ => None,
+        }
+        .or_else(|| ext.checks.extra.get(factory.name.as_str()).copied());
+        if let Some(label) = explicit {
+            return label != DiagnosticCategoryLabel::Suppress;
+        }
+    }
+    false
+}
 
 fn event_ast_has_uninvoked_candidate(ast: &AST) -> bool {
     match ast {
@@ -465,7 +496,8 @@ pub struct PreparedExtendedCheckPlan {
 impl PreparedExtendedCheckPlan {
     pub fn from_options(options: &NgCompilerOptions) -> Self {
         let factories = all_diagnostic_factories();
-        let mut entries = Vec::with_capacity(factories.len());
+        let mut entries =
+            Vec::with_capacity(factories.len() + LEGACY_NG20_DIAGNOSTIC_FACTORIES.len());
         for factory in factories {
             let category_label = options
                 .extended_diagnostics
@@ -477,6 +509,23 @@ impl PreparedExtendedCheckPlan {
                 continue;
             };
             // Probe once that `factory` is enabled under `options`.
+            if factory.create(options).is_some() {
+                entries.push((factory, category_label, category));
+            }
+        }
+        for factory in LEGACY_NG20_DIAGNOSTIC_FACTORIES {
+            if !should_enable_legacy_ng20_factory(factory, options) {
+                continue;
+            }
+            let category_label = options
+                .extended_diagnostics
+                .as_ref()
+                .map_or(DiagnosticCategoryLabel::Warning, |cfg| {
+                    cfg.get_check_category(factory.name)
+                });
+            let Some(category) = category_label.to_diagnostic_category() else {
+                continue;
+            };
             if factory.create(options).is_some() {
                 entries.push((factory, category_label, category));
             }
@@ -551,7 +600,31 @@ impl<'a> ExtendedTemplateCheckerImpl<'a> {
         template_type_checker: &'a mut dyn TemplateTypeChecker,
         options: &NgCompilerOptions,
     ) -> Self {
-        Self::with_factories(template_type_checker, all_diagnostic_factories(), options)
+        let mut instance =
+            Self::with_factories(template_type_checker, all_diagnostic_factories(), options);
+        for factory in LEGACY_NG20_DIAGNOSTIC_FACTORIES {
+            if !should_enable_legacy_ng20_factory(factory, options) {
+                continue;
+            }
+            let category_label = options
+                .extended_diagnostics
+                .as_ref()
+                .map_or(DiagnosticCategoryLabel::Warning, |cfg| {
+                    cfg.get_check_category(factory.name)
+                });
+            let Some(category) = category_label.to_diagnostic_category() else {
+                continue;
+            };
+            let Some(check) = factory.create(options) else {
+                continue;
+            };
+            instance.checks.push(ConfiguredCheck {
+                check,
+                category_label,
+                category,
+            });
+        }
+        instance
     }
 
     /// Creates an [`ExtendedTemplateCheckerImpl`] from a custom slice of [`TemplateCheckFactory`]s.

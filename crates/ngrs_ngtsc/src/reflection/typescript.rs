@@ -97,8 +97,39 @@ impl ReflectionBackend for CheckerBackend<'_> {
 }
 
 /// `Send + Sync` backend backed by `&'static Program`'s multi-slot `CheckerPool`.
-#[derive(Clone, Copy)]
-pub struct ParallelProgramBackend(&'static Program);
+#[derive(Clone)]
+pub struct ParallelProgramBackend {
+    program: &'static Program,
+    checkers_ready: Arc<(std::sync::atomic::AtomicBool, std::sync::Mutex<()>)>,
+}
+
+impl ParallelProgramBackend {
+    #[inline]
+    fn ensure_checkers_initialized(&self) {
+        use std::sync::atomic::Ordering;
+        if self.program.single_threaded() || self.checkers_ready.0.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.checkers_ready.1.lock().unwrap();
+        if self.checkers_ready.0.load(Ordering::Acquire) {
+            return;
+        }
+        let program = self.program;
+        if rayon::current_thread_index().is_some() {
+            // Initialize `CheckerPoolImpl::state: OnceLock<PoolState>` on a plain non-Rayon OS
+            // thread so `tsrs_compiler::worker_pool().install(...)` inside `create_checkers()`
+            // never triggers Rayon work-stealing re-entrancy on the calling `ngrs-worker` thread!
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    drop(program.get_type_checker(&Context::default()));
+                });
+            });
+        } else {
+            drop(program.get_type_checker(&Context::default()));
+        }
+        self.checkers_ready.0.store(true, Ordering::Release);
+    }
+}
 
 impl ReflectionBackend for ParallelProgramBackend {
     #[inline]
@@ -108,11 +139,12 @@ impl ReflectionBackend for ParallelProgramBackend {
 
     #[inline]
     fn as_program(&self) -> Option<&'static Program> {
-        Some(self.0)
+        Some(self.program)
     }
 
     fn with_checker<R>(&self, f: impl FnOnce(&mut Checker) -> R) -> Option<R> {
-        let mut handle = self.0.get_type_checker(&Context::default());
+        self.ensure_checkers_initialized();
+        let mut handle = self.program.get_type_checker(&Context::default());
         Some(f(&mut handle))
     }
 
@@ -121,14 +153,15 @@ impl ReflectionBackend for ParallelProgramBackend {
         node: P<Node>,
         f: impl FnOnce(&mut Checker) -> R,
     ) -> Option<R> {
+        self.ensure_checkers_initialized();
         let ctx = Context::default();
         if let Some(prog_sf) = tsrs_ast::get_source_file_of_node(node)
-            .and_then(|sf| self.0.get_source_file_by_path(sf.path()))
+            .and_then(|sf| self.program.get_source_file_by_path(sf.path()))
         {
-            let mut handle = self.0.get_type_checker_for_file(&ctx, prog_sf);
+            let mut handle = self.program.get_type_checker_for_file(&ctx, prog_sf);
             Some(f(&mut handle))
         } else {
-            let mut handle = self.0.get_type_checker(&ctx);
+            let mut handle = self.program.get_type_checker(&ctx);
             Some(f(&mut handle))
         }
     }
@@ -147,6 +180,7 @@ pub struct TypeScriptReflectionHost<'a, B = CheckerBackend<'a>> {
     source_files: Arc<FxHashMap<String, P<SourceFile>>>,
     is_local_compilation: bool,
     skip_private_value_declaration_types: bool,
+    checkers_ready: Arc<(std::sync::atomic::AtomicBool, std::sync::Mutex<()>)>,
     local_exports_cache: Arc<RwLock<FxHashMap<NodeId, FxHashSet<P<Node>>>>>,
     module_export_cache: Arc<RwLock<FxHashMap<(P<SourceFile>, String), CachedModuleExport>>>,
     module_exports_map_cache:
@@ -157,10 +191,11 @@ pub struct TypeScriptReflectionHost<'a, B = CheckerBackend<'a>> {
 impl Clone for ParallelProgramReflectionHost {
     fn clone(&self) -> Self {
         Self {
-            backend: self.backend,
+            backend: self.backend.clone(),
             source_files: Arc::clone(&self.source_files),
             is_local_compilation: self.is_local_compilation,
             skip_private_value_declaration_types: self.skip_private_value_declaration_types,
+            checkers_ready: Arc::clone(&self.checkers_ready),
             local_exports_cache: Arc::clone(&self.local_exports_cache),
             module_export_cache: Arc::clone(&self.module_export_cache),
             module_exports_map_cache: Arc::clone(&self.module_exports_map_cache),
@@ -189,6 +224,10 @@ impl<'a> TypeScriptReflectionHost<'a, CheckerBackend<'a>> {
             source_files: Arc::new(FxHashMap::default()),
             is_local_compilation,
             skip_private_value_declaration_types,
+            checkers_ready: Arc::new((
+                std::sync::atomic::AtomicBool::new(true),
+                std::sync::Mutex::new(()),
+            )),
             local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_exports_map_cache: Arc::new(RwLock::new(FxHashMap::default())),
@@ -204,10 +243,14 @@ impl<'a> TypeScriptReflectionHost<'a, CheckerBackend<'a>> {
             return None;
         };
         Some(TypeScriptReflectionHost {
-            backend: ParallelProgramBackend(program),
+            backend: ParallelProgramBackend {
+                program,
+                checkers_ready: Arc::clone(&self.checkers_ready),
+            },
             source_files: Arc::clone(&self.source_files),
             is_local_compilation: self.is_local_compilation,
             skip_private_value_declaration_types: self.skip_private_value_declaration_types,
+            checkers_ready: Arc::clone(&self.checkers_ready),
             local_exports_cache: Arc::clone(&self.local_exports_cache),
             module_export_cache: Arc::clone(&self.module_export_cache),
             module_exports_map_cache: Arc::clone(&self.module_exports_map_cache),
@@ -1151,6 +1194,10 @@ impl TypeScriptReflectionHost<'static, CheckerBackend<'static>> {
             source_files: Arc::new(source_files),
             is_local_compilation,
             skip_private_value_declaration_types,
+            checkers_ready: Arc::new((
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::Mutex::new(()),
+            )),
             local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_exports_map_cache: Arc::new(RwLock::new(FxHashMap::default())),
@@ -1179,6 +1226,10 @@ impl TypeScriptReflectionHost<'static, CheckerBackend<'static>> {
             source_files: Arc::new(source_files),
             is_local_compilation,
             skip_private_value_declaration_types: false,
+            checkers_ready: Arc::new((
+                std::sync::atomic::AtomicBool::new(true),
+                std::sync::Mutex::new(()),
+            )),
             local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_exports_map_cache: Arc::new(RwLock::new(FxHashMap::default())),

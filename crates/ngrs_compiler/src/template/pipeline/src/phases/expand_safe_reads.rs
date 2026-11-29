@@ -288,13 +288,17 @@ fn safe_transform(
                 .into_expr();
             }
         }
-        o::Expression::ReadProp(prop) => {
+        o::Expression::ReadProp(prop)
+            if !flags.contains(ir::VisitorContextFlag::InAssignmentTarget) =>
+        {
             if let Some(ir::IrExpression::SafeTernary(st)) = ir::as_ir_expression(&prop.receiver) {
                 let name = prop.name.clone();
                 return map_deepest_safe_ternary(st, |d_expr| d_expr.prop(name));
             }
         }
-        o::Expression::ReadKey(key) => {
+        o::Expression::ReadKey(key)
+            if !flags.contains(ir::VisitorContextFlag::InAssignmentTarget) =>
+        {
             if let Some(ir::IrExpression::SafeTernary(st)) = ir::as_ir_expression(&key.receiver) {
                 let index = (*key.index).clone();
                 return map_deepest_safe_ternary(st, |d_expr| d_expr.key(index));

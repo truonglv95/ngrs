@@ -77,15 +77,18 @@ fn get_or_parse_template_source_file(
             return cached;
         }
         let sf_file_name = normalize_template_source_file_name(file_name);
-        let parsed = parse_source_file(
-            SourceFileParseOptions {
-                file_name: sf_file_name.clone(),
-                path: Path::new(&sf_file_name),
-                ..Default::default()
-            },
-            template,
-            ScriptKind::JSX,
-        );
+        let parsed = {
+            let _arena_guard = tsrs_core::arena::enter_thread_arena();
+            parse_source_file(
+                SourceFileParseOptions {
+                    file_name: sf_file_name.clone(),
+                    path: Path::new(&sf_file_name),
+                    ..Default::default()
+                },
+                template,
+                ScriptKind::JSX,
+            )
+        };
         cache.borrow_mut().insert(key, parsed);
         parsed
     }))

@@ -24,6 +24,7 @@ fn synthetic_print_source_file() -> P<SourceFile> {
     SYNTHETIC_PRINT_SOURCE_FILE.with(|slot| {
         let mut borrow = slot.borrow_mut();
         *borrow.get_or_insert_with(|| {
+            let _arena_guard = tsrs_core::arena::enter_thread_arena();
             let opts = SourceFileParseOptions {
                 file_name: "/__ngtsc_synthetic__.ts".to_owned(),
                 path: tsrs_core::tspath::Path::new("/__ngtsc_synthetic__.ts"),

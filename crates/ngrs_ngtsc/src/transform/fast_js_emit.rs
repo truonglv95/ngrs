@@ -1372,7 +1372,7 @@ impl<'a> DirectJsEmitter<'a> {
                 if !is_stmt_root {
                     out.push('(');
                 }
-                self.emit_member_receiver(&wp.receiver, indent, out);
+                self.emit_write_member_receiver(&wp.receiver, indent, out);
                 out.push('.');
                 out.push_str(&wp.name);
                 out.push_str(" = ");
@@ -1386,7 +1386,7 @@ impl<'a> DirectJsEmitter<'a> {
                 if !is_stmt_root {
                     out.push('(');
                 }
-                self.emit_member_receiver(&wk.receiver, indent, out);
+                self.emit_write_member_receiver(&wk.receiver, indent, out);
                 out.push('[');
                 self.emit_expr(&wk.index, false, indent, out);
                 out.push_str("] = ");
@@ -1483,6 +1483,20 @@ impl<'a> DirectJsEmitter<'a> {
             out.push(')');
         } else {
             self.emit_expr(recv, false, indent, out);
+        }
+    }
+
+    fn emit_write_member_receiver(&mut self, recv: &Expression, indent: usize, out: &mut String) {
+        if let Expression::Fixup(f) = recv {
+            self.emit_write_member_receiver(&f.resolved(), indent, out);
+            return;
+        }
+        if is_optional_chain_expr(recv) {
+            out.push('(');
+            self.emit_expr(recv, false, indent, out);
+            out.push(')');
+        } else {
+            self.emit_member_receiver(recv, indent, out);
         }
     }
 
@@ -1659,7 +1673,38 @@ impl<'a> DirectJsEmitter<'a> {
                         if inner.operator == BinaryOperator::NullishCoalesce
                 ));
 
-        if force_lhs_paren {
+        if b.is_assignment() {
+            match &*b.lhs {
+                Expression::ReadProp(rp)
+                    if !rp.is_optional && is_optional_chain_expr(&rp.receiver) =>
+                {
+                    Self::emit_leading_comments(out, &rp.leading_comments, indent, false);
+                    out.push('(');
+                    self.emit_expr(&rp.receiver, false, indent, out);
+                    out.push_str(").");
+                    out.push_str(&rp.name);
+                }
+                Expression::ReadKey(rk)
+                    if !rk.is_optional && is_optional_chain_expr(&rk.receiver) =>
+                {
+                    Self::emit_leading_comments(out, &rk.leading_comments, indent, false);
+                    out.push('(');
+                    self.emit_expr(&rk.receiver, false, indent, out);
+                    out.push_str(")[");
+                    self.emit_expr(&rk.index, false, indent, out);
+                    out.push(']');
+                }
+                _ if force_lhs_paren => {
+                    out.push('(');
+                    self.emit_expr(&b.lhs, false, indent, out);
+                    out.push(')');
+                }
+                _ => {
+                    let lhs_min = if is_right_assoc { prec + 1 } else { prec };
+                    self.emit_expr_with_min_prec(&b.lhs, lhs_min, indent, out);
+                }
+            }
+        } else if force_lhs_paren {
             out.push('(');
             self.emit_expr(&b.lhs, false, indent, out);
             out.push(')');
@@ -1896,6 +1941,16 @@ impl<'a> DirectJsEmitter<'a> {
         });
         let sf = get_source_file_of_node(wn).unwrap_or(orig_sf);
         out.push_str(&printer.emit(wn, Some(sf)));
+    }
+}
+
+fn is_optional_chain_expr(expr: &Expression) -> bool {
+    match expr {
+        Expression::Fixup(f) => is_optional_chain_expr(&f.resolved()),
+        Expression::ReadProp(rp) => rp.is_optional || is_optional_chain_expr(&rp.receiver),
+        Expression::ReadKey(rk) => rk.is_optional || is_optional_chain_expr(&rk.receiver),
+        Expression::InvokeFunction(inv) => inv.is_optional || is_optional_chain_expr(&inv.fn_expr),
+        _ => false,
     }
 }
 

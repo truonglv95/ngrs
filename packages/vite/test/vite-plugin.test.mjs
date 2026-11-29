@@ -608,3 +608,79 @@ test('Standalone @ngrs/vite compiles global .scss, ?direct, ?inline, .module.scs
   assert.match(cssText, /Inter-[A-Za-z0-9_-]+\.woff2/);
   assert.match(cssText, /_cardBox_/);
 });
+
+test('Dev server handles @use with explicit .css/.scss extensions, tsconfig baseUrl, and emitOnError for non-fatal TS diagnostics', async (t) => {
+  const dir = await createTempAngularFixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(path.join(dir, 'node_modules', 'primeicons', 'fonts'), { recursive: true });
+  await writeFile(path.join(dir, 'node_modules', 'primeicons', 'fonts', 'primeicons.woff2'), 'FAKEWOFF2');
+  await writeFile(
+    path.join(dir, 'node_modules', 'primeicons', 'primeicons.css'),
+    `@font-face { font-family: 'primeicons'; src: url('./fonts/primeicons.woff2') format('woff2'); }\n.pi { display: inline-block; }\n`,
+  );
+  await mkdir(path.join(dir, 'node_modules', 'primeflex'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'node_modules', 'primeflex', 'primeflex.scss'),
+    `.flex-row { display: flex; }\n`,
+  );
+
+  await writeFile(
+    path.join(dir, 'src', 'styles.scss'),
+    `@use 'primeicons/primeicons.css';\n@use 'primeflex/primeflex.scss';\n`,
+  );
+
+  await mkdir(path.join(dir, 'src', 'app', 'services'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'src', 'app', 'services', 'storage.service.ts'),
+    `import { Injectable } from '@angular/core';\n@Injectable({ providedIn: 'root' })\nexport class StorageService {\n  get<T>(): T {\n    return 'non-fatal-ts-error';\n  }\n}\n`,
+  );
+
+  await writeFile(
+    path.join(dir, 'src', 'main.ts'),
+    `import { AppComponent } from 'src/app/app.component';\nimport { StorageService } from 'src/app/services/storage.service';\nconsole.log(AppComponent, StorageService);\n`,
+  );
+
+  const rawTsconfig = JSON.parse(await readFile(path.join(dir, 'tsconfig.app.json'), 'utf8'));
+  rawTsconfig.compilerOptions = {
+    ...(rawTsconfig.compilerOptions || {}),
+    baseUrl: './',
+  };
+  await writeFile(path.join(dir, 'tsconfig.app.json'), JSON.stringify(rawTsconfig, null, 2));
+
+  let capturedDiags = [];
+  const server = await createServer({
+    configFile: false,
+    root: dir,
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true, include: [] },
+    plugins: angular({
+      tsconfig: 'tsconfig.app.json',
+      workspaceRoot: dir,
+      stylePreprocessorOptions: {
+        includePaths: ['src/styles'],
+      },
+      suppressViteDiagnosticsLog: true,
+      onDiagnostics(diags) {
+        capturedDiags = diags || [];
+      },
+    }),
+    server: { port: 0, watch: null },
+  });
+  await server.listen();
+  t.after(() => server.close());
+
+  const mainMod = await server.transformRequest('/src/main.ts');
+  assert.ok(mainMod?.code, 'Expected /src/main.ts to emit JS despite non-fatal TS error');
+  const appMod = await server.transformRequest('/src/app/app.component.ts');
+  assert.match(appMod?.code || '', /ɵcmp/, 'Expected compiled Ivy ɵcmp in dev server');
+  assert.ok(
+    capturedDiags.some((d) => d.code === 2322),
+    `Expected TS2322 diagnostic to still be reported, got: ${JSON.stringify(capturedDiags)}`,
+  );
+
+  const stylesMod = await server.transformRequest('/src/styles.scss?direct');
+  assert.match(stylesMod?.code || '', /\.pi\s*\{/);
+  assert.match(stylesMod?.code || '', /\.flex-row\s*\{/);
+  assert.match(stylesMod?.code || '', /primeicons\.woff2/);
+});

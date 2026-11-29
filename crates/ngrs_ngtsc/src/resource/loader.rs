@@ -637,7 +637,7 @@ impl<H: ResourceHost> AdapterResourceLoader<H> {
         let single_root = self.effective_root_dirs().len() <= 1;
         let cwd = self.host.get_current_directory();
 
-        let newly_loaded: Vec<(String, String)> = tsrs_compiler::worker_pool().install(|| {
+        let newly_loaded: Vec<(String, String)> = crate::worker_pool().install(|| {
             requests
                 .par_iter()
                 .filter_map(|(url, containing_file)| {

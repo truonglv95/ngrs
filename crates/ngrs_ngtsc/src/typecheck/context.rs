@@ -616,6 +616,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             (AbsoluteFsPath, AbsoluteFsPath),
             super::type_check_file::ParallelShimResult,
         > = rustc_hash::FxHashMap::default();
+        let mut replay_regions: Vec<tsrs_core::arena::Region> = Vec::new();
 
         if self.parallel_codegen && self.file_map.len() > 2 {
             use rayon::prelude::*;
@@ -643,10 +644,13 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             }
 
             if jobs.len() > 2 {
-                let outputs: Vec<(
-                    (AbsoluteFsPath, AbsoluteFsPath),
-                    super::type_check_file::ParallelShimResult,
-                )> = tsrs_compiler::worker_pool().install(|| {
+                let chunk_outputs: Vec<(
+                    Vec<(
+                        (AbsoluteFsPath, AbsoluteFsPath),
+                        super::type_check_file::ParallelShimResult,
+                    )>,
+                    Option<tsrs_core::arena::Region>,
+                )> = crate::worker_pool().install(|| {
                     if let Some(pctx) = par_ctx {
                         let chunk_size = (jobs.len() / 8).max(1);
                         let mut job_slots: Vec<Option<(
@@ -655,11 +659,17 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                         )>> = jobs.into_iter().map(Some).collect();
                         job_slots
                             .par_chunks_mut(chunk_size)
-                            .flat_map_iter(|chunk| {
+                            .map(|chunk| {
                                 tsrs_ast::use_id_blocks();
+                                let chunk_scratch =
+                                    tsrs_core::arena::Region::new_scratch(64 << 10);
+                                let _scratch_guard = chunk_scratch.enter_scratch();
+                                let _emit_ctx_guard =
+                                    crate::translator::ScopedTranslatorEmitContextGuard::enter();
                                 let ref_emitter = (pctx.make_ref_emitter)();
                                 let mut chunk_cache = SharedTcbAdapterCache::default();
                                 let reflector_dyn: &dyn ReflectionHost = pctx.reflector;
+                                let mut has_replay = false;
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for slot in chunk {
                                     if let Some((key, job)) = slot.take() {
@@ -668,19 +678,49 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                                             &ref_emitter,
                                             &mut chunk_cache,
                                         )));
+                                        if matches!(
+                                            res,
+                                            super::type_check_file::ParallelShimResult::NeedsReplay(_)
+                                        ) {
+                                            has_replay = true;
+                                        }
                                         out.push((key, res));
                                     }
                                 }
-                                out
+                                drop(chunk_cache);
+                                drop(_emit_ctx_guard);
+                                drop(_scratch_guard);
+                                (out, has_replay.then_some(chunk_scratch))
                             })
                             .collect()
                     } else {
                         jobs.into_par_iter()
-                            .map(|(key, job)| (key, job.run_with_parallel_ctx(None)))
+                            .map(|(key, job)| {
+                                tsrs_ast::use_id_blocks();
+                                let job_scratch =
+                                    tsrs_core::arena::Region::new_scratch(32 << 10);
+                                let _scratch_guard = job_scratch.enter_scratch();
+                                let _emit_ctx_guard =
+                                    crate::translator::ScopedTranslatorEmitContextGuard::enter();
+                                let res = job.run_with_parallel_ctx(None);
+                                let keep = matches!(
+                                    res,
+                                    super::type_check_file::ParallelShimResult::NeedsReplay(_)
+                                )
+                                .then_some(job_scratch);
+                                drop(_emit_ctx_guard);
+                                drop(_scratch_guard);
+                                (vec![(key, res)], keep)
+                            })
                             .collect()
                     }
                 });
-                parallel_results.extend(outputs);
+                for (items, maybe_region) in chunk_outputs {
+                    parallel_results.extend(items);
+                    if let Some(reg) = maybe_region {
+                        replay_regions.push(reg);
+                    }
+                }
             } else {
                 for (key, job) in jobs {
                     parallel_results.insert(
@@ -801,6 +841,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             }
         }
 
+        drop(replay_regions);
         updates
     }
 }
