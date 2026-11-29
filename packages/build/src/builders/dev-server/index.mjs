@@ -444,42 +444,80 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
         }
       }
 
-      // 3. Global non-module scripts middleware (`/@ngrs/scripts/<bundleName>.js`)
+      // 3. Global non-module scripts (`/@ngrs/scripts/<bundleName>.js` & lazy `/<bundleName>.js`)
+      //    and named / lazy (`inject: false`) global style bundles (`/<bundleName>.css`)
       server.middlewares.use(async (req, res, next) => {
-        if (!req.url || res.writableEnded) {
+        if (
+          !req.url ||
+          res.writableEnded ||
+          (req.method !== 'GET' && req.method !== 'HEAD')
+        ) {
           next();
           return;
         }
         const pathname = pathnameWithoutBasePath(req.url, server.config.base);
-        if (!pathname.startsWith('/@ngrs/scripts/')) {
-          next();
-          return;
-        }
-        const bundleName = path.basename(pathname, '.js');
-        const bundle = appOptions.globalScripts.find((b) => b.name === bundleName);
-        if (!bundle) {
-          res.statusCode = 404;
-          res.end();
-          return;
-        }
-        try {
-          const chunks = [];
-          for (const rawFile of bundle.files) {
-            const abs = resolvePolyfillImportSpecifier(
-              rawFile,
-              appOptions.workspaceRoot,
-              appOptions.projectRoot,
-            );
-            chunks.push(await readFile(abs, 'utf8'));
+        if (pathname.startsWith('/@ngrs/scripts/') || pathname.endsWith('.js')) {
+          const isExplicitVirtual = pathname.startsWith('/@ngrs/scripts/');
+          const candidateScriptName = isExplicitVirtual
+            ? pathname.slice('/@ngrs/scripts/'.length, -'.js'.length)
+            : pathname.slice(1, -'.js'.length);
+          const scriptBundle = appOptions.globalScripts.find(
+            (b) => b.name === candidateScriptName && (isExplicitVirtual || !b.initial),
+          );
+          if (scriptBundle) {
+            try {
+              const chunks = [];
+              for (const rawFile of scriptBundle.files) {
+                const abs = resolvePolyfillImportSpecifier(
+                  rawFile,
+                  appOptions.workspaceRoot,
+                  appOptions.projectRoot,
+                );
+                chunks.push(await readFile(abs, 'utf8'));
+              }
+              const body = chunks.join('\n;\n');
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.end(req.method === 'HEAD' ? undefined : body);
+              return;
+            } catch (err) {
+              next(err);
+              return;
+            }
           }
-          const body = chunks.join('\n;\n');
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.end(body);
-        } catch (err) {
-          next(err);
+          if (isExplicitVirtual) {
+            res.statusCode = 404;
+            res.end();
+            return;
+          }
         }
+
+        if (pathname.endsWith('.css') && !pathname.startsWith('/@') && !pathname.startsWith('/src/')) {
+          const candidateStyleName = pathname.slice(1, -'.css'.length);
+          const styleBundle = appOptions.globalStyles.find((b) => b.name === candidateStyleName);
+          if (styleBundle) {
+            try {
+              const css = await compileGlobalStyleBundle(styleBundle, {
+                ...appOptions,
+                optimization: {
+                  ...appOptions.optimization,
+                  styles: { ...appOptions.optimization.styles, minify: false },
+                },
+              });
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'text/css; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.end(req.method === 'HEAD' ? undefined : css);
+              return;
+            } catch (err) {
+              next(err);
+              return;
+            }
+          }
+        }
+
+        next();
       });
 
       // 4. Angular workspace `assets` middleware (`"public"`, `"src/assets"`, `{ glob, input, output }`)

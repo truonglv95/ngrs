@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -505,4 +506,105 @@ test('@ngrs/vite handleHotUpdate sends angular:component-update with zero full-r
     0,
     `Expected zero full-reload events on .html / partial .scss edits, got: ${JSON.stringify(fullReloads)}`,
   );
+});
+
+test('Standalone @ngrs/vite compiles global .scss, ?direct, ?inline, .module.scss, node_modules @use, additionalData, and subdirectory url() without sass or sass-embedded installed', async (t) => {
+  const dir = await createTempAngularFixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Confirm neither `sass` nor `sass-embedded` is installed in the test workspace
+  const tempReq = createRequire(path.join(dir, 'package.json'));
+  assert.throws(() => tempReq.resolve('sass-embedded'), /Cannot find module/);
+  assert.throws(() => tempReq.resolve('sass'), /Cannot find module/);
+
+  await mkdir(path.join(dir, 'node_modules', '@acme', 'tokens'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'node_modules', '@acme', 'tokens', '_index.scss'),
+    `$acme-accent: #4f46e5;\n$injected-space: 20px;\n`,
+  );
+
+  await mkdir(path.join(dir, 'src', 'styles', 'fonts'), { recursive: true });
+  await writeFile(path.join(dir, 'src', 'styles', 'fonts', 'Inter.woff2'), 'WOFF2DATA');
+  await writeFile(
+    path.join(dir, 'src', 'styles', 'fonts', '_font.scss'),
+    `@font-face { font-family: 'InterTest'; src: url('./Inter.woff2') format('woff2'); }\n`,
+  );
+
+  await writeFile(
+    path.join(dir, 'src', 'global.scss'),
+    `@use './styles/fonts/font';\nbody { background: acme.$acme-accent; padding: acme.$injected-space; }\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'card.module.scss'),
+    `.cardBox { border: 2px solid acme.$acme-accent; }\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'vite-env.d.ts'),
+    `declare module '*.scss';\ndeclare module '*?inline' { const css: string; export default css; }\ndeclare module '*.module.scss' { const classes: Record<string, string>; export default classes; }\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'main.ts'),
+    `/// <reference path="./vite-env.d.ts" />\nimport './global.scss';\nimport inlineCss from './global.scss?inline';\nimport cardStyles from './card.module.scss';\nimport { AppComponent } from './app/app.component';\nconsole.log(AppComponent, inlineCss, cardStyles.cardBox);\n`,
+  );
+
+  const scssConfig = {
+    preprocessorOptions: {
+      scss: {
+        loadPaths: ['src/styles'],
+        additionalData: `@use '@acme/tokens' as acme;\n`,
+      },
+    },
+  };
+
+  // 1. Verify `createServer` (`?direct`, JS style module, `?inline`, and `.module.scss`)
+  const server = await createServer({
+    configFile: false,
+    root: dir,
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true, include: [] },
+    css: scssConfig,
+    plugins: [angular({ tsconfig: 'tsconfig.app.json' })],
+  });
+  t.after(() => server.close());
+
+  const directRes = await server.transformRequest('/src/global.scss?direct');
+  assert.ok(directRes, 'Expected compiled CSS for /src/global.scss?direct');
+  assert.match(directRes.code, /#4f46e5/i);
+  assert.match(directRes.code, /padding:\s*20px/);
+  assert.match(directRes.code, /Inter\.woff2/);
+
+  const inlineRes = await server.transformRequest('/src/global.scss?inline');
+  assert.ok(inlineRes?.code.includes('export default'));
+  assert.match(inlineRes.code, /#4f46e5/i);
+
+  const cssModRes = await server.transformRequest('/src/card.module.scss');
+  assert.ok(cssModRes?.code.includes('cardBox'), `Expected CSS Modules export in:\n${cssModRes?.code}`);
+  assert.match(cssModRes.code, /#4f46e5/i);
+
+  await server.close();
+
+  // 2. Verify production `vite.build` extracts both global.scss, rebased font asset, and card.module.scss
+  const bundlerOptsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
+  const buildOut = await viteBuild({
+    configFile: false,
+    root: dir,
+    logLevel: 'silent',
+    css: scssConfig,
+    plugins: [angular({ tsconfig: 'tsconfig.app.json' })],
+    build: {
+      write: false,
+      minify: false,
+      assetsInlineLimit: 0,
+      [bundlerOptsKey]: {
+        input: path.join(dir, 'src', 'main.ts'),
+      },
+    },
+  });
+  const outputs = (Array.isArray(buildOut) ? buildOut : [buildOut]).flatMap((r) => r.output);
+  const cssAsset = outputs.find((o) => o.type === 'asset' && o.fileName.endsWith('.css'));
+  assert.ok(cssAsset, `Expected extracted CSS asset in [${outputs.map((o) => o.fileName).join(', ')}]`);
+  const cssText = String(cssAsset.source);
+  assert.match(cssText, /#4f46e5/i);
+  assert.match(cssText, /Inter-[A-Za-z0-9_-]+\.woff2/);
+  assert.match(cssText, /_cardBox_/);
 });

@@ -838,6 +838,7 @@ module.exports = nativeBinding
 module.exports.NgrsProgram = nativeBinding.NgrsProgram
 module.exports.compileProjectOnDisk = nativeBinding.compileProjectOnDisk
 module.exports.compileSass = nativeBinding.compileSass
+module.exports.compileSassSourceWithDeps = nativeBinding.compileSassSourceWithDeps
 module.exports.compileSassString = nativeBinding.compileSassString
 module.exports.compileSassWithDeps = nativeBinding.compileSassWithDeps
 module.exports.compileTemplate = nativeBinding.compileTemplate

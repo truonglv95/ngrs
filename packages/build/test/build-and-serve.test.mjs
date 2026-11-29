@@ -781,13 +781,35 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
     );
     assert.match(joinedServeStartup, /Local:\s+http:\/\/localhost:/);
 
-    // 1. Real HTTP fetch to `/` -> transformed index.html + custom header
+    // 1. Real HTTP fetch to `/` -> transformed index.html + custom header + global styles.scss link
     const indexRes = await fetch(srv.baseUrl);
     assert.equal(indexRes.status, 200);
     assert.equal(indexRes.headers.get('x-ngrs-dev'), 'active');
     const indexHtml = await indexRes.text();
     assert.match(indexHtml, /\/@ngrs\/entry\.js/);
     assert.match(indexHtml, /\/@ngrs\/scripts\/scripts\.js/);
+
+    // 1b. Fetch injected `<link rel="stylesheet" href=".../src/styles.scss">` with `Accept: text/css`
+    // (exact browser behavior after `ng new` + `ng add @ngrs/build` WITHOUT `sass` or `sass-embedded`!)
+    const styleHrefMatch = indexHtml.match(/<link\s+rel="stylesheet"\s+href="([^"]+styles\.scss)"/i);
+    assert.ok(styleHrefMatch, `Expected styles.scss <link> in index.html:\n${indexHtml}`);
+    const styleUrl = new URL(styleHrefMatch[1], srv.baseUrl).href;
+    const globalStyleRes1 = await fetch(styleUrl, {
+      headers: { Accept: 'text/css,*/*;q=0.1' },
+    });
+    assert.equal(globalStyleRes1.status, 200);
+    assert.match(globalStyleRes1.headers.get('content-type') || '', /text\/css/i);
+    const globalStyleCss1 = await globalStyleRes1.text();
+    assert.match(globalStyleCss1, /border-color:\s*#1a73e8/i);
+    assert.match(globalStyleCss1, /padding:\s*12px/i);
+
+    // 1c. Fetch lazy (`inject: false`) named global SCSS bundle `/dark-theme.css`
+    const darkThemeRes = await fetch(`${srv.baseUrl}dark-theme.css`, {
+      headers: { Accept: 'text/css,*/*;q=0.1' },
+    });
+    assert.equal(darkThemeRes.status, 200);
+    assert.match(darkThemeRes.headers.get('content-type') || '', /text\/css/i);
+    assert.match(await darkThemeRes.text(), /\.dark-theme\s*\{/);
 
     // 2. Real HTTP fetch to `/src/app/app.component.ts` -> live Ivy `ɵɵdefineComponent` + `:host` shimming
     const appCompRes1 = await fetch(`${srv.baseUrl}src/app/app.component.ts`);
@@ -891,6 +913,38 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
       `${srv.baseUrl}src/app/@ng/component?c=${upd3.data.id}&t=${upd3.data.timestamp}`,
     );
     assert.match(await hmrStyleRes.text(), /rgb\(11,\s*22,\s*33\)/);
+
+    // 5b. Modify shared `_vars.scss` partial imported by BOTH global `src/styles.scss` AND
+    // `src/app/app.component.scss` — verifying BOTH `css-update` (Vite global CSS HMR) AND
+    // `angular:component-update` fire simultaneously with ZERO `full-reload`!
+    const prevUpdates3 = hmrEvents.filter(
+      (e) => e?.type === 'custom' && e?.event === 'angular:component-update',
+    ).length;
+    await writeFile(path.join(dir, 'src', 'styles', '_vars.scss'), '$primary: rgb(220, 38, 38);\n');
+    const upd4 = await waitForComponentUpdate(prevUpdates3);
+    const hmrSharedPartialCompRes = await fetch(
+      `${srv.baseUrl}src/app/@ng/component?c=${upd4.data.id}&t=${upd4.data.timestamp}`,
+    );
+    assert.match(await hmrSharedPartialCompRes.text(), /rgb\(220,\s*38,\s*38\)/);
+
+    const cssHmrUpdates = hmrEvents.filter(
+      (e) =>
+        e &&
+        typeof e === 'object' &&
+        e.type === 'update' &&
+        Array.isArray(e.updates) &&
+        e.updates.some((u) => u.type === 'css-update' && u.path.includes('styles.scss')),
+    );
+    assert.ok(
+      cssHmrUpdates.length >= 1,
+      `Expected Vite css-update HMR event for global styles.scss when shared _vars.scss changes, got: ${JSON.stringify(hmrEvents)}`,
+    );
+
+    const globalStyleRes2 = await fetch(`${styleUrl}?t=${Date.now()}`, {
+      headers: { Accept: 'text/css,*/*;q=0.1' },
+    });
+    assert.equal(globalStyleRes2.status, 200);
+    assert.match(await globalStyleRes2.text(), /rgb\(220,\s*38,\s*38\)/);
 
     const fullReloads = hmrEvents.filter((e) => e && typeof e === 'object' && e.type === 'full-reload');
     assert.equal(

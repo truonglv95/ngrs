@@ -1058,40 +1058,412 @@ impl SharedSassFsCache {
     }
 }
 
+fn normalize_sass_fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    let Some(s) = path.to_str() else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    if s.contains("/node_modules/~") || s.contains("\\node_modules\\~") {
+        let replaced = s
+            .replace("/node_modules/~", "/node_modules/")
+            .replace("\\node_modules\\~", "\\node_modules\\");
+        return std::borrow::Cow::Owned(PathBuf::from(replaced));
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
+fn collect_sass_load_paths(
+    entry_file: Option<&Path>,
+    explicit_load_paths: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(parent) = entry_file.and_then(Path::parent) {
+        if !parent.as_os_str().is_empty() {
+            push_unique_path(&mut out, parent.to_path_buf());
+        }
+    }
+    if let Some(paths) = explicit_load_paths {
+        for raw in paths {
+            if !raw.is_empty() {
+                push_unique_path(&mut out, PathBuf::from(raw));
+            }
+        }
+    }
+
+    let mut roots_to_walk: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = entry_file.and_then(Path::parent) {
+        if !parent.as_os_str().is_empty() {
+            roots_to_walk.push(parent.to_path_buf());
+        }
+    }
+    if let Some(paths) = explicit_load_paths {
+        if let Some(first) = paths.first() {
+            let pb = PathBuf::from(first);
+            if !roots_to_walk.contains(&pb) {
+                roots_to_walk.push(pb);
+            }
+        }
+    }
+    if roots_to_walk.is_empty() {
+        if let Ok(cwd) = std::env::current_dir() {
+            roots_to_walk.push(cwd);
+        }
+    }
+
+    for start in &roots_to_walk {
+        let mut cursor: Option<&Path> = Some(start.as_path());
+        while let Some(dir) = cursor {
+            let nm = dir.join("node_modules");
+            if nm.is_dir() {
+                push_unique_path(&mut out, nm);
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    out
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn relative_posix_path(from_dir: &Path, to_path: &Path) -> Option<String> {
+    let from_norm = normalize_lexical_path(from_dir);
+    let to_norm = normalize_lexical_path(to_path);
+    let from_comps: Vec<_> = from_norm.components().collect();
+    let to_comps: Vec<_> = to_norm.components().collect();
+
+    if from_comps.first() != to_comps.first() {
+        return None;
+    }
+
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".to_owned());
+    }
+    for comp in &to_comps[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        return Some(".".to_owned());
+    }
+    let joined = parts.join("/");
+    if joined.starts_with('.') {
+        Some(joined)
+    } else {
+        Some(format!("./{joined}"))
+    }
+}
+
+fn contains_ascii_url_call(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 4 {
+        if bytes[i].eq_ignore_ascii_case(&b'u')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'l')
+            && bytes[i + 3] == b'('
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_skip_sass_url_rebase(unquoted: &str) -> bool {
+    let trimmed = unquoted.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('~')
+        || trimmed.contains("#{")
+        || trimmed.contains("://")
+    {
+        return true;
+    }
+    let lower_prefix: String = trimmed.chars().take(12).map(|c| c.to_ascii_lowercase()).collect();
+    lower_prefix.starts_with("data:")
+        || lower_prefix.starts_with("http:")
+        || lower_prefix.starts_with("https:")
+        || lower_prefix.starts_with("blob:")
+}
+
+/// Rebases relative `url(...)` references inside a Sass partial located in `partial_dir` so they
+/// resolve accurately relative to `root_dir` after `grass_compiler` flattens partials into a
+/// single CSS output.
+fn rebase_sass_partial_urls(src: &str, partial_dir: &Path, root_dir: &Path) -> Option<String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
+
+    while i < len {
+        let b = bytes[i];
+        // Skip `/* ... */` block comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Skip `// ...` single-line Sass comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip standalone quoted strings outside `url(...)`
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if i + 4 <= len
+            && b.eq_ignore_ascii_case(&b'u')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'l')
+            && bytes[i + 3] == b'('
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            let args_start = i + 4;
+            let mut j = args_start;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                let quote = bytes[j];
+                let content_start = j + 1;
+                let mut k = content_start;
+                while k < len {
+                    if bytes[k] == b'\\' {
+                        k = (k + 2).min(len);
+                        continue;
+                    }
+                    if bytes[k] == quote {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k < len && bytes[k] == quote {
+                    let content_end = k;
+                    let mut close = k + 1;
+                    while close < len && bytes[close].is_ascii_whitespace() {
+                        close += 1;
+                    }
+                    if close < len && bytes[close] == b')' {
+                        let raw_inner = &src[content_start..content_end];
+                        if !should_skip_sass_url_rebase(raw_inner) {
+                            let split_idx = raw_inner.find(['?', '#']).unwrap_or(raw_inner.len());
+                            let (clean_rel, suffix) = raw_inner.split_at(split_idx);
+                            let target = partial_dir.join(clean_rel.trim());
+                            if clean_rel.starts_with("./")
+                                || clean_rel.starts_with("../")
+                                || target.exists()
+                            {
+                                if let Some(rebased) = relative_posix_path(root_dir, &target) {
+                                    let buf = out.get_or_insert_with(|| {
+                                        String::with_capacity(src.len() + 32)
+                                    });
+                                    buf.push_str(&src[last_copied..content_start]);
+                                    buf.push_str(&rebased);
+                                    buf.push_str(suffix);
+                                    last_copied = content_end;
+                                }
+                            }
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            } else {
+                let content_start = j;
+                let mut k = content_start;
+                let mut valid = true;
+                while k < len && bytes[k] != b')' {
+                    if bytes[k] == b'\\' {
+                        k = (k + 2).min(len);
+                        continue;
+                    }
+                    if bytes[k] == b'(' || bytes[k] == b'\'' || bytes[k] == b'"' {
+                        valid = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if valid && k < len && bytes[k] == b')' {
+                    let raw_inner = src[content_start..k].trim_end();
+                    let content_end = content_start + raw_inner.len();
+                    if !should_skip_sass_url_rebase(raw_inner) {
+                        let split_idx = raw_inner.find(['?', '#']).unwrap_or(raw_inner.len());
+                        let (clean_rel, suffix) = raw_inner.split_at(split_idx);
+                        let target = partial_dir.join(clean_rel.trim());
+                        if clean_rel.starts_with("./")
+                            || clean_rel.starts_with("../")
+                            || target.exists()
+                        {
+                            if let Some(rebased) = relative_posix_path(root_dir, &target) {
+                                let buf = out
+                                    .get_or_insert_with(|| String::with_capacity(src.len() + 32));
+                                buf.push_str(&src[last_copied..content_start]);
+                                buf.push_str(&rebased);
+                                buf.push_str(suffix);
+                                last_copied = content_end;
+                            }
+                        }
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if let Some(mut buf) = out {
+        buf.push_str(&src[last_copied..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Default)]
 struct TrackingSassFs {
     loaded: Mutex<IndexSet<String>>,
     shared_cache: Option<Arc<SharedSassFsCache>>,
     track_partials: bool,
+    root_dir: Option<PathBuf>,
+    entry_override: Option<(PathBuf, Vec<u8>)>,
 }
 
 impl TrackingSassFs {
-    fn with_cache(shared_cache: Arc<SharedSassFsCache>, track_partials: bool) -> Self {
+    fn with_root_dir(root_dir: Option<PathBuf>) -> Self {
+        Self {
+            loaded: Mutex::new(IndexSet::new()),
+            shared_cache: None,
+            track_partials: true,
+            root_dir,
+            entry_override: None,
+        }
+    }
+
+    fn with_entry_override(
+        entry_path: PathBuf,
+        entry_bytes: Vec<u8>,
+        root_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            loaded: Mutex::new(IndexSet::new()),
+            shared_cache: None,
+            track_partials: true,
+            root_dir,
+            entry_override: Some((entry_path, entry_bytes)),
+        }
+    }
+
+    fn with_cache(
+        shared_cache: Arc<SharedSassFsCache>,
+        track_partials: bool,
+        root_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             loaded: Mutex::new(IndexSet::new()),
             shared_cache: Some(shared_cache),
             track_partials,
+            root_dir,
+            entry_override: None,
         }
     }
 }
 
 impl grass_compiler::Fs for TrackingSassFs {
-    fn is_dir(&self, path: &Path) -> bool {
+    fn is_dir(&self, raw_path: &Path) -> bool {
+        let norm_path = normalize_sass_fs_path(raw_path);
+        let path = norm_path.as_ref();
+        if let Some((ref entry_path, _)) = self.entry_override {
+            if path == entry_path.as_path() {
+                return false;
+            }
+        }
         if let Some(ref c) = self.shared_cache {
             return c.check_is_dir(path);
         }
         path.is_dir()
     }
 
-    fn is_file(&self, path: &Path) -> bool {
+    fn is_file(&self, raw_path: &Path) -> bool {
+        let norm_path = normalize_sass_fs_path(raw_path);
+        let path = norm_path.as_ref();
+        if let Some((ref entry_path, _)) = self.entry_override {
+            if path == entry_path.as_path() {
+                return true;
+            }
+        }
         if let Some(ref c) = self.shared_cache {
             return c.check_is_file(path);
         }
         path.is_file()
     }
 
-    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let bytes = if let Some(ref c) = self.shared_cache {
+    fn read(&self, raw_path: &Path) -> std::io::Result<Vec<u8>> {
+        let norm_path = normalize_sass_fs_path(raw_path);
+        let path = norm_path.as_ref();
+        if let Some((ref entry_path, ref entry_bytes)) = self.entry_override {
+            if path == entry_path.as_path() {
+                return Ok(entry_bytes.clone());
+            }
+        }
+
+        let mut bytes = if let Some(ref c) = self.shared_cache {
             c.read_bytes(path)?.to_vec()
         } else {
             std::fs::read(path)?
@@ -1105,10 +1477,28 @@ impl grass_compiler::Fs for TrackingSassFs {
             let norm = normalize_forward_slashes(&resolved.to_string_lossy());
             self.loaded.lock().unwrap().insert(norm);
         }
+
+        if let (Some(root_dir), Some(partial_dir)) = (&self.root_dir, path.parent()) {
+            if partial_dir != root_dir.as_path() && contains_ascii_url_call(&bytes) {
+                if let Ok(src) = std::str::from_utf8(&bytes) {
+                    if let Some(rebased) = rebase_sass_partial_urls(src, partial_dir, root_dir) {
+                        bytes = rebased.into_bytes();
+                    }
+                }
+            }
+        }
+
         Ok(bytes)
     }
 
-    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+    fn canonicalize(&self, raw_path: &Path) -> std::io::Result<PathBuf> {
+        let norm_path = normalize_sass_fs_path(raw_path);
+        let path = norm_path.as_ref();
+        if let Some((ref entry_path, _)) = self.entry_override {
+            if path == entry_path.as_path() {
+                return Ok(entry_path.clone());
+            }
+        }
         if let Some(ref c) = self.shared_cache {
             if !self.track_partials && path.is_absolute() {
                 return Ok(path.to_path_buf());
@@ -1128,17 +1518,25 @@ pub fn compile_sass(
     load_paths: Option<Vec<String>>,
     minify: Option<bool>,
 ) -> napi::Result<String> {
+    let entry_path = Path::new(&file_path);
+    let tracking_fs = TrackingSassFs {
+        loaded: Mutex::new(IndexSet::new()),
+        shared_cache: None,
+        track_partials: false,
+        root_dir: entry_path.parent().map(Path::to_path_buf),
+        entry_override: None,
+    };
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
     } else {
         grass_compiler::OutputStyle::Expanded
     };
-    let mut opts = grass_compiler::Options::default()
+    let resolved_load_paths = collect_sass_load_paths(Some(entry_path), load_paths.as_deref());
+    let opts = grass_compiler::Options::default()
+        .fs(&tracking_fs)
         .style(style)
-        .logger(&grass_compiler::NullLogger);
-    if let Some(paths) = &load_paths {
-        opts = opts.load_paths(paths.as_slice());
-    }
+        .logger(&grass_compiler::NullLogger)
+        .load_paths(resolved_load_paths.as_slice());
     grass_compiler::from_path(&file_path, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))
 }
@@ -1152,20 +1550,76 @@ pub fn compile_sass_with_deps(
     load_paths: Option<Vec<String>>,
     minify: Option<bool>,
 ) -> napi::Result<SassResult> {
-    let tracking_fs = TrackingSassFs::default();
+    let entry_path = Path::new(&file_path);
+    let tracking_fs = TrackingSassFs::with_root_dir(entry_path.parent().map(Path::to_path_buf));
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
     } else {
         grass_compiler::OutputStyle::Expanded
     };
-    let mut opts = grass_compiler::Options::default()
+    let resolved_load_paths = collect_sass_load_paths(Some(entry_path), load_paths.as_deref());
+    let opts = grass_compiler::Options::default()
         .fs(&tracking_fs)
         .style(style)
-        .logger(&grass_compiler::NullLogger);
-    if let Some(paths) = &load_paths {
-        opts = opts.load_paths(paths.as_slice());
-    }
+        .logger(&grass_compiler::NullLogger)
+        .load_paths(resolved_load_paths.as_slice());
     let css = grass_compiler::from_path(&file_path, &opts)
+        .map_err(|err| napi::Error::from_reason(err.to_string()))?;
+    let loaded_files = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
+    Ok(SassResult { css, loaded_files })
+}
+
+/// Compiles an in-memory `.scss` or `.sass` source string associated with `file_path` (supporting
+/// Vite `transform(raw, id)`, `additionalData`, and `<style lang="scss">` blocks) using pure-Rust
+/// `grass_compiler`, returning compiled CSS and all resolved partial paths read from disk.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn compile_sass_source_with_deps(
+    source: String,
+    file_path: String,
+    load_paths: Option<Vec<String>>,
+    minify: Option<bool>,
+    indented: Option<bool>,
+) -> napi::Result<SassResult> {
+    let orig_path = Path::new(&file_path);
+    let want_indented = indented.unwrap_or_else(|| {
+        orig_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sass"))
+    });
+    let expected_ext = if want_indented { "sass" } else { "scss" };
+    let has_matching_ext = orig_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+    let effective_entry = if has_matching_ext {
+        orig_path.to_path_buf()
+    } else {
+        PathBuf::from(format!("{file_path}.{expected_ext}"))
+    };
+    let root_dir = orig_path.parent().map(Path::to_path_buf);
+    let tracking_fs = TrackingSassFs::with_entry_override(
+        effective_entry.clone(),
+        source.into_bytes(),
+        root_dir,
+    );
+    let style = if minify == Some(true) {
+        grass_compiler::OutputStyle::Compressed
+    } else {
+        grass_compiler::OutputStyle::Expanded
+    };
+    let syntax = if want_indented {
+        grass_compiler::InputSyntax::Sass
+    } else {
+        grass_compiler::InputSyntax::Scss
+    };
+    let resolved_load_paths = collect_sass_load_paths(Some(orig_path), load_paths.as_deref());
+    let opts = grass_compiler::Options::default()
+        .fs(&tracking_fs)
+        .style(style)
+        .input_syntax(syntax)
+        .logger(&grass_compiler::NullLogger)
+        .load_paths(resolved_load_paths.as_slice());
+    let css = grass_compiler::from_path(&effective_entry, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))?;
     let loaded_files = tracking_fs.loaded.into_inner().unwrap().into_iter().collect();
     Ok(SassResult { css, loaded_files })
@@ -1180,6 +1634,13 @@ pub fn compile_sass_string(
     minify: Option<bool>,
     indented: Option<bool>,
 ) -> napi::Result<String> {
+    let tracking_fs = TrackingSassFs {
+        loaded: Mutex::new(IndexSet::new()),
+        shared_cache: None,
+        track_partials: false,
+        root_dir: None,
+        entry_override: None,
+    };
     let style = if minify == Some(true) {
         grass_compiler::OutputStyle::Compressed
     } else {
@@ -1190,13 +1651,13 @@ pub fn compile_sass_string(
     } else {
         grass_compiler::InputSyntax::Scss
     };
-    let mut opts = grass_compiler::Options::default()
+    let resolved_load_paths = collect_sass_load_paths(None, load_paths.as_deref());
+    let opts = grass_compiler::Options::default()
+        .fs(&tracking_fs)
         .style(style)
         .input_syntax(syntax)
-        .logger(&grass_compiler::NullLogger);
-    if let Some(paths) = &load_paths {
-        opts = opts.load_paths(paths.as_slice());
-    }
+        .logger(&grass_compiler::NullLogger)
+        .load_paths(resolved_load_paths.as_slice());
     grass_compiler::from_string(source, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))
 }
@@ -3661,8 +4122,11 @@ fn build_native_sass_resource_transform(
                     return Ok(None);
                 }
 
-                let tracking_fs =
-                    TrackingSassFs::with_cache(Arc::clone(&shared_sass_cache), track_partials);
+                let tracking_fs = TrackingSassFs::with_cache(
+                    Arc::clone(&shared_sass_cache),
+                    track_partials,
+                    Path::new(res_file).parent().map(Path::to_path_buf),
+                );
                 let mut opts = grass_compiler::Options::default()
                     .fs(&tracking_fs)
                     .style(grass_compiler::OutputStyle::Expanded)
@@ -3724,7 +4188,15 @@ fn build_native_sass_resource_transform(
                 let Some(syntax) = inline_syntax else {
                     return Ok(None);
                 };
+                let tracking_fs = TrackingSassFs::with_cache(
+                    Arc::clone(&shared_sass_cache),
+                    false,
+                    Path::new(&ctx.containing_file)
+                        .parent()
+                        .map(Path::to_path_buf),
+                );
                 let mut opts = grass_compiler::Options::default()
+                    .fs(&tracking_fs)
                     .input_syntax(syntax)
                     .logger(&grass_compiler::NullLogger);
                 if let Some(parent) = Path::new(&ctx.containing_file).parent() {
@@ -5521,6 +5993,82 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         assert!(
             bad_diags.iter().any(|d| d.code == 2339),
             "expected TS2339 in one_shot deferred diagnostics, got: {bad_diags:#?}"
+        );
+    }
+
+    #[test]
+    fn compile_sass_source_with_deps_supports_node_modules_tilde_and_url_rebasing() {
+        let proj = TempProjectGuard::new("sass_source_deps_rebase");
+        proj.write(
+            "node_modules/@acme/design-tokens/_index.scss",
+            "$brand-color: #6366f1;\n",
+        );
+        proj.write(
+            "node_modules/legacy-ui/_vars.scss",
+            "$legacy-border: #10b981;\n",
+        );
+        proj.write("src/styles/fonts/Inter.woff2", "FAKEFONT");
+        let fonts_partial = proj.write(
+            "src/styles/fonts/_typography.scss",
+            r#"
+            @font-face {
+                font-family: 'Inter';
+                src: url('./Inter.woff2?v=4#iefix') format('woff2'),
+                     url('/static/abs.woff2') format('woff2'),
+                     url('data:font/woff2;base64,AAAA') format('woff2');
+            }
+            "#,
+        );
+        let styles_entry = proj.os_fs.join_str(proj.dir.as_str(), &["src/styles.scss"]);
+
+        let source = r#"
+            @use '@acme/design-tokens' as dt;
+            @use './styles/fonts/typography';
+            $injected: 16px;
+            @import '~legacy-ui/vars';
+
+            body {
+                font-size: $injected;
+                color: dt.$brand-color;
+                border-color: $legacy-border;
+            }
+        "#;
+
+        let res = compile_sass_source_with_deps(
+            source.to_owned(),
+            styles_entry.as_str().to_owned(),
+            None,
+            Some(false),
+            Some(false),
+        )
+        .expect("compile_sass_source_with_deps should succeed without JS sass");
+
+        assert!(res.css.contains("#6366f1"), "expected @acme/design-tokens color in CSS: {}", res.css);
+        assert!(res.css.contains("#10b981"), "expected ~legacy-ui/vars color in CSS: {}", res.css);
+        assert!(res.css.contains("font-size: 16px"), "expected in-memory source variable: {}", res.css);
+        assert!(
+            res.css.contains("./styles/fonts/Inter.woff2?v=4#iefix")
+                || res.css.contains("styles/fonts/Inter.woff2?v=4#iefix"),
+            "expected subdirectory relative url() to be rebased to src/styles.scss root, got:\n{}",
+            res.css
+        );
+        assert!(res.css.contains("/static/abs.woff2"));
+        assert!(res.css.contains("data:font/woff2;base64,AAAA"));
+
+        let canon_fonts = normalize_forward_slashes(
+            &std::fs::canonicalize(fonts_partial.as_str())
+                .unwrap()
+                .to_string_lossy(),
+        );
+        assert!(
+            res.loaded_files.contains(&canon_fonts),
+            "expected _typography.scss in loaded_files, got: {:?}",
+            res.loaded_files
+        );
+        assert!(
+            !res.loaded_files.iter().any(|f| f.ends_with("/src/styles.scss")),
+            "in-memory entry_override should not duplicate entry path in loaded_files: {:?}",
+            res.loaded_files
         );
     }
 }

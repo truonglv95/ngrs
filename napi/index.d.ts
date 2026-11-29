@@ -134,6 +134,13 @@ export interface CompileResult {
  */
 export declare function compileSass(filePath: string, loadPaths?: Array<string> | undefined | null, minify?: boolean | undefined | null): string
 
+/**
+ * Compiles an in-memory `.scss` or `.sass` source string associated with `file_path` (supporting
+ * Vite `transform(raw, id)`, `additionalData`, and `<style lang="scss">` blocks) using pure-Rust
+ * `grass_compiler`, returning compiled CSS and all resolved partial paths read from disk.
+ */
+export declare function compileSassSourceWithDeps(source: string, filePath: string, loadPaths?: Array<string> | undefined | null, minify?: boolean | undefined | null, indented?: boolean | undefined | null): SassResult
+
 /** Compiles an inline `.scss` or `.sass` stylesheet string to CSS using pure-Rust `grass_compiler`. */
 export declare function compileSassString(source: string, loadPaths?: Array<string> | undefined | null, minify?: boolean | undefined | null, indented?: boolean | undefined | null): string
 

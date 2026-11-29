@@ -16,6 +16,7 @@ const {
   linkFileAsync,
   linkFilesAsync,
   compileSassWithDeps,
+  compileSassSourceWithDeps,
   version: getCompilerVersion,
 } = napi;
 
@@ -90,6 +91,10 @@ const DTS_FILE_RE = /\.d\.[cm]?ts$/;
 const JS_MODULE_RE = /\.[cm]?js$/;
 const RESOURCE_FILE_RE = /\.(?:html?|svg|css|scss|sass|less)$/i;
 const SASS_FILE_RE = /\.(?:scss|sass)$/i;
+const VITE_SASS_LANG_RE = /\.(scss|sass)(?:$|\?)/i;
+const VITE_CSS_MODULE_SASS_RE = /\.module\.(?:scss|sass)(?:$|\?)/i;
+const VITE_CSS_SKIP_QUERY_RE = /(?:^|[?&])(?:raw|url|worker|sharedworker|commonjs-proxy)(?:&|=|$)/;
+const NGRS_SASS_WRAPPED = Symbol.for('ngrs:vite-css-sass-wrapped');
 const VITE_SPECIAL_QUERY_RE = /(?:^|&)(?:raw|url|worker|sharedworker|inline|commonjs-proxy)(?:&|=|$)/;
 const ANGULAR_HMR_COMPONENT_PATH = '/@ng/component';
 
@@ -382,11 +387,16 @@ async function loadSassPreprocessor(fromRoot) {
     return cachedSassModule;
   }
   const candidates = [
-    () => import('sass'),
+    () => {
+      const rootReq = createRequire(path.join(fromRoot, 'package.json'));
+      return Promise.resolve(rootReq('sass-embedded'));
+    },
     () => {
       const rootReq = createRequire(path.join(fromRoot, 'package.json'));
       return Promise.resolve(rootReq('sass'));
     },
+    () => import('sass-embedded'),
+    () => import('sass'),
   ];
   for (const loader of candidates) {
     try {
@@ -399,6 +409,198 @@ async function loadSassPreprocessor(fromRoot) {
   }
   cachedSassModule = null;
   return null;
+}
+
+function toCssLangId(id) {
+  return id.replace(/\.(?:scss|sass)(?=$|\?)/i, '.css');
+}
+
+function normalizeNativeSassError(err, fallbackFile) {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const cleaned = rawMsg.replace(/^Error:\s*/i, '');
+  const wrapped = new Error(`[sass] ${cleaned}`);
+  const lines = rawMsg.trim().split(/\r?\n/);
+  const lastLine = lines[lines.length - 1] || '';
+  const locMatch = /^(?:\.\/+)?(.+):(\d+):(\d+)\s*$/.exec(lastLine);
+  if (locMatch) {
+    let errFile = locMatch[1];
+    if (!path.isAbsolute(errFile) && fallbackFile) {
+      errFile = path.resolve(path.dirname(fallbackFile), errFile);
+    }
+    const line = Number.parseInt(locMatch[2], 10);
+    const column = Number.parseInt(locMatch[3], 10);
+    wrapped.id = errFile;
+    wrapped.loc = { file: errFile, line, column };
+    wrapped.frame = cleaned;
+  } else if (fallbackFile) {
+    wrapped.id = fallbackFile;
+  }
+  return wrapped;
+}
+
+function wrapVitePluginTransform(plugin, wrapFn) {
+  if (!plugin || plugin[NGRS_SASS_WRAPPED]) {
+    return;
+  }
+  if (typeof plugin.transform === 'function') {
+    plugin.transform = wrapFn(plugin.transform);
+    plugin[NGRS_SASS_WRAPPED] = true;
+  } else if (
+    plugin.transform &&
+    typeof plugin.transform === 'object' &&
+    typeof plugin.transform.handler === 'function'
+  ) {
+    plugin.transform = {
+      ...plugin.transform,
+      handler: wrapFn(plugin.transform.handler),
+    };
+    plugin[NGRS_SASS_WRAPPED] = true;
+  }
+}
+
+function installNativeViteSassInterceptor(config, getContextOptions) {
+  if (!Array.isArray(config?.plugins)) {
+    return;
+  }
+  const cssPlugin = config.plugins.find((p) => p && p.name === 'vite:css');
+  if (!cssPlugin || cssPlugin[NGRS_SASS_WRAPPED]) {
+    return;
+  }
+  const cssPostPlugin = config.plugins.find((p) => p && p.name === 'vite:css-post');
+  const nativeCssModuleIds = new Set();
+
+  wrapVitePluginTransform(cssPlugin, (origCssTransform) => {
+    return async function ngrsViteCssTransform(raw, id, ...rest) {
+      const sassMatch = typeof id === 'string' ? VITE_SASS_LANG_RE.exec(id) : null;
+      if (!sassMatch) {
+        return origCssTransform.call(this, raw, id, ...rest);
+      }
+      const query = getQueryString(id);
+      if (query && VITE_CSS_SKIP_QUERY_RE.test(query)) {
+        return origCssTransform.call(this, raw, id, ...rest);
+      }
+
+      const lang = sassMatch[1].toLowerCase();
+      const { workspaceRoot, includePaths, ngSassOptions } = getContextOptions();
+      const viteLangOpts = config.css?.preprocessorOptions?.[lang];
+      const hasCustomJsSass = Boolean(
+        ngSassOptions?.functions !== undefined ||
+          ngSassOptions?.importers !== undefined ||
+          viteLangOpts?.functions !== undefined ||
+          viteLangOpts?.importer !== undefined ||
+          (Array.isArray(viteLangOpts?.importers)
+            ? viteLangOpts.importers.length > 0
+            : viteLangOpts?.importers !== undefined),
+      );
+
+      const canCompileNatively =
+        !hasCustomJsSass &&
+        (typeof compileSassSourceWithDeps === 'function' ||
+          typeof compileSassWithDeps === 'function');
+      if (!canCompileNatively) {
+        return origCssTransform.call(this, raw, id, ...rest);
+      }
+
+      const cleanFilename = stripQueryAndHash(id);
+      let sourceToCompile = raw;
+      const additionalData = viteLangOpts?.additionalData;
+      if (additionalData) {
+        if (typeof additionalData === 'function') {
+          const updated = await additionalData(raw, cleanFilename);
+          sourceToCompile =
+            typeof updated === 'string' ? updated : (updated?.content ?? raw);
+        } else if (typeof additionalData === 'string') {
+          sourceToCompile =
+            lang === 'sass' ? `${additionalData}\n${raw}` : `${additionalData}${raw}`;
+        }
+      }
+
+      const mergedLoadPaths = [...includePaths];
+      const extraVitePaths = [
+        ...(Array.isArray(viteLangOpts?.loadPaths) ? viteLangOpts.loadPaths : []),
+        ...(Array.isArray(viteLangOpts?.includePaths) ? viteLangOpts.includePaths : []),
+      ];
+      for (const p of extraVitePaths) {
+        if (typeof p === 'string' && p.length > 0) {
+          const absP = path.resolve(workspaceRoot, p);
+          if (!mergedLoadPaths.includes(absP)) {
+            mergedLoadPaths.push(absP);
+          }
+        }
+      }
+      if (!mergedLoadPaths.includes(workspaceRoot)) {
+        mergedLoadPaths.push(workspaceRoot);
+      }
+
+      let compiled;
+      try {
+        compiled =
+          typeof compileSassSourceWithDeps === 'function'
+            ? compileSassSourceWithDeps(
+                sourceToCompile,
+                cleanFilename,
+                mergedLoadPaths,
+                false,
+                lang === 'sass',
+              )
+            : compileSassWithDeps(cleanFilename, mergedLoadPaths, false);
+      } catch (nativeErr) {
+        const jsSass = await loadSassPreprocessor(workspaceRoot);
+        if (jsSass) {
+          return origCssTransform.call(this, raw, id, ...rest);
+        }
+        throw normalizeNativeSassError(nativeErr, cleanFilename);
+      }
+
+      const normSelf = toPosixPath(cleanFilename);
+      let canonSelf = normSelf;
+      try {
+        canonSelf = toPosixPath(fs.realpathSync(cleanFilename));
+      } catch {
+        // Ignore virtual or non-existent entry paths (e.g. inline <style lang="scss">)
+      }
+      if (typeof this?.addWatchFile === 'function') {
+        for (const dep of compiled.loadedFiles || []) {
+          const normDep = toPosixPath(dep);
+          if (normDep !== normSelf && normDep !== canonSelf) {
+            this.addWatchFile(dep);
+          }
+        }
+      }
+
+      const cssLangId = toCssLangId(id);
+      if (VITE_CSS_MODULE_SASS_RE.test(id)) {
+        nativeCssModuleIds.add(id);
+      }
+      return origCssTransform.call(this, compiled.css, cssLangId, ...rest);
+    };
+  });
+
+  if (cssPostPlugin) {
+    wrapVitePluginTransform(cssPostPlugin, (origPostTransform) => {
+      return async function ngrsViteCssPostTransform(css, id, ...rest) {
+        if (!nativeCssModuleIds.has(id)) {
+          return origPostTransform.call(this, css, id, ...rest);
+        }
+        const cssLangId = toCssLangId(id);
+        if (config.command === 'serve') {
+          const res = await origPostTransform.call(this, css, cssLangId, ...rest);
+          if (res && typeof res === 'object' && typeof res.code === 'string') {
+            return {
+              ...res,
+              code: res.code.replace(JSON.stringify(cssLangId), JSON.stringify(id)),
+            };
+          }
+          return res;
+        }
+        const res = await origPostTransform.call(this, css, cssLangId, ...rest);
+        if (!/[?&]inline\b/.test(id)) {
+          await origPostTransform.call(this, css, id, ...rest);
+        }
+        return res;
+      };
+    });
+  }
 }
 
 async function compileSassResource(filePath, includePaths, sassOptions, workspaceRoot) {
@@ -823,9 +1025,26 @@ export function angularCompilerPlugin(options = {}) {
     return true;
   }
 
-  function resolveIncludePaths(rootDir) {
-    const rawPaths = options.stylePreprocessorOptions?.includePaths || [];
-    return rawPaths.map((p) => path.resolve(rootDir, p));
+  function resolveIncludePaths(rootDir, viteConfig) {
+    const preOpts = viteConfig?.css?.preprocessorOptions;
+    const rawPaths = [
+      ...(options.stylePreprocessorOptions?.includePaths || []),
+      ...(Array.isArray(preOpts?.scss?.loadPaths) ? preOpts.scss.loadPaths : []),
+      ...(Array.isArray(preOpts?.scss?.includePaths) ? preOpts.scss.includePaths : []),
+      ...(Array.isArray(preOpts?.sass?.loadPaths) ? preOpts.sass.loadPaths : []),
+      ...(Array.isArray(preOpts?.sass?.includePaths) ? preOpts.sass.includePaths : []),
+    ];
+    const seen = new Set();
+    const out = [];
+    for (const p of rawPaths) {
+      if (typeof p !== 'string' || p.length === 0) continue;
+      const abs = path.resolve(rootDir, p);
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
+    }
+    return out;
   }
 
   function resolveFileReplacements(rootDir) {
@@ -1131,7 +1350,7 @@ export function angularCompilerPlugin(options = {}) {
       } else {
         refreshTsconfigMappings(tsconfigPath);
       }
-      includePaths = resolveIncludePaths(workspaceRoot);
+      includePaths = resolveIncludePaths(workspaceRoot, config);
       normalizedReplacements = resolveFileReplacements(workspaceRoot);
       enableHmr = isTestMode
         ? false
@@ -1139,6 +1358,12 @@ export function angularCompilerPlugin(options = {}) {
       enableSourceMap =
         options.sourceMap ??
         (config.command === 'serve' || isTestMode ? true : Boolean(config.build?.sourcemap));
+
+      installNativeViteSassInterceptor(config, () => ({
+        workspaceRoot,
+        includePaths,
+        ngSassOptions: options.stylePreprocessorOptions?.sass,
+      }));
     },
 
     configureServer(server) {
@@ -1621,22 +1846,42 @@ export function angularCompilerPlugin(options = {}) {
       }
 
       // Preserve only genuine Vite global CSS pipeline modules (e.g. `styles.scss?direct` with
-      // `type === 'css'` / `isSelfAccepting`, or Sass partial `asset` nodes imported by global CSS).
-      // Never return synthetic `type === 'js'` nodes registered via `this.addWatchFile(...)`,
-      // which have `isSelfAccepting === false` and would otherwise force a Vite `full-reload`!
+      // `type === 'css'` / `isSelfAccepting`). When a Sass partial (`type === 'asset'`) is shared
+      // between BOTH a global stylesheet (`styles.scss?direct`) AND Angular component `.ts` files
+      // (`this.addWatchFile`), expand it ONLY to its self-accepting / CSS importers rather than
+      // returning the shared `asset` node (whose non-self-accepting `.ts` importers would cause
+      // Vite's `propagateUpdate` to trigger a full-page reload!).
       const isStylesheetFile = /\.(?:css|scss|sass|less)$/i.test(normFile);
       const isHtmlTemplateFile = /\.html?$/i.test(normFile);
-      const isGlobalCssPipelineMod = (m) =>
-        m.type === 'css' ||
-        Boolean(m.isSelfAccepting) ||
-        (m.type === 'asset' &&
-          Boolean(
-            m.importers &&
-              [...m.importers].some((imp) => imp.type === 'css' || Boolean(imp.isSelfAccepting)),
-          ));
-      const passthroughCssMods = isStylesheetFile
-        ? (ctx.modules || []).filter(isGlobalCssPipelineMod)
-        : [];
+      const passthroughCssSet = new Set();
+      if (isStylesheetFile) {
+        for (const m of ctx.modules || []) {
+          if (m.type === 'css' || Boolean(m.isSelfAccepting)) {
+            passthroughCssSet.add(m);
+          } else if (m.type === 'asset' && m.importers) {
+            let hasGlobalCssImporter = false;
+            for (const imp of m.importers) {
+              if (imp.type === 'css' || Boolean(imp.isSelfAccepting)) {
+                passthroughCssSet.add(imp);
+                hasGlobalCssImporter = true;
+              }
+            }
+            if (hasGlobalCssImporter) {
+              try {
+                ctx.server?.moduleGraph?.invalidateModule?.(m);
+              } catch {
+                // Ignore environment-specific ModuleNode mismatch
+              }
+              try {
+                ctx.server?.environments?.client?.moduleGraph?.invalidateModule?.(m);
+              } catch {
+                // Ignore environment-specific ModuleNode mismatch
+              }
+            }
+          }
+        }
+      }
+      const passthroughCssMods = [...passthroughCssSet];
 
       // Deduplicate duplicate OS watcher events (e.g. macOS FSEvents firing for both symlinked
       // `/var/folders/...` and canonical `/private/var/folders/...`) when content is unchanged.
@@ -1723,6 +1968,9 @@ export function angularCompilerPlugin(options = {}) {
             file: matchedResourceFile,
             durationMs: resourceRebuildMs,
           });
+          if (passthroughCssMods.length > 0) {
+            options.onDevServerUpdate?.({ kind: 'style-update', file: cleanFile });
+          }
           if (supportsEnvironmentHotUpdate && isHtmlTemplateFile && passthroughCssMods.length === 0) {
             pendingHandledComponentHtmlCount++;
           }
