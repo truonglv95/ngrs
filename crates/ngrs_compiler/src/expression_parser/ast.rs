@@ -1032,13 +1032,130 @@ impl RegularExpressionLiteral {
 }
 
 /// Root wrapper associating a parsed [`AST`] with its original source string, location, and errors.
+/// Compact lazy source location for [`ASTWithSource`], avoiding eager `"{url}@{line}:{col}"`
+/// string formatting and heap allocation on every parsed template expression.
+#[derive(Debug, Clone)]
+pub enum AstLocation {
+    Empty,
+    Span {
+        file: std::sync::Arc<crate::util::ParseSourceFile>,
+        line: u32,
+        col: u32,
+    },
+    Custom(Box<str>),
+}
+
+impl AstLocation {
+    #[inline]
+    pub fn from_span(span: &crate::util::ParseSourceSpan) -> Self {
+        Self::Span {
+            file: std::sync::Arc::clone(&span.start.file),
+            line: span.start.line as u32,
+            col: span.start.col as u32,
+        }
+    }
+
+    pub fn to_location_string(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Custom(s) => s.to_string(),
+            Self::Span { file, line, col } => format!("{}@{line}:{col}", file.url),
+        }
+    }
+}
+
+impl fmt::Display for AstLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => Ok(()),
+            Self::Custom(s) => f.write_str(s),
+            Self::Span { file, line, col } => write!(f, "{}@{line}:{col}", file.url),
+        }
+    }
+}
+
+impl PartialEq for AstLocation {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Custom(a), Self::Custom(b)) => a == b,
+            (
+                Self::Span {
+                    file: fa,
+                    line: la,
+                    col: ca,
+                },
+                Self::Span {
+                    file: fb,
+                    line: lb,
+                    col: cb,
+                },
+            ) => la == lb && ca == cb && (std::sync::Arc::ptr_eq(fa, fb) || fa.url == fb.url),
+            _ => self.to_location_string() == other.to_location_string(),
+        }
+    }
+}
+
+impl Eq for AstLocation {}
+
+impl PartialEq<&str> for AstLocation {
+    fn eq(&self, other: &&str) -> bool {
+        match self {
+            Self::Empty => other.is_empty(),
+            Self::Custom(s) => &**s == *other,
+            Self::Span { .. } => self.to_location_string() == *other,
+        }
+    }
+}
+
+impl PartialEq<str> for AstLocation {
+    fn eq(&self, other: &str) -> bool {
+        self == &other
+    }
+}
+
+impl PartialEq<String> for AstLocation {
+    fn eq(&self, other: &String) -> bool {
+        self == &other.as_str()
+    }
+}
+
+impl From<&str> for AstLocation {
+    #[inline]
+    fn from(s: &str) -> Self {
+        if s.is_empty() {
+            Self::Empty
+        } else {
+            Self::Custom(s.into())
+        }
+    }
+}
+
+impl From<String> for AstLocation {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.is_empty() {
+            Self::Empty
+        } else {
+            Self::Custom(s.into_boxed_str())
+        }
+    }
+}
+
+impl<'a> From<&'a crate::util::ParseSourceSpan> for AstLocation {
+    #[inline]
+    fn from(span: &'a crate::util::ParseSourceSpan) -> Self {
+        Self::from_span(span)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ASTWithSource {
     pub span: ParseSpan,
     pub source_span: AbsoluteSourceSpan,
     pub ast: AST,
     pub source: Option<String>,
-    pub location: String,
+    pub location: AstLocation,
     pub errors: Vec<ParseError>,
 }
 
@@ -1046,7 +1163,7 @@ impl ASTWithSource {
     pub fn new(
         ast: AST,
         source: Option<String>,
-        location: impl Into<String>,
+        location: impl Into<AstLocation>,
         absolute_offset: usize,
         errors: Vec<ParseError>,
     ) -> Self {
@@ -1057,6 +1174,25 @@ impl ASTWithSource {
             ast,
             source,
             location: location.into(),
+            errors,
+        }
+    }
+
+    #[inline]
+    pub fn from_span(
+        ast: AST,
+        source: Option<String>,
+        parse_source_span: &crate::util::ParseSourceSpan,
+        absolute_offset: usize,
+        errors: Vec<ParseError>,
+    ) -> Self {
+        let len = source.as_deref().map_or(0, str::len);
+        Self {
+            span: ParseSpan::new(0, len),
+            source_span: AbsoluteSourceSpan::new(absolute_offset, absolute_offset + len),
+            ast,
+            source,
+            location: AstLocation::from_span(parse_source_span),
             errors,
         }
     }

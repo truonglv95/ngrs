@@ -212,6 +212,8 @@ pub struct NgrsProgramOptions {
     pub single_threaded: Option<bool>,
     pub emit_dts: Option<bool>,
     pub defer_typecheck: Option<bool>,
+    pub one_shot: Option<bool>,
+    pub track_resources: Option<bool>,
     pub support_test_bed: Option<bool>,
     pub support_jit_mode: Option<bool>,
     pub inline_style_language: Option<String>,
@@ -1229,15 +1231,15 @@ impl Drop for SendNgCompiler {
 }
 
 type DeferredTypecheckJoinResult = (SendNgCompiler, Vec<NgrsDiagnostic>, i32);
-type DeferredTypecheckHandleSlot =
-    Arc<Mutex<Option<std::thread::JoinHandle<DeferredTypecheckJoinResult>>>>;
+type DeferredTypecheckReceiverSlot =
+    Arc<Mutex<Option<std::sync::mpsc::Receiver<DeferredTypecheckJoinResult>>>>;
 type DeferredTypecheckOutcomeSlot =
     Arc<Mutex<Option<(Option<SendNgCompiler>, Vec<NgrsDiagnostic>, i32)>>>;
 
 /// Asynchronous libuv worker task awaiting completion of the background Rust template
 /// type-checking OS thread without blocking the Node.js event loop while Rolldown bundles.
 pub struct FinishDeferredTypecheckTask {
-    handle_slot: DeferredTypecheckHandleSlot,
+    rx_slot: DeferredTypecheckReceiverSlot,
     outcome_slot: DeferredTypecheckOutcomeSlot,
 }
 
@@ -1247,12 +1249,13 @@ impl napi::Task for FinishDeferredTypecheckTask {
     type JsValue = Vec<NgrsDiagnostic>;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let join_handle_opt = self.handle_slot.lock().unwrap().take();
-        if let Some(handle) = join_handle_opt {
-            let (send_comp, diags, exit_code) = handle.join().map_err(|_| {
+        let rx_opt = self.rx_slot.lock().unwrap().take();
+        if let Some(rx) = rx_opt {
+            let (send_comp, diags, exit_code) = rx.recv().map_err(|_| {
                 napi::Error::from_reason("Deferred Angular typecheck worker thread panicked.")
             })?;
-            *self.outcome_slot.lock().unwrap() = Some((Some(send_comp), diags.clone(), exit_code));
+            let stored_comp = send_comp.0.is_some().then_some(send_comp);
+            *self.outcome_slot.lock().unwrap() = Some((stored_comp, diags.clone(), exit_code));
             return Ok(diags);
         }
         if let Some((_, diags, _)) = &*self.outcome_slot.lock().unwrap() {
@@ -1263,6 +1266,64 @@ impl napi::Task for FinishDeferredTypecheckTask {
 
     fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
         Ok(output)
+    }
+}
+
+pub struct SendNgrsProgram(NgrsProgram);
+
+// SAFETY: `SendNgrsProgram` transfers exclusive ownership of a freshly built `NgrsProgram` from
+// its dedicated 64 MiB background OS thread to the Node.js main thread, adopting the current
+// thread token before access or drop.
+unsafe impl Send for SendNgrsProgram {}
+
+impl SendNgrsProgram {
+    fn into_inner(self) -> NgrsProgram {
+        let mut prog = unsafe { std::ptr::read(&raw const self.0) };
+        std::mem::forget(self);
+        if let Some(ref mut comp) = prog.live_compiler {
+            // SAFETY: Exclusive ownership is held on the resolving thread.
+            unsafe {
+                comp.adopt_current_thread();
+            }
+        }
+        prog
+    }
+}
+
+impl Drop for SendNgrsProgram {
+    fn drop(&mut self) {
+        if let Some(ref mut comp) = self.0.live_compiler {
+            // SAFETY: Exclusive ownership is held during `Drop`.
+            unsafe {
+                comp.adopt_current_thread();
+            }
+        }
+    }
+}
+
+/// Asynchronous N-API task awaiting completion of a dedicated 64 MiB Rust OS thread running
+/// [`NgrsProgram::open`] concurrently with Node.js / Vite / Rolldown initialization.
+pub struct OpenNgrsProgramTask {
+    rx: Option<std::sync::mpsc::Receiver<napi::Result<SendNgrsProgram>>>,
+}
+
+#[napi]
+impl napi::Task for OpenNgrsProgramTask {
+    type Output = SendNgrsProgram;
+    type JsValue = NgrsProgram;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let rx = self
+            .rx
+            .take()
+            .ok_or_else(|| napi::Error::from_reason("OpenNgrsProgramTask polled twice."))?;
+        rx.recv().map_err(|_| {
+            napi::Error::from_reason("Background Angular compiler open thread panicked.")
+        })?
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output.into_inner())
     }
 }
 
@@ -1304,7 +1365,7 @@ pub struct NgrsProgram {
     hmr_id_to_class: HashMap<String, ClassDeclaration>,
     file_to_hmr_ids: HashMap<String, Vec<String>>,
     defer_active: bool,
-    deferred_handle: DeferredTypecheckHandleSlot,
+    deferred_rx: DeferredTypecheckReceiverSlot,
     deferred_outcome: DeferredTypecheckOutcomeSlot,
 }
 
@@ -1312,11 +1373,45 @@ pub struct NgrsProgram {
 impl NgrsProgram {
     /// Opens an Angular project from `tsconfig.json` / `tsconfig.app.json` (or its directory) on
     /// disk, applies any `fileReplacements` / HMR / sourcemap / compilation-mode overrides, builds
-    /// a single-threaded TypeScript + Angular program, and caches initial emitted JS, `.d.ts`,
-    /// diagnostics, and external template/style resource dependencies.
+    /// a TypeScript + Angular program, and caches initial emitted JS, `.d.ts`, diagnostics, and
+    /// external template/style resource dependencies.
     #[napi(factory)]
     #[allow(clippy::needless_pass_by_value)]
     pub fn open(tsconfig_path: String, options: Option<NgrsProgramOptions>) -> napi::Result<Self> {
+        Self::open_internal(tsconfig_path, options, false)
+    }
+
+    /// Asynchronously opens an Angular project on a dedicated 64 MiB Rust OS thread immediately
+    /// upon invocation (overlapping with Node.js / Vite / Rolldown startup and `polyfills` graph
+    /// resolution). When `defer_typecheck: true` is also enabled, the background type-checking
+    /// worker starts immediately once initial Ivy JS emission completes.
+    #[napi]
+    pub fn open_async(
+        tsconfig_path: String,
+        options: Option<NgrsProgramOptions>,
+    ) -> napi::Result<napi::bindgen_prelude::AsyncTask<OpenNgrsProgramTask>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("ngrs-open-program".to_owned())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                tsrs_ast::use_id_blocks();
+                let res = Self::open_internal(tsconfig_path, options, false).map(SendNgrsProgram);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| {
+                napi::Error::from_reason(format!("Failed to spawn compiler open thread: {e}"))
+            })?;
+        Ok(napi::bindgen_prelude::AsyncTask::new(OpenNgrsProgramTask {
+            rx: Some(rx),
+        }))
+    }
+
+    fn open_internal(
+        tsconfig_path: String,
+        options: Option<NgrsProgramOptions>,
+        auto_start_deferred_typecheck: bool,
+    ) -> napi::Result<Self> {
         let os_fs = Arc::new(OsFileSystem::new());
         let resolved_paths = calc_project_file_and_base_path(&tsconfig_path, &*os_fs);
         if !os_fs.exists(&resolved_paths.project_file)
@@ -1331,6 +1426,7 @@ impl NgrsProgram {
         }
 
         let project_options = options.unwrap_or_default();
+        let is_one_shot = project_options.one_shot == Some(true);
         let overlay_fs = Arc::new(
             ProjectOverlayFileSystem::new(
                 Arc::clone(&os_fs),
@@ -1346,7 +1442,7 @@ impl NgrsProgram {
         set_file_system(Arc::clone(&fs_dyn));
 
         let has_explicit_files_list =
-            tsconfig_has_explicit_files(&resolved_paths.project_file, &*fs_dyn);
+            !is_one_shot && tsconfig_has_explicit_files(&resolved_paths.project_file, &*fs_dyn);
         let cached_config = load_project_configuration(
             &tsconfig_path,
             &project_options,
@@ -1385,11 +1481,17 @@ impl NgrsProgram {
             hmr_id_to_class: HashMap::new(),
             file_to_hmr_ids: HashMap::new(),
             defer_active,
-            deferred_handle: Arc::new(Mutex::new(None)),
+            deferred_rx: Arc::new(Mutex::new(None)),
             deferred_outcome: Arc::new(Mutex::new(None)),
         };
 
         let _ = instance.execute_compilation(None, false, &[], false);
+        if auto_start_deferred_typecheck
+            && defer_active
+            && instance.failed_external_sass.lock().unwrap().is_empty()
+        {
+            instance.start_deferred_typecheck()?;
+        }
         Ok(instance)
     }
 
@@ -1397,13 +1499,17 @@ impl NgrsProgram {
     /// extended diagnostics concurrently while Vite / Rolldown bundles emitted JavaScript.
     #[napi]
     pub fn start_deferred_typecheck(&mut self) -> napi::Result<()> {
-        if self.deferred_handle.lock().unwrap().is_some() {
+        if self.deferred_rx.lock().unwrap().is_some() {
             return Ok(());
         }
         self.defer_active = false;
         let Some(compiler) = self.live_compiler.take() else {
             return Ok(());
         };
+        let is_one_shot = self.project_options.one_shot == Some(true);
+        if is_one_shot {
+            self.prior_program = None;
+        }
         // Ensure no `NgIncrementalState` clone of `TraitData` lingers on the main thread while
         // `compiler` is owned by the background typecheck thread.
         self.prior_state = None;
@@ -1411,27 +1517,35 @@ impl NgrsProgram {
 
         let fs_dyn = Arc::clone(&self.fs_dyn);
         let config_errors = self.cached_config.errors.clone();
+        let pre_emit_diags = self.diagnostics.clone();
         let mut send_comp = SendNgCompiler::new(compiler);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
 
-        let handle = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("ngrs-deferred-typecheck".to_owned())
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || -> DeferredTypecheckJoinResult {
+            .spawn(move || {
                 set_file_system(Arc::clone(&fs_dyn));
                 tsrs_ast::use_id_blocks();
                 let mut comp = send_comp.take().expect("compiler present");
                 let mut raw_diags = config_errors;
                 raw_diags.extend(comp.get_diagnostics());
-                let has_any_error = raw_diags
-                    .iter()
-                    .any(|d| d.category == NgDiagnosticCategory::Error);
+                let mut diags = deduplicate_napi_diagnostics(&raw_diags, &*fs_dyn);
+                for pre in pre_emit_diags {
+                    if !diags.contains(&pre) {
+                        diags.push(pre);
+                    }
+                }
+                let has_any_error = diags.iter().any(|d| d.category == "error");
                 let exit_code = i32::from(has_any_error);
-                let diags = deduplicate_napi_diagnostics(&raw_diags, &*fs_dyn);
-                (SendNgCompiler::new(comp), diags, exit_code)
+                // Keep `comp` alive inside `SendNgCompiler` rather than dropping its AST/checker
+                // arenas on the hot build critical path (avoiding allocator lock contention with
+                // Rolldown / Brotli; freed on `NgrsProgram::drop` or instant OS exit in CLI).
+                let _ = tx.send((SendNgCompiler::new(comp), diags, exit_code));
             })
             .map_err(|e| napi::Error::from_reason(format!("Failed to spawn typecheck thread: {e}")))?;
 
-        *self.deferred_handle.lock().unwrap() = Some(handle);
+        *self.deferred_rx.lock().unwrap() = Some(rx);
         Ok(())
     }
 
@@ -1456,16 +1570,16 @@ impl NgrsProgram {
         }
         Ok(napi::bindgen_prelude::AsyncTask::new(
             FinishDeferredTypecheckTask {
-                handle_slot: Arc::clone(&self.deferred_handle),
+                rx_slot: Arc::clone(&self.deferred_rx),
                 outcome_slot: Arc::clone(&self.deferred_outcome),
             },
         ))
     }
 
     fn reclaim_deferred_compiler(&mut self) -> napi::Result<()> {
-        let handle_opt = self.deferred_handle.lock().unwrap().take();
-        if let Some(handle) = handle_opt {
-            let (mut send_comp, diags, _) = handle.join().map_err(|_| {
+        let rx_opt = self.deferred_rx.lock().unwrap().take();
+        if let Some(rx) = rx_opt {
+            let (mut send_comp, diags, _) = rx.recv().map_err(|_| {
                 napi::Error::from_reason("Deferred Angular typecheck worker thread panicked.")
             })?;
             self.diagnostics.clone_from(&diags);
@@ -1497,6 +1611,16 @@ impl NgrsProgram {
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_emitted_js(&self, file_path: String) -> Option<String> {
+        let stripped = strip_query_and_hash(&file_path);
+        if !stripped.is_empty() && self.os_fs.is_rooted(stripped) {
+            let norm_fast = normalize_forward_slashes(stripped);
+            if let Some(js) = self.cached_js.get(&norm_fast) {
+                if let Some(map_json) = self.cached_maps.get(&norm_fast) {
+                    return Some(attach_inline_source_map_json(js, map_json));
+                }
+                return Some(js.to_string());
+            }
+        }
         for candidate in self.lookup_keys_for_path(&file_path) {
             if let Some(js) = self.cached_js.get(&candidate) {
                 if let Some(map_json) = self.cached_maps.get(&candidate) {
@@ -1513,6 +1637,17 @@ impl NgrsProgram {
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_emitted_module(&self, file_path: String) -> Option<EmittedModule> {
+        let stripped = strip_query_and_hash(&file_path);
+        if !stripped.is_empty() && self.os_fs.is_rooted(stripped) {
+            let norm_fast = normalize_forward_slashes(stripped);
+            if let Some(js) = self.cached_js.get(&norm_fast) {
+                let map = self.cached_maps.get(&norm_fast).map(ToString::to_string);
+                return Some(EmittedModule {
+                    code: js.to_string(),
+                    map,
+                });
+            }
+        }
         for candidate in self.lookup_keys_for_path(&file_path) {
             if let Some(js) = self.cached_js.get(&candidate) {
                 let map = self.cached_maps.get(&candidate).map(ToString::to_string);
@@ -1999,7 +2134,11 @@ impl NgrsProgram {
             };
         }
 
-        self.seed_missing_file_versions(&config.root_names);
+        let is_one_shot = self.project_options.one_shot == Some(true);
+        let want_resources = !is_one_shot || self.project_options.track_resources == Some(true);
+        if !is_one_shot {
+            self.seed_missing_file_versions(&config.root_names);
+        }
 
         let modified_abs_set: Option<IndexSet<AbsoluteFsPath>> = modified_resources
             .as_ref()
@@ -2027,7 +2166,8 @@ impl NgrsProgram {
                     .unwrap_or(&[]),
                 &self.base_path,
                 self.project_options.disable_native_external_sass == Some(true),
-                self.project_options.hmr != Some(false),
+                !is_one_shot && self.project_options.hmr != Some(false),
+                want_resources,
                 Arc::clone(&self.overlay_fs),
                 Arc::clone(&self.compiled_styles),
                 Arc::clone(&self.sass_partials),
@@ -2130,6 +2270,11 @@ impl NgrsProgram {
                     );
                 }
                 next_compiler
+            } else if is_one_shot {
+                let program = host.create_program(config.ng_options.ts_options);
+                let adapter = host.create_adapter(program, &config.ng_options);
+                let ticket = fresh_compilation_ticket(program, Box::new(adapter), None);
+                NgCompiler::from_ticket(ticket, config.ng_options.clone())
             } else {
                 let caching_host = Arc::new(ProjectSourceFileCacheHost {
                     inner: host.effective_tsrs_host(),
@@ -2161,7 +2306,8 @@ impl NgrsProgram {
 
         if self.defer_active {
             compiler.analyze_sync();
-            if !only_resources_changed {
+            let has_failed_sass = !self.failed_external_sass.lock().unwrap().is_empty();
+            if !only_resources_changed && (want_resources || has_failed_sass) {
                 if is_incremental_build && !needs_config_reload && !changed_ts_files.is_empty() {
                     self.refresh_resource_dependency_caches_incremental(
                         &mut compiler,
@@ -2174,16 +2320,29 @@ impl NgrsProgram {
             let mut raw_diags = config.errors.clone();
             let emit_result = compiler.emit_with_options(false, true, emit_dts);
             raw_diags.extend(emit_result.diagnostics.iter().cloned());
-            let (outputs, reemitted_sf_names) =
-                self.update_emitted_caches(compiler.program(), &config.ts_options, &emit_result);
-            if config.ng_options.enable_hmr {
-                let hmr_filter =
-                    (is_incremental_build && !needs_config_reload).then_some(&reemitted_sf_names);
-                self.refresh_hmr_update_caches(&mut compiler, hmr_filter);
-            }
+            let outputs = if is_one_shot && !has_failed_sass {
+                self.update_emitted_caches_one_shot(
+                    compiler.program(),
+                    &config.ts_options,
+                    &emit_result,
+                );
+                Vec::new()
+            } else {
+                let (outputs, reemitted_sf_names) = self.update_emitted_caches(
+                    compiler.program(),
+                    &config.ts_options,
+                    &emit_result,
+                );
+                if config.ng_options.enable_hmr {
+                    let hmr_filter = (is_incremental_build && !needs_config_reload)
+                        .then_some(&reemitted_sf_names);
+                    self.refresh_hmr_update_caches(&mut compiler, hmr_filter);
+                }
+                outputs
+            };
             let diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
             self.diagnostics.clone_from(&diagnostics);
-            self.prior_program = Some(compiler.program());
+            self.prior_program = (!is_one_shot || has_failed_sass).then(|| compiler.program());
             self.prior_state = None;
             self.live_compiler = Some(compiler);
             return RebuildResult {
@@ -2196,7 +2355,8 @@ impl NgrsProgram {
         let mut raw_diags = config.errors.clone();
         raw_diags.extend(compiler.get_diagnostics());
 
-        if !only_resources_changed {
+        let has_failed_sass = !self.failed_external_sass.lock().unwrap().is_empty();
+        if !only_resources_changed && (want_resources || has_failed_sass) {
             if is_incremental_build && !needs_config_reload && !changed_ts_files.is_empty() {
                 self.refresh_resource_dependency_caches_incremental(
                     &mut compiler,
@@ -2218,14 +2378,26 @@ impl NgrsProgram {
             let emit_js = !config.ts_options.emit_declaration_only.is_true();
             let emit_result = compiler.emit_with_options(false, emit_js, emit_dts);
             raw_diags.extend(emit_result.diagnostics.iter().cloned());
-            let (outputs, reemitted_sf_names) =
-                self.update_emitted_caches(compiler.program(), &config.ts_options, &emit_result);
-            if config.ng_options.enable_hmr {
-                let hmr_filter =
-                    (is_incremental_build && !needs_config_reload).then_some(&reemitted_sf_names);
-                self.refresh_hmr_update_caches(&mut compiler, hmr_filter);
+            if is_one_shot && !has_failed_sass {
+                self.update_emitted_caches_one_shot(
+                    compiler.program(),
+                    &config.ts_options,
+                    &emit_result,
+                );
+                Vec::new()
+            } else {
+                let (outputs, reemitted_sf_names) = self.update_emitted_caches(
+                    compiler.program(),
+                    &config.ts_options,
+                    &emit_result,
+                );
+                if config.ng_options.enable_hmr {
+                    let hmr_filter = (is_incremental_build && !needs_config_reload)
+                        .then_some(&reemitted_sf_names);
+                    self.refresh_hmr_update_caches(&mut compiler, hmr_filter);
+                }
+                outputs
             }
-            outputs
         };
 
         let has_any_error = raw_diags
@@ -2235,9 +2407,15 @@ impl NgrsProgram {
         let diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
         self.diagnostics.clone_from(&diagnostics);
 
-        self.prior_program = Some(compiler.program());
-        self.prior_state = Some(compiler.incremental_state());
-        self.live_compiler = Some(compiler);
+        if is_one_shot && !has_failed_sass {
+            self.prior_program = None;
+            self.prior_state = None;
+            self.live_compiler = Some(compiler);
+        } else {
+            self.prior_program = Some(compiler.program());
+            self.prior_state = Some(compiler.incremental_state());
+            self.live_compiler = Some(compiler);
+        }
 
         RebuildResult {
             emitted_files: emitted_this_build,
@@ -2700,6 +2878,155 @@ impl NgrsProgram {
         }
 
         (build_outputs.into_values().collect(), reemitted_sf_names)
+    }
+
+    fn update_emitted_caches_one_shot(
+        &mut self,
+        program: &Program,
+        ts_options: &CompilerOptions,
+        emit_result: &NgEmitResult,
+    ) {
+        let attach_inline_sourcemap =
+            ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
+
+        // Canonicalize `base_path` once (1 syscall total) instead of running `realpath` per `.ts`/`.js` file!
+        let base_norm = normalize_forward_slashes(self.base_path.as_str());
+        let canon_base_norm = normalize_forward_slashes(
+            canonicalize_with_existing_ancestor(&self.base_path, &self.os_fs).as_str(),
+        );
+        let has_base_alias = base_norm != canon_base_norm;
+
+        let insert_entry = |cached_js: &mut HashMap<String, Arc<str>>,
+                            cached_maps: &mut HashMap<String, Arc<str>>,
+                            key: String,
+                            js_arc: &Arc<str>,
+                            map_arc: Option<&Arc<str>>| {
+            let bytes = key.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/'
+            {
+                let flipped = if bytes[0].is_ascii_uppercase() {
+                    bytes[0].to_ascii_lowercase() as char
+                } else {
+                    bytes[0].to_ascii_uppercase() as char
+                };
+                let alt_key = format!("{flipped}{}", &key[1..]);
+                if let Some(m) = map_arc {
+                    cached_maps.insert(alt_key.clone(), Arc::clone(m));
+                }
+                cached_js.insert(alt_key, Arc::clone(js_arc));
+            }
+            if let Some(m) = map_arc {
+                cached_maps.insert(key.clone(), Arc::clone(m));
+            }
+            cached_js.insert(key, Arc::clone(js_arc));
+        };
+
+        let user_sfs: Vec<P<SourceFile>> = program
+            .get_source_files()
+            .iter()
+            .copied()
+            .filter(|&sf| {
+                !sf.is_declaration_file()
+                    && !is_dts_file_path(sf.file_name())
+                    && !program.is_source_file_from_external_library(sf)
+                    && !program.is_source_file_default_library(sf.path())
+                    && !sf.file_name().ends_with(".ngtypecheck.ts")
+            })
+            .collect();
+
+        self.cached_js.reserve(user_sfs.len() * 2);
+        if attach_inline_sourcemap {
+            self.cached_maps.reserve(user_sfs.len() * 2);
+        }
+
+        for sf in user_sfs {
+            let sf_name = sf.file_name();
+            let js_out_path = compute_source_js_output_path(sf, ts_options, program);
+            let Some(raw_js) = emit_result.get(&js_out_path) else {
+                continue;
+            };
+
+            let map_json_arc: Option<Arc<str>> =
+                if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
+                    Some(Arc::from(build_source_map_json(
+                        raw_js,
+                        &js_out_path,
+                        sf_name,
+                        sf.text(),
+                    )))
+                } else {
+                    None
+                };
+            let clean_js_arc: Arc<str> = Arc::from(raw_js);
+            let map_ref = map_json_arc.as_ref();
+
+            let norm_sf = normalize_forward_slashes(sf_name);
+            let norm_out = normalize_forward_slashes(&js_out_path);
+            let inside_base = norm_sf
+                .strip_prefix(base_norm.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                || norm_sf
+                    .strip_prefix(canon_base_norm.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+
+            insert_entry(
+                &mut self.cached_js,
+                &mut self.cached_maps,
+                norm_sf.clone(),
+                &clean_js_arc,
+                map_ref,
+            );
+            if norm_out != norm_sf {
+                insert_entry(
+                    &mut self.cached_js,
+                    &mut self.cached_maps,
+                    norm_out,
+                    &clean_js_arc,
+                    map_ref,
+                );
+            }
+
+            if has_base_alias {
+                if let Some(rest) = norm_sf
+                    .strip_prefix(base_norm.as_str())
+                    .filter(|r| r.starts_with('/'))
+                {
+                    insert_entry(
+                        &mut self.cached_js,
+                        &mut self.cached_maps,
+                        format!("{canon_base_norm}{rest}"),
+                        &clean_js_arc,
+                        map_ref,
+                    );
+                } else if let Some(rest) = norm_sf
+                    .strip_prefix(canon_base_norm.as_str())
+                    .filter(|r| r.starts_with('/'))
+                {
+                    insert_entry(
+                        &mut self.cached_js,
+                        &mut self.cached_maps,
+                        format!("{base_norm}{rest}"),
+                        &clean_js_arc,
+                        map_ref,
+                    );
+                }
+            }
+
+            if !inside_base {
+                for key in self.lookup_keys_for_path(sf_name) {
+                    insert_entry(
+                        &mut self.cached_js,
+                        &mut self.cached_maps,
+                        key,
+                        &clean_js_arc,
+                        map_ref,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -3275,6 +3602,7 @@ fn build_native_sass_resource_transform(
     base_path: &AbsoluteFsPath,
     disable_external_sass: bool,
     track_partials: bool,
+    store_compiled_styles: bool,
     overlay_fs: Arc<ProjectOverlayFileSystem>,
     compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
     sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
@@ -3344,8 +3672,8 @@ fn build_native_sass_resource_transform(
 
                 match grass_compiler::from_path(res_file, &opts) {
                     Ok(css) => {
-                        let norm_style = normalize_forward_slashes(res_file);
                         if track_partials {
+                            let norm_style = normalize_forward_slashes(res_file);
                             let canon_style = shared_sass_cache
                                 .canonicalize_cached(Path::new(res_file))
                                 .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
@@ -3371,7 +3699,8 @@ fn build_native_sass_resource_transform(
                                     partials_guard.insert(canon_style, partials);
                                 }
                             }
-                        } else {
+                        } else if store_compiled_styles {
+                            let norm_style = normalize_forward_slashes(res_file);
                             compiled_styles
                                 .lock()
                                 .unwrap()
@@ -5078,5 +5407,116 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         assert!(card_js.contains("border-radius: 12px"));
         assert!(card_js.contains("#1e293b"));
         assert!(card_js.contains(".card[_ngcontent-%COMP%]"));
+    }
+
+    #[test]
+    fn ngrs_program_one_shot_deferred_typecheck_fast_path() {
+        let proj = TempProjectGuard::new("oneshot_deferred");
+        proj.write(
+            "src/styles/_tokens.scss",
+            "$accent: #0b57d0;\n",
+        );
+        proj.write(
+            "src/app/hero.component.scss",
+            "@use '../styles/tokens' as *;\n.hero { color: $accent; }\n",
+        );
+        proj.write(
+            "src/app/hero.component.html",
+            "<header class=\"hero\">{{ heading }}</header>",
+        );
+        let hero_ts = proj.write(
+            "src/app/hero.component.ts",
+            r"
+            import { Component } from '@angular/core';
+            @Component({
+                selector: 'app-hero',
+                templateUrl: './hero.component.html',
+                styleUrl: './hero.component.scss',
+            })
+            export class HeroComponent {
+                heading = 'Fast Build';
+            }
+            ",
+        );
+        let tsconfig = proj.write(
+            "tsconfig.app.json",
+            r#"{
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "ES2022",
+                    "moduleResolution": "bundler",
+                    "experimentalDecorators": true,
+                    "strict": true,
+                    "noLib": true
+                },
+                "files": ["src/app/hero.component.ts"],
+                "angularCompilerOptions": {
+                    "strictTemplates": true
+                }
+            }"#,
+        );
+
+        let mut compiler = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                hmr: Some(false),
+                source_map: Some(false),
+                emit_dts: Some(false),
+                defer_typecheck: Some(true),
+                one_shot: Some(true),
+                track_resources: Some(false),
+                ..NgrsProgramOptions::default()
+            }),
+            true,
+        )
+        .expect("one_shot open_internal should succeed");
+
+        let emitted = compiler
+            .get_emitted_module(hero_ts.as_str().to_owned())
+            .expect("expected emitted module in one_shot mode");
+        assert!(emitted.code.contains("ɵɵdefineComponent"));
+        assert!(emitted.code.contains(".hero[_ngcontent-%COMP%]"));
+        assert!(emitted.code.contains("#0b57d0"));
+        assert!(emitted.map.is_none());
+
+        let real_hero_ts = proj.os_fs.realpath(&hero_ts).unwrap();
+        assert_eq!(
+            compiler
+                .get_emitted_module(real_hero_ts.as_str().to_owned())
+                .map(|m| m.code),
+            Some(emitted.code)
+        );
+
+        let diags = compiler
+            .finish_deferred_typecheck()
+            .expect("finish_deferred_typecheck should succeed");
+        assert!(diags.is_empty(), "expected zero diagnostics, got: {diags:#?}");
+
+        // Also verify strict template errors still surface accurately in one_shot + defer_typecheck!
+        proj.write(
+            "src/app/hero.component.html",
+            "<header class=\"hero\">{{ missingProp }}</header>",
+        );
+        let mut bad_compiler = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                hmr: Some(false),
+                source_map: Some(false),
+                emit_dts: Some(false),
+                defer_typecheck: Some(true),
+                one_shot: Some(true),
+                track_resources: Some(false),
+                ..NgrsProgramOptions::default()
+            }),
+            true,
+        )
+        .expect("one_shot open_internal should succeed");
+        let bad_diags = bad_compiler
+            .finish_deferred_typecheck()
+            .expect("finish_deferred_typecheck should return diagnostics");
+        assert!(
+            bad_diags.iter().any(|d| d.code == 2339),
+            "expected TS2339 in one_shot deferred diagnostics, got: {bad_diags:#?}"
+        );
     }
 }

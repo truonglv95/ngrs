@@ -178,19 +178,28 @@ impl<'a> ImportGraph<'a> {
 
             match &self.backend {
                 GraphBackend::Program(program) => {
-                    let mut checker = program.get_type_checker(&Context::default());
+                    let mut unresolved_for_checker: Vec<P<Node>> = Vec::new();
                     for spec in candidate_specifiers {
-                        let resolved_sf = resolve_specifier_via_checker(&mut checker, spec)
-                            .or_else(|| {
-                                program
-                                    .get_resolved_module_from_module_specifier(sf, spec)
-                                    .filter(|m| m.is_resolved())
-                                    .and_then(|m| program.get_source_file(m.resolved_file_name))
-                            });
-                        if let Some(module_sf) = resolved_sf
-                            && is_local_file(module_sf)
+                        if let Some(module_sf) = program
+                            .get_resolved_module_from_module_specifier(sf, spec)
+                            .filter(|m| m.is_resolved())
+                            .and_then(|m| program.get_source_file(m.resolved_file_name))
                         {
-                            imports.insert(module_sf);
+                            if is_local_file(module_sf) {
+                                imports.insert(module_sf);
+                            }
+                        } else {
+                            unresolved_for_checker.push(spec);
+                        }
+                    }
+                    if !unresolved_for_checker.is_empty() {
+                        let mut checker = program.get_type_checker(&Context::default());
+                        for spec in unresolved_for_checker {
+                            if let Some(module_sf) = resolve_specifier_via_checker(&mut checker, spec)
+                                && is_local_file(module_sf)
+                            {
+                                imports.insert(module_sf);
+                            }
                         }
                     }
                 }

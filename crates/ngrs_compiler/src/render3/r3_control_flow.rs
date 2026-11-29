@@ -334,7 +334,7 @@ pub fn create_switch_block(
         let (source_span, start_source_span) = if let Some(first_start) = first_case_start.take() {
             (
                 ParseSourceSpan::new(first_start.start.clone(), node.source_span.end.clone()),
-                ParseSourceSpan::new(first_start.start, node.start_source_span.end.clone()),
+                ParseSourceSpan::new(first_start.start.clone(), node.start_source_span.end.clone()),
             )
         } else {
             (node.source_span.clone(), node.start_source_span.clone())

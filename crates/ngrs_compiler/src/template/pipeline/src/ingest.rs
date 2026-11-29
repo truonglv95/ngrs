@@ -3,7 +3,6 @@
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/ingest.ts`
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 
@@ -18,7 +17,7 @@ use crate::render3::view::api::{R3ComponentDeferMetadata, R3ForeignComponentMeta
 use crate::render3::view::i18n::util::icu_from_i18n_message;
 use crate::schema::{DomElementSchemaRegistry, ElementSchemaRegistry};
 use crate::template_parser::binding_parser::{BindingParser, calc_possible_security_contexts};
-use crate::util::{ParseError, ParseLocation, ParseSourceFile, ParseSourceSpan};
+use crate::util::{ParseError, ParseSourceSpan};
 
 use super::super::ir;
 use super::compilation::{
@@ -283,10 +282,9 @@ fn ingest_dom_property(
     ));
 }
 
+#[inline]
 fn empty_source_span() -> ParseSourceSpan {
-    let file = Arc::new(ParseSourceFile::new(String::new(), String::new()));
-    let loc = ParseLocation::new(file, 0, 0, 0);
-    ParseSourceSpan::new(loc.clone(), loc)
+    ParseSourceSpan::empty()
 }
 
 fn ingest_host_attribute(

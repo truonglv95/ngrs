@@ -335,7 +335,7 @@ pub fn try_collect_verified_angular_signal_calls_parallel(
             .statements()
             .nodes()
             .iter()
-            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+            .any(|&s| crate::reflection::typescript::is_non_global_module_decl(s))
     {
         return None;
     }

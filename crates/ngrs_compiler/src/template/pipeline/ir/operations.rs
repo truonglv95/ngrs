@@ -63,26 +63,33 @@ pub struct OpList<T> {
 }
 
 impl<T> OpList<T> {
-    /// Creates an empty [`OpList`] with linked `head` and `tail` sentinel nodes.
+    /// Creates an empty [`OpList`] without allocating heap storage until the first insertion.
     pub fn new() -> Self {
         let debug_list_id = NEXT_LIST_ID.fetch_add(1, Ordering::Relaxed);
-        let head_node = OpNode {
-            prev: None,
-            next: Some(1),
-            payload: NodePayload::Head,
-        };
-        let tail_node = OpNode {
-            prev: Some(0),
-            next: None,
-            payload: NodePayload::Tail,
-        };
         Self {
             debug_list_id,
-            nodes: vec![head_node, tail_node],
+            nodes: Vec::new(),
             head: 0,
             tail: 1,
             len: 0,
             free_head: None,
+        }
+    }
+
+    #[inline]
+    fn ensure_sentinels(&mut self) {
+        if self.nodes.is_empty() {
+            self.nodes.reserve(8);
+            self.nodes.push(OpNode {
+                prev: None,
+                next: Some(1),
+                payload: NodePayload::Head,
+            });
+            self.nodes.push(OpNode {
+                prev: Some(0),
+                next: None,
+                payload: NodePayload::Tail,
+            });
         }
     }
 
@@ -117,8 +124,18 @@ impl<T> OpList<T> {
         self.len == 0
     }
 
+    /// Upper bound (exclusive) on [`OpId::index`] values allocated by this list, suitable for
+    /// sizing a dense `Vec` indexed by `op_id.index()`.
+    #[inline]
+    pub fn nodes_len(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Returns the [`OpId`] of the first operation in the list, or `None` if empty.
     pub fn first_id(&self) -> Option<OpId> {
+        if self.len == 0 {
+            return None;
+        }
         let next = self.nodes[self.head].next?;
         if next == self.tail {
             None
@@ -132,6 +149,9 @@ impl<T> OpList<T> {
 
     /// Returns the [`OpId`] of the last operation in the list, or `None` if empty.
     pub fn last_id(&self) -> Option<OpId> {
+        if self.len == 0 {
+            return None;
+        }
         let prev = self.nodes[self.tail].prev?;
         if prev == self.head {
             None
@@ -146,6 +166,9 @@ impl<T> OpList<T> {
     /// Returns the next item [`OpId`] after `id`, or `None` if `id` is the last item (or `tail`).
     pub fn next_id(&self, id: OpId) -> Option<OpId> {
         self.assert_owned(id);
+        if self.nodes.is_empty() {
+            return None;
+        }
         let next = self.nodes[id.index].next?;
         if next == self.tail {
             None
@@ -160,6 +183,9 @@ impl<T> OpList<T> {
     /// Returns the previous item [`OpId`] before `id`, or `None` if `id` is the first item (or `head`).
     pub fn prev_id(&self, id: OpId) -> Option<OpId> {
         self.assert_owned(id);
+        if self.nodes.is_empty() {
+            return None;
+        }
         let prev = self.nodes[id.index].prev?;
         if prev == self.head {
             None
@@ -194,6 +220,7 @@ impl<T> OpList<T> {
     }
 
     fn alloc_node(&mut self, op: T) -> usize {
+        self.ensure_sentinels();
         let boxed = Box::new(op);
         if let Some(free_idx) = self.free_head {
             let NodePayload::Free(next_free) = self.nodes[free_idx].payload else {
@@ -223,6 +250,13 @@ impl<T> OpList<T> {
             "AssertionError: node belongs to the wrong list (expected {}, actual {})",
             self.debug_list_id, id.debug_list_id
         );
+        if self.nodes.is_empty() {
+            assert!(
+                id.index == self.head || id.index == self.tail,
+                "AssertionError: illegal operation on unowned/removed node"
+            );
+            return;
+        }
         assert!(
             id.index < self.nodes.len()
                 && !matches!(self.nodes[id.index].payload, NodePayload::Free(_)),
@@ -248,6 +282,7 @@ impl<T> OpList<T> {
             OpKind::ListEnd,
             "AssertionError: illegal operation on list head or tail"
         );
+        self.ensure_sentinels();
         self.insert_before_raw(self.tail, op)
     }
 
@@ -270,6 +305,11 @@ impl<T> OpList<T> {
         I: IntoIterator<Item = U>,
         U: Into<T>,
     {
+        let mut iter = ops.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        self.ensure_sentinels();
         let first_existing = self.nodes[self.head]
             .next
             .expect("head must always have a next node");
@@ -277,10 +317,11 @@ impl<T> OpList<T> {
             index: first_existing,
             debug_list_id: self.debug_list_id,
         };
-        self.insert_before_many(target, ops);
+        self.insert_before_many(target, iter);
     }
 
     fn insert_before_raw(&mut self, target_idx: usize, op: T) -> OpId {
+        self.ensure_sentinels();
         let prev_idx = self.nodes[target_idx]
             .prev
             .expect("AssertionError: illegal operation on list start");
@@ -302,6 +343,7 @@ impl<T> OpList<T> {
         T: Op,
     {
         let op = op.into();
+        self.ensure_sentinels();
         self.assert_owned(target);
         assert!(
             self.nodes[target.index].prev.is_some(),
@@ -333,6 +375,7 @@ impl<T> OpList<T> {
         T: Op,
     {
         let op = op.into();
+        self.ensure_sentinels();
         self.assert_owned(target);
         let next_idx = self.nodes[target.index]
             .next
@@ -423,6 +466,9 @@ impl<T> OpList<T> {
 
     /// Visits every operation in forward order with mutable access.
     pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        if self.len == 0 {
+            return;
+        }
         let mut current = self.nodes[self.head].next;
         while let Some(idx) = current {
             if idx == self.tail {
@@ -436,9 +482,43 @@ impl<T> OpList<T> {
         }
     }
 
+    /// Drains all operations out of the list in forward order by value without cloning, leaving
+    /// the list empty.
+    pub fn drain_items(&mut self) -> Vec<T> {
+        if self.len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.len);
+        let mut current = self.nodes[self.head].next;
+        while let Some(idx) = current {
+            if idx == self.tail {
+                break;
+            }
+            let next = self.nodes[idx].next;
+            let old_payload = std::mem::replace(
+                &mut self.nodes[idx].payload,
+                NodePayload::Free(self.free_head),
+            );
+            self.nodes[idx].prev = None;
+            self.nodes[idx].next = None;
+            self.free_head = Some(idx);
+            if let NodePayload::Item(boxed) = old_payload {
+                out.push(*boxed);
+            }
+            current = next;
+        }
+        self.nodes[self.head].next = Some(self.tail);
+        self.nodes[self.tail].prev = Some(self.head);
+        self.len = 0;
+        out
+    }
+
     /// Collects all [`OpId`]s currently in the list in forward order, allowing safe structural
     /// mutations (`remove`, `replace`, `insert_before`, `insert_after`) while iterating.
     pub fn ids(&self) -> Vec<OpId> {
+        if self.len == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(self.len);
         let mut current = self.nodes[self.head].next;
         while let Some(idx) = current {
@@ -456,6 +536,14 @@ impl<T> OpList<T> {
 
     /// Forward/bidirectional iterator over `&T`.
     pub fn iter(&self) -> OpListIter<'_, T> {
+        if self.len == 0 {
+            return OpListIter {
+                list: self,
+                front: self.tail,
+                back: self.head,
+                remaining: 0,
+            };
+        }
         OpListIter {
             list: self,
             front: self.nodes[self.head].next.unwrap_or(self.tail),
@@ -471,9 +559,14 @@ impl<T> OpList<T> {
 
     /// Iterator yielding `(OpId, &T)` pairs in forward order.
     pub fn iter_with_ids(&self) -> OpListIdIter<'_, T> {
+        let current = if self.len == 0 {
+            self.tail
+        } else {
+            self.nodes[self.head].next.unwrap_or(self.tail)
+        };
         OpListIdIter {
             list: self,
-            current: self.nodes[self.head].next.unwrap_or(self.tail),
+            current,
         }
     }
 }
@@ -486,6 +579,9 @@ impl<T> Default for OpList<T> {
 
 impl<T: Clone> Clone for OpList<T> {
     fn clone(&self) -> Self {
+        if self.len == 0 {
+            return Self::new();
+        }
         let debug_list_id = NEXT_LIST_ID.fetch_add(1, Ordering::Relaxed);
         let mut out = Self {
             debug_list_id,
@@ -662,7 +758,11 @@ impl<T> IntoIterator for OpList<T> {
     type IntoIter = OpListIntoIter<T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let current = self.nodes[self.head].next.unwrap_or(self.tail);
+        let current = if self.len == 0 {
+            self.tail
+        } else {
+            self.nodes[self.head].next.unwrap_or(self.tail)
+        };
         OpListIntoIter {
             nodes: self.nodes,
             current,

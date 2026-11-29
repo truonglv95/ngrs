@@ -68,15 +68,23 @@ where
                 i += 2;
                 let mut has_line_break_inside = false;
                 while i < len {
-                    if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    let b_cur = bytes[i];
+                    if b_cur == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                         i += 2;
                         break;
                     }
-                    let (ch, size) = decode_rune(&bytes[i..]);
-                    if is_line_break(ch) {
+                    if b_cur == b'\n' || b_cur == b'\r' {
                         has_line_break_inside = true;
+                        i += 1;
+                    } else if b_cur < 0x80 {
+                        i += 1;
+                    } else {
+                        let (ch, size) = decode_rune(&bytes[i..]);
+                        if is_line_break(ch) {
+                            has_line_break_inside = true;
+                        }
+                        i += size;
                     }
-                    i += size;
                 }
                 let comment_end = i;
                 let has_trailing_new_line = has_line_break_inside
@@ -165,8 +173,7 @@ where
                         i += 2;
                         break;
                     }
-                    let (_, size) = decode_rune(&bytes[i..]);
-                    i += size;
+                    i += 1;
                 }
                 let comment_end = i;
                 let has_trailing_new_line = has_following_new_line_after_horizontal_ws(bytes, i);
@@ -236,6 +243,43 @@ pub fn read_span_comment(
     let sf = source_file.or_else(|| get_source_file_of_node(node))?;
     let end = node.end().source_offset()? as usize;
     let text = sf.text();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = end.min(len);
+
+    // Fast path for generated TCB span comments (`/*123,456*/`): >90% of TCB AST nodes have no
+    // trailing comment at `end`, and 99.9% of TCB span comments are the very first `/*digits,digits*/`.
+    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'/' {
+        if i >= len || bytes[i] < 0x80 {
+            return None;
+        }
+    } else if i + 6 < len && bytes[i + 1] == b'*' && bytes[i + 2].is_ascii_digit() {
+        let mut p = i + 2;
+        let mut start_val = 0usize;
+        while p < len && bytes[p].is_ascii_digit() {
+            start_val = start_val
+                .saturating_mul(10)
+                .saturating_add((bytes[p] - b'0') as usize);
+            p += 1;
+        }
+        if p < len && bytes[p] == b',' && p + 1 < len && bytes[p + 1].is_ascii_digit() {
+            p += 1;
+            let mut end_val = 0usize;
+            while p < len && bytes[p].is_ascii_digit() {
+                end_val = end_val
+                    .saturating_mul(10)
+                    .saturating_add((bytes[p] - b'0') as usize);
+                p += 1;
+            }
+            if p + 1 < len && bytes[p] == b'*' && bytes[p + 1] == b'/' {
+                return Some(AbsoluteSourceSpan::new(start_val, end_val));
+            }
+        }
+    }
+
     for_each_trailing_comment_range(text, end, |c_start, c_end, kind, _| {
         if kind != ScannedCommentKind::MultiLine {
             return None;

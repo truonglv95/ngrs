@@ -2,13 +2,11 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/apply_i18n_expressions.ts`
 
-use std::sync::Arc;
-
 use indexmap::IndexMap;
 
 use crate::template::pipeline::ir;
 use crate::template::pipeline::src::compilation::CompilationJob;
-use crate::util::{ParseLocation, ParseSourceFile, ParseSourceSpan};
+use crate::util::ParseSourceSpan;
 
 /// Adds apply operations after i18n expressions.
 pub fn apply_i18n_expressions(job: &mut dyn CompilationJob) {
@@ -81,8 +79,7 @@ fn needs_application(
     op.i18n_owner != next_op.i18n_owner
 }
 
+#[inline]
 fn empty_source_span() -> ParseSourceSpan {
-    let file = Arc::new(ParseSourceFile::new(String::new(), String::new()));
-    let loc = ParseLocation::new(file, 0, 0, 0);
-    ParseSourceSpan::new(loc.clone(), loc)
+    ParseSourceSpan::empty()
 }

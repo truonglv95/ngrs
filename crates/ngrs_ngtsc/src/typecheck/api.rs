@@ -642,7 +642,7 @@ pub struct PotentialDomBinding {
 // ============================================================================
 
 /// Location of a TypeScript AST node inside a `.ngtypecheck.ts` shim or inline TCB source file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct TcbLocation {
     /// Fully qualified path of the file containing the generated TypeScript TCB code.
     pub tcb_path: AbsoluteFsPath,
@@ -652,6 +652,31 @@ pub struct TcbLocation {
     pub position_in_file: u32,
     /// Optional 0-based end byte offset in `tcb_path` used to disambiguate enclosing expressions.
     pub end_in_file: Option<u32>,
+    /// Optional pre-resolved TypeScript AST node inside `tcb_path`, avoiding repeated
+    /// `get_token_at_position` AST searches when querying types/symbols.
+    pub resolved_node: Option<P<Node>>,
+}
+
+impl PartialEq for TcbLocation {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.position_in_file == other.position_in_file
+            && self.end_in_file == other.end_in_file
+            && self.is_shim_file == other.is_shim_file
+            && self.tcb_path == other.tcb_path
+    }
+}
+
+impl Eq for TcbLocation {}
+
+impl std::hash::Hash for TcbLocation {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tcb_path.hash(state);
+        self.is_shim_file.hash(state);
+        self.position_in_file.hash(state);
+        self.end_in_file.hash(state);
+    }
 }
 
 impl TcbLocation {
@@ -661,6 +686,22 @@ impl TcbLocation {
             is_shim_file,
             position_in_file,
             end_in_file: None,
+            resolved_node: None,
+        }
+    }
+
+    pub fn new_with_node(
+        tcb_path: AbsoluteFsPath,
+        is_shim_file: bool,
+        position_in_file: u32,
+        node: P<Node>,
+    ) -> Self {
+        Self {
+            tcb_path,
+            is_shim_file,
+            position_in_file,
+            end_in_file: None,
+            resolved_node: Some(node),
         }
     }
 
@@ -675,6 +716,23 @@ impl TcbLocation {
             is_shim_file,
             position_in_file,
             end_in_file: Some(end_in_file),
+            resolved_node: None,
+        }
+    }
+
+    pub fn with_end_and_node(
+        tcb_path: AbsoluteFsPath,
+        is_shim_file: bool,
+        position_in_file: u32,
+        end_in_file: u32,
+        node: P<Node>,
+    ) -> Self {
+        Self {
+            tcb_path,
+            is_shim_file,
+            position_in_file,
+            end_in_file: Some(end_in_file),
+            resolved_node: Some(node),
         }
     }
 }
@@ -1370,6 +1428,15 @@ impl From<AbsoluteSourceSpan> for TemplateSpan {
 /// completions from component templates and directive host bindings.
 ///
 /// Mirrors `TemplateTypeChecker` in `@angular/compiler-cli/src/ngtsc/typecheck/api/checker.ts`.
+/// Output of [`TemplateTypeChecker::collect_fused_whole_program_diagnostics_parallel`].
+pub struct FusedWholeProgramDiagnostics {
+    /// Per-file TypeScript syntactic, bind, and semantic diagnostics on `tc_prog`.
+    pub per_file_raw_ts: Vec<Vec<P<tsrs_ast::Diagnostic>>>,
+    /// Per-file Angular validation, template type-checking, template semantics, and extended
+    /// template diagnostics.
+    pub per_file_ng: Vec<Vec<NgDiagnostic>>,
+}
+
 pub trait TemplateTypeChecker {
     /// Retrieves the parsed template AST nodes in use for `component`.
     fn get_template(
@@ -1406,6 +1473,17 @@ pub trait TemplateTypeChecker {
 
     /// Ensures TCB shims for the entire program are generated.
     fn generate_all_type_check_blocks(&mut self);
+
+    /// Multi-core variant of [`Self::generate_all_type_check_blocks`] accepting a thread-safe
+    /// [`crate::transform::api::ParallelAnalysisContext`] so directive reference emission and
+    /// `TcbDirectiveMetadata` adaptation execute across Rayon worker threads.
+    fn generate_all_type_check_blocks_with_parallel(
+        &mut self,
+        _par_ctx: Option<&crate::transform::api::ParallelAnalysisContext<'_>>,
+        _fast_exported_ts_ok: bool,
+    ) {
+        self.generate_all_type_check_blocks();
+    }
 
     /// Returns user `SourceFile`s that do not yet have complete TCB state (after adopting reusable
     /// prior-build results), allowing parallel `R3TargetBinder` pre-binding before TCB generation.
@@ -1610,6 +1688,41 @@ pub trait TemplateTypeChecker {
     /// `IncrementalBuild` after updating the type-check program (disabled in one-shot CLI mode).
     fn set_retain_incremental_state(&mut self, _retain: bool) {}
 
+    /// Releases transient per-file `BoundTarget` / `TemplateSourceManager` caches after whole-program
+    /// diagnostics finish in one-shot CLI mode while preserving `get_type_check_program()` and
+    /// `has_any_inline_type_check_blocks()` for `.d.ts` emission.
+    fn drop_transient_one_shot_data(&mut self) {}
+
+    /// Checks whether `ts_type` at `location` has a call signature AND a Signal brand property
+    /// (`SIGNAL`, `ɵSIGNAL`, `ɵINPUT_SIGNAL_BRAND_WRITE_TYPE`, etc.), reusing any worker-held
+    /// [`tsrs_checker::Checker`] without re-locking `CheckerPool`.
+    fn has_callable_signal_brand(&mut self, ts_type: P<TsType>, location: &TcbLocation) -> bool {
+        let program = self.get_type_check_program();
+        let ctx = tsrs_compiler::Context::default();
+        let mut checker = if let Some(prog_sf) = program
+            .get_source_file(location.tcb_path.as_str())
+            .and_then(|sf| program.get_source_file_by_path(sf.path()))
+        {
+            program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            program.get_type_checker(&ctx)
+        };
+        let call_sigs =
+            checker.get_signatures_of_type_exported(ts_type, tsrs_checker::SignatureKind::Call);
+        if !call_sigs.is_empty() {
+            let props = checker.get_properties_of_type(ts_type);
+            return props.iter().copied().any(|prop| {
+                let name = prop.name();
+                name == "SIGNAL"
+                    || name == "ɵSIGNAL"
+                    || name == "ɵINPUT_SIGNAL_BRAND_WRITE_TYPE"
+                    || name.contains("__@SIGNAL")
+                    || name.contains("ɵINPUT_SIGNAL_BRAND")
+            });
+        }
+        false
+    }
+
     /// Computes per-file Angular validation, template type-checking, template semantics, and
     /// extended template diagnostics in parallel across Rayon worker threads after
     /// [`Self::generate_all_type_check_blocks`] has completed.
@@ -1626,6 +1739,25 @@ pub trait TemplateTypeChecker {
             &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration> + Sync),
         )>,
     ) -> Option<Vec<Vec<NgDiagnostic>>> {
+        None
+    }
+
+    /// Fuses whole-program TypeScript semantic diagnostics (`orig_sf` + `.ngtypecheck.ts` shims),
+    /// Angular `SourceFileValidator`, `TemplateTypeChecker`, `TemplateSemanticsChecker`, and
+    /// `ExtendedTemplateChecker` into a single `CheckerPool` + `rayon::join` pass.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_fused_whole_program_diagnostics_parallel(
+        &mut self,
+        _orig_program: &'static tsrs_compiler::Program,
+        _files: &[P<SourceFile>],
+        _par_scope_reader: &(dyn crate::scope::ComponentScopeReader + Sync),
+        _par_tc_scope_reg: &(dyn crate::scope::TypeCheckScopeLookup + Sync),
+        _par_validator: &(dyn Fn(P<SourceFile>) -> Option<Vec<NgDiagnostic>> + Sync),
+        _extended_check: Option<(
+            &crate::core::NgCompilerOptions,
+            &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration> + Sync),
+        )>,
+    ) -> Option<FusedWholeProgramDiagnostics> {
         None
     }
 

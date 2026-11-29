@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/resolve_contexts.ts`
 
-use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::output::output_ast as o;
 use crate::render3::view::util::CONTEXT_NAME;
@@ -31,13 +31,13 @@ fn process_create_lexical_scope(
     is_root: bool,
     ops: &mut ir::OpList<ir::CreateOp>,
 ) {
-    let mut scope: IndexMap<ir::XrefId, o::Expression> = IndexMap::new();
-    scope.insert(view_xref, o::variable(CONTEXT_NAME));
+    let mut scope: FxHashMap<ir::XrefId, Option<ir::XrefId>> = FxHashMap::default();
+    scope.insert(view_xref, None);
 
     ops.for_each_mut(|op| match op {
         ir::CreateOp::Variable(v) => {
             if let ir::SemanticVariable::Context(ctx) = &v.variable {
-                scope.insert(ctx.view, ir::ReadVariableExpr::new(v.xref).into_expr());
+                scope.insert(ctx.view, Some(v.xref));
             }
         }
         ir::CreateOp::Animation(a) => {
@@ -61,7 +61,7 @@ fn process_create_lexical_scope(
     });
 
     if is_root {
-        scope.insert(view_xref, o::variable(CONTEXT_NAME));
+        scope.insert(view_xref, None);
     }
 
     ops.for_each_mut(|op| {
@@ -78,19 +78,19 @@ fn process_update_lexical_scope(
     is_root: bool,
     ops: &mut ir::OpList<ir::UpdateOp>,
 ) {
-    let mut scope: IndexMap<ir::XrefId, o::Expression> = IndexMap::new();
-    scope.insert(view_xref, o::variable(CONTEXT_NAME));
+    let mut scope: FxHashMap<ir::XrefId, Option<ir::XrefId>> = FxHashMap::default();
+    scope.insert(view_xref, None);
 
     for op in ops.iter() {
         if let ir::UpdateOp::Variable(v) = op
             && let ir::SemanticVariable::Context(ctx) = &v.variable
         {
-            scope.insert(ctx.view, ir::ReadVariableExpr::new(v.xref).into_expr());
+            scope.insert(ctx.view, Some(v.xref));
         }
     }
 
     if is_root {
-        scope.insert(view_xref, o::variable(CONTEXT_NAME));
+        scope.insert(view_xref, None);
     }
 
     ops.for_each_mut(|op| {
@@ -105,25 +105,26 @@ fn process_update_lexical_scope(
 fn resolve_context_expr(
     view_xref: ir::XrefId,
     is_root: bool,
-    scope: &IndexMap<ir::XrefId, o::Expression>,
-    expr: o::Expression,
+    scope: &FxHashMap<ir::XrefId, Option<ir::XrefId>>,
+    mut expr: o::Expression,
     flags: ir::VisitorContextFlag,
 ) -> o::Expression {
-    if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression(&expr) {
-        let mut updated = arrow.clone();
-        process_update_lexical_scope(view_xref, is_root, &mut updated.ops);
-        return updated.into_expr();
+    if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression_mut(&mut expr) {
+        process_update_lexical_scope(view_xref, is_root, &mut arrow.ops);
+        return expr;
     }
     if flags.contains(ir::VisitorContextFlag::InArrowFunctionOperation) {
         return expr;
     }
     if let Some(ir::IrExpression::Context(ctx)) = ir::as_ir_expression(&expr) {
-        return scope.get(&ctx.view).cloned().unwrap_or_else(|| {
-            panic!(
+        return match scope.get(&ctx.view) {
+            Some(None) => o::variable(CONTEXT_NAME),
+            Some(Some(var_xref)) => ir::ReadVariableExpr::new(*var_xref).into_expr(),
+            None => panic!(
                 "No context found for reference to view {} from view {}",
                 ctx.view, view_xref
-            )
-        });
+            ),
+        };
     }
     expr
 }

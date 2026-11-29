@@ -224,6 +224,7 @@ enum ContainerType {
 /// to be created from locally-constructed token vectors.
 struct TreeBuilder {
     tokens: Vec<Token>,
+    eof_span: ParseSourceSpan,
     index: usize,
     container_stack: Vec<NodeContainer>,
     root_nodes: Vec<ast::Node>,
@@ -233,8 +234,10 @@ struct TreeBuilder {
 impl TreeBuilder {
     fn new(tokens: Vec<Token>) -> Self {
         assert!(!tokens.is_empty(), "Token list must not be empty");
+        let eof_span = tokens.last().expect("non-empty tokens").source_span.clone();
         Self {
             tokens,
+            eof_span,
             index: 0,
             container_stack: Vec::new(),
             root_nodes: Vec::new(),
@@ -242,6 +245,7 @@ impl TreeBuilder {
         }
     }
 
+    #[inline]
     fn peek(&self) -> &Token {
         &self.tokens[self.index]
     }
@@ -261,7 +265,7 @@ impl TreeBuilder {
                     self.close_void_element(get_tag_definition);
                     let _token = self.advance();
                     let text_token = self.advance();
-                    self.consume_text(&text_token, get_tag_definition);
+                    self.consume_text(text_token, get_tag_definition);
                     self.advance_if(TokenType::CdataEnd);
                 }
                 TokenType::CommentStart => {
@@ -272,7 +276,7 @@ impl TreeBuilder {
                 TokenType::Text | TokenType::RawText | TokenType::EscapableRawText => {
                     self.close_void_element(get_tag_definition);
                     let token = self.advance();
-                    self.consume_text(&token, get_tag_definition);
+                    self.consume_text(token, get_tag_definition);
                 }
                 TokenType::ExpansionFormStart => {
                     let token = self.advance();
@@ -326,12 +330,18 @@ impl TreeBuilder {
         }
     }
 
+    #[inline]
     fn advance(&mut self) -> Token {
-        let prev = self.tokens[self.index].clone();
         if self.index < self.tokens.len() - 1 {
+            let idx = self.index;
             self.index += 1;
+            std::mem::replace(
+                &mut self.tokens[idx],
+                Token::new(TokenType::Eof, Vec::new(), self.eof_span.clone()),
+            )
+        } else {
+            self.tokens[self.index].clone()
         }
-        prev
     }
 
     fn advance_if(&mut self, token_type: TokenType) -> Option<Token> {
@@ -520,59 +530,63 @@ impl TreeBuilder {
 
     fn consume_text(
         &mut self,
-        token: &Token,
+        mut token: Token,
         get_tag_definition: &dyn Fn(&str) -> &dyn TagDefinition,
     ) {
         let start_span = token.source_span.clone();
         let mut text = token.parts[0].clone();
-        let mut tokens = vec![token.clone()];
 
         // Strip leading LF if parent ignores it
-        if !text.is_empty() && text.starts_with('\n')
+        if !text.is_empty()
+            && text.starts_with('\n')
             && let Some(parent) = self.get_container()
-                && parent.children().is_empty() {
-                    let should_ignore = match parent {
-                        NodeContainer::Element(el) => get_tag_definition(&el.name).ignore_first_lf(),
-                        NodeContainer::Block(_) => false,
-                    };
-                    if should_ignore {
-                        text = text[1..].to_string();
-                        tokens[0] = Token::new(
-                            token.token_type,
-                            vec![text.clone()],
-                            token.source_span.clone(),
-                        );
-                    }
-                }
+            && parent.children().is_empty()
+        {
+            let should_ignore = match parent {
+                NodeContainer::Element(el) => get_tag_definition(&el.name).ignore_first_lf(),
+                NodeContainer::Block(_) => false,
+            };
+            if should_ignore {
+                text.remove(0);
+                token.parts[0] = text.clone();
+            }
+        }
 
-        let mut last_token = tokens[0].clone();
+        let mut tokens = vec![token];
         while self.peek().token_type == TokenType::Interpolation
             || self.peek().token_type == TokenType::Text
             || self.peek().token_type == TokenType::EncodedEntity
         {
             let next_token = self.advance();
-            tokens.push(next_token.clone());
             if next_token.token_type == TokenType::Interpolation {
                 let joined = next_token.parts.join("");
                 text += &decode_entity_in_interpolation(&joined);
             } else if next_token.token_type == TokenType::EncodedEntity {
                 text += &next_token.parts[0];
             } else {
-                text += &next_token.parts.join("");
+                for p in &next_token.parts {
+                    text.push_str(p);
+                }
             }
-            last_token = next_token;
+            tokens.push(next_token);
         }
 
         if !text.is_empty() {
-            let end_span = &last_token.source_span;
-            self.add_to_parent(ast::Node::Text(ast::Text {
-                value: text,
-                source_span: ParseSourceSpan::with_full_start(
+            let single_span = tokens.len() == 1;
+            let source_span = if single_span {
+                start_span
+            } else {
+                let end_span = &tokens.last().expect("non-empty").source_span;
+                ParseSourceSpan::with_full_start(
                     start_span.start.clone(),
                     end_span.end.clone(),
                     start_span.full_start.clone(),
                     start_span.details.clone(),
-                ),
+                )
+            };
+            self.add_to_parent(ast::Node::Text(ast::Text {
+                value: text,
+                source_span,
                 tokens,
                 i18n: None,
             }));
@@ -632,16 +646,11 @@ impl TreeBuilder {
         let end = self.peek().source_span.full_start.clone();
         let span = ParseSourceSpan::with_full_start(
             start_tag_token.source_span.start.clone(),
-            end.clone(),
-            start_tag_token.source_span.full_start.clone(),
-            None,
-        );
-        let start_span = ParseSourceSpan::with_full_start(
-            start_tag_token.source_span.start.clone(),
             end,
             start_tag_token.source_span.full_start.clone(),
             None,
         );
+        let start_span = span.clone();
 
         let el = ast::Element {
             name: full_name.clone(),
@@ -747,31 +756,33 @@ impl TreeBuilder {
                 || self.peek().token_type == TokenType::EncodedEntity
             {
                 let value_token = self.advance();
-                value_tokens.push(value_token.clone());
                 if value_token.token_type == TokenType::AttrValueInterpolation {
                     let joined = value_token.parts.join("");
                     value += &decode_entity_in_interpolation(&joined);
                 } else if value_token.token_type == TokenType::EncodedEntity {
                     value += &value_token.parts[0];
                 } else {
-                    value += &value_token.parts.join("");
+                    for p in &value_token.parts {
+                        value.push_str(p);
+                    }
                 }
                 value_end = Some(value_token.source_span.end.clone());
                 attr_end = value_token.source_span.end.clone();
+                value_tokens.push(value_token);
             }
         }
 
         // Consume any closing quote
         if self.peek().token_type == TokenType::AttrQuote {
             let quote_token = self.advance();
-            attr_end = quote_token.source_span.end;
+            attr_end = quote_token.source_span.end.clone();
         }
 
         let value_span = match (value_start_span, value_end) {
             (Some(start), Some(end)) => Some(ParseSourceSpan::with_full_start(
                 start.start.clone(),
                 end,
-                start.full_start,
+                start.full_start.clone(),
                 None,
             )),
             _ => None,

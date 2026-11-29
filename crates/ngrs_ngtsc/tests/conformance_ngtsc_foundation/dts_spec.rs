@@ -213,7 +213,7 @@ fn dts_metadata_reader_should_identify_host_directives() {
     let meta = dts_reader
         .get_directive_metadata(&Reference::new(clazz))
         .unwrap();
-    let host_directives = meta.host_directives.expect("hostDirectives");
+    let host_directives = meta.host_directives.as_ref().expect("hostDirectives");
     assert_eq!(host_directives.len(), 2);
 
     assert!(is_host_directive_meta_for_global_mode(&host_directives[0]));

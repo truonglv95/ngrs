@@ -3,6 +3,7 @@
 //! Reference: `_submodules/angular/packages/compiler/src/output/output_ast.ts`
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use std::sync::{Arc, RwLock};
@@ -185,39 +186,91 @@ impl<T: Any + fmt::Debug + Send + Sync> OpaquePayload for T {
     }
 }
 
+#[derive(Clone)]
+enum WrappedInner {
+    Ir(Box<crate::template::pipeline::ir::IrExpression>),
+    Opaque(Arc<dyn OpaquePayload>),
+}
+
 /// Thread-safe, cloneable opaque handle used by [`WrappedNodeExpr`] and [`TransplantedType`].
 #[derive(Clone)]
-pub struct WrappedNode(Arc<dyn OpaquePayload>);
+pub struct WrappedNode(WrappedInner);
 
 impl WrappedNode {
     pub fn new<T: Any + fmt::Debug + Send + Sync>(value: T) -> Self {
-        Self(Arc::new(value))
+        Self(WrappedInner::Opaque(Arc::new(value)))
+    }
+
+    #[inline]
+    pub(crate) fn new_ir(ir: crate::template::pipeline::ir::IrExpression) -> Self {
+        Self(WrappedInner::Ir(Box::new(ir)))
+    }
+
+    #[inline]
+    pub(crate) fn as_ir(&self) -> Option<&crate::template::pipeline::ir::IrExpression> {
+        match &self.0 {
+            WrappedInner::Ir(ir) => Some(ir),
+            WrappedInner::Opaque(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_ir_mut(&mut self) -> Option<&mut crate::template::pipeline::ir::IrExpression> {
+        match &mut self.0 {
+            WrappedInner::Ir(ir) => Some(ir),
+            WrappedInner::Opaque(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_ir(
+        self,
+    ) -> Result<Box<crate::template::pipeline::ir::IrExpression>, Self> {
+        match self.0 {
+            WrappedInner::Ir(ir) => Ok(ir),
+            other @ WrappedInner::Opaque(_) => Err(Self(other)),
+        }
     }
 
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        (*self.0).as_any().downcast_ref::<T>()
+        match &self.0 {
+            WrappedInner::Ir(ir) => <dyn Any>::downcast_ref::<T>(ir.as_ref()),
+            WrappedInner::Opaque(arc) => OpaquePayload::as_any(&**arc).downcast_ref::<T>(),
+        }
     }
 
     /// Returns a mutable reference to the inner `T` when this `WrappedNode` has exclusive
     /// ownership (`Arc::strong_count == 1`).
     pub fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
-        Arc::get_mut(&mut self.0)?.as_any_mut().downcast_mut::<T>()
+        match &mut self.0 {
+            WrappedInner::Ir(ir) => <dyn Any>::downcast_mut::<T>(ir.as_mut()),
+            WrappedInner::Opaque(arc) => {
+                OpaquePayload::as_any_mut(Arc::get_mut(arc)?).downcast_mut::<T>()
+            }
+        }
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (WrappedInner::Ir(a), WrappedInner::Ir(b)) => std::ptr::eq(a.as_ref(), b.as_ref()),
+            (WrappedInner::Opaque(a), WrappedInner::Opaque(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
 impl fmt::Debug for WrappedNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+        match &self.0 {
+            WrappedInner::Ir(ir) => fmt::Debug::fmt(ir, f),
+            WrappedInner::Opaque(arc) => fmt::Debug::fmt(&**arc, f),
+        }
     }
 }
 
 impl PartialEq for WrappedNode {
     fn eq(&self, other: &Self) -> bool {
-        if Arc::ptr_eq(&self.0, &other.0) {
+        if self.ptr_eq(other) {
             return true;
         }
         if let (Some(a), Some(b)) = (self.downcast_ref::<String>(), other.downcast_ref::<String>())
@@ -1392,7 +1445,7 @@ fn create_cooked_raw_string(
 /// `$localize` tagged template expression for Angular runtime i18n.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalizedString {
-    pub meta_block: I18nMetaBlock,
+    pub meta_block: Box<I18nMetaBlock>,
     pub message_parts: Vec<LiteralPiece>,
     pub place_holder_names: Vec<PlaceholderPiece>,
     pub expressions: Vec<Expression>,
@@ -1410,7 +1463,7 @@ impl LocalizedString {
         source_span: Option<ParseSourceSpan>,
     ) -> Self {
         Self {
-            meta_block,
+            meta_block: Box::new(meta_block),
             message_parts,
             place_holder_names,
             expressions,
@@ -1496,15 +1549,32 @@ impl LocalizedString {
 /// Reference to a symbol imported from an external module (e.g. `@angular/core`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExternalReference {
-    pub module_name: Option<String>,
-    pub name: Option<String>,
+    pub module_name: Option<Cow<'static, str>>,
+    pub name: Option<Cow<'static, str>>,
 }
 
 impl ExternalReference {
     pub fn new(module_name: Option<impl Into<String>>, name: Option<impl Into<String>>) -> Self {
         Self {
-            module_name: module_name.map(Into::into),
-            name: name.map(Into::into),
+            module_name: module_name.map(|m| Cow::Owned(m.into())),
+            name: name.map(|n| Cow::Owned(n.into())),
+        }
+    }
+
+    #[inline]
+    pub const fn new_static(
+        module_name: Option<&'static str>,
+        name: Option<&'static str>,
+    ) -> Self {
+        Self {
+            module_name: match module_name {
+                Some(m) => Some(Cow::Borrowed(m)),
+                None => None,
+            },
+            name: match name {
+                Some(n) => Some(Cow::Borrowed(n)),
+                None => None,
+            },
         }
     }
 }
@@ -1702,6 +1772,22 @@ impl FunctionExpr {
             self.r#type.clone(),
             modifiers,
             self.source_span.clone(),
+            Vec::new(),
+        )
+    }
+
+    pub fn into_decl_stmt(
+        self,
+        name: impl Into<String>,
+        modifiers: StmtModifier,
+    ) -> DeclareFunctionStmt {
+        DeclareFunctionStmt::new(
+            name,
+            self.params,
+            self.statements,
+            self.r#type,
+            modifiers,
+            self.source_span,
             Vec::new(),
         )
     }

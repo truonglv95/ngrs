@@ -148,6 +148,7 @@ struct PendingFileTypeCheckingData<'a> {
     source_manager: Arc<TemplateSourceManager>,
     shim_data: IndexMap<AbsoluteFsPath, PendingShimData<'a>>,
     source_file: Option<P<SourceFile>>,
+    host_parse_file: Option<Arc<ParseSourceFile>>,
 }
 
 enum InlineOp {
@@ -219,6 +220,8 @@ pub struct TypeCheckContextImpl<'a, 'h> {
     use_case_sensitive_file_names: bool,
     core_supports_signal_brand: bool,
     parallel_codegen: bool,
+    defer_adaptation_to_finalize: bool,
+    fast_exported_ts_ok: bool,
     source_file_lookup: Option<Rc<SourceFileLookupFn<'a>>>,
     ref_emitter: &'a ReferenceEmitter<'a>,
     reflector: &'a dyn ReflectionHost,
@@ -264,6 +267,8 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             use_case_sensitive_file_names,
             core_supports_signal_brand: true,
             parallel_codegen: false,
+            defer_adaptation_to_finalize: false,
+            fast_exported_ts_ok: false,
             source_file_lookup: source_file_lookup.map(Rc::new),
             ref_emitter,
             reflector,
@@ -293,6 +298,19 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
         self
     }
 
+    /// Configures whether reference emission and `TcbDirectiveMetadata` adaptation are deferred to
+    /// Rayon worker threads during [`Self::finalize_with_parallel`].
+    #[must_use]
+    pub fn with_parallel_analysis_context(
+        mut self,
+        defer_adaptation_to_finalize: bool,
+        fast_exported_ts_ok: bool,
+    ) -> Self {
+        self.defer_adaptation_to_finalize = defer_adaptation_to_finalize;
+        self.fast_exported_ts_ok = fast_exported_ts_ok;
+        self
+    }
+
     fn ensure_file_and_shim(
         &mut self,
         source_file: P<SourceFile>,
@@ -309,6 +327,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                     source_manager,
                     shim_data: IndexMap::new(),
                     source_file: Some(source_file),
+                    host_parse_file: None,
                 },
             );
         }
@@ -550,7 +569,16 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
     /// Finalizes all pending `.ngtypecheck.ts` shim files and inline `SourceFile` modifications,
     /// reporting `ShimTypeCheckingData` to `self.host` and returning the `FileUpdate` map for
     /// [`crate::program_driver::ProgramDriver::update_files`].
-    pub fn finalize(mut self) -> IndexMap<AbsoluteFsPath, FileUpdate> {
+    pub fn finalize(self) -> IndexMap<AbsoluteFsPath, FileUpdate> {
+        self.finalize_with_parallel(None)
+    }
+
+    /// Variant of [`Self::finalize`] accepting an optional [`crate::transform::api::ParallelAnalysisContext`]
+    /// so deferred `TcbDirectiveMetadata` adaptation runs across Rayon worker threads.
+    pub fn finalize_with_parallel(
+        mut self,
+        par_ctx: Option<&crate::transform::api::ParallelAnalysisContext<'_>>,
+    ) -> IndexMap<AbsoluteFsPath, FileUpdate> {
         let mut updates = IndexMap::new();
 
         if self.inlining == InliningMode::InlineOps {
@@ -619,9 +647,38 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                     (AbsoluteFsPath, AbsoluteFsPath),
                     super::type_check_file::ParallelShimResult,
                 )> = tsrs_compiler::worker_pool().install(|| {
-                    jobs.into_par_iter()
-                        .map(|(key, job)| (key, job.run()))
-                        .collect()
+                    if let Some(pctx) = par_ctx {
+                        let chunk_size = (jobs.len() / 8).max(1);
+                        let mut job_slots: Vec<Option<(
+                            (AbsoluteFsPath, AbsoluteFsPath),
+                            super::type_check_file::ParallelShimJob,
+                        )>> = jobs.into_iter().map(Some).collect();
+                        job_slots
+                            .par_chunks_mut(chunk_size)
+                            .flat_map_iter(|chunk| {
+                                tsrs_ast::use_id_blocks();
+                                let ref_emitter = (pctx.make_ref_emitter)();
+                                let mut chunk_cache = SharedTcbAdapterCache::default();
+                                let reflector_dyn: &dyn ReflectionHost = pctx.reflector;
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for slot in chunk {
+                                    if let Some((key, job)) = slot.take() {
+                                        let res = job.run_with_parallel_ctx(Some((
+                                            reflector_dyn,
+                                            &ref_emitter,
+                                            &mut chunk_cache,
+                                        )));
+                                        out.push((key, res));
+                                    }
+                                }
+                                out
+                            })
+                            .collect()
+                    } else {
+                        jobs.into_par_iter()
+                            .map(|(key, job)| (key, job.run_with_parallel_ctx(None)))
+                            .collect()
+                    }
                 });
                 parallel_results.extend(outputs);
             } else {
@@ -701,6 +758,8 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                     Some(super::type_check_file::ParallelShimResult::NeedsReplay(blocks)) => {
                         pending_shim_data.file.flush_deferred_blocks_sync(
                             blocks,
+                            self.reflector,
+                            &mut self.shared_adapter_cache,
                             &mut pending_shim_data.dom_schema_checker,
                             &mut pending_shim_data.oob_recorder,
                             &mut pending_shim_data.shim_diagnostics,
@@ -712,6 +771,8 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                             let blocks = std::mem::take(&mut pending_shim_data.file.deferred_blocks);
                             pending_shim_data.file.flush_deferred_blocks_sync(
                                 blocks,
+                                self.reflector,
+                                &mut self.shared_adapter_cache,
                                 &mut pending_shim_data.dom_schema_checker,
                                 &mut pending_shim_data.oob_recorder,
                                 &mut pending_shim_data.shim_diagnostics,
@@ -863,7 +924,8 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
         }
 
         let mut used_dependencies: Vec<Reference<ClassDeclaration>> =
-            used_directives.iter().map(|d| d.r#ref.clone()).collect();
+            Vec::with_capacity(used_directives.len() + 4);
+        used_dependencies.extend(used_directives.iter().map(|d| d.r#ref.clone()));
         if let Some(tpl_ctx) = &template_context {
             for pipe_name in bound_target.get_used_pipes() {
                 if let Some(pipe_meta) = tpl_ctx.pipes.get(&pipe_name) {
@@ -876,6 +938,7 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
             Some(idx) => &shim_path.as_str()[..idx],
             None => "",
         };
+        let shim_dir_id = self.shared_adapter_cache.intern_shim_dir(shim_dir);
 
         let inlining_requirement = {
             let shim_file = &self.file_map[&sf_path].shim_data[&shim_path].file;
@@ -884,8 +947,9 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 &shim_file.env.emit_env,
                 &used_dependencies,
                 self.reflector,
-                shim_dir,
+                shim_dir_id,
                 &mut self.shared_adapter_cache.can_ref_cache,
+                self.fast_exported_ts_ok,
             )
         };
 
@@ -935,37 +999,43 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
             return;
         }
 
-        {
-            let source_manager = &self.file_map[&sf_path].source_manager;
-            if let Some(tpl_ctx) = &template_context {
-                source_manager.capture_template_source(
+        let (tpl_pipes, preserve_whitespaces) = {
+            let file_entry = self.file_map.get_mut(&sf_path).unwrap();
+            let extracted_tpl = if let Some(tpl_ctx) = template_context {
+                file_entry.source_manager.capture_template_source(
                     id.clone(),
-                    tpl_ctx.source_mapping.clone(),
-                    Arc::clone(&tpl_ctx.file),
+                    tpl_ctx.source_mapping,
+                    tpl_ctx.file,
                 );
-            }
-            if let Some(host_ctx) = &host_binding_context {
-                let host_parse_file = Arc::new(ParseSourceFile::new(
-                    source_file.text(),
-                    source_file.file_name(),
+                (Some(tpl_ctx.pipes), tpl_ctx.preserve_whitespaces)
+            } else {
+                (None, false)
+            };
+            if let Some(host_ctx) = host_binding_context {
+                let host_parse_file = Arc::clone(file_entry.host_parse_file.get_or_insert_with(
+                    || {
+                        Arc::new(ParseSourceFile::new(
+                            source_file.text(),
+                            source_file.file_name(),
+                        ))
+                    },
                 ));
-                source_manager.capture_host_bindings_mapping(
+                file_entry.source_manager.capture_host_bindings_mapping(
                     id.clone(),
-                    host_ctx.source_mapping.clone(),
+                    host_ctx.source_mapping,
                     host_parse_file,
                 );
             }
-        }
+            extracted_tpl
+        };
 
         let meta = TypeCheckBlockMetadata {
             id,
             bound_target,
-            pipes: template_context.as_ref().map(|t| t.pipes.clone()),
+            pipes: tpl_pipes,
             schemas,
             is_standalone,
-            preserve_whitespaces: template_context
-                .as_ref()
-                .is_some_and(|t| t.preserve_whitespaces),
+            preserve_whitespaces,
         };
 
         self.perf.event_count(PerfEvent::GenerateTcb);
@@ -1005,15 +1075,25 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 .get_mut(&shim_path)
                 .unwrap();
             if self.parallel_codegen {
-                shim_data.file.add_deferred_type_check_block(
-                    ref_.clone(),
-                    source_file,
-                    &meta,
-                    behavior,
-                    self.reflector,
-                    shim_dir,
-                    &mut self.shared_adapter_cache,
-                );
+                if self.defer_adaptation_to_finalize {
+                    shim_data.file.add_unprepared_type_check_block(
+                        ref_.clone(),
+                        source_file,
+                        meta,
+                        behavior,
+                        shim_dir,
+                    );
+                } else {
+                    shim_data.file.add_deferred_type_check_block(
+                        ref_.clone(),
+                        source_file,
+                        &meta,
+                        behavior,
+                        self.reflector,
+                        shim_dir_id,
+                        &mut self.shared_adapter_cache,
+                    );
+                }
             } else {
                 shim_data.file.add_type_check_block(
                     &ref_,
@@ -1030,7 +1110,12 @@ impl TypeCheckContext for TypeCheckContextImpl<'_, '_> {
                 shim_data.shim_diagnostics.push(TemplateDiagnostic {
                     diagnostic: diag,
                     source_file: Some(source_file),
-                    type_check_id: meta.id.clone(),
+                    type_check_id: shim_data
+                        .data
+                        .keys()
+                        .next_back()
+                        .cloned()
+                        .unwrap_or_default(),
                     span: None,
                     error_code: Some(fatal.code),
                 });

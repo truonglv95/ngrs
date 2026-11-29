@@ -8,9 +8,7 @@
 use ngrs_compiler::expression_parser::ast::{
     AST, Binary, ParsedEventType, PropertyRead, RecursiveAstVisitor, Unary, unwrap_write_target,
 };
-use ngrs_compiler::render3::r3_ast::{
-    self, BoundEvent, LetDeclaration, RecursiveVisitor, Variable, walk_nodes,
-};
+use ngrs_compiler::render3::r3_ast::{self, BoundEvent, LetDeclaration, Variable};
 use ngrs_compiler::render3::view::t2_api::TemplateEntity;
 use tsrs_ast::get_source_file_of_node;
 
@@ -22,6 +20,178 @@ use super::api::{
     TemplateTypeChecker,
 };
 use super::ts_util::is_signal_reference;
+
+fn ast_has_write_operation(ast: &AST) -> bool {
+    match ast {
+        AST::Binary(b) => {
+            Binary::is_assignment_operation(&b.operation)
+                || ast_has_write_operation(&b.left)
+                || ast_has_write_operation(&b.right)
+        }
+        AST::Unary(u) => {
+            Unary::is_update_operation(&u.operator) || ast_has_write_operation(&u.expr)
+        }
+        AST::Chain(c) => c.expressions.iter().any(ast_has_write_operation),
+        AST::Conditional(c) => {
+            ast_has_write_operation(&c.condition)
+                || ast_has_write_operation(&c.true_exp)
+                || ast_has_write_operation(&c.false_exp)
+        }
+        AST::Call(c) => {
+            ast_has_write_operation(&c.receiver) || c.args.iter().any(ast_has_write_operation)
+        }
+        AST::SafeCall(c) => {
+            ast_has_write_operation(&c.receiver) || c.args.iter().any(ast_has_write_operation)
+        }
+        AST::PropertyRead(p) => ast_has_write_operation(&p.receiver),
+        AST::SafePropertyRead(p) => ast_has_write_operation(&p.receiver),
+        AST::KeyedRead(k) => {
+            ast_has_write_operation(&k.receiver) || ast_has_write_operation(&k.key)
+        }
+        AST::SafeKeyedRead(k) => {
+            ast_has_write_operation(&k.receiver) || ast_has_write_operation(&k.key)
+        }
+        AST::BindingPipe(p) => {
+            ast_has_write_operation(&p.exp) || p.args.iter().any(ast_has_write_operation)
+        }
+        AST::PrefixNot(n) => ast_has_write_operation(&n.expression),
+        AST::TypeofExpression(t) => ast_has_write_operation(&t.expression),
+        AST::VoidExpression(v) => ast_has_write_operation(&v.expression),
+        AST::NonNullAssert(n) => ast_has_write_operation(&n.expression),
+        AST::ParenthesizedExpression(p) => ast_has_write_operation(&p.expression),
+        AST::LiteralArray(a) => a.expressions.iter().any(ast_has_write_operation),
+        AST::SpreadElement(s) => ast_has_write_operation(&s.expression),
+        AST::LiteralMap(m) => m.values.iter().any(ast_has_write_operation),
+        AST::TemplateLiteral(t) => t.expressions.iter().any(ast_has_write_operation),
+        AST::TaggedTemplateLiteral(t) => {
+            ast_has_write_operation(&t.tag)
+                || t.template.expressions.iter().any(ast_has_write_operation)
+        }
+        AST::ArrowFunction(f) => ast_has_write_operation(&f.body),
+        AST::Interpolation(i) => i.expressions.iter().any(ast_has_write_operation),
+        AST::EmptyExpr(_)
+        | AST::ImplicitReceiver(_)
+        | AST::ThisReceiver(_)
+        | AST::LiteralPrimitive(_)
+        | AST::TemplateLiteralElement(_)
+        | AST::RegularExpressionLiteral(_) => false,
+    }
+}
+
+fn check_events_in_slice(
+    nodes: &[r3_ast::Node],
+    template_type_checker: &mut dyn TemplateTypeChecker,
+    component: &ClassDeclaration,
+    diagnostics: &mut Vec<TemplateDiagnostic>,
+) {
+    for node in nodes {
+        match node {
+            r3_ast::Node::Element(el) => {
+                for ev in &el.outputs {
+                    check_single_event(ev, template_type_checker, component, diagnostics);
+                }
+                check_events_in_slice(&el.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::Template(tpl) => {
+                for ev in &tpl.outputs {
+                    check_single_event(ev, template_type_checker, component, diagnostics);
+                }
+                check_events_in_slice(&tpl.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::BoundEvent(ev) => {
+                check_single_event(ev, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::Content(c) => {
+                check_events_in_slice(&c.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::ContentBlock(cb) => {
+                check_events_in_slice(&cb.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::DeferredBlock(d) => {
+                check_events_in_slice(&d.children, template_type_checker, component, diagnostics);
+                if let Some(p) = &d.placeholder {
+                    check_events_in_slice(&p.children, template_type_checker, component, diagnostics);
+                }
+                if let Some(l) = &d.loading {
+                    check_events_in_slice(&l.children, template_type_checker, component, diagnostics);
+                }
+                if let Some(e) = &d.error {
+                    check_events_in_slice(&e.children, template_type_checker, component, diagnostics);
+                }
+            }
+            r3_ast::Node::DeferredBlockPlaceholder(p) => {
+                check_events_in_slice(&p.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::DeferredBlockLoading(l) => {
+                check_events_in_slice(&l.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::DeferredBlockError(e) => {
+                check_events_in_slice(&e.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::SwitchBlock(sw) => {
+                for g in &sw.groups {
+                    check_events_in_slice(&g.children, template_type_checker, component, diagnostics);
+                }
+            }
+            r3_ast::Node::SwitchBlockCaseGroup(g) => {
+                check_events_in_slice(&g.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::ForLoopBlock(fl) => {
+                check_events_in_slice(&fl.children, template_type_checker, component, diagnostics);
+                if let Some(e) = &fl.empty {
+                    check_events_in_slice(&e.children, template_type_checker, component, diagnostics);
+                }
+            }
+            r3_ast::Node::ForLoopBlockEmpty(e) => {
+                check_events_in_slice(&e.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::IfBlock(ib) => {
+                for br in &ib.branches {
+                    check_events_in_slice(&br.children, template_type_checker, component, diagnostics);
+                }
+            }
+            r3_ast::Node::IfBlockBranch(br) => {
+                check_events_in_slice(&br.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::BoundaryBlock(bb) => {
+                check_events_in_slice(&bb.children, template_type_checker, component, diagnostics);
+                for eb in &bb.error_blocks {
+                    check_events_in_slice(&eb.children, template_type_checker, component, diagnostics);
+                }
+            }
+            r3_ast::Node::BoundaryErrorBlock(eb) => {
+                check_events_in_slice(&eb.children, template_type_checker, component, diagnostics);
+            }
+            r3_ast::Node::HostElement(he) => {
+                for l in &he.listeners {
+                    check_single_event(l, template_type_checker, component, diagnostics);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[inline]
+fn check_single_event(
+    event: &BoundEvent,
+    template_type_checker: &mut dyn TemplateTypeChecker,
+    component: &ClassDeclaration,
+    diagnostics: &mut Vec<TemplateDiagnostic>,
+) {
+    let needs_two_way =
+        event.r#type == ParsedEventType::TwoWay && matches!(&event.handler.ast, AST::PropertyRead(_));
+    if !needs_two_way && !ast_has_write_operation(&event.handler.ast) {
+        return;
+    }
+    let mut expr_visitor = ExpressionSemanticsVisitor {
+        template_type_checker,
+        component,
+        event,
+        diagnostics,
+    };
+    expr_visitor.check_root();
+}
 
 /// Interface for semantic template checks that require [`TemplateTypeChecker`] symbol/type resolution.
 ///
@@ -56,19 +226,8 @@ impl<'a> TemplateSemanticsCheckerImpl<'a> {
         component: &ClassDeclaration,
         nodes: &[r3_ast::Node],
     ) -> Vec<TemplateDiagnostic> {
-        let mut collector = BoundEventCollector::default();
-        walk_nodes(&mut collector, nodes);
-
         let mut diagnostics = Vec::new();
-        for event in &collector.events {
-            let mut expr_visitor = ExpressionSemanticsVisitor {
-                template_type_checker,
-                component,
-                event,
-                diagnostics: &mut diagnostics,
-            };
-            expr_visitor.check_root();
-        }
+        check_events_in_slice(nodes, template_type_checker, component, &mut diagnostics);
         diagnostics
     }
 }
@@ -85,17 +244,6 @@ impl TemplateSemanticsChecker for TemplateSemanticsCheckerImpl<'_> {
             return Vec::new();
         };
         Self::check_template_nodes(self.template_type_checker, component, &template)
-    }
-}
-
-#[derive(Default)]
-struct BoundEventCollector {
-    events: Vec<BoundEvent>,
-}
-
-impl RecursiveVisitor for BoundEventCollector {
-    fn visit_bound_event(&mut self, event: &BoundEvent) {
-        self.events.push(event.clone());
     }
 }
 

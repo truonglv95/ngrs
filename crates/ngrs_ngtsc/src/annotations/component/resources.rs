@@ -77,7 +77,71 @@ pub trait ComponentResourceLoader {
 
     fn load(&self, resolved_url: &str) -> Result<String, String>;
 
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        self.load(resolved_url)
+    }
+
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        let resolved = self.resolve(file, base_path)?;
+        let content = self.load(&resolved)?;
+        Ok((resolved, content))
+    }
+
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        self.resolve_and_load(file, base_path)
+    }
+
     fn invalidate(&self) {}
+}
+
+/// Wrapper routing [`ComponentResourceLoader::load`] and [`ComponentResourceLoader::resolve_and_load`]
+/// through [`ComponentResourceLoader::load_ephemeral`] and
+/// [`ComponentResourceLoader::resolve_and_load_ephemeral`] for lock-free parallel one-shot loads.
+pub struct EphemeralResourceLoader<L>(pub L);
+
+impl<L: ComponentResourceLoader> ComponentResourceLoader for EphemeralResourceLoader<L> {
+    fn can_preload(&self) -> bool {
+        self.0.can_preload()
+    }
+    fn can_preprocess(&self) -> bool {
+        self.0.can_preprocess()
+    }
+    fn resolve(&self, file: &str, base_path: &str) -> Result<String, String> {
+        self.0.resolve(file, base_path)
+    }
+    fn preload(&self, resolved_url: &str, context: &ResourceLoaderContext) -> Result<bool, String> {
+        self.0.preload(resolved_url, context)
+    }
+    fn preprocess_inline(
+        &self,
+        data: &str,
+        context: &ResourceLoaderContext,
+    ) -> Result<String, String> {
+        self.0.preprocess_inline(data, context)
+    }
+    fn load(&self, resolved_url: &str) -> Result<String, String> {
+        self.0.load_ephemeral(resolved_url)
+    }
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        self.0.load_ephemeral(resolved_url)
+    }
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        self.0.resolve_and_load_ephemeral(file, base_path)
+    }
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        self.0.resolve_and_load_ephemeral(file, base_path)
+    }
+    fn invalidate(&self) {
+        self.0.invalidate();
+    }
 }
 
 impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for &T {
@@ -102,6 +166,19 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for &T {
     }
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
+    }
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        (**self).load_ephemeral(resolved_url)
+    }
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        (**self).resolve_and_load(file, base_path)
+    }
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        (**self).resolve_and_load_ephemeral(file, base_path)
     }
     fn invalidate(&self) {
         (**self).invalidate();
@@ -131,6 +208,19 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Box<T> {
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
     }
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        (**self).load_ephemeral(resolved_url)
+    }
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        (**self).resolve_and_load(file, base_path)
+    }
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        (**self).resolve_and_load_ephemeral(file, base_path)
+    }
     fn invalidate(&self) {
         (**self).invalidate();
     }
@@ -158,6 +248,19 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Rc<T> {
     }
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
+    }
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        (**self).load_ephemeral(resolved_url)
+    }
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        (**self).resolve_and_load(file, base_path)
+    }
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        (**self).resolve_and_load_ephemeral(file, base_path)
     }
     fn invalidate(&self) {
         (**self).invalidate();
@@ -187,6 +290,19 @@ impl<T: ComponentResourceLoader + ?Sized> ComponentResourceLoader for Arc<T> {
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         (**self).load(resolved_url)
     }
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        (**self).load_ephemeral(resolved_url)
+    }
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        (**self).resolve_and_load(file, base_path)
+    }
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        (**self).resolve_and_load_ephemeral(file, base_path)
+    }
     fn invalidate(&self) {
         (**self).invalidate();
     }
@@ -205,6 +321,18 @@ impl<H: ResourceHost> ComponentResourceLoader for AdapterResourceLoader<H> {
         Self::resolve(self, file, base_path).map_err(|e| e.to_string())
     }
 
+    fn resolve_and_load(&self, file: &str, base_path: &str) -> Result<(String, String), String> {
+        Self::resolve_and_load(self, file, base_path).map_err(|e| e.to_string())
+    }
+
+    fn resolve_and_load_ephemeral(
+        &self,
+        file: &str,
+        base_path: &str,
+    ) -> Result<(String, String), String> {
+        Self::resolve_and_load_ephemeral(self, file, base_path).map_err(|e| e.to_string())
+    }
+
     fn preload(&self, resolved_url: &str, context: &ResourceLoaderContext) -> Result<bool, String> {
         Self::preload(self, resolved_url, context).map_err(|e| e.to_string())
     }
@@ -219,6 +347,10 @@ impl<H: ResourceHost> ComponentResourceLoader for AdapterResourceLoader<H> {
 
     fn load(&self, resolved_url: &str) -> Result<String, String> {
         Self::load(self, resolved_url).map_err(|e| e.to_string())
+    }
+
+    fn load_ephemeral(&self, resolved_url: &str) -> Result<String, String> {
+        Self::load_ephemeral(self, resolved_url).map_err(|e| e.to_string())
     }
 
     fn invalidate(&self) {
@@ -679,45 +811,44 @@ fn untrim_r3_node(
     binding_parser: &mut Option<ngrs_compiler::template_parser::binding_parser::BindingParser<'static>>,
 ) -> Option<t::Node> {
     match node {
-        t::Node::Text(txt) => untrim_span_start(&txt.source_span).map(|new_span| {
-            let mut cloned = txt.clone();
-            cloned.source_span = new_span;
-            t::Node::Text(cloned)
-        }),
+        t::Node::Text(_) => None,
         t::Node::BoundText(bt) => {
             let new_span_opt = untrim_span_start(&bt.source_span);
             let full_span_ref = new_span_opt.as_ref().unwrap_or(&bt.source_span);
             let start_off = full_span_ref.full_start.offset;
+            let trimmed_start = bt.source_span.start.offset.clamp(start_off, full_span_ref.end.offset);
             let end_off = full_span_ref.end.offset;
-            let new_val_opt = if start_off <= end_off
+            if start_off <= end_off
                 && end_off <= source_str.len()
                 && source_str.is_char_boundary(start_off)
+                && source_str.is_char_boundary(trimmed_start)
                 && source_str.is_char_boundary(end_off)
             {
-                let raw_slice = &source_str[start_off..end_off];
-                if bt.value.source.as_deref() != Some(raw_slice) {
-                    let bp = binding_parser
-                        .get_or_insert_with(ngrs_compiler::render3::view::template::make_binding_parser);
-                    bp.parse_interpolation(raw_slice, full_span_ref, None)
-                } else {
-                    None
+                let trimmed_slice = &source_str[trimmed_start..end_off];
+                let exprs_unchanged = match (trimmed_slice.rfind("}}"), bt.value.source.as_deref())
+                {
+                    (Some(last_close), Some(existing_src)) => {
+                        existing_src.starts_with(&trimmed_slice[..last_close + 2])
+                    }
+                    (_, Some(existing_src)) => existing_src == trimmed_slice,
+                    _ => false,
+                };
+                if !exprs_unchanged {
+                    let raw_slice = &source_str[start_off..end_off];
+                    let bp = binding_parser.get_or_insert_with(
+                        ngrs_compiler::render3::view::template::make_binding_parser,
+                    );
+                    if let Some(val) = bp.parse_interpolation(raw_slice, full_span_ref, None) {
+                        let mut cloned = bt.clone();
+                        if let Some(sp) = new_span_opt {
+                            cloned.source_span = sp;
+                        }
+                        cloned.value = val;
+                        return Some(t::Node::BoundText(cloned));
+                    }
                 }
-            } else {
-                None
-            };
-
-            if new_span_opt.is_some() || new_val_opt.is_some() {
-                let mut cloned = bt.clone();
-                if let Some(sp) = new_span_opt {
-                    cloned.source_span = sp;
-                }
-                if let Some(val) = new_val_opt {
-                    cloned.value = val;
-                }
-                Some(t::Node::BoundText(cloned))
-            } else {
-                None
             }
+            None
         }
         t::Node::Element(el) => {
             untrim_r3_slice(&el.children, source_str, binding_parser).map(|new_children| {
@@ -910,7 +1041,15 @@ pub fn parse_extracted_template(
     let mut parsed = parse_template(source_str, url, primary_options);
     let nodes_arc: Arc<[t::Node]> = Arc::from(std::mem::take(&mut parsed.nodes));
 
-    let can_derive_diag_nodes = !escaped_string
+    let has_string_escapes = escaped_string && {
+        let slice = match source_parse_range {
+            Some(r) => source_str.get(r.start_pos..r.end_pos).unwrap_or(source_str),
+            None => source_str,
+        };
+        slice.contains('\\')
+    };
+
+    let can_derive_diag_nodes = !has_string_escapes
         && !source_str.contains('\r')
         && !source_str.contains("i18n")
         && parsed.errors.is_none();
@@ -939,11 +1078,16 @@ pub fn parse_extracted_template(
         Arc::from(parse_template(source_str, url, diag_options).nodes)
     };
 
+    let file = nodes_arc
+        .first()
+        .map(|n| Arc::clone(&n.source_span().start.file))
+        .unwrap_or_else(|| Arc::new(ParseSourceFile::new(source_str, url)));
+
     ParsedComponentTemplate {
         parsed,
         nodes_arc,
         diag_nodes,
-        file: Arc::new(ParseSourceFile::new(source_str, url)),
+        file,
     }
 }
 
@@ -1371,62 +1515,65 @@ pub fn transform_decorator_resources(
         return dec.clone();
     }
 
-    if !component.contains_key("templateUrl")
-        && !component.contains_key("styleUrls")
-        && !component.contains_key("styleUrl")
-        && !component.contains_key("styles")
-    {
+    let has_template_url = component.contains_key("templateUrl");
+    let has_style_field = component.contains_key("styleUrls")
+        || component.contains_key("styleUrl")
+        || component.contains_key("styles");
+    if !has_template_url && !has_style_field {
         return dec.clone();
     }
 
     let factory = NodeFactory::default();
-    let mut metadata = component.clone();
+    let mut new_fields: Vec<P<Node>> = Vec::with_capacity(component.len() + 1);
+    let mut wrote_template = false;
 
-    if metadata.shift_remove("templateUrl").is_some() {
+    for (k, &v) in component {
+        match k.as_str() {
+            "templateUrl" | "styles" | "styleUrls" | "styleUrl" => continue,
+            "template" if has_template_url => continue,
+            "template" => wrote_template = true,
+            _ => {}
+        }
+        let key_node = factory.new_identifier(factory.alloc_text(k));
+        key_node.set_loc(TextRange::synthetic());
+        let prop = factory.new_property_assignment(None, key_node, None, None, v);
+        prop.set_loc(TextRange::synthetic());
+        new_fields.push(prop);
+    }
+
+    if has_template_url && !wrote_template {
         let tpl_lit = factory.new_string_literal(
             factory.alloc_text(&template.content),
             TokenFlags::None,
         );
         tpl_lit.set_loc(TextRange::synthetic());
-        metadata.insert("template".to_owned(), tpl_lit);
+        let key_node = factory.new_identifier("template");
+        key_node.set_loc(TextRange::synthetic());
+        let prop = factory.new_property_assignment(None, key_node, None, None, tpl_lit);
+        prop.set_loc(TextRange::synthetic());
+        new_fields.push(prop);
     }
 
-    if metadata.contains_key("styleUrls")
-        || metadata.contains_key("styleUrl")
-        || metadata.contains_key("styles")
-    {
-        metadata.shift_remove("styles");
-        metadata.shift_remove("styleUrls");
-        metadata.shift_remove("styleUrl");
-
-        let style_nodes: Vec<P<Node>> = styles
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
+    if has_style_field {
+        let mut style_nodes: Vec<P<Node>> = Vec::with_capacity(styles.len());
+        for s in styles {
+            if !s.trim().is_empty() {
                 let lit = factory.new_string_literal(factory.alloc_text(s), TokenFlags::None);
                 lit.set_loc(TextRange::synthetic());
-                lit
-            })
-            .collect();
-
+                style_nodes.push(lit);
+            }
+        }
         if !style_nodes.is_empty() {
             let arr =
                 factory.new_array_literal_expression(factory.new_node_list(style_nodes), false);
             arr.set_loc(TextRange::synthetic());
-            metadata.insert("styles".to_owned(), arr);
+            let key_node = factory.new_identifier("styles");
+            key_node.set_loc(TextRange::synthetic());
+            let prop = factory.new_property_assignment(None, key_node, None, None, arr);
+            prop.set_loc(TextRange::synthetic());
+            new_fields.push(prop);
         }
     }
-
-    let new_fields: Vec<P<Node>> = metadata
-        .into_iter()
-        .map(|(k, v)| {
-            let key_node = factory.new_identifier(factory.alloc_text(&k));
-            key_node.set_loc(TextRange::synthetic());
-            let prop = factory.new_property_assignment(None, key_node, None, None, v);
-            prop.set_loc(TextRange::synthetic());
-            prop
-        })
-        .collect();
 
     let obj = factory.new_object_literal_expression(factory.new_node_list(new_fields), false);
     obj.set_loc(TextRange::synthetic());

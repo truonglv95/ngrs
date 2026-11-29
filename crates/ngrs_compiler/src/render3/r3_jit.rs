@@ -53,8 +53,9 @@ impl<T> R3JitReflector<T> {
             return Err(R3JitError::UnsupportedModule {
                 module_name: reference
                     .module_name
-                    .clone()
-                    .unwrap_or_else(|| "null".to_string()),
+                    .as_deref()
+                    .unwrap_or("null")
+                    .to_string(),
             });
         }
         let symbol_name = reference.name.as_deref().unwrap_or("");

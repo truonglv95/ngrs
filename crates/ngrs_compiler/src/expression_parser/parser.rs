@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::chars;
 use crate::expression_parser::ast::{
     AST, ASTWithSource, AbsoluteSourceSpan, ArrowFunction, ArrowFunctionIdentifierParameter,
-    ArrowFunctionParameter, Binary, BindingPipe, Call, Chain, Conditional, EmptyExpr,
+    ArrowFunctionParameter, AstLocation, Binary, BindingPipe, Call, Chain, Conditional, EmptyExpr,
     ExpressionBinding, ImplicitReceiver, Interpolation, KeyedRead, LiteralArray, LiteralMap,
     LiteralMapKey, LiteralMapPropertyKey, LiteralMapSpreadKey, LiteralPrimitive,
     LiteralPrimitiveValue, NonNullAssert, ParenthesizedExpression, ParseSpan, PrefixNot,
@@ -119,15 +119,6 @@ impl ParseFlags {
     }
 }
 
-fn get_location(span: &ParseSourceSpan) -> String {
-    let s = span.start.to_string();
-    if s.is_empty() {
-        "(unknown)".to_string()
-    } else {
-        s
-    }
-}
-
 fn safe_slice(s: &str, start: usize, end: usize) -> &str {
     let len = s.len();
     let mut lo = start.min(len);
@@ -176,10 +167,10 @@ impl Parser {
         )
         .parse_chain();
 
-        ASTWithSource::new(
+        ASTWithSource::from_span(
             ast,
             Some(input.to_string()),
-            get_location(parse_source_span),
+            parse_source_span,
             absolute_offset,
             errors,
         )
@@ -193,10 +184,10 @@ impl Parser {
     ) -> ASTWithSource {
         let mut errors = Vec::new();
         let ast = self.parse_binding_ast(input, parse_source_span, absolute_offset, &mut errors);
-        ASTWithSource::new(
+        ASTWithSource::from_span(
             ast,
             Some(input.to_string()),
-            get_location(parse_source_span),
+            parse_source_span,
             absolute_offset,
             errors,
         )
@@ -222,10 +213,10 @@ impl Parser {
                 parse_source_span,
             ));
         }
-        ASTWithSource::new(
+        ASTWithSource::from_span(
             ast,
             Some(input.to_string()),
-            get_location(parse_source_span),
+            parse_source_span,
             absolute_offset,
             errors,
         )
@@ -295,20 +286,26 @@ impl Parser {
         absolute_offset: usize,
         interpolated_tokens: Option<&[InterpolatedToken]>,
     ) -> Option<ASTWithSource> {
+        if !input.contains("{{") {
+            return None;
+        }
         let mut errors = Vec::new();
-        let split =
-            self.split_interpolation(input, parse_source_span, &mut errors, interpolated_tokens);
-        if split.expressions.is_empty() {
+        let (strings, expr_slices, offsets) = self.split_interpolation_slices(
+            input,
+            parse_source_span,
+            &mut errors,
+            interpolated_tokens,
+        );
+        if expr_slices.is_empty() {
             return None;
         }
 
-        let mut expression_nodes = Vec::with_capacity(split.expressions.len());
+        let mut expression_nodes = Vec::with_capacity(expr_slices.len());
 
-        for (i, expr_piece) in split.expressions.iter().enumerate() {
+        for (i, &(expression_text, expr_start)) in expr_slices.iter().enumerate() {
             let expression_span = interpolated_tokens
                 .and_then(|toks| toks.get(i * 2 + 1))
                 .map(|t| &t.source_span);
-            let expression_text = &expr_piece.text;
             let (source_to_lex, has_comments) = Self::strip_comments(expression_text);
             let tokens = self.lexer.tokenize(source_to_lex);
 
@@ -316,14 +313,14 @@ impl Parser {
                 errors.push(get_parse_error(
                     "Interpolation expression cannot only contain a comment",
                     input,
-                    &format!("at column {} in", expr_piece.start),
+                    &format!("at column {expr_start} in"),
                     parse_source_span,
                 ));
                 continue;
             }
 
             let ast_input = if expression_span.is_some() {
-                expression_text.as_str()
+                expression_text
             } else {
                 input
             };
@@ -335,18 +332,17 @@ impl Parser {
                 &tokens,
                 ParseFlags::NONE,
                 &mut errors,
-                split.offsets[i],
+                offsets[i],
             )
             .parse_chain();
             expression_nodes.push(ast);
         }
 
-        let strings = split.strings.into_iter().map(|s| s.text).collect();
         Some(Self::create_interpolation_ast(
             strings,
             expression_nodes,
             input,
-            &get_location(parse_source_span),
+            AstLocation::from_span(parse_source_span),
             absolute_offset,
             errors,
         ))
@@ -376,7 +372,7 @@ impl Parser {
             strings,
             vec![ast],
             expression,
-            &get_location(parse_source_span),
+            AstLocation::from_span(parse_source_span),
             absolute_offset,
             errors,
         )
@@ -386,7 +382,7 @@ impl Parser {
         strings: Vec<String>,
         expressions: Vec<AST>,
         input: &str,
-        location: &str,
+        location: AstLocation,
         absolute_offset: usize,
         errors: Vec<ParseError>,
     ) -> ASTWithSource {
@@ -406,6 +402,78 @@ impl Parser {
         )
     }
 
+    fn split_interpolation_slices<'a>(
+        &self,
+        input: &'a str,
+        parse_source_span: &ParseSourceSpan,
+        errors: &mut Vec<ParseError>,
+        interpolated_tokens: Option<&[InterpolatedToken]>,
+    ) -> (Vec<String>, Vec<(&'a str, usize)>, Vec<usize>) {
+        let mut strings: Vec<String> = Vec::new();
+        let mut expressions: Vec<(&'a str, usize)> = Vec::new();
+        let mut offsets: Vec<usize> = Vec::new();
+        let input_to_template_index_map = interpolated_tokens
+            .filter(|toks| toks.iter().any(|t| t.is_encoded_entity))
+            .map(get_index_map_for_original_template);
+
+        let mut i = 0usize;
+        let mut at_interpolation = false;
+        let mut extend_last_string = false;
+        let interp_start = "{{";
+        let interp_end = "}}";
+
+        while i < input.len() {
+            if !at_interpolation {
+                let start = i;
+                i = input[i..]
+                    .find(interp_start)
+                    .map_or(input.len(), |pos| i + pos);
+                strings.push(input[start..i].to_owned());
+                at_interpolation = true;
+            } else {
+                let full_start = i;
+                let expr_start = full_start + interp_start.len();
+                let Some(expr_end) = Self::get_interpolation_end_index(input, interp_end, expr_start)
+                else {
+                    at_interpolation = false;
+                    extend_last_string = true;
+                    break;
+                };
+                let full_end = expr_end + interp_end.len();
+                let text = &input[expr_start..expr_end];
+                if text.trim().is_empty() {
+                    errors.push(get_parse_error(
+                        "Blank expressions are not allowed in interpolated strings",
+                        input,
+                        &format!("at column {i} in"),
+                        parse_source_span,
+                    ));
+                }
+                expressions.push((text, full_start));
+                let start_in_original_template = input_to_template_index_map
+                    .as_ref()
+                    .and_then(|m| m.get(&full_start).copied())
+                    .unwrap_or(full_start);
+                offsets.push(start_in_original_template + interp_start.len());
+
+                i = full_end;
+                at_interpolation = false;
+            }
+        }
+
+        if !at_interpolation {
+            if extend_last_string {
+                if let Some(last) = strings.last_mut() {
+                    last.push_str(&input[i..]);
+                }
+            } else {
+                strings.push(input[i..].to_owned());
+            }
+        }
+
+        (strings, expressions, offsets)
+    }
+
     pub fn split_interpolation(
         &self,
         input: &str,
@@ -416,8 +484,9 @@ impl Parser {
         let mut strings: Vec<InterpolationPiece> = Vec::new();
         let mut expressions: Vec<InterpolationPiece> = Vec::new();
         let mut offsets: Vec<usize> = Vec::new();
-        let input_to_template_index_map =
-            interpolated_tokens.map(get_index_map_for_original_template);
+        let input_to_template_index_map = interpolated_tokens
+            .filter(|toks| toks.iter().any(|t| t.is_encoded_entity))
+            .map(get_index_map_for_original_template);
 
         let mut i = 0usize;
         let mut at_interpolation = false;
@@ -492,8 +561,8 @@ impl Parser {
             None => LiteralPrimitiveValue::Null,
         };
         let location = match source_span_or_location.into() {
-            SourceSpanOrLocation::Location(loc) => loc.to_string(),
-            SourceSpanOrLocation::Span(sp) => get_location(sp),
+            SourceSpanOrLocation::Location(loc) => AstLocation::from(loc),
+            SourceSpanOrLocation::Span(sp) => AstLocation::from_span(sp),
         };
         ASTWithSource::new(
             AST::LiteralPrimitive(LiteralPrimitive::new(
@@ -516,6 +585,9 @@ impl Parser {
     }
 
     fn comment_start(input: &str) -> Option<usize> {
+        if !input.as_bytes().contains(&b'/') {
+            return None;
+        }
         let mut outer_quote: Option<u32> = None;
         let mut iter = input.char_indices().peekable();
         while let Some((i, ch)) = iter.next() {
@@ -549,6 +621,9 @@ impl Parser {
         input: &str,
         parse_source_span: &ParseSourceSpan,
     ) {
+        if !input.contains("{{") {
+            return;
+        }
         let mut start_index: Option<usize> = None;
         let mut end_index: Option<usize> = None;
 
@@ -650,7 +725,6 @@ struct ParseAST<'a> {
     rbrackets_expected: i32,
     rbraces_expected: i32,
     context: ParseContextFlags,
-    source_span_cache: FxHashMap<(usize, usize, Option<usize>), AbsoluteSourceSpan>,
     index: usize,
 }
 
@@ -676,7 +750,6 @@ impl<'a> ParseAST<'a> {
             rbrackets_expected: 0,
             rbraces_expected: 0,
             context: ParseContextFlags::NONE,
-            source_span_cache: FxHashMap::default(),
             index: 0,
         }
     }
@@ -733,20 +806,14 @@ impl<'a> ParseAST<'a> {
         ParseSpan::new(start, end_index)
     }
 
+    #[inline]
     fn source_span(
-        &mut self,
+        &self,
         start: usize,
         artificial_end_index: Option<usize>,
     ) -> AbsoluteSourceSpan {
-        let key = (start, self.input_index(), artificial_end_index);
-        if let Some(&cached) = self.source_span_cache.get(&key) {
-            return cached;
-        }
-        let computed = self
-            .span(start, artificial_end_index)
-            .to_absolute(self.absolute_offset);
-        self.source_span_cache.insert(key, computed);
-        computed
+        self.span(start, artificial_end_index)
+            .to_absolute(self.absolute_offset)
     }
 
     fn advance(&mut self) {
@@ -1022,7 +1089,7 @@ impl<'a> ParseAST<'a> {
         let start = self.input_index();
         let mut result = self.parse_relational();
         while self.next().token_type == TokenType::Operator {
-            let op = self.next().str_value.as_str();
+            let op = self.next().str_value.as_ref();
             if matches!(op, "==" | "===" | "!=" | "!==") {
                 let op_owned = op.to_string();
                 self.advance();
@@ -1044,7 +1111,7 @@ impl<'a> ParseAST<'a> {
             || self.next().is_keyword_in()
             || self.next().is_keyword_instance_of()
         {
-            let op = self.next().str_value.as_str();
+            let op = self.next().str_value.as_ref();
             if matches!(op, "<" | ">" | "<=" | ">=" | "in" | "instanceof") {
                 let op_owned = op.to_string();
                 self.advance();
@@ -1063,7 +1130,7 @@ impl<'a> ParseAST<'a> {
         let start = self.input_index();
         let mut result = self.parse_multiplicative();
         while self.next().token_type == TokenType::Operator {
-            let op = self.next().str_value.as_str();
+            let op = self.next().str_value.as_ref();
             if matches!(op, "+" | "-") {
                 let op_owned = op.to_string();
                 self.advance();
@@ -1082,7 +1149,7 @@ impl<'a> ParseAST<'a> {
         let start = self.input_index();
         let mut result = self.parse_exponentiation();
         while self.next().token_type == TokenType::Operator {
-            let op = self.next().str_value.as_str();
+            let op = self.next().str_value.as_ref();
             if matches!(op, "*" | "%" | "/") {
                 let op_owned = op.to_string();
                 self.advance();
@@ -1123,7 +1190,7 @@ impl<'a> ParseAST<'a> {
     fn parse_prefix(&mut self) -> AST {
         if self.next().token_type == TokenType::Operator {
             let start = self.input_index();
-            let op = self.next().str_value.as_str();
+            let op = self.next().str_value.as_ref();
             match op {
                 "+" => {
                     self.advance();
@@ -1211,7 +1278,7 @@ impl<'a> ParseAST<'a> {
         }
 
         if self.next().is_operator("++") || self.next().is_operator("--") {
-            let op = self.next().str_value.clone();
+            let op = self.next().str_value.as_ref().to_owned();
             self.advance();
             let valid = self.validate_increment_decrement_target(&result);
             let sp = self.span(start, None);
@@ -1319,7 +1386,7 @@ impl<'a> ParseAST<'a> {
             return AST::TemplateLiteral(self.parse_template_literal());
         }
         if self.next().is_string() && self.next().kind == Some(StringTokenKind::Plain) {
-            let literal_value = self.next().str_value.clone();
+            let literal_value = self.next().str_value.as_ref().to_owned();
             self.advance();
             let sp = self.span(start, None);
             let ssp = self.source_span(start, None);
@@ -1469,7 +1536,7 @@ impl<'a> ParseAST<'a> {
                 AST::SafePropertyRead(SafePropertyRead::new(sp, ssp, name_span, read_receiver, id))
             }
         } else if Self::is_assignment_operator(self.next()) {
-            let operation = self.next().str_value.clone();
+            let operation = self.next().str_value.as_ref().to_owned();
             if !self.parse_flags.contains(ParseFlags::ACTION) {
                 self.advance();
                 self.error("Bindings cannot contain assignments");
@@ -1603,7 +1670,7 @@ impl<'a> ParseAST<'a> {
             this.expect_character(chars::RBRACKET);
 
             if Self::is_assignment_operator(this.next()) {
-                let operation = this.next().str_value.clone();
+                let operation = this.next().str_value.as_ref().to_owned();
                 if is_safe {
                     this.advance();
                     this.error("The '?.' operator cannot be used in the assignment");
@@ -1665,10 +1732,10 @@ impl<'a> ParseAST<'a> {
         let ast = self.parse_pipe();
         let ParseSpan { start, end } = ast.span();
         let value = safe_slice(self.input, start, end).to_string();
-        Some(ASTWithSource::new(
+        Some(ASTWithSource::from_span(
             ast,
             Some(value),
-            get_location(self.parse_source_span),
+            self.parse_source_span,
             self.absolute_offset + start,
             self.errors.clone(),
         ))
@@ -1718,7 +1785,7 @@ impl<'a> ParseAST<'a> {
     }
 
     fn parse_no_interpolation_template_literal(&mut self) -> TemplateLiteral {
-        let text = self.next().str_value.clone();
+        let text = self.next().str_value.as_ref().to_owned();
         let start = self.input_index();
         self.advance();
         let sp = self.span(start, None);
@@ -1747,7 +1814,7 @@ impl<'a> ParseAST<'a> {
             let token = self.next();
             if token.is_template_literal_part() || token.is_template_literal_end() {
                 let is_end = token.is_template_literal_end();
-                let text = token.str_value.clone();
+                let text = token.str_value.as_ref().to_owned();
                 let part_start = self.input_index();
                 self.advance();
                 let sp = self.span(part_start, None);
@@ -1829,8 +1896,8 @@ impl<'a> ParseAST<'a> {
         AST::RegularExpressionLiteral(RegularExpressionLiteral::new(
             sp,
             ssp,
-            body_token.str_value.clone(),
-            flags_token.map(|ft| ft.str_value.clone()),
+            body_token.str_value.as_ref().to_owned(),
+            flags_token.map(|ft| ft.str_value.as_ref().to_owned()),
         ))
     }
 
@@ -1899,7 +1966,7 @@ impl<'a> ParseAST<'a> {
         let start = token.index + self.offset;
         let sp = self.span(start, None);
         let ssp = self.source_span(start, None);
-        ArrowFunctionIdentifierParameter::new(token.str_value.clone(), sp, ssp)
+        ArrowFunctionIdentifierParameter::new(token.str_value.as_ref().to_owned(), sp, ssp)
     }
 
     fn is_arrow_function(&self) -> bool {
@@ -1999,7 +2066,7 @@ fn get_parse_error(
     } else {
         format!(" {location_text} ")
     };
-    let location = get_location(parse_source_span);
+    let location = AstLocation::from_span(parse_source_span);
     let error = format!("Parser Error: {message}{loc_part}[{input}] in {location}");
     ParseError::new(parse_source_span.clone(), error)
 }

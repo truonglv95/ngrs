@@ -1106,11 +1106,10 @@ impl Scope {
         let component_meta = tcb
             .bound_target
             .get_directives_of_node(&owner)
-            .and_then(|dirs| dirs.iter().find(|m| m.is_component))
-            .cloned();
+            .and_then(|dirs| dirs.iter().find(|m| m.is_component));
 
         if let Some(meta) = component_meta
-            && let Some(selectors) = meta.ng_content_selectors
+            && let Some(ref selectors) = meta.ng_content_selectors
             && (selectors.len() > 1 || (selectors.len() == 1 && selectors[0] != "*"))
         {
             self.push_op(
@@ -1118,8 +1117,8 @@ impl Scope {
                 Box::new(TcbControlFlowContentProjectionOp::new(
                     behavior,
                     root.clone(),
-                    selectors,
-                    meta.name,
+                    selectors.clone(),
+                    meta.name.clone(),
                 )),
             );
         }

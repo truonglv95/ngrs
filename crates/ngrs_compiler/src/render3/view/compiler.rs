@@ -36,6 +36,26 @@ const COMPONENT_VARIABLE: &str = "%COMP%";
 const HOST_ATTR: &str = "_nghost-%COMP%";
 const CONTENT_ATTR: &str = "_ngcontent-%COMP%";
 
+const MAX_SHIMMED_CSS_CACHE_ENTRIES: usize = 4096;
+
+static EMULATED_SHIMMED_CSS_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<rustc_hash::FxHashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn compile_emulated_style_cached(raw_css: &str) -> String {
+    if let Some(cached) = EMULATED_SHIMMED_CSS_CACHE.read().unwrap().get(raw_css) {
+        return cached.clone();
+    }
+    let namespaced = namespace_css_variables(raw_css);
+    let shimmed = ShadowCss::new().shim_css_text(&namespaced, CONTENT_ATTR, HOST_ATTR);
+    let mut guard = EMULATED_SHIMMED_CSS_CACHE.write().unwrap();
+    if guard.len() >= MAX_SHIMMED_CSS_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(raw_css.to_owned(), shimmed.clone());
+    shimmed
+}
+
 fn base_directive_fields(
     meta: &R3DirectiveMetadata,
     constant_pool: &mut ConstantPool,
@@ -266,15 +286,16 @@ pub fn compile_component_from_metadata<D: R3TemplateDependency>(
         transform(&mut tpl, CompilationJobKind::Tmpl);
 
         let template_fn = emit_template_fn(&mut tpl);
-        let root = tpl.root();
-        let decls = root.decls.unwrap_or(0);
-        let vars = root.vars.unwrap_or(0);
+        let (decls, vars) = {
+            let root = tpl.root();
+            (root.decls.unwrap_or(0), root.vars.unwrap_or(0))
+        };
         (
-            tpl.content_selectors.clone(),
+            tpl.content_selectors.take(),
             decls,
             vars,
-            tpl.consts.clone(),
-            tpl.consts_initializers.clone(),
+            std::mem::take(&mut tpl.consts),
+            std::mem::take(&mut tpl.consts_initializers),
             template_fn,
         )
     };
@@ -336,15 +357,16 @@ pub fn compile_component_from_metadata<D: R3TemplateDependency>(
         .is_some_and(|s| !s.is_empty());
 
     if !meta.styles.is_empty() {
-        let namespaced_styles: Vec<String> = meta
-            .styles
-            .iter()
-            .map(|s| namespace_css_variables(s))
-            .collect();
-        let style_values = if encapsulation == ViewEncapsulation::Emulated {
-            compile_styles(&namespaced_styles, CONTENT_ATTR, HOST_ATTR)
+        let style_values: Vec<String> = if encapsulation == ViewEncapsulation::Emulated {
+            meta.styles
+                .iter()
+                .map(|s| compile_emulated_style_cached(s))
+                .collect()
         } else {
-            namespaced_styles
+            meta.styles
+                .iter()
+                .map(|s| namespace_css_variables(s))
+                .collect()
         };
 
         let mut style_nodes: Vec<o::Expression> = Vec::new();

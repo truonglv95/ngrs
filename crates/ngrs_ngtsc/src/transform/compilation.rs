@@ -605,16 +605,18 @@ impl<'a> TraitCompiler<'a> {
     /// Runs whole-program resolution across all analyzed traits, optionally pre-binding component
     /// templates in parallel across worker threads when multiple components require resolution.
     pub fn resolve_with_parallelism(&mut self, parallel: bool) {
-        self.resolve_with_parallel_scope(parallel, None);
+        self.resolve_with_parallel_scope(parallel, None, None, None);
     }
 
-    /// Runs whole-program resolution across all analyzed traits, computing both component scopes
-    /// and `SelectorMatcher` + `R3TargetBinder` bindings in parallel on worker threads when
-    /// `par_scope_reader` is supplied.
-    pub fn resolve_with_parallel_scope(
+    /// Runs whole-program resolution across all analyzed traits, computing component scopes,
+    /// `SelectorMatcher` + `R3TargetBinder` bindings, and optional TCB pre-bindings in a single
+    /// parallel pass across worker threads when `par_scope_reader` is supplied.
+    pub fn resolve_with_parallel_scope<'r>(
         &mut self,
         parallel: bool,
         par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+        make_ref_emitter: Option<&'r (dyn Fn() -> crate::imports::ReferenceEmitter<'r> + Sync)>,
     ) {
         let class_keys: Vec<ClassDeclaration> = self.classes.keys().cloned().collect();
 
@@ -687,6 +689,8 @@ impl<'a> TraitCompiler<'a> {
                 self.handlers[comp_idx].preresolve_components_parallel_with_scope_erased(
                     &remaining_components,
                     par_scope_reader,
+                    par_tc_scope_reg,
+                    make_ref_emitter,
                 );
             }
         }
@@ -946,25 +950,27 @@ impl<'a> TraitCompiler<'a> {
         }
     }
 
-    /// Precompiles all `@Component` templates and stylesheets across `files` in parallel on
-    /// `tsrs_compiler::worker_pool()`, returning the populated per-file [`ConstantPool`]s for
-    /// files whose components were precompiled.
-    pub fn precompile_components_parallel(
+    /// Returns the number of matched Angular classes recorded in `sf`.
+    #[inline]
+    pub fn matched_class_count_in_file(&self, sf: P<SourceFile>) -> usize {
+        self.file_to_classes.get(&sf).map_or(0, IndexSet::len)
+    }
+
+    /// Extracts thread-safe `@Component` precompilation jobs for `files` without running them yet.
+    pub fn extract_precompile_file_jobs(
         &self,
         files: &[P<SourceFile>],
-        is_closure_compiler_enabled: bool,
-    ) -> FxHashMap<P<SourceFile>, ConstantPool> {
+    ) -> Vec<(P<SourceFile>, Vec<PreparedComponentPrecompile>)> {
         if self.compilation_mode == CompilationMode::Partial
             || self.emit_declaration_only
             || files.len() <= 1
         {
-            return FxHashMap::default();
+            return Vec::new();
         }
         let Some(&comp_handler_idx) = self.handlers_by_name.get("ComponentDecoratorHandler") else {
-            return FxHashMap::default();
+            return Vec::new();
         };
 
-        let mut pre_t = std::time::Instant::now();
         let mut file_jobs: Vec<(P<SourceFile>, Vec<PreparedComponentPrecompile>)> = Vec::new();
 
         for &sf in files {
@@ -1030,43 +1036,56 @@ impl<'a> TraitCompiler<'a> {
             }
         }
 
-        crate::core::compiler::log_phase("    04a1_prepare_precompile_jobs", &mut pre_t);
-        if file_jobs.len() <= 1 {
-            return FxHashMap::default();
+        file_jobs
+    }
+
+    /// Executes extracted `@Component` precompilation jobs across the Rayon worker pool.
+    pub fn execute_precompile_file_jobs(
+        file_jobs: Vec<(P<SourceFile>, Vec<PreparedComponentPrecompile>)>,
+        is_closure_compiler_enabled: bool,
+    ) -> Vec<(P<SourceFile>, ConstantPool, Vec<PrecompiledComponentOutput>)> {
+        use ngrs_compiler::render3::view::compiler::compile_component_from_metadata;
+        use ngrs_compiler::render3::view::template::make_binding_parser;
+        use rayon::prelude::*;
+
+        if file_jobs.is_empty() {
+            return Vec::new();
         }
+        tsrs_compiler::worker_pool().install(|| {
+            file_jobs
+                .into_par_iter()
+                .map(|(sf, comps)| {
+                    let mut pool = ConstantPool::new(is_closure_compiler_enabled);
+                    let mut outputs = Vec::with_capacity(comps.len());
+                    for comp in comps {
+                        let mut binding_parser = make_binding_parser();
+                        let def = compile_component_from_metadata(
+                            &comp.meta,
+                            &mut pool,
+                            &mut binding_parser,
+                        );
+                        outputs.push(PrecompiledComponentOutput {
+                            class_decl: comp.class_decl,
+                            def,
+                            per_component_deferred_deps: comp.per_component_deferred_deps,
+                            defer: comp.defer,
+                        });
+                    }
+                    (sf, pool, outputs)
+                })
+                .collect()
+        })
+    }
 
-        let compiled_files: Vec<(P<SourceFile>, ConstantPool, Vec<PrecompiledComponentOutput>)> = {
-            use ngrs_compiler::render3::view::compiler::compile_component_from_metadata;
-            use ngrs_compiler::render3::view::template::make_binding_parser;
-            use rayon::prelude::*;
-
-            tsrs_compiler::worker_pool().install(|| {
-                file_jobs
-                    .into_par_iter()
-                    .map(|(sf, comps)| {
-                        let mut pool = ConstantPool::new(is_closure_compiler_enabled);
-                        let mut outputs = Vec::with_capacity(comps.len());
-                        for comp in comps {
-                            let mut binding_parser = make_binding_parser();
-                            let def = compile_component_from_metadata(
-                                &comp.meta,
-                                &mut pool,
-                                &mut binding_parser,
-                            );
-                            outputs.push(PrecompiledComponentOutput {
-                                class_decl: comp.class_decl,
-                                def,
-                                per_component_deferred_deps: comp.per_component_deferred_deps,
-                                defer: comp.defer,
-                            });
-                        }
-                        (sf, pool, outputs)
-                    })
-                    .collect()
-            })
+    /// Stores precompiled `@Component` outputs on `ComponentDecoratorHandler` and returns the
+    /// per-file [`ConstantPool`] map.
+    pub fn commit_precompiled_file_jobs(
+        &self,
+        compiled_files: Vec<(P<SourceFile>, ConstantPool, Vec<PrecompiledComponentOutput>)>,
+    ) -> FxHashMap<P<SourceFile>, ConstantPool> {
+        let Some(&comp_handler_idx) = self.handlers_by_name.get("ComponentDecoratorHandler") else {
+            return FxHashMap::default();
         };
-
-        crate::core::compiler::log_phase("    04a2_rayon_compile_components", &mut pre_t);
         let comp_handler = &self.handlers[comp_handler_idx];
         let mut pools = FxHashMap::with_capacity_and_hasher(
             compiled_files.len(),
@@ -1079,6 +1098,23 @@ impl<'a> TraitCompiler<'a> {
             pools.insert(sf, pool);
         }
         pools
+    }
+
+    /// Precompiles `@Component` templates in `files` across Rayon worker threads.
+    pub fn precompile_components_parallel(
+        &self,
+        files: &[P<SourceFile>],
+        is_closure_compiler_enabled: bool,
+    ) -> FxHashMap<P<SourceFile>, ConstantPool> {
+        let mut pre_t = std::time::Instant::now();
+        let file_jobs = self.extract_precompile_file_jobs(files);
+        crate::core::compiler::log_phase("    04a1_prepare_precompile_jobs", &mut pre_t);
+        if file_jobs.len() <= 1 {
+            return FxHashMap::default();
+        }
+        let compiled_files = Self::execute_precompile_file_jobs(file_jobs, is_closure_compiler_enabled);
+        crate::core::compiler::log_phase("    04a2_rayon_compile_components", &mut pre_t);
+        self.commit_precompiled_file_jobs(compiled_files)
     }
 
     /// Returns `true` when `@Component` compilation can stream inside the fused JS Rayon worker
@@ -1154,18 +1190,25 @@ impl<'a> TraitCompiler<'a> {
                 .streaming_shell
                 .as_ref()
                 .expect("checked streaming_shell.is_some()");
-            let mut dts_fields = Vec::with_capacity(2 + shell.input_transform_fields.len());
-            dts_fields.push(IvyDeclarationField::from(&shell.fac));
+            let input_tx_fields = shell.input_transform_fields();
+            let mut dts_fields = Vec::with_capacity(2 + input_tx_fields.len());
+            let fac_type = match shell {
+                super::api::StreamingComponentShell::Eager { fac, .. } => fac.type_.clone(),
+                super::api::StreamingComponentShell::Deferred { .. } => {
+                    ngrs_compiler::render3::r3_factory::create_factory_type(
+                        &crate::annotations::component::to_factory_metadata(
+                            &prep.meta.directive,
+                            ngrs_compiler::render3::FactoryTarget::Component,
+                        ),
+                    )
+                }
+            };
+            dts_fields.push(IvyDeclarationField::new("ɵfac", fac_type));
             dts_fields.push(IvyDeclarationField::new(
                 "ɵcmp",
                 ngrs_compiler::render3::view::compiler::create_component_type(&prep.meta),
             ));
-            dts_fields.extend(
-                shell
-                    .input_transform_fields
-                    .iter()
-                    .map(IvyDeclarationField::from),
-            );
+            dts_fields.extend(input_tx_fields.iter().map(IvyDeclarationField::from));
             dts_tx.add_fields(prep.class_decl.clone(), dts_fields);
         }
 

@@ -3,12 +3,11 @@
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/create_i18n_contexts.ts`
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::i18n::i18n_ast as i18n;
 use crate::template::pipeline::ir;
 use crate::template::pipeline::src::compilation::CompilationJob;
-use crate::util::{ParseLocation, ParseSourceFile, ParseSourceSpan};
+use crate::util::ParseSourceSpan;
 
 /// Create one helper context op per i18n block (including generated descending blocks), i18n
 /// attribute, and sub-message ICU.
@@ -273,8 +272,7 @@ fn assign_attr_contexts_in_update_list(
     });
 }
 
+#[inline]
 fn empty_source_span() -> ParseSourceSpan {
-    let file = Arc::new(ParseSourceFile::new(String::new(), String::new()));
-    let loc = ParseLocation::new(file, 0, 0, 0);
-    ParseSourceSpan::new(loc.clone(), loc)
+    ParseSourceSpan::empty()
 }

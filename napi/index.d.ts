@@ -18,10 +18,17 @@ export declare class NgrsProgram {
   /**
    * Opens an Angular project from `tsconfig.json` / `tsconfig.app.json` (or its directory) on
    * disk, applies any `fileReplacements` / HMR / sourcemap / compilation-mode overrides, builds
-   * a single-threaded TypeScript + Angular program, and caches initial emitted JS, `.d.ts`,
-   * diagnostics, and external template/style resource dependencies.
+   * a TypeScript + Angular program, and caches initial emitted JS, `.d.ts`, diagnostics, and
+   * external template/style resource dependencies.
    */
   static open(tsconfigPath: string, options?: NgrsProgramOptions | undefined | null): NgrsProgram
+  /**
+   * Asynchronously opens an Angular project on a dedicated 64 MiB Rust OS thread immediately
+   * upon invocation (overlapping with Node.js / Vite / Rolldown startup and `polyfills` graph
+   * resolution). When `defer_typecheck: true` is also enabled, the background type-checking
+   * worker starts immediately once initial Ivy JS emission completes.
+   */
+  static openAsync(tsconfigPath: string, options?: NgrsProgramOptions | undefined | null): Promise<NgrsProgram>
   /**
    * Spawns a dedicated 64 MiB Rust OS thread running full TypeScript + Angular template +
    * extended diagnostics concurrently while Vite / Rolldown bundles emitted JavaScript.
@@ -252,6 +259,8 @@ export interface NgrsProgramOptions {
   singleThreaded?: boolean
   emitDts?: boolean
   deferTypecheck?: boolean
+  oneShot?: boolean
+  trackResources?: boolean
   supportTestBed?: boolean
   supportJitMode?: boolean
   inlineStyleLanguage?: string

@@ -279,7 +279,7 @@ fn create_node_from_binding_decorator(
         source_span: name_span,
         ast: read,
         source: None,
-        location: String::new(),
+        location: crate::expression_parser::ast::AstLocation::Empty,
         errors: Vec::new(),
     };
 
@@ -383,7 +383,7 @@ fn create_node_from_listener_decorator(
         source_span: name_span,
         ast: call_node,
         source: None,
-        location: String::new(),
+        location: crate::expression_parser::ast::AstLocation::Empty,
         errors: Vec::new(),
     };
 

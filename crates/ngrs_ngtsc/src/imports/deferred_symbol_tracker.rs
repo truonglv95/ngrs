@@ -214,6 +214,22 @@ impl<'a> DeferredSymbolTracker<'a> {
             .collect()
     }
 
+    /// Fast `O(imports_in_sf)` variant returning only the deferrable `ImportDeclaration`s belonging
+    /// to `class_node`'s enclosing `SourceFile`, avoiding `O(N * D)` cross-program cloning.
+    pub fn get_deferrable_import_decls_for_node(&self, class_node: P<Node>) -> Option<IndexSet<P<Node>>> {
+        if self.imports.is_empty() {
+            return None;
+        }
+        let sf = get_source_file(class_node)?;
+        let mut out: Option<IndexSet<P<Node>>> = None;
+        for &stmt in sf.statements().nodes() {
+            if is_import_declaration(stmt) && self.can_defer(stmt) {
+                out.get_or_insert_with(IndexSet::new).insert(stmt);
+            }
+        }
+        out
+    }
+
     fn lookup_identifiers_in_source_file(
         &self,
         name: &str,
@@ -231,12 +247,58 @@ impl<'a> DeferredSymbolTracker<'a> {
             return results;
         }
 
+        let mut remaining_for_checker: Vec<P<Node>> = Vec::new();
+        if sf.symbol().is_some() {
+            for &ident in &candidate_identifiers {
+                // Declaration-name sites (`const Foo = ...`, `function Foo()`, `class Foo {}`,
+                // parameter `Foo`) declare a binding rather than referencing `import { Foo }`.
+                let is_decl_site = ident.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        Kind::VariableDeclaration
+                            | Kind::FunctionDeclaration
+                            | Kind::FunctionExpression
+                            | Kind::ClassDeclaration
+                            | Kind::ClassExpression
+                            | Kind::Parameter
+                            | Kind::BindingElement
+                            | Kind::PropertyDeclaration
+                            | Kind::MethodDeclaration
+                            | Kind::GetAccessor
+                            | Kind::SetAccessor
+                            | Kind::EnumDeclaration
+                            | Kind::ImportSpecifier
+                            | Kind::ImportClause
+                            | Kind::NamespaceImport
+                    ) && p.name() == Some(ident)
+                });
+                if is_decl_site {
+                    continue;
+                }
+                match crate::reflection::typescript::try_bound_direct_import_lookup(ident, false) {
+                    Some(Some(imp)) => {
+                        if imp.node == import_decl {
+                            results.insert(ident);
+                        }
+                    }
+                    Some(None) => {}
+                    None => remaining_for_checker.push(ident),
+                }
+            }
+        } else {
+            remaining_for_checker = candidate_identifiers;
+        }
+
+        if remaining_for_checker.is_empty() {
+            return results;
+        }
+
         match &self.backend {
             TrackerBackend::Program(program) => {
                 let mut checker = program.get_type_checker(&Context::default());
                 filter_identifiers_for_import(
                     &mut checker,
-                    &candidate_identifiers,
+                    &remaining_for_checker,
                     import_decl,
                     &mut results,
                 );
@@ -245,7 +307,7 @@ impl<'a> DeferredSymbolTracker<'a> {
                 let mut checker = cell.borrow_mut();
                 filter_identifiers_for_import(
                     &mut checker,
-                    &candidate_identifiers,
+                    &remaining_for_checker,
                     import_decl,
                     &mut results,
                 );
@@ -262,9 +324,11 @@ fn collect_value_identifiers(
     import_decl: P<Node>,
     out: &mut Vec<P<Node>>,
 ) {
-    // Skip `import_decl` itself and TypeScript type annotations (except `class ... extends Base`,
-    // which is an `ExpressionWithTypeArguments` that survives in emitted JS).
-    if node == import_decl || (is_type_node(node) && !is_class_extends_clause(node)) {
+    // Skip `ImportDeclaration`s (both `import_decl` itself and any other `import` statements, whose
+    // specifiers belong to their own declaration rather than referencing `import_decl`) and
+    // TypeScript type annotations (except `class ... extends Base`, which is an
+    // `ExpressionWithTypeArguments` that survives in emitted JS).
+    if is_import_declaration(node) || (is_type_node(node) && !is_class_extends_clause(node)) {
         return;
     }
 

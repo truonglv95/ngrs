@@ -39,11 +39,11 @@ mod output_jit {
             let mut ctx = EmitterVisitorContext::create_root();
             let mut reflector_context: IndexMap<String, String> = IndexMap::new();
             for ext in &external_ids {
-                let name = ext.name.as_ref().unwrap().clone();
+                let name = ext.name.as_deref().unwrap().to_string();
                 reflector_context.insert(name.clone(), name);
             }
             for ext in &external_ids1 {
-                let name = ext.name.as_ref().unwrap().clone();
+                let name = ext.name.as_deref().unwrap().to_string();
                 reflector_context.insert(name.clone(), name);
             }
 

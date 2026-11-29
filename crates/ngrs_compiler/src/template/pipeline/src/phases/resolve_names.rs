@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/resolve_names.ts`
 
-use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::output::output_ast as o;
 use crate::template::pipeline::ir;
@@ -35,8 +35,8 @@ fn process_create_lexical_scope(
     ops: &mut ir::OpList<ir::CreateOp>,
     mut saved_view: Option<SavedView>,
 ) {
-    let mut scope: IndexMap<String, ir::XrefId> = IndexMap::new();
-    let mut local_definitions: IndexMap<String, ir::XrefId> = IndexMap::new();
+    let mut scope: FxHashMap<String, ir::XrefId> = FxHashMap::default();
+    let mut local_definitions: FxHashMap<String, ir::XrefId> = FxHashMap::default();
 
     ops.for_each_mut(|op| match op {
         ir::CreateOp::Variable(v) => {
@@ -89,6 +89,7 @@ fn process_create_lexical_scope(
         );
     });
 
+    #[cfg(debug_assertions)]
     for op in ops.iter() {
         ir::visit_expressions_in_create_op(op, |expr, _flags| {
             if let Some(ir::IrExpression::LexicalRead(lex)) = ir::as_ir_expression(expr) {
@@ -107,8 +108,8 @@ fn process_update_lexical_scope(
     ops: &mut ir::OpList<ir::UpdateOp>,
     mut saved_view: Option<SavedView>,
 ) {
-    let mut scope: IndexMap<String, ir::XrefId> = IndexMap::new();
-    let mut local_definitions: IndexMap<String, ir::XrefId> = IndexMap::new();
+    let mut scope: FxHashMap<String, ir::XrefId> = FxHashMap::default();
+    let mut local_definitions: FxHashMap<String, ir::XrefId> = FxHashMap::default();
 
     for op in ops.iter() {
         if let ir::UpdateOp::Variable(v) = op {
@@ -134,6 +135,7 @@ fn process_update_lexical_scope(
         );
     });
 
+    #[cfg(debug_assertions)]
     for op in ops.iter() {
         ir::visit_expressions_in_update_op(op, |expr, _flags| {
             if let Some(ir::IrExpression::LexicalRead(lex)) = ir::as_ir_expression(expr) {
@@ -148,8 +150,8 @@ fn process_update_lexical_scope(
 
 fn record_variable_in_scope(
     v: &ir::VariableOp,
-    scope: &mut IndexMap<String, ir::XrefId>,
-    local_definitions: &mut IndexMap<String, ir::XrefId>,
+    scope: &mut FxHashMap<String, ir::XrefId>,
+    local_definitions: &mut FxHashMap<String, ir::XrefId>,
     saved_view: &mut Option<SavedView>,
 ) {
     match &v.variable {
@@ -183,54 +185,49 @@ fn record_variable_in_scope(
 fn transform_name_or_restore(
     root_xref: ir::XrefId,
     unit_xref: ir::XrefId,
-    scope: &IndexMap<String, ir::XrefId>,
-    local_definitions: &IndexMap<String, ir::XrefId>,
+    scope: &FxHashMap<String, ir::XrefId>,
+    local_definitions: &FxHashMap<String, ir::XrefId>,
     saved_view: Option<SavedView>,
-    expr: o::Expression,
+    mut expr: o::Expression,
     flags: ir::VisitorContextFlag,
 ) -> o::Expression {
-    if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression(&expr) {
-        let mut updated = arrow.clone();
-        process_update_lexical_scope(root_xref, unit_xref, &mut updated.ops, None);
-        return updated.into_expr();
+    if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression_mut(&mut expr) {
+        process_update_lexical_scope(root_xref, unit_xref, &mut arrow.ops, None);
+        return expr;
     }
     if flags.contains(ir::VisitorContextFlag::InArrowFunctionOperation) {
         return expr;
     }
 
-    match ir::as_ir_expression(&expr) {
-        Some(ir::IrExpression::LexicalRead(lex)) => {
-            if let Some(&xref) = local_definitions.get(&lex.name) {
-                ir::ReadVariableExpr::new(xref).into_expr()
-            } else if let Some(&xref) = scope.get(&lex.name) {
-                ir::ReadVariableExpr::new(xref).into_expr()
-            } else {
-                o::Expression::ReadProp(o::ReadPropExpr::new(
-                    ir::ContextExpr::new(root_xref).into_expr(),
-                    lex.name.clone(),
-                    None,
-                    None,
-                ))
-            }
-        }
-        Some(ir::IrExpression::RestoreView(rv)) => {
-            if let ir::RestoreViewTarget::View(target_view) = rv.view {
-                let sv = saved_view
-                    .filter(|sv| sv.view == target_view)
-                    .unwrap_or_else(|| {
-                        panic!("AssertionError: no saved view {target_view} from view {unit_xref}")
-                    });
-                ir::RestoreViewExpr {
-                    view: ir::RestoreViewTarget::Dynamic(Box::new(
-                        ir::ReadVariableExpr::new(sv.variable).into_expr(),
-                    )),
-                    source_span: rv.source_span.clone(),
-                }
-                .into_expr()
-            } else {
-                expr
-            }
-        }
-        _ => expr,
+    if matches!(ir::as_ir_expression(&expr), Some(ir::IrExpression::LexicalRead(_))) {
+        let Ok(ir::IrExpression::LexicalRead(lex)) = ir::unwrap_ir_expression(expr) else {
+            unreachable!()
+        };
+        return if let Some(&xref) = local_definitions.get(&lex.name) {
+            ir::ReadVariableExpr::new(xref).into_expr()
+        } else if let Some(&xref) = scope.get(&lex.name) {
+            ir::ReadVariableExpr::new(xref).into_expr()
+        } else {
+            o::Expression::ReadProp(o::ReadPropExpr::new(
+                ir::ContextExpr::new(root_xref).into_expr(),
+                lex.name,
+                None,
+                None,
+            ))
+        };
     }
+
+    if let Some(ir::IrExpression::RestoreView(rv)) = ir::as_ir_expression_mut(&mut expr)
+        && let ir::RestoreViewTarget::View(target_view) = rv.view
+    {
+        let sv = saved_view
+            .filter(|sv| sv.view == target_view)
+            .unwrap_or_else(|| {
+                panic!("AssertionError: no saved view {target_view} from view {unit_xref}")
+            });
+        rv.view = ir::RestoreViewTarget::Dynamic(Box::new(
+            ir::ReadVariableExpr::new(sv.variable).into_expr(),
+        ));
+    }
+    expr
 }

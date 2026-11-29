@@ -787,41 +787,58 @@ impl<'a> Cursor<'a> {
     fn get_span(
         &self,
         start: Option<&Self>,
-        leading_trivia_code_points: Option<&[u32]>,
+        leading_trivia: &LeadingTrivia,
     ) -> ParseSourceSpan {
         let orig_start = start.copied().unwrap_or(*self);
-        let mut trimmed_start = orig_start;
-        let mut advanced = false;
-
-        if let Some(trivia) = leading_trivia_code_points {
-            while self.diff(&trimmed_start) > 0 && trivia.contains(&trimmed_start.peek()) {
+        if leading_trivia.is_active() && leading_trivia.contains(orig_start.peek()) {
+            let mut trimmed_start = orig_start;
+            let mut advanced = false;
+            while self.diff(&trimmed_start) > 0 && leading_trivia.contains(trimmed_start.peek()) {
                 if trimmed_start.advance().is_err() {
                     break;
                 }
                 advanced = true;
             }
+            if advanced {
+                return ParseSourceSpan::with_full_start(
+                    trimmed_start.location(),
+                    self.location(),
+                    orig_start.location(),
+                    None,
+                );
+            }
         }
-
-        let start_location = trimmed_start.location();
-        let end_location = self.location();
-        if advanced {
-            let full_start_location = orig_start.location();
-            ParseSourceSpan::with_full_start(start_location, end_location, full_start_location, None)
-        } else {
-            ParseSourceSpan::new(start_location, end_location)
-        }
+        ParseSourceSpan::new(orig_start.location(), self.location())
     }
 }
 
-// ============================================================================
-// Tokenizer
-// ============================================================================
+enum LeadingTrivia {
+    None,
+    DefaultWs,
+    Custom(Vec<u32>),
+}
+
+impl LeadingTrivia {
+    #[inline]
+    fn contains(&self, code: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::DefaultWs => matches!(code, CH_SPACE | CH_LF | CH_CR | CH_TAB),
+            Self::Custom(v) => v.contains(&code),
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 struct Tokenizer<'a, 'b, F: ?Sized> {
     cursor: Cursor<'a>,
     get_tag_definition: &'b F,
     tokenize_icu: bool,
-    leading_trivia_code_points: Option<Vec<u32>>,
+    leading_trivia: LeadingTrivia,
     current_token_start: Option<Cursor<'a>>,
     current_token_type: Option<TokenType>,
     expansion_case_stack: Vec<TokenType>,
@@ -849,10 +866,11 @@ where
         options: &TokenizeOptions,
     ) -> Self {
         let tokenize_icu = options.tokenize_expansion_forms.unwrap_or(false);
-        let leading_trivia_code_points = options
-            .leading_trivia_chars
-            .as_ref()
-            .map(|chars| chars.iter().map(|&c| c as u32).collect());
+        let leading_trivia = match options.leading_trivia_chars.as_deref() {
+            None | Some([]) => LeadingTrivia::None,
+            Some([' ', '\n', '\r', '\t']) => LeadingTrivia::DefaultWs,
+            Some(chars) => LeadingTrivia::Custom(chars.iter().map(|&c| c as u32).collect()),
+        };
         let range = options.range.unwrap_or(LexerRange {
             start_pos: 0,
             start_line: 0,
@@ -877,12 +895,13 @@ where
             .map_or(u32::MAX, |c| c as u32);
         let interp_is_default =
             interpolation_config.start == "{{" && interpolation_config.end == "}}";
+        let est_tokens = (range.end_pos.saturating_sub(range.start_pos) / 10).max(16);
 
         let mut tokenizer = Self {
             cursor,
             get_tag_definition,
             tokenize_icu,
-            leading_trivia_code_points,
+            leading_trivia,
             current_token_start: None,
             current_token_type: None,
             expansion_case_stack: Vec::new(),
@@ -897,7 +916,7 @@ where
             interp_start_first,
             interp_end_first,
             interp_is_default,
-            tokens: Vec::new(),
+            tokens: Vec::with_capacity(est_tokens),
             errors: Vec::new(),
             non_normalized_icu_expressions: Vec::new(),
         };
@@ -911,6 +930,14 @@ where
         }
 
         tokenizer
+    }
+
+    #[inline]
+    fn process_carriage_returns_owned(&self, content: String) -> String {
+        if self.preserve_line_endings || !content.contains('\r') {
+            return content;
+        }
+        self.process_carriage_returns(&content)
     }
 
     fn process_carriage_returns(&self, content: &str) -> String {
@@ -1152,7 +1179,8 @@ where
             self.end_token(vec![], None)?;
         } else {
             self.tokens[start_token_idx].token_type = TokenType::IncompleteLet;
-            self.tokens[start_token_idx].source_span = self.cursor.get_span(Some(&start), None);
+            self.tokens[start_token_idx].source_span =
+                self.cursor.get_span(Some(&start), &LeadingTrivia::None);
         }
 
         Ok(())
@@ -1227,7 +1255,7 @@ where
         end: Option<Cursor<'a>>,
     ) -> Result<usize, LexerError<'a>> {
         let Some(token_start) = self.current_token_start else {
-            let span = self.cursor.get_span(end.as_ref(), None);
+            let span = self.cursor.get_span(end.as_ref(), &LeadingTrivia::None);
             return Err(LexerError::Parse(ParseError::new(
                 span,
                 "Programming error - attempted to end a token when there was no start to the token"
@@ -1235,7 +1263,9 @@ where
             )));
         };
         let Some(token_type) = self.current_token_type else {
-            let span = self.cursor.get_span(Some(&token_start), None);
+            let span = self
+                .cursor
+                .get_span(Some(&token_start), &LeadingTrivia::None);
             return Err(LexerError::Parse(ParseError::new(
                 span,
                 "Programming error - attempted to end a token which has no token type".to_string(),
@@ -1243,10 +1273,7 @@ where
         };
 
         let end_cursor = end.unwrap_or(self.cursor);
-        let source_span = end_cursor.get_span(
-            Some(&token_start),
-            self.leading_trivia_code_points.as_deref(),
-        );
+        let source_span = end_cursor.get_span(Some(&token_start), &self.leading_trivia);
         let token = Token::new(token_type, parts, source_span);
         self.tokens.push(token);
         self.current_token_start = None;
@@ -1268,7 +1295,7 @@ where
     fn handle_error(&mut self, err: LexerError<'a>) {
         match err {
             LexerError::Cursor { msg, cursor } => {
-                let span = self.cursor.get_span(Some(&cursor), None);
+                let span = self.cursor.get_span(Some(&cursor), &LeadingTrivia::None);
                 let parse_err = self.create_error(msg, span);
                 self.errors.push(parse_err);
             }
@@ -1303,7 +1330,7 @@ where
         let location = self.cursor;
         if !self.attempt_char_code(char_code)? {
             let msg = unexpected_character_error_msg(self.cursor.peek());
-            let span = self.cursor.get_span(Some(&location), None);
+            let span = self.cursor.get_span(Some(&location), &LeadingTrivia::None);
             return Err(LexerError::Parse(self.create_error(msg, span)));
         }
         Ok(())
@@ -1336,7 +1363,7 @@ where
         let location = self.cursor;
         if !self.attempt_str(chars)? {
             let msg = unexpected_character_error_msg(self.cursor.peek());
-            let span = self.cursor.get_span(Some(&location), None);
+            let span = self.cursor.get_span(Some(&location), &LeadingTrivia::None);
             return Err(LexerError::Parse(self.create_error(msg, span)));
         }
         Ok(())
@@ -1361,7 +1388,7 @@ where
         self.attempt_char_code_until_fn(predicate)?;
         if self.cursor.diff(&start) < len {
             let msg = unexpected_character_error_msg(self.cursor.peek());
-            let span = self.cursor.get_span(Some(&start), None);
+            let span = self.cursor.get_span(Some(&start), &LeadingTrivia::None);
             return Err(LexerError::Parse(self.create_error(msg, span)));
         }
         Ok(())
@@ -1450,7 +1477,7 @@ where
                     CharacterReferenceType::Dec
                 };
                 let entity_str = self.cursor.get_chars(&start);
-                let span = self.cursor.get_span(None, None);
+                let span = self.cursor.get_span(None, &LeadingTrivia::None);
                 return Err(LexerError::Parse(
                     self.create_error(unparsable_entity_error_msg(entity_type, &entity_str), span),
                 ));
@@ -1464,7 +1491,7 @@ where
                 self.end_token(vec![decoded, encoded], None)?;
             } else {
                 let entity_src = self.cursor.get_chars(&start);
-                let span = self.cursor.get_span(None, None);
+                let span = self.cursor.get_span(None, &LeadingTrivia::None);
                 return Err(LexerError::Parse(
                     self.create_error(unknown_entity_error_msg(&entity_src), span),
                 ));
@@ -1483,7 +1510,7 @@ where
                 if let Some(decoded) = decode_entity(&name) {
                     self.end_token(vec![decoded.to_string(), format!("&{};", name)], None)?;
                 } else {
-                    let span = self.cursor.get_span(Some(&start), None);
+                    let span = self.cursor.get_span(Some(&start), &LeadingTrivia::None);
                     return Err(LexerError::Parse(
                         self.create_error(unknown_entity_error_msg(&name), span),
                     ));
@@ -1646,17 +1673,15 @@ where
     fn consume_tag_open(&mut self, start: Cursor<'a>) -> Result<(), LexerError<'a>> {
         let mut open_token_idx: Option<usize> = None;
 
-        let inner_res: Result<(String, String, usize), LexerError<'a>> = (|| {
+        let inner_res: Result<usize, LexerError<'a>> = (|| {
             if !is_ascii_letter(self.cursor.peek()) {
                 let msg = unexpected_character_error_msg(self.cursor.peek());
-                let span = self.cursor.get_span(Some(&start), None);
+                let span = self.cursor.get_span(Some(&start), &LeadingTrivia::None);
                 return Err(LexerError::Parse(self.create_error(msg, span)));
             }
 
             let idx = self.consume_tag_open_start(start)?;
             open_token_idx = Some(idx);
-            let prefix = self.tokens[idx].parts[0].clone();
-            let tag_name = self.tokens[idx].parts[1].clone();
             self.attempt_char_code_until_fn(is_not_whitespace)?;
 
             loop {
@@ -1679,10 +1704,10 @@ where
             }
 
             self.consume_tag_open_end()?;
-            Ok((prefix, tag_name, idx))
+            Ok(idx)
         })();
 
-        let (prefix, tag_name, idx) = match inner_res {
+        let idx = match inner_res {
             Ok(val) => val,
             Err(LexerError::Parse(_)) => {
                 if let Some(idx) = open_token_idx {
@@ -1698,18 +1723,24 @@ where
             Err(err) => return Err(err),
         };
 
-        let prefix_opt = if prefix.is_empty() {
-            None
-        } else {
-            Some(prefix.as_str())
+        let content_token_type = {
+            let prefix = &self.tokens[idx].parts[0];
+            let tag_name = &self.tokens[idx].parts[1];
+            let prefix_opt = if prefix.is_empty() {
+                None
+            } else {
+                Some(prefix.as_str())
+            };
+            (self.get_tag_definition)(tag_name).get_content_type(prefix_opt)
         };
-        let content_token_type = (self.get_tag_definition)(&tag_name).get_content_type(prefix_opt);
 
         if content_token_type == TagContentType::RawText {
             let parts = self.tokens[idx].parts.clone();
+            let tag_name = parts[1].clone();
             self.consume_raw_text_with_tag_close(parts, &tag_name, false)?;
         } else if content_token_type == TagContentType::EscapableRawText {
             let parts = self.tokens[idx].parts.clone();
+            let tag_name = parts[1].clone();
             self.consume_raw_text_with_tag_close(parts, &tag_name, true)?;
         }
 
@@ -1764,7 +1795,7 @@ where
         let attr_name_start = self.cursor.peek();
         if attr_name_start == CH_SQ || attr_name_start == CH_DQ {
             let msg = unexpected_character_error_msg(attr_name_start);
-            let span = self.cursor.get_span(None, None);
+            let span = self.cursor.get_span(None, &LeadingTrivia::None);
             return Err(LexerError::Parse(self.create_error(msg, span)));
         }
         self.begin_token(TokenType::AttrName, None);
@@ -1967,11 +1998,81 @@ where
         let mut buf = String::new();
 
         while !end_predicate(self) {
+            if let Cursor::Plain(ref mut plain) = self.cursor
+                && self.interp_is_default
+            {
+                let bytes = plain.input.as_bytes();
+                let start_off = plain.state.offset;
+                let mut off = start_off;
+                if text_token_type == TokenType::Text {
+                    let mut line = plain.state.line;
+                    let mut col = plain.state.column;
+                    while off < plain.end {
+                        let b = bytes[off];
+                        if b >= 0x80
+                            || matches!(
+                                b,
+                                b'<' | b'&' | b'{' | b'}' | b'@' | b'\r' | 0
+                            )
+                        {
+                            break;
+                        }
+                        if b == b'\n' {
+                            line += 1;
+                            col = 0;
+                        } else {
+                            col += 1;
+                        }
+                        off += 1;
+                    }
+                    if off > start_off {
+                        buf.push_str(&plain.input[start_off..off]);
+                        let mut st = plain.state;
+                        st.line = line;
+                        st.column = col;
+                        st.offset = off;
+                        plain.update_peek(&mut st);
+                        plain.state = st;
+                        continue;
+                    }
+                } else {
+                    while off < plain.end {
+                        let b = bytes[off];
+                        if b >= 0x80
+                            || b <= 0x20
+                            || matches!(
+                                b,
+                                b'<' | b'>'
+                                    | b'&'
+                                    | b'{'
+                                    | b'}'
+                                    | b'@'
+                                    | b'\''
+                                    | b'"'
+                                    | b'/'
+                                    | b'='
+                            )
+                        {
+                            break;
+                        }
+                        off += 1;
+                    }
+                    if off > start_off {
+                        buf.push_str(&plain.input[start_off..off]);
+                        let mut st = plain.state;
+                        st.column += off - start_off;
+                        st.offset = off;
+                        plain.update_peek(&mut st);
+                        plain.state = st;
+                        continue;
+                    }
+                }
+            }
+
             let current = self.cursor;
             if self.attempt_interp_start()? {
-                let processed = self.process_carriage_returns(&buf);
+                let processed = self.process_carriage_returns_owned(std::mem::take(&mut buf));
                 self.end_token(vec![processed], Some(current))?;
-                buf.clear();
                 self.consume_interpolation(
                     interpolation_token_type,
                     current,
@@ -1979,9 +2080,8 @@ where
                 )?;
                 self.begin_token(text_token_type, None);
             } else if self.cursor.peek() == CH_AMPERSAND {
-                let processed = self.process_carriage_returns(&buf);
+                let processed = self.process_carriage_returns_owned(std::mem::take(&mut buf));
                 self.end_token(vec![processed], None)?;
-                buf.clear();
                 self.consume_entity(text_token_type)?;
                 self.begin_token(text_token_type, None);
             } else {
@@ -1991,7 +2091,7 @@ where
 
         self.in_interpolation = false;
 
-        let processed = self.process_carriage_returns(&buf);
+        let processed = self.process_carriage_returns_owned(buf);
         self.end_token(vec![processed], None)?;
         Ok(())
     }
@@ -2056,26 +2156,36 @@ where
         self.process_carriage_returns(&end.get_chars(start))
     }
 
+    #[inline]
     fn is_text_end(&mut self) -> bool {
-        if self.is_tag_start() || self.cursor.peek() == CH_EOF {
+        let peek = self.cursor.peek();
+        if peek == CH_EOF {
+            return true;
+        }
+        if !matches!(peek, CH_LT | CH_LBRACE | CH_RBRACE | CH_AT) {
+            return false;
+        }
+        if peek == CH_LT && self.is_tag_start() {
             return true;
         }
 
         if self.tokenize_icu && !self.in_interpolation {
-            if self.is_expansion_form_start() {
+            if peek == CH_LBRACE && self.is_expansion_form_start() {
                 return true;
             }
 
-            if self.cursor.peek() == CH_RBRACE && self.is_in_expansion_case() {
+            if peek == CH_RBRACE && self.is_in_expansion_case() {
                 return true;
             }
         }
 
         if !self.in_interpolation && !self.is_in_expansion() {
-            if self.tokenize_blocks && (self.is_block_start() || self.cursor.peek() == CH_RBRACE) {
+            if self.tokenize_blocks
+                && (peek == CH_RBRACE || (peek == CH_AT && self.is_block_start()))
+            {
                 return true;
             }
-            if self.tokenize_let && self.is_let_start() {
+            if self.tokenize_let && peek == CH_AT && self.is_let_start() {
                 return true;
             }
         }
@@ -2130,6 +2240,14 @@ where
 }
 
 fn merge_text_tokens(src_tokens: Vec<Token>) -> Vec<Token> {
+    let needs_merge = src_tokens.windows(2).any(|w| {
+        (w[0].token_type == TokenType::Text && w[1].token_type == TokenType::Text)
+            || (w[0].token_type == TokenType::AttrValueText
+                && w[1].token_type == TokenType::AttrValueText)
+    });
+    if !needs_merge {
+        return src_tokens;
+    }
     let mut dst_tokens: Vec<Token> = Vec::with_capacity(src_tokens.len());
     for token in src_tokens {
         let should_merge = match dst_tokens.last() {
@@ -2146,7 +2264,7 @@ fn merge_text_tokens(src_tokens: Vec<Token>) -> Vec<Token> {
             {
                 dst_part.push_str(src_part);
             }
-            last.source_span.end = token.source_span.end;
+            last.source_span.end = token.source_span.end.clone();
         } else {
             dst_tokens.push(token);
         }

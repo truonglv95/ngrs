@@ -220,6 +220,8 @@ pub trait CompilationJob {
     fn root_xref(&self) -> ir::XrefId;
     fn root_unit(&self) -> &dyn CompilationUnit;
     fn root_unit_mut(&mut self) -> &mut dyn CompilationUnit;
+    fn unit(&self, xref: ir::XrefId) -> Option<&dyn CompilationUnit>;
+    fn unit_mut(&mut self, xref: ir::XrefId) -> Option<&mut dyn CompilationUnit>;
     fn allocate_xref_id(&mut self) -> ir::XrefId;
     fn units(&self) -> Box<dyn Iterator<Item = &dyn CompilationUnit> + '_>;
     fn units_mut(&mut self) -> Box<dyn Iterator<Item = &mut dyn CompilationUnit> + '_>;
@@ -471,6 +473,14 @@ impl CompilationJob for ComponentCompilationJob<'_> {
     fn root_unit_mut(&mut self) -> &mut dyn CompilationUnit {
         self.root_mut()
     }
+    fn unit(&self, xref: ir::XrefId) -> Option<&dyn CompilationUnit> {
+        self.views.get(&xref).map(|v| v as &dyn CompilationUnit)
+    }
+    fn unit_mut(&mut self, xref: ir::XrefId) -> Option<&mut dyn CompilationUnit> {
+        self.views
+            .get_mut(&xref)
+            .map(|v| v as &mut dyn CompilationUnit)
+    }
     fn allocate_xref_id(&mut self) -> ir::XrefId {
         Self::allocate_xref_id(self)
     }
@@ -627,6 +637,12 @@ impl CompilationJob for HostBindingCompilationJob<'_> {
     }
     fn root_unit_mut(&mut self) -> &mut dyn CompilationUnit {
         &mut self.root
+    }
+    fn unit(&self, xref: ir::XrefId) -> Option<&dyn CompilationUnit> {
+        (self.root.xref == xref).then_some(&self.root as &dyn CompilationUnit)
+    }
+    fn unit_mut(&mut self, xref: ir::XrefId) -> Option<&mut dyn CompilationUnit> {
+        (self.root.xref == xref).then_some(&mut self.root as &mut dyn CompilationUnit)
     }
     fn allocate_xref_id(&mut self) -> ir::XrefId {
         Self::allocate_xref_id(self)

@@ -23,25 +23,51 @@ use super::initializer_api::{ALL_INITIALIZER_FNS, try_parse_initializer_api};
 ///
 /// Mirrors `InitializerApiUsageRule` in
 /// `@angular/compiler-cli/src/ngtsc/validation/src/rules/initializer_api_usage_rule.ts`.
-pub struct InitializerApiUsageRule<'a> {
-    reflector: &'a dyn ReflectionHost,
+pub struct InitializerApiUsageRule<'a, R: ?Sized = dyn ReflectionHost> {
+    reflector: &'a R,
     imported_symbols_tracker: &'a ImportedSymbolsTracker,
+    checked_classes: std::sync::RwLock<rustc_hash::FxHashMap<P<Node>, bool>>,
 }
 
-impl<'a> InitializerApiUsageRule<'a> {
+/// Thread-safe alias of [`InitializerApiUsageRule`] backed by `dyn ReflectionHost + Sync + 'a`.
+pub type SyncInitializerApiUsageRule<'a> =
+    InitializerApiUsageRule<'a, dyn ReflectionHost + Sync + 'a>;
+
+impl<'a, R: ReflectionHost + ?Sized> InitializerApiUsageRule<'a, R> {
     /// Creates a new [`InitializerApiUsageRule`].
     pub fn new(
-        reflector: &'a dyn ReflectionHost,
+        reflector: &'a R,
         imported_symbols_tracker: &'a ImportedSymbolsTracker,
     ) -> Self {
         Self {
             reflector,
             imported_symbols_tracker,
+            checked_classes: std::sync::RwLock::new(rustc_hash::FxHashMap::default()),
         }
     }
 }
 
-impl SourceFileValidationRule for InitializerApiUsageRule<'_> {
+pub trait AsDynReflectionHost {
+    fn as_dyn_host(&self) -> &dyn ReflectionHost;
+}
+
+impl AsDynReflectionHost for dyn ReflectionHost + '_ {
+    #[inline]
+    fn as_dyn_host(&self) -> &dyn ReflectionHost {
+        self
+    }
+}
+
+impl AsDynReflectionHost for dyn ReflectionHost + Sync + '_ {
+    #[inline]
+    fn as_dyn_host(&self) -> &dyn ReflectionHost {
+        self
+    }
+}
+
+impl<R: ReflectionHost + ?Sized + AsDynReflectionHost> SourceFileValidationRule
+    for InitializerApiUsageRule<'_, R>
+{
     fn should_check(&self, source_file: P<SourceFile>) -> bool {
         ALL_INITIALIZER_FNS.iter().any(|api| {
             self.imported_symbols_tracker.has_named_import(
@@ -67,7 +93,7 @@ impl SourceFileValidationRule for InitializerApiUsageRule<'_> {
         let Some(identified) = try_parse_initializer_api(
             ALL_INITIALIZER_FNS,
             node,
-            self.reflector,
+            self.reflector.as_dyn_host(),
             self.imported_symbols_tracker,
         ) else {
             return Vec::new();
@@ -103,15 +129,31 @@ impl SourceFileValidationRule for InitializerApiUsageRule<'_> {
             if let Some(closest_class) = cur
                 && is_class_declaration(closest_class)
             {
-                let decorators = self.reflector.get_decorators_of_declaration(closest_class);
-                let is_component_or_directive = decorators.is_some_and(|decs| {
-                    decs.iter().any(|dec| {
-                        dec.import.as_ref().is_some_and(|imp| {
-                            imp.from == "@angular/core"
-                                && (imp.name == "Component" || imp.name == "Directive")
-                        })
-                    })
-                });
+                let cached = self
+                    .checked_classes
+                    .read()
+                    .unwrap()
+                    .get(&closest_class)
+                    .copied();
+                let is_component_or_directive = match cached {
+                    Some(v) => v,
+                    None => {
+                        let decorators = self.reflector.get_decorators_of_declaration(closest_class);
+                        let is_dir = decorators.is_some_and(|decs| {
+                            decs.iter().any(|dec| {
+                                dec.import.as_ref().is_some_and(|imp| {
+                                    imp.from == "@angular/core"
+                                        && (imp.name == "Component" || imp.name == "Directive")
+                                })
+                            })
+                        });
+                        self.checked_classes
+                            .write()
+                            .unwrap()
+                            .insert(closest_class, is_dir);
+                        is_dir
+                    }
+                };
 
                 if is_component_or_directive {
                     return Vec::new();

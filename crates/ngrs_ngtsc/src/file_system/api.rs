@@ -54,6 +54,11 @@ pub trait FileSystem: ReadonlyFileSystem {
         self.write_file(path, data.as_bytes(), false)
     }
 
+    fn write_file_str_fast(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        let abs = self.resolve(&[path]);
+        self.write_file(&abs, data, false)
+    }
+
     fn remove_file(&self, path: &AbsoluteFsPath) -> FsResult<()>;
     fn symlink(&self, target: &AbsoluteFsPath, path: &AbsoluteFsPath) -> FsResult<()>;
     fn copy_file(&self, from: &AbsoluteFsPath, to: &AbsoluteFsPath) -> FsResult<()>;

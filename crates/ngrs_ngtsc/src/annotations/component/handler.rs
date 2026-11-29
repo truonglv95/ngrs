@@ -341,8 +341,18 @@ pub struct ComponentDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn Reflec
     preanalyzed_full_cache: RefCell<
         HashMap<DeclarationNode, Result<AnalysisOutput<ComponentAnalysisData>, FatalDiagnosticError>>,
     >,
-    preresolved_deps_cache:
-        RefCell<HashMap<ClassDeclaration, (ResolvedComponentDeps, Option<NgDiagnostic>)>>,
+    preresolved_deps_cache: RefCell<
+        HashMap<
+            ClassDeclaration,
+            (
+                Option<ComponentScope>,
+                ResolvedComponentDeps,
+                Option<NgDiagnostic>,
+                Option<Result<ComponentDeclarations, FatalDiagnosticError>>,
+                Option<bool>,
+            ),
+        >,
+    >,
     prebound_tcb_cache: RefCell<HashMap<ClassDeclaration, PreboundTcbEntry>>,
     precompiled_cache:
         RefCell<HashMap<ClassDeclaration, crate::transform::api::PrecompiledComponentOutput>>,
@@ -1350,6 +1360,8 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                     .clone()
                     .unwrap_or_default(),
                 has_directive_dependencies: true,
+                used_directive_decls: rustc_hash::FxHashSet::default(),
+                used_pipe_names: Vec::new(),
             };
 
             if self.local_compilation_extra_imports_tracker.is_none() {
@@ -1375,23 +1387,68 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         }
 
         // 3. Resolve compilation scope & bind template
-        let scope = self.scope_reader.get_scope_for_component(node);
+        let mut cached_preresolved = self.preresolved_deps_cache.borrow_mut().remove(node);
+        let scope = match cached_preresolved.as_mut().and_then(|c| c.0.take()) {
+            Some(s) => Some(s),
+            None => self.scope_reader.get_scope_for_component(node),
+        };
+        let mut scope_is_clean_standalone = false;
         if let Some(scope_val) = scope {
-            let resolved_deps = self.resolve_component_dependencies(
-                node,
-                context,
-                analysis,
-                &scope_val,
-                &mut diagnostics,
-            );
+            scope_is_clean_standalone =
+                matches!(&scope_val, ComponentScope::Standalone(st) if !st.is_poisoned);
+            let (resolved_deps, precomputed_decls, pre_has_dir_deps) =
+                if let Some((_, cached_deps, overlap_diag, pre_decls, pre_has_dirs)) =
+                    cached_preresolved.take()
+                {
+                    if let ComponentScope::NgModule(mod_scope) = &scope_val
+                        && let Some(mod_sf) = get_source_file(mod_scope.ng_module.node)
+                        && context.file_name() != mod_sf.file_name()
+                        && let Some(tracker) = self.local_compilation_extra_imports_tracker
+                    {
+                        tracker
+                            .borrow_mut()
+                            .mark_file_for_extra_import_generation(context);
+                    }
+                    if let Some(diag) = overlap_diag {
+                        diagnostics.push(diag);
+                    }
+                    (cached_deps, pre_decls, pre_has_dirs)
+                } else {
+                    (
+                        self.resolve_component_dependencies(
+                            node,
+                            context,
+                            analysis,
+                            &scope_val,
+                            &mut diagnostics,
+                        ),
+                        None,
+                        None,
+                    )
+                };
 
-            let declarations = self.component_dependencies_to_declarations(
-                node,
-                context,
-                &resolved_deps.all_dependencies,
-                &resolved_deps.whole_template_used,
-                &resolved_deps.pipes,
-            )?;
+            let declarations = match precomputed_decls {
+                Some(res) => res?,
+                None => self.component_dependencies_to_declarations(
+                    node,
+                    context,
+                    &resolved_deps.all_dependencies,
+                    &resolved_deps.whole_template_used,
+                    &resolved_deps.pipes,
+                )?,
+            };
+
+            for decl in declarations.values() {
+                match decl {
+                    AnyUsedType::Directive(d) => {
+                        data.used_directive_decls.insert(d.r#ref.node.clone());
+                    }
+                    AnyUsedType::Pipe(p) => {
+                        data.used_pipe_names.push(p.meta.name.clone());
+                    }
+                    AnyUsedType::NgModule(_) => {}
+                }
+            }
 
             if let Some(updater) = self.semantic_dep_graph_updater {
                 let mut updater_mut = updater.borrow_mut();
@@ -1430,11 +1487,13 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                     &mut eagerly_used,
                     &mut diagnostics,
                 );
-                data.has_directive_dependencies = !analysis.meta.directive.is_standalone
-                    || resolved_deps.all_dependencies.iter().any(|dep| {
-                        matches!(dep.kind(), MetaKind::Directive | MetaKind::NgModule)
-                            && resolved_deps.whole_template_used.contains(&dep.ref_().node)
-                    });
+                data.has_directive_dependencies = pre_has_dir_deps.unwrap_or_else(|| {
+                    !analysis.meta.directive.is_standalone
+                        || resolved_deps.all_dependencies.iter().any(|dep| {
+                            matches!(dep.kind(), MetaKind::Directive | MetaKind::NgModule)
+                                && resolved_deps.whole_template_used.contains(&dep.ref_().node)
+                        })
+                });
             } else {
                 data.has_directive_dependencies = true;
             }
@@ -1456,7 +1515,8 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
 
         // 4. Non-local diagnostics
         if self.options.compilation_mode != CompilationMode::Local
-            && let Some(non_local) = self.get_non_local_diagnostics(node, analysis)
+            && let Some(non_local) =
+                self.get_non_local_diagnostics(node, analysis, scope_is_clean_standalone)
         {
             diagnostics.extend(non_local);
         }
@@ -1644,7 +1704,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
 
         let deferrable_imports = if self.can_defer_deps() {
             self.deferred_symbol_tracker
-                .map(|t| t.borrow().get_deferrable_import_decls())
+                .and_then(|t| t.borrow().get_deferrable_import_decls_for_node(node.node))
         } else {
             None
         };
@@ -1740,7 +1800,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
 
         let deferrable_imports = if self.can_defer_deps() {
             self.deferred_symbol_tracker
-                .map(|t| t.borrow().get_deferrable_import_decls())
+                .and_then(|t| t.borrow().get_deferrable_import_decls_for_node(node.node))
         } else {
             None
         };
@@ -1836,7 +1896,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
 
         let deferrable_imports = if self.can_defer_deps() {
             self.deferred_symbol_tracker
-                .map(|t| t.borrow().get_deferrable_import_decls())
+                .and_then(|t| t.borrow().get_deferrable_import_decls_for_node(node.node))
         } else {
             None
         };
@@ -1965,7 +2025,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 .mark_file_for_extra_import_generation(context);
         }
 
-        if let Some((cached_deps, overlap_diag)) =
+        if let Some((_, cached_deps, overlap_diag, _, _)) =
             self.preresolved_deps_cache.borrow_mut().remove(node)
         {
             if let Some(diag) = overlap_diag {
@@ -1997,6 +2057,24 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         whole_template_used: &IndexSet<ClassDeclaration>,
         pipes: &IndexMap<String, PipeMeta>,
     ) -> Result<ComponentDeclarations, FatalDiagnosticError> {
+        Self::compute_declarations_with_emitter(
+            self.ref_emitter,
+            node,
+            context,
+            all_dependencies,
+            whole_template_used,
+            pipes,
+        )
+    }
+
+    fn compute_declarations_with_emitter(
+        ref_emitter: &ReferenceEmitter<'_>,
+        node: &ClassDeclaration,
+        context: P<SourceFile>,
+        all_dependencies: &[AnyScopeDep],
+        whole_template_used: &IndexSet<ClassDeclaration>,
+        pipes: &IndexMap<String, PipeMeta>,
+    ) -> Result<ComponentDeclarations, FatalDiagnosticError> {
         let mut declarations: ComponentDeclarations = IndexMap::new();
 
         for dep in all_dependencies {
@@ -2014,8 +2092,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                         continue;
                     };
                     let emitted =
-                        self.ref_emitter
-                            .emit(&d.r#ref.to_erased(), context, ImportFlags::None);
+                        ref_emitter.emit(&d.r#ref.to_erased(), context, ImportFlags::None);
                     let emitted = assert_successful_reference_emit(
                         emitted,
                         node.name_node,
@@ -2043,8 +2120,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 }
                 AnyScopeDep::NgModule(m) => {
                     let emitted =
-                        self.ref_emitter
-                            .emit(&m.r#ref.to_erased(), context, ImportFlags::None);
+                        ref_emitter.emit(&m.r#ref.to_erased(), context, ImportFlags::None);
                     let emitted =
                         assert_successful_reference_emit(emitted, node.name_node, "NgModule")?;
                     declarations.insert(
@@ -2067,7 +2143,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             {
                 continue;
             }
-            let emitted = self.ref_emitter.emit(
+            let emitted = ref_emitter.emit(
                 &pipe_meta.r#ref.to_erased(),
                 context,
                 ImportFlags::None,
@@ -2611,32 +2687,35 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         &self,
         node: &ClassDeclaration,
         analysis: &ComponentAnalysisData,
+        scope_is_clean_standalone: bool,
     ) -> Option<Vec<NgDiagnostic>> {
         let mut diagnostics: Vec<NgDiagnostic> = Vec::new();
 
-        if let (Some(resolved_imps), Some(raw_imps)) =
-            (&analysis.resolved_imports, analysis.raw_imports)
-        {
-            diagnostics.extend(validate_standalone_imports(
-                resolved_imps,
-                Some(raw_imps),
-                self.meta_reader,
-                self.scope_reader,
-                false,
-            ));
-        }
+        if !scope_is_clean_standalone {
+            if let (Some(resolved_imps), Some(raw_imps)) =
+                (&analysis.resolved_imports, analysis.raw_imports)
+            {
+                diagnostics.extend(validate_standalone_imports(
+                    resolved_imps,
+                    Some(raw_imps),
+                    self.meta_reader,
+                    self.scope_reader,
+                    false,
+                ));
+            }
 
-        if let (Some(resolved_def_imps), Some(raw_def_imps)) = (
-            &analysis.resolved_deferred_imports,
-            analysis.raw_deferred_imports,
-        ) {
-            diagnostics.extend(validate_standalone_imports(
-                resolved_def_imps,
-                Some(raw_def_imps),
-                self.meta_reader,
-                self.scope_reader,
-                true,
-            ));
+            if let (Some(resolved_def_imps), Some(raw_def_imps)) = (
+                &analysis.resolved_deferred_imports,
+                analysis.raw_deferred_imports,
+            ) {
+                diagnostics.extend(validate_standalone_imports(
+                    resolved_def_imps,
+                    Some(raw_def_imps),
+                    self.meta_reader,
+                    self.scope_reader,
+                    true,
+                ));
+            }
         }
 
         if let (Some(prov_req), Some(Expression::WrappedNode(wrapped))) = (
@@ -2975,7 +3054,7 @@ fn create_matcher_from_scope(scope: &ComponentScope) -> SelectorMatcher<Vec<Dire
     matcher
 }
 
-fn remove_deferrable_types_from_class_metadata(
+pub(crate) fn remove_deferrable_types_from_class_metadata(
     class_metadata: &mut ngrs_compiler::render3::r3_class_metadata_compiler::R3ClassMetadata,
     deferrable_types: &[R3DeferPerComponentDependency],
 ) {
@@ -3392,35 +3471,16 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 meta.foreign_imports = foreign_imports;
 
                 let streaming_shell = (!self.options.enable_hmr).then(|| {
-                    let fac = compile_ng_factory_def_field(&to_factory_metadata(
-                        &analysis.meta.directive,
-                        FactoryTarget::Component,
-                    ));
-                    let mut class_meta_data = analysis.class_metadata.clone();
-                    if let (Some(cm), Some(def_deps)) =
-                        (&mut class_meta_data, &per_component_deferred_deps)
-                    {
-                        remove_deferrable_types_from_class_metadata(cm, def_deps);
-                    }
                     let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
-                    let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
-                        compile_component_class_metadata(cm, per_component_deferred_deps.as_deref())
-                            .to_stmt()
-                    });
-                    let debug_info_stmt = analysis
-                        .class_debug_info
-                        .as_ref()
-                        .map(|di| compile_class_debug_info(di).to_stmt());
                     let deferrable_imports = if self.can_defer_deps() {
                         self.deferred_symbol_tracker
-                            .map(|t| t.borrow().get_deferrable_import_decls())
+                            .and_then(|t| t.borrow().get_deferrable_import_decls_for_node(node.node))
                     } else {
                         None
                     };
-                    crate::transform::api::StreamingComponentShell {
-                        fac,
-                        class_metadata_stmt,
-                        debug_info_stmt,
+                    crate::transform::api::StreamingComponentShell::Deferred {
+                        class_metadata: analysis.class_metadata.clone(),
+                        class_debug_info: analysis.class_debug_info.clone(),
                         input_transform_fields,
                         deferrable_imports: deferrable_imports.map(|s| s.into_iter().collect()),
                     }
@@ -3451,35 +3511,16 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                 meta.foreign_imports = foreign_imports;
 
                 let streaming_shell = (!self.options.enable_hmr).then(|| {
-                    let fac = compile_ng_factory_def_field(&to_factory_metadata(
-                        &analysis.meta.directive,
-                        FactoryTarget::Component,
-                    ));
-                    let mut class_meta_data = analysis.class_metadata.clone();
-                    if let (Some(cm), Some(def_types)) =
-                        (&mut class_meta_data, &per_component_deferred_deps)
-                    {
-                        remove_deferrable_types_from_class_metadata(cm, def_types);
-                    }
                     let input_transform_fields = compile_input_transform_fields(&analysis.inputs);
-                    let class_metadata_stmt = class_meta_data.as_ref().map(|cm| {
-                        compile_component_class_metadata(cm, per_component_deferred_deps.as_deref())
-                            .to_stmt()
-                    });
-                    let debug_info_stmt = analysis
-                        .class_debug_info
-                        .as_ref()
-                        .map(|di| compile_class_debug_info(di).to_stmt());
                     let deferrable_imports = if self.can_defer_deps() {
                         self.deferred_symbol_tracker
-                            .map(|t| t.borrow().get_deferrable_import_decls())
+                            .and_then(|t| t.borrow().get_deferrable_import_decls_for_node(node.node))
                     } else {
                         None
                     };
-                    crate::transform::api::StreamingComponentShell {
-                        fac,
-                        class_metadata_stmt,
-                        debug_info_stmt,
+                    crate::transform::api::StreamingComponentShell::Deferred {
+                        class_metadata: analysis.class_metadata.clone(),
+                        class_debug_info: analysis.class_debug_info.clone(),
                         input_transform_fields,
                         deferrable_imports: deferrable_imports.map(|s| s.into_iter().collect()),
                     }
@@ -3693,7 +3734,12 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         }
 
         crate::core::compiler::log_phase("    03a1_scan_decorators", &mut prep_t);
-        if !resource_requests.is_empty() {
+
+        let par_ctx =
+            ctx.filter(|c| c.can_full_preanalyze && !self.resource_loader.can_preprocess());
+        let direct_par_loader = par_ctx.and_then(|c| c.par_resource_loader);
+
+        if direct_par_loader.is_none() && !resource_requests.is_empty() {
             preload_resources(&resource_requests);
         }
         crate::core::compiler::log_phase("    03a2_preload_resources", &mut prep_t);
@@ -3702,7 +3748,189 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             return;
         }
 
-        let par_ctx = ctx.filter(|c| c.can_full_preanalyze && !self.resource_loader.can_preprocess());
+        let extract_opts = self.options.extract_template_options();
+        let preserve_ws = self.options.default_preserve_whitespaces;
+        let handler_opts = &self.options;
+        let import_tracker = self.import_tracker;
+        let default_selector = self
+            .element_schema_registry
+            .get_default_component_element_name();
+
+        if let (Some(pctx), Some(par_loader)) = (par_ctx, direct_par_loader) {
+            let noop_refs = super::super::ng_module::handler::NoopReferencesRegistry;
+            let chunk_size = (pending_components.len() / 8).max(1);
+            let mut item_slots: Vec<Option<PendingComponent>> =
+                pending_components.into_iter().map(Some).collect();
+            let outputs: Vec<PreparseWorkerOutput> = tsrs_compiler::worker_pool().install(|| {
+                item_slots
+                    .par_chunks_mut(chunk_size)
+                    .flat_map_iter(|chunk| {
+                        tsrs_ast::use_id_blocks();
+                        let dep_tracker_dyn = pctx.dep_tracker.map(|d| d as &dyn DependencyTracker);
+                        let is_ephemeral = dep_tracker_dyn.is_none();
+                        let ephemeral_loader = super::resources::EphemeralResourceLoader(par_loader);
+                        let active_loader: &dyn ComponentResourceLoader = if is_ephemeral {
+                            &ephemeral_loader
+                        } else {
+                            par_loader
+                        };
+                        let evaluator = PartialEvaluator::new(pctx.reflector, dep_tracker_dyn);
+                        let ref_emitter = (pctx.make_ref_emitter)();
+                        let mut chunk_out = Vec::with_capacity(chunk.len());
+                        for slot in chunk {
+                            let Some(item) = slot.take() else {
+                                continue;
+                            };
+                            let (
+                                declaration,
+                                source_mapping,
+                                source_str,
+                                range,
+                                escaped_string,
+                                source_map_url,
+                                content,
+                            ) = match item.tpl {
+                                PendingTemplateKind::External { url, expr } => {
+                                    let Ok((resolved_url, template_content)) =
+                                        active_loader.resolve_and_load(&url, &item.containing_file)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(tracker) = dep_tracker_dyn {
+                                        tracker.add_resource_dependency(
+                                            item.sf,
+                                            &super::resources::safe_abs_path(&resolved_url),
+                                        );
+                                    }
+                                    let decl = super::resources::TemplateDeclaration::External(
+                                        super::resources::ExternalTemplateDeclaration {
+                                            common: super::resources::CommonTemplateDeclaration {
+                                                preserve_whitespaces: preserve_ws,
+                                                template_url: url,
+                                                resolved_template_url: resolved_url.clone(),
+                                            },
+                                            template_url_expression: expr,
+                                        },
+                                    );
+                                    let mapping = SourceMapping::External {
+                                        component_class: item.clazz.clone(),
+                                        node: expr,
+                                        template: template_content.clone(),
+                                        template_url: resolved_url.clone(),
+                                    };
+                                    (
+                                        decl,
+                                        mapping,
+                                        String::new(),
+                                        None,
+                                        false,
+                                        Some(resolved_url),
+                                        template_content,
+                                    )
+                                }
+                                PendingTemplateKind::Inline {
+                                    src_text,
+                                    range,
+                                    content,
+                                    expr,
+                                } => {
+                                    let decl = super::resources::TemplateDeclaration::Inline(
+                                        super::resources::InlineTemplateDeclaration {
+                                            common: super::resources::CommonTemplateDeclaration {
+                                                preserve_whitespaces: preserve_ws,
+                                                template_url: item.containing_file.clone(),
+                                                resolved_template_url: item.containing_file.clone(),
+                                            },
+                                            expression: expr,
+                                        },
+                                    );
+                                    let mapping = SourceMapping::Direct { node: expr };
+                                    (
+                                        decl,
+                                        mapping,
+                                        src_text,
+                                        range,
+                                        true,
+                                        Some(item.containing_file.clone()),
+                                        content,
+                                    )
+                                }
+                            };
+
+                            let src_ref = if source_str.is_empty() {
+                                content.as_str()
+                            } else {
+                                source_str.as_str()
+                            };
+                            let parsed_cmp = super::resources::parse_extracted_template(
+                                &declaration,
+                                src_ref,
+                                range,
+                                escaped_string,
+                                source_map_url.as_deref(),
+                                extract_opts,
+                            );
+                            let tpl_with_source = ParsedTemplateWithSource {
+                                parsed: parsed_cmp.parsed,
+                                nodes_arc: parsed_cmp.nodes_arc,
+                                diag_nodes: parsed_cmp.diag_nodes,
+                                file: parsed_cmp.file,
+                                content,
+                                source_mapping,
+                                declaration,
+                            };
+
+                            if !item.can_full_analyze
+                                || !tpl_with_source.parsed.style_urls.is_empty()
+                            {
+                                chunk_out.push(PreparseWorkerOutput::TemplateOnly(
+                                    item.clazz.node,
+                                    tpl_with_source,
+                                ));
+                                continue;
+                            }
+
+                            let full_res = analyze_component_parallel_worker(
+                                &item.clazz,
+                                &item.decorator,
+                                &item.containing_file,
+                                pctx.reflector,
+                                &evaluator,
+                                &ref_emitter,
+                                &noop_refs,
+                                dep_tracker_dyn,
+                                active_loader,
+                                import_tracker,
+                                handler_opts,
+                                default_selector,
+                                tpl_with_source,
+                            );
+                            chunk_out.push(PreparseWorkerOutput::FullAnalysis(
+                                item.clazz.node,
+                                full_res,
+                            ));
+                        }
+                        chunk_out
+                    })
+                    .collect()
+            });
+
+            crate::core::compiler::log_phase("    03a4_rayon_parse_templates", &mut prep_t);
+            let mut tpl_cache = self.preanalyze_template_cache.borrow_mut();
+            let mut full_cache = self.preanalyzed_full_cache.borrow_mut();
+            for out in outputs {
+                match out {
+                    PreparseWorkerOutput::TemplateOnly(decl_node, tpl) => {
+                        tpl_cache.insert(decl_node, tpl);
+                    }
+                    PreparseWorkerOutput::FullAnalysis(decl_node, full_res) => {
+                        full_cache.insert(decl_node, full_res);
+                    }
+                }
+            }
+            return;
+        }
+
         let mut frozen_loader = FrozenResourceLoader {
             resolved: rustc_hash::FxHashMap::default(),
             loaded: rustc_hash::FxHashMap::default(),
@@ -3725,19 +3953,27 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             }
         }
 
-        let extract_opts = self.options.extract_template_options();
-        let preserve_ws = self.options.default_preserve_whitespaces;
         let mut jobs: Vec<PreparseJob> = Vec::with_capacity(pending_components.len());
 
         for item in pending_components {
             match item.tpl {
                 PendingTemplateKind::External { url, expr } => {
-                    let Ok(resolved_url) =
-                        self.resource_loader.resolve(&url, &item.containing_file)
-                    else {
+                    let resolved_res = frozen_loader
+                        .resolved
+                        .get(&(url.clone(), item.containing_file.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            self.resource_loader.resolve(&url, &item.containing_file)
+                        });
+                    let Ok(resolved_url) = resolved_res else {
                         continue;
                     };
-                    let Ok(template_content) = self.resource_loader.load(&resolved_url) else {
+                    let loaded_res = frozen_loader
+                        .loaded
+                        .get(&resolved_url)
+                        .cloned()
+                        .unwrap_or_else(|| self.resource_loader.load(&resolved_url));
+                    let Ok(template_content) = loaded_res else {
                         continue;
                     };
                     if let Some(tracker) = self.dep_tracker {
@@ -3769,7 +4005,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                         containing_file: item.containing_file,
                         declaration: decl,
                         source_mapping: mapping,
-                        source_str: template_content.clone(),
+                        source_str: String::new(),
                         range: None,
                         escaped_string: false,
                         source_map_url: Some(resolved_url),
@@ -3819,28 +4055,34 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         }
 
         crate::core::compiler::log_phase("    03a3_prepare_jobs", &mut prep_t);
-        let handler_opts = &self.options;
-        let import_tracker = self.import_tracker;
-        let default_selector = self
-            .element_schema_registry
-            .get_default_component_element_name();
 
         let outputs: Vec<PreparseWorkerOutput> = tsrs_compiler::worker_pool().install(|| {
             if let Some(pctx) = par_ctx {
                 let noop_refs = super::super::ng_module::handler::NoopReferencesRegistry;
-                let chunk_size = (jobs.len() / 16).max(1);
-                jobs.par_chunks(chunk_size)
+                let chunk_size = (jobs.len() / 8).max(1);
+                let mut job_slots: Vec<Option<PreparseJob>> =
+                    jobs.into_iter().map(Some).collect();
+                job_slots
+                    .par_chunks_mut(chunk_size)
                     .flat_map_iter(|chunk| {
                         tsrs_ast::use_id_blocks();
                         let dep_tracker_dyn = pctx.dep_tracker.map(|d| d as &dyn DependencyTracker);
                         let evaluator = PartialEvaluator::new(pctx.reflector, dep_tracker_dyn);
                         let ref_emitter = (pctx.make_ref_emitter)();
                         let mut chunk_out = Vec::with_capacity(chunk.len());
-                        for job in chunk {
+                        for slot in chunk {
+                            let Some(job) = slot.take() else {
+                                continue;
+                            };
+                            let src_ref = if job.source_str.is_empty() {
+                                job.content.as_str()
+                            } else {
+                                job.source_str.as_str()
+                            };
                             let parsed_cmp = super::resources::parse_extracted_template(
                                 &job.declaration,
-                                &job.source_str,
-                                job.range.clone(),
+                                src_ref,
+                                job.range,
                                 job.escaped_string,
                                 job.source_map_url.as_deref(),
                                 job.extract_opts,
@@ -3850,9 +4092,9 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                 nodes_arc: parsed_cmp.nodes_arc,
                                 diag_nodes: parsed_cmp.diag_nodes,
                                 file: parsed_cmp.file,
-                                content: job.content.clone(),
-                                source_mapping: job.source_mapping.clone(),
-                                declaration: job.declaration.clone(),
+                                content: job.content,
+                                source_mapping: job.source_mapping,
+                                declaration: job.declaration,
                             };
 
                             if !job.can_full_analyze
@@ -3889,9 +4131,14 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             } else {
                 jobs.into_par_iter()
                     .map(|job| {
+                        let src_ref = if job.source_str.is_empty() {
+                            job.content.as_str()
+                        } else {
+                            job.source_str.as_str()
+                        };
                         let parsed_cmp = super::resources::parse_extracted_template(
                             &job.declaration,
-                            &job.source_str,
+                            src_ref,
                             job.range,
                             job.escaped_string,
                             job.source_map_url.as_deref(),
@@ -4072,14 +4319,18 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
     }
 
     fn preresolve_components_parallel(&self, items: &[(ClassDeclaration, &Self::Analysis)]) {
-        self.preresolve_components_parallel_with_scope(items, None);
+        self.preresolve_components_parallel_with_scope(items, None, None, None);
     }
 
-    fn preresolve_components_parallel_with_scope(
+    fn preresolve_components_parallel_with_scope<'r>(
         &self,
         items: &[(ClassDeclaration, &Self::Analysis)],
         par_scope_reader: Option<&(dyn ComponentScopeReader + Sync)>,
+        par_tc_scope_reg: Option<&(dyn TypeCheckScopeLookup + Sync)>,
+        make_ref_emitter: Option<&'r (dyn Fn() -> ReferenceEmitter<'r> + Sync)>,
     ) {
+        use ngrs_compiler::render3::view::t2_api::{HostTarget, MatchSource, Target, TargetBinder};
+        use ngrs_compiler::render3::view::t2_binder::R3TargetBinder;
         use rayon::prelude::*;
 
         struct PreresolveJob {
@@ -4098,19 +4349,422 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
 
         let enable_hmr = self.options.enable_hmr;
         let use_poisoned = self.options.use_poisoned_data;
+        let type_check_host_bindings = self.options.type_check_host_bindings;
 
-        let computed: Vec<(ClassDeclaration, (ResolvedComponentDeps, Option<NgDiagnostic>))> =
-            if let Some(par_scope) = par_scope_reader {
-                tsrs_compiler::worker_pool().install(|| {
-                    items
-                        .par_iter()
-                        .filter_map(|(clazz, analysis)| {
+        if let Some(par_scope) = par_scope_reader {
+            let chunk_size = (items.len() / 8).max(1);
+            let fused: Vec<(
+                ClassDeclaration,
+                (
+                    Option<ComponentScope>,
+                    ResolvedComponentDeps,
+                    Option<NgDiagnostic>,
+                    Option<Result<ComponentDeclarations, FatalDiagnosticError>>,
+                    Option<bool>,
+                ),
+                Option<PreboundTcbEntry>,
+            )> = tsrs_compiler::worker_pool().install(|| {
+                items
+                    .par_chunks(chunk_size)
+                    .flat_map_iter(|chunk| {
+                        tsrs_ast::use_id_blocks();
+                        let ref_emitter_opt = make_ref_emitter.map(|f| f());
+                        let mut chunk_out = Vec::with_capacity(chunk.len());
+                        for (clazz, analysis) in chunk {
                             if analysis.is_poisoned && !use_poisoned {
-                                return None;
+                                continue;
                             }
-                            tsrs_ast::use_id_blocks();
-                            let scope = par_scope.get_scope_for_component(clazz)?;
-                            let out = compute_component_dependencies_pure(
+                            let Some(scope) = par_scope.get_scope_for_component(clazz) else {
+                                continue;
+                            };
+
+                            if let Some(par_tc_reg) = par_tc_scope_reg
+                                && tsrs_ast::is_class_declaration(clazz.node)
+                            {
+                                let host_el = type_check_host_bindings
+                                    .then(|| {
+                                        ngrs_compiler::typecheck::create_host_element(
+                                            ngrs_compiler::typecheck::HostElementOwnerType::Component,
+                                            analysis.meta.directive.selector.as_deref(),
+                                            super::super::directive::shared::create_source_span(
+                                                clazz.name_node,
+                                            ),
+                                            &analysis.host_binding_nodes.host_object_literal_bindings,
+                                            &analysis.host_binding_nodes.host_binding_decorators,
+                                            &analysis.host_binding_nodes.host_listener_decorators,
+                                        )
+                                    })
+                                    .flatten();
+                                let has_foreign_imports = analysis
+                                    .foreign_imports
+                                    .as_ref()
+                                    .is_some_and(|v| !v.is_empty());
+                                let mut prepared_scope = par_tc_reg
+                                    .prepare_type_check_scope_with_options(
+                                        &Reference::new(clazz.clone()),
+                                        Some(scope.clone()),
+                                        host_el.is_some(),
+                                        has_foreign_imports,
+                                    );
+                                if !prepared_scope.is_poisoned || use_poisoned {
+                                    let host_ctx = host_el.map(|he| {
+                                        crate::typecheck::api::HostBindingsContext {
+                                            node: he,
+                                            directives: prepared_scope
+                                                .directives_on_host
+                                                .take()
+                                                .unwrap_or_default(),
+                                            source_mapping:
+                                                crate::typecheck::api::TemplateSourceMapping::Direct {
+                                                    node: clazz.name_node,
+                                                },
+                                        }
+                                    });
+                                    let matcher = prepared_scope.take_selector_matcher();
+                                    let binder = R3TargetBinder::new(
+                                        matcher.as_ref(),
+                                        prepared_scope.t2_foreign_matcher.as_ref(),
+                                    );
+                                    let target = Target {
+                                        template: Some(std::sync::Arc::clone(
+                                            &analysis.template.diag_nodes,
+                                        )),
+                                        host: host_ctx.as_ref().map(|h| HostTarget {
+                                            node: h.node.clone(),
+                                            directives: h.directives.clone(),
+                                        }),
+                                    };
+                                    let bound_concrete = binder.bind(target);
+                                    let has_explicit_defer = matches!(
+                                        &scope,
+                                        ComponentScope::Standalone(st)
+                                            if !st.deferred_dependencies.is_empty()
+                                    );
+                                    let can_derive_deps_from_tcb = !has_explicit_defer
+                                        && !prepared_scope.is_poisoned
+                                        && analysis.template.parsed.errors.is_none()
+                                        && bound_concrete.get_defer_blocks().is_empty();
+
+                                    if can_derive_deps_from_tcb
+                                        && let Some(re) = ref_emitter_opt.as_ref()
+                                        && let Some(ctx_sf) = get_source_file(clazz.node)
+                                    {
+                                        // Zero-clone fast path: borrow `&DirectiveMeta` / `&PipeMeta`
+                                        // directly from `&scope` without cloning `Box<DirectiveMeta>`
+                                        // or `PipeMeta` maps!
+                                        let mut pipes_ref: IndexMap<&str, &PipeMeta> =
+                                            IndexMap::new();
+                                        match &scope {
+                                            ComponentScope::NgModule(mod_scope) => {
+                                                for dep in &mod_scope.compilation.dependencies {
+                                                    if let crate::scope::ScopeDependency::Pipe(p) =
+                                                        dep
+                                                        && let Some(name) = p.name.as_deref()
+                                                    {
+                                                        pipes_ref.insert(name, p);
+                                                    }
+                                                }
+                                            }
+                                            ComponentScope::Standalone(st_scope) => {
+                                                for dep in &st_scope.dependencies {
+                                                    if let StandaloneScopeDependency::Pipe(p) = dep
+                                                        && let Some(name) = p.name.as_deref()
+                                                    {
+                                                        pipes_ref.insert(name, p);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        let mut eagerly_used: IndexSet<ClassDeclaration> =
+                                            IndexSet::new();
+                                        if enable_hmr {
+                                            let record_hmr_dep = |dep_node: &ClassDeclaration,
+                                                                  eagerly_used: &mut IndexSet<ClassDeclaration>| {
+                                                if dep_node != clazz {
+                                                    eagerly_used.insert(dep_node.clone());
+                                                } else if bound_concrete
+                                                    .get_eagerly_used_directives()
+                                                    .iter()
+                                                    .any(|curr| {
+                                                        curr.match_source == MatchSource::Selector
+                                                            && curr.r#ref.node == *clazz
+                                                    })
+                                                {
+                                                    eagerly_used.insert(clazz.clone());
+                                                }
+                                            };
+                                            match &scope {
+                                                ComponentScope::NgModule(mod_scope) => {
+                                                    for dep in &mod_scope.compilation.dependencies {
+                                                        record_hmr_dep(
+                                                            &dep.ref_().node,
+                                                            &mut eagerly_used,
+                                                        );
+                                                    }
+                                                }
+                                                ComponentScope::Standalone(st_scope) => {
+                                                    for dep in &st_scope.dependencies {
+                                                        record_hmr_dep(
+                                                            &dep.ref_().node,
+                                                            &mut eagerly_used,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            for dir in bound_concrete.get_eagerly_used_directives() {
+                                                if dir.match_source == MatchSource::Selector {
+                                                    eagerly_used.insert(dir.r#ref.node.clone());
+                                                }
+                                            }
+                                            for pipe_name in bound_concrete.get_eagerly_used_pipes() {
+                                                if let Some(pipe_meta) =
+                                                    pipes_ref.get(pipe_name.as_str())
+                                                {
+                                                    eagerly_used.insert(pipe_meta.r#ref.node.clone());
+                                                }
+                                            }
+                                        }
+
+                                        let mut has_dir_deps = !analysis.meta.directive.is_standalone;
+                                        let mut emit_decls = || -> Result<
+                                            ComponentDeclarations,
+                                            FatalDiagnosticError,
+                                        > {
+                                            let mut declarations: ComponentDeclarations =
+                                                IndexMap::new();
+                                            let emit_dir = |d: &DirectiveMeta,
+                                                            declarations: &mut ComponentDeclarations,
+                                                            has_dir_deps: &mut bool|
+                                             -> Result<(), FatalDiagnosticError> {
+                                                if !eagerly_used.contains(&d.r#ref.node) {
+                                                    return Ok(());
+                                                }
+                                                *has_dir_deps = true;
+                                                if declarations.contains_key(&d.r#ref.node)
+                                                    || d.match_source != MatchSource::Selector
+                                                {
+                                                    return Ok(());
+                                                }
+                                                let Some(selector) = d.selector.clone() else {
+                                                    return Ok(());
+                                                };
+                                                let emitted = re.emit(
+                                                    &d.r#ref.to_erased(),
+                                                    ctx_sf,
+                                                    ImportFlags::None,
+                                                );
+                                                let emitted = assert_successful_reference_emit(
+                                                    emitted,
+                                                    clazz.name_node,
+                                                    if d.is_component {
+                                                        "component"
+                                                    } else {
+                                                        "directive"
+                                                    },
+                                                )?;
+                                                declarations.insert(
+                                                    d.r#ref.node.clone(),
+                                                    AnyUsedType::Directive(UsedDirective {
+                                                        meta: R3DirectiveDependencyMetadata {
+                                                            r#type: emitted.expression,
+                                                            selector,
+                                                            inputs: d.inputs.property_names(),
+                                                            outputs: d.outputs.property_names(),
+                                                            export_as: d.export_as.clone(),
+                                                            is_component: d.is_component,
+                                                        },
+                                                        r#ref: d.r#ref.clone(),
+                                                        imported_file: emitted.imported_file,
+                                                    }),
+                                                );
+                                                Ok(())
+                                            };
+                                            match &scope {
+                                                ComponentScope::NgModule(mod_scope) => {
+                                                    for dep in &mod_scope.compilation.dependencies {
+                                                        if let crate::scope::ScopeDependency::Directive(d) = dep {
+                                                            emit_dir(
+                                                                d,
+                                                                &mut declarations,
+                                                                &mut has_dir_deps,
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
+                                                ComponentScope::Standalone(st_scope) => {
+                                                    for dep in &st_scope.dependencies {
+                                                        match dep {
+                                                            StandaloneScopeDependency::Directive(d) => {
+                                                                emit_dir(
+                                                                    d,
+                                                                    &mut declarations,
+                                                                    &mut has_dir_deps,
+                                                                )?;
+                                                            }
+                                                            StandaloneScopeDependency::NgModule(m) => {
+                                                                if eagerly_used.contains(&m.r#ref.node) {
+                                                                    has_dir_deps = true;
+                                                                }
+                                                                if declarations.contains_key(&m.r#ref.node) {
+                                                                    continue;
+                                                                }
+                                                                let emitted = re.emit(
+                                                                    &m.r#ref.to_erased(),
+                                                                    ctx_sf,
+                                                                    ImportFlags::None,
+                                                                );
+                                                                let emitted =
+                                                                    assert_successful_reference_emit(
+                                                                        emitted,
+                                                                        clazz.name_node,
+                                                                        "NgModule",
+                                                                    )?;
+                                                                declarations.insert(
+                                                                    m.r#ref.node.clone(),
+                                                                    AnyUsedType::NgModule(UsedNgModule {
+                                                                        meta: R3NgModuleDependencyMetadata {
+                                                                            r#type: emitted.expression,
+                                                                        },
+                                                                        imported_file: emitted.imported_file,
+                                                                    }),
+                                                                );
+                                                            }
+                                                            StandaloneScopeDependency::Pipe(_) => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            for (&local_name, &pipe_meta) in &pipes_ref {
+                                                if !eagerly_used.contains(&pipe_meta.r#ref.node)
+                                                    || declarations.contains_key(&pipe_meta.r#ref.node)
+                                                {
+                                                    continue;
+                                                }
+                                                let emitted = re.emit(
+                                                    &pipe_meta.r#ref.to_erased(),
+                                                    ctx_sf,
+                                                    ImportFlags::None,
+                                                );
+                                                let emitted = assert_successful_reference_emit(
+                                                    emitted,
+                                                    clazz.name_node,
+                                                    "pipe",
+                                                )?;
+                                                declarations.insert(
+                                                    pipe_meta.r#ref.node.clone(),
+                                                    AnyUsedType::Pipe(UsedPipe {
+                                                        meta: R3PipeDependencyMetadata {
+                                                            r#type: emitted.expression,
+                                                            name: local_name.to_owned(),
+                                                        },
+                                                        r#ref: pipe_meta.r#ref.clone(),
+                                                        imported_file: emitted.imported_file,
+                                                    }),
+                                                );
+                                            }
+                                            Ok(declarations)
+                                        };
+                                        let pre_decls = Some(emit_decls());
+                                        let slim_deps = ResolvedComponentDeps {
+                                            all_dependencies: Vec::new(),
+                                            eagerly_used,
+                                            whole_template_used: IndexSet::new(),
+                                            defer_blocks: Vec::new(),
+                                            pipes: IndexMap::new(),
+                                        };
+                                        let bound_target: std::sync::Arc<
+                                            dyn ngrs_compiler::render3::view::t2_api::BoundTarget<
+                                                    DirectiveMeta,
+                                                > + Send
+                                                + Sync,
+                                        > = std::sync::Arc::new(bound_concrete);
+
+                                        chunk_out.push((
+                                            clazz.clone(),
+                                            (
+                                                Some(scope),
+                                                slim_deps,
+                                                None,
+                                                pre_decls,
+                                                Some(has_dir_deps),
+                                            ),
+                                            Some(PreboundTcbEntry {
+                                                bound_target,
+                                                pipes: prepared_scope.pipes,
+                                                schemas: prepared_scope.schemas,
+                                                host_ctx,
+                                            }),
+                                        ));
+                                        continue;
+                                    }
+
+                                    let (mut resolved_deps, overlap_diag) =
+                                        compute_component_dependencies_pure(
+                                            clazz,
+                                            analysis.meta.directive.is_standalone,
+                                            enable_hmr,
+                                            analysis.raw_deferred_imports,
+                                            analysis.foreign_imports.as_deref(),
+                                            std::sync::Arc::clone(&analysis.meta.template.nodes),
+                                            &scope,
+                                        );
+                                    let pre_decls = ref_emitter_opt.as_ref().and_then(|re| {
+                                        let ctx_sf = get_source_file(clazz.node)?;
+                                        Some(Self::compute_declarations_with_emitter(
+                                            re,
+                                            clazz,
+                                            ctx_sf,
+                                            &resolved_deps.all_dependencies,
+                                            &resolved_deps.whole_template_used,
+                                            &resolved_deps.pipes,
+                                        ))
+                                    });
+                                    let pre_has_dirs = pre_decls.is_some().then(|| {
+                                        let has = !analysis.meta.directive.is_standalone
+                                            || resolved_deps.all_dependencies.iter().any(|dep| {
+                                                matches!(
+                                                    dep.kind(),
+                                                    MetaKind::Directive | MetaKind::NgModule
+                                                ) && resolved_deps
+                                                    .whole_template_used
+                                                    .contains(&dep.ref_().node)
+                                            });
+                                        resolved_deps.all_dependencies = Vec::new();
+                                        resolved_deps.pipes = IndexMap::new();
+                                        resolved_deps.whole_template_used = IndexSet::new();
+                                        has
+                                    });
+
+                                    let bound_target: std::sync::Arc<
+                                        dyn ngrs_compiler::render3::view::t2_api::BoundTarget<
+                                                DirectiveMeta,
+                                            > + Send
+                                            + Sync,
+                                    > = std::sync::Arc::new(bound_concrete);
+
+                                    chunk_out.push((
+                                        clazz.clone(),
+                                        (
+                                            Some(scope),
+                                            resolved_deps,
+                                            overlap_diag,
+                                            pre_decls,
+                                            pre_has_dirs,
+                                        ),
+                                        Some(PreboundTcbEntry {
+                                            bound_target,
+                                            pipes: prepared_scope.pipes,
+                                            schemas: prepared_scope.schemas,
+                                            host_ctx,
+                                        }),
+                                    ));
+                                    continue;
+                                }
+                            }
+
+                            let (mut resolved_deps, overlap_diag) = compute_component_dependencies_pure(
                                 clazz,
                                 analysis.meta.directive.is_standalone,
                                 enable_hmr,
@@ -4119,50 +4773,107 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                 std::sync::Arc::clone(&analysis.meta.template.nodes),
                                 &scope,
                             );
-                            Some((clazz.clone(), out))
-                        })
-                        .collect()
-                })
-            } else {
-                let mut jobs: Vec<PreresolveJob> = Vec::with_capacity(items.len());
-                for (clazz, analysis) in items {
-                    if analysis.is_poisoned && !use_poisoned {
-                        continue;
-                    }
-                    let Some(scope) = self.scope_reader.get_scope_for_component(clazz) else {
-                        continue;
-                    };
-                    jobs.push(PreresolveJob {
-                        clazz: clazz.clone(),
-                        is_standalone: analysis.meta.directive.is_standalone,
-                        enable_hmr,
-                        raw_deferred_imports: analysis.raw_deferred_imports,
-                        foreign_imports: analysis.foreign_imports.clone(),
-                        template_nodes: std::sync::Arc::clone(&analysis.meta.template.nodes),
-                        scope,
-                    });
+                            let pre_decls = ref_emitter_opt.as_ref().and_then(|re| {
+                                let ctx_sf = get_source_file(clazz.node)?;
+                                Some(Self::compute_declarations_with_emitter(
+                                    re,
+                                    clazz,
+                                    ctx_sf,
+                                    &resolved_deps.all_dependencies,
+                                    &resolved_deps.whole_template_used,
+                                    &resolved_deps.pipes,
+                                ))
+                            });
+                            let pre_has_dirs = pre_decls.is_some().then(|| {
+                                let has = !analysis.meta.directive.is_standalone
+                                    || resolved_deps.all_dependencies.iter().any(|dep| {
+                                        matches!(
+                                            dep.kind(),
+                                            MetaKind::Directive | MetaKind::NgModule
+                                        ) && resolved_deps
+                                            .whole_template_used
+                                            .contains(&dep.ref_().node)
+                                    });
+                                resolved_deps.all_dependencies = Vec::new();
+                                resolved_deps.pipes = IndexMap::new();
+                                resolved_deps.whole_template_used = IndexSet::new();
+                                has
+                            });
+                            chunk_out.push((
+                                clazz.clone(),
+                                (
+                                    Some(scope),
+                                    resolved_deps,
+                                    overlap_diag,
+                                    pre_decls,
+                                    pre_has_dirs,
+                                ),
+                                None,
+                            ));
+                        }
+                        chunk_out
+                    })
+                    .collect()
+            });
+
+            let mut deps_cache = self.preresolved_deps_cache.borrow_mut();
+            let mut tcb_cache = self.prebound_tcb_cache.borrow_mut();
+            for (clazz, deps_res, tcb_opt) in fused {
+                if let Some(tcb_entry) = tcb_opt {
+                    tcb_cache.insert(clazz.clone(), tcb_entry);
                 }
-                if jobs.len() <= 4 {
-                    return;
-                }
-                tsrs_compiler::worker_pool().install(|| {
-                    jobs.into_par_iter()
-                        .map(|job| {
-                            tsrs_ast::use_id_blocks();
-                            let out = compute_component_dependencies_pure(
-                                &job.clazz,
-                                job.is_standalone,
-                                job.enable_hmr,
-                                job.raw_deferred_imports,
-                                job.foreign_imports.as_deref(),
-                                job.template_nodes,
-                                &job.scope,
-                            );
-                            (job.clazz, out)
-                        })
-                        .collect()
-                })
+                deps_cache.insert(clazz, deps_res);
+            }
+            return;
+        }
+
+        let mut jobs: Vec<PreresolveJob> = Vec::with_capacity(items.len());
+        for (clazz, analysis) in items {
+            if analysis.is_poisoned && !use_poisoned {
+                continue;
+            }
+            let Some(scope) = self.scope_reader.get_scope_for_component(clazz) else {
+                continue;
             };
+            jobs.push(PreresolveJob {
+                clazz: clazz.clone(),
+                is_standalone: analysis.meta.directive.is_standalone,
+                enable_hmr,
+                raw_deferred_imports: analysis.raw_deferred_imports,
+                foreign_imports: analysis.foreign_imports.clone(),
+                template_nodes: std::sync::Arc::clone(&analysis.meta.template.nodes),
+                scope,
+            });
+        }
+        if jobs.len() <= 4 {
+            return;
+        }
+        let computed: Vec<(
+            ClassDeclaration,
+            (
+                Option<ComponentScope>,
+                ResolvedComponentDeps,
+                Option<NgDiagnostic>,
+                Option<Result<ComponentDeclarations, FatalDiagnosticError>>,
+                Option<bool>,
+            ),
+        )> = tsrs_compiler::worker_pool().install(|| {
+            jobs.into_par_iter()
+                .map(|job| {
+                    tsrs_ast::use_id_blocks();
+                    let (deps, diag) = compute_component_dependencies_pure(
+                        &job.clazz,
+                        job.is_standalone,
+                        job.enable_hmr,
+                        job.raw_deferred_imports,
+                        job.foreign_imports.as_deref(),
+                        job.template_nodes,
+                        &job.scope,
+                    );
+                    (job.clazz, (Some(job.scope), deps, diag, None, None))
+                })
+                .collect()
+        });
 
         let mut cache = self.preresolved_deps_cache.borrow_mut();
         for (clazz, res) in computed {
@@ -4193,6 +4904,19 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
         if self.options.compilation_mode == CompilationMode::Local || items.len() <= 4 {
             return;
         }
+
+        let remaining_items: Vec<(ClassDeclaration, &Self::Analysis)> = {
+            let existing = self.prebound_tcb_cache.borrow();
+            items
+                .iter()
+                .filter(|(clazz, _)| !existing.contains_key(clazz))
+                .map(|(clazz, analysis)| (clazz.clone(), *analysis))
+                .collect()
+        };
+        if remaining_items.len() <= 4 {
+            return;
+        }
+        let items = remaining_items.as_slice();
 
         let use_poisoned = self.options.use_poisoned_data;
 
@@ -4502,16 +5226,62 @@ fn analyze_component_parallel_worker<H: ReflectionHost + ?Sized>(
         }
 
         if let Some(expr) = raw_imports {
-            let mwp_resolver = create_module_with_providers_resolver(reflector, options.is_core);
-            let ffr = create_forward_ref_resolver(options.is_core);
-            let import_resolvers = combine_resolvers(vec![&mwp_resolver, &ffr]);
-            let imported = evaluator.evaluate_with_resolver(expr, Some(&import_resolvers));
-            if let Some(fatal) = mwp_resolver.take_fatal_error() {
-                return Err(fatal);
+            let mut fast_cached_ok = false;
+            if is_array_literal_expression(expr) {
+                let elems = expr.as_array_literal_expression().elements().nodes();
+                if elems.iter().all(|&el| tsrs_ast::is_identifier(el)) {
+                    let mut fast_vals = Vec::with_capacity(elems.len());
+                    let mut all_cls_or_arr = true;
+                    for &el in elems {
+                        let v = evaluator.evaluate(el);
+                        match &v {
+                            crate::partial_evaluator::ResolvedValue::Reference(r)
+                                if reflector.is_class(r.node) =>
+                            {
+                                fast_vals.push(v);
+                            }
+                            crate::partial_evaluator::ResolvedValue::Array(arr)
+                                if arr.iter().all(|item| {
+                                    matches!(
+                                        item,
+                                        crate::partial_evaluator::ResolvedValue::Reference(r)
+                                            if reflector.is_class(r.node)
+                                    )
+                                }) =>
+                            {
+                                fast_vals.push(v);
+                            }
+                            _ => {
+                                all_cls_or_arr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_cls_or_arr {
+                        let flat = validate_and_flatten_component_imports(
+                            &crate::partial_evaluator::ResolvedValue::Array(fast_vals),
+                            expr,
+                            false,
+                        );
+                        import_diags.extend(flat.diagnostics);
+                        resolved_imports = Some(flat.imports);
+                        fast_cached_ok = true;
+                    }
+                }
             }
-            let flat = validate_and_flatten_component_imports(&imported, expr, false);
-            import_diags.extend(flat.diagnostics);
-            resolved_imports = Some(flat.imports);
+            if !fast_cached_ok {
+                let mwp_resolver =
+                    create_module_with_providers_resolver(reflector, options.is_core);
+                let ffr = create_forward_ref_resolver(options.is_core);
+                let import_resolvers = combine_resolvers(vec![&mwp_resolver, &ffr]);
+                let imported = evaluator.evaluate_with_resolver(expr, Some(&import_resolvers));
+                if let Some(fatal) = mwp_resolver.take_fatal_error() {
+                    return Err(fatal);
+                }
+                let flat = validate_and_flatten_component_imports(&imported, expr, false);
+                import_diags.extend(flat.diagnostics);
+                resolved_imports = Some(flat.imports);
+            }
         }
 
         if !import_diags.is_empty() {

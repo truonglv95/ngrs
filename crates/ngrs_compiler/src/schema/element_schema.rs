@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::dom_security::{MATH_ML_NAMESPACE, SVG_NAMESPACE, check_security_context};
+use super::dom_security::{
+    MATH_ML_NAMESPACE, SVG_NAMESPACE, check_security_context, prop_has_any_security_context,
+};
 use super::security_context::SecurityContext;
 
 const BOOLEAN: &str = "boolean";
@@ -101,6 +103,11 @@ pub trait ElementSchemaRegistry {
         prop_name: &str,
         is_attribute: bool,
     ) -> SecurityContext;
+
+    #[inline]
+    fn has_non_none_security_context(&self, _prop_name: &str, _is_attribute: bool) -> bool {
+        true
+    }
 
     fn all_known_element_names(&self) -> Vec<String>;
 
@@ -509,13 +516,31 @@ fn is_ng_template(tag_name: &str) -> bool {
     split_ns_name(tag_name).1 == "ng-template"
 }
 
-fn normalize_tag_name(tag_name: &str) -> String {
+fn normalize_tag_name(tag_name: &str) -> Cow<'_, str> {
+    if !tag_name.starts_with(':') && !tag_name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(tag_name);
+    }
+    if !tag_name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let (ns, name) = split_ns_name(tag_name);
+        return match ns {
+            Some(ns) if ns == SVG_NAMESPACE || ns == MATH_ML_NAMESPACE => Cow::Borrowed(tag_name),
+            _ => Cow::Borrowed(name),
+        };
+    }
     let tag_name_lower = tag_name.to_ascii_lowercase();
     let (ns, name) = split_ns_name(&tag_name_lower);
     match ns {
-        Some(ns) if ns == SVG_NAMESPACE || ns == MATH_ML_NAMESPACE => format!(":{ns}:{name}"),
-        _ => name.to_owned(),
+        Some(ns) if ns == SVG_NAMESPACE || ns == MATH_ML_NAMESPACE => {
+            Cow::Owned(format!(":{ns}:{name}"))
+        }
+        _ => Cow::Owned(name.to_owned()),
     }
+}
+
+#[inline]
+fn starts_with_ascii_on(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].eq_ignore_ascii_case(&b'o') && bytes[1].eq_ignore_ascii_case(&b'n')
 }
 
 fn dash_case_to_camel_case(input: &str) -> String {
@@ -611,7 +636,7 @@ impl DomElementSchemaRegistry {
         let normalized_tag = normalize_tag_name(tag_name);
         let Some(element_properties) = parsed
             .schema
-            .get(normalized_tag.as_str())
+            .get(normalized_tag.as_ref())
             .or_else(|| parsed.schema.get("unknown"))
         else {
             return Vec::new();
@@ -628,12 +653,15 @@ impl DomElementSchemaRegistry {
         let normalized_tag = normalize_tag_name(tag_name);
         parsed
             .event_schema
-            .get(normalized_tag.as_str())
+            .get(normalized_tag.as_ref())
             .map_or_else(Vec::new, |events| events.iter().copied().collect())
     }
 
     pub fn is_known_event_of_any_element(&self, event_name: &str) -> bool {
         let parsed = parsed_schema();
+        if !event_name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return parsed.all_known_events.contains(event_name);
+        }
         let lower = event_name.to_ascii_lowercase();
         parsed.all_known_events.contains(lower.as_str())
     }
@@ -675,7 +703,7 @@ impl ElementSchemaRegistry for DomElementSchemaRegistry {
         let parsed = parsed_schema();
         let element_properties = parsed
             .schema
-            .get(normalized_tag.as_str())
+            .get(normalized_tag.as_ref())
             .or_else(|| parsed.schema.get("unknown"))
             .expect("schema must contain 'unknown'");
         element_properties.contains_key(prop_name)
@@ -707,7 +735,7 @@ impl ElementSchemaRegistry for DomElementSchemaRegistry {
             }
         }
 
-        parsed_schema().schema.contains_key(normalized_tag.as_str())
+        parsed_schema().schema.contains_key(normalized_tag.as_ref())
     }
 
     fn security_context(
@@ -725,6 +753,16 @@ impl ElementSchemaRegistry for DomElementSchemaRegistry {
 
         let (ns, name) = split_ns_name(element_name);
         check_security_context(name, mapped_prop, ns)
+    }
+
+    #[inline]
+    fn has_non_none_security_context(&self, prop_name: &str, is_attribute: bool) -> bool {
+        let mapped_prop = if is_attribute {
+            self.get_mapped_prop_name(prop_name)
+        } else {
+            prop_name
+        };
+        prop_has_any_security_context(mapped_prop)
     }
 
     fn all_known_element_names(&self) -> Vec<String> {
@@ -753,7 +791,7 @@ impl ElementSchemaRegistry for DomElementSchemaRegistry {
             Some(colon_idx) => &name[colon_idx + 1..],
             None => name,
         };
-        if local_name.to_ascii_lowercase().starts_with("on") {
+        if starts_with_ascii_on(local_name) {
             let event_name = &local_name[2..];
             let msg = format!(
                 "Binding to event property '{name}' is disallowed for security reasons, \
@@ -785,7 +823,7 @@ impl ElementSchemaRegistry for DomElementSchemaRegistry {
             Some(colon_idx) => &name[colon_idx + 1..],
             None => name,
         };
-        if local_name.to_ascii_lowercase().starts_with("on") {
+        if starts_with_ascii_on(local_name) {
             let event_name = &local_name[2..];
             let msg = format!(
                 "Binding to event attribute '{name}' is disallowed for security reasons, \

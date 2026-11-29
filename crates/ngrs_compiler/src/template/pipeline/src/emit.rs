@@ -353,11 +353,17 @@ pub fn transform<J: TransformJob>(job: &mut J, kind: Kind) {
 }
 
 /// Compiles all views in `tpl` into the root template [`o::FunctionExpr`], pushing any embedded
-/// child view function declarations into `tpl.pool`.
+/// child view function declarations into `tpl.pool` by draining reified statements in place.
 pub fn emit_template_fn(tpl: &mut ComponentCompilationJob<'_>) -> o::FunctionExpr {
-    let root_fn = emit_view(tpl.root());
+    let root_xref = tpl.root_xref;
+    let root_fn = emit_view_mut(tpl.view_mut(root_xref).expect("root view must exist"));
     let mut child_stmts = Vec::new();
-    collect_child_view_decls(tpl, tpl.root_xref, &mut child_stmts);
+    let parent_children: Vec<(Option<ir::XrefId>, ir::XrefId)> = tpl
+        .views
+        .values()
+        .map(|u| (u.parent, u.xref))
+        .collect();
+    collect_child_view_decls_mut(tpl, &parent_children, root_xref, &mut child_stmts);
     tpl.pool.statements.extend(child_stmts);
     root_fn
 }
@@ -373,6 +379,74 @@ pub fn emit_template_fn_with_pool(
     collect_child_view_decls(tpl, tpl.root_xref, &mut child_stmts);
     pool.statements.extend(child_stmts);
     root_fn
+}
+
+fn collect_child_view_decls_mut(
+    tpl: &mut ComponentCompilationJob<'_>,
+    parent_children: &[(Option<ir::XrefId>, ir::XrefId)],
+    parent_xref: ir::XrefId,
+    out: &mut Vec<o::Statement>,
+) {
+    for &(parent, child_xref) in parent_children {
+        if parent != Some(parent_xref) {
+            continue;
+        }
+        collect_child_view_decls_mut(tpl, parent_children, child_xref, out);
+        let mut view_fn = emit_view_mut(tpl.view_mut(child_xref).expect("child view must exist"));
+        let name = view_fn
+            .name
+            .take()
+            .expect("AssertionError: child view function must be named");
+        out.push(o::Statement::DeclareFunction(
+            view_fn.into_decl_stmt(name, o::StmtModifier::None),
+        ));
+    }
+}
+
+fn emit_view_mut(view: &mut ViewCompilationUnit) -> o::FunctionExpr {
+    let fn_name = view
+        .fn_name
+        .take()
+        .unwrap_or_else(|| panic!("AssertionError: view {:?} is unnamed", view.xref));
+
+    let mut create_statements: Vec<o::Statement> = Vec::with_capacity(view.create.len());
+    for op in view.create.drain_items() {
+        match op {
+            ir::CreateOp::Statement(stmt_op) => create_statements.push(stmt_op.statement),
+            other => panic!(
+                "AssertionError: expected all create ops to have been compiled, but got {:?}",
+                other.kind()
+            ),
+        }
+    }
+
+    let mut update_statements: Vec<o::Statement> = Vec::with_capacity(view.update.len());
+    for op in view.update.drain_items() {
+        match op {
+            ir::UpdateOp::Statement(stmt_op) => update_statements.push(stmt_op.statement),
+            other => panic!(
+                "AssertionError: expected all update ops to have been compiled, but got {:?}",
+                other.kind()
+            ),
+        }
+    }
+
+    let create_cond = maybe_generate_rf_block(1, create_statements);
+    let update_cond = maybe_generate_rf_block(2, update_statements);
+    let mut body = create_cond;
+    body.extend(update_cond);
+
+    o::FunctionExpr::new(
+        vec![
+            o::FnParam::new(RENDER_FLAGS, Some(o::NUMBER_TYPE)),
+            o::FnParam::new(CONTEXT_NAME, Some(o::DYNAMIC_TYPE)),
+        ],
+        body,
+        Some(o::DYNAMIC_TYPE),
+        None,
+        Some(fn_name),
+        Vec::new(),
+    )
 }
 
 fn collect_child_view_decls(

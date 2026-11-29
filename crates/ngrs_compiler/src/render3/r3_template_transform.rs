@@ -198,8 +198,9 @@ impl HtmlToR3Visitor for HtmlAstToIvyAst {
         nodes: &[html::Node],
         binding_parser: &mut BindingParser<'_>,
     ) -> Vec<Node> {
-        let mut out = Vec::new();
-        let mut processed = vec![false; nodes.len()];
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut processed: smallvec::SmallVec<[bool; 32]> =
+            smallvec::smallvec![false; nodes.len()];
 
         for i in 0..nodes.len() {
             if processed[i] {
@@ -683,8 +684,14 @@ impl HtmlAstToIvyAst {
                 };
                 let is_colon_or_on = (is_attr && attr_name.starts_with(':'))
                     || (ns.is_none() && attr_name.starts_with(':'))
-                    || (is_attr && local_name.to_lowercase().starts_with("on"))
-                    || (ns.is_some() && ns_local_name.to_lowercase().starts_with("on"));
+                    || (is_attr
+                        && local_name.len() >= 2
+                        && local_name.as_bytes()[0].eq_ignore_ascii_case(&b'o')
+                        && local_name.as_bytes()[1].eq_ignore_ascii_case(&b'n'))
+                    || (ns.is_some()
+                        && ns_local_name.len() >= 2
+                        && ns_local_name.as_bytes()[0].eq_ignore_ascii_case(&b'o')
+                        && ns_local_name.as_bytes()[1].eq_ignore_ascii_case(&b'n'));
                 let bep = binding_parser.create_bound_element_property(
                     element_name,
                     prop,
@@ -713,10 +720,14 @@ impl HtmlAstToIvyAst {
         let mut template_variables: Vec<Variable> = Vec::new();
         let mut i18n_attrs_meta: Option<HashMap<String, I18nMeta>> = None;
         let mut element_has_inline_template = false;
+        let mut matchable_attrs: Vec<MatchableAttr> = Vec::new();
+        let mut parsed_variables: Vec<ParsedVariable> = Vec::new();
 
         for attribute in attrs {
             let skip_colon_attr = if let Some(key_span) = &attribute.key_span {
-                key_span.to_string().starts_with(':')
+                let s = &key_span.start.file.content;
+                key_span.start.offset < key_span.end.offset
+                    && s.as_bytes().get(key_span.start.offset) == Some(&b':')
             } else {
                 attribute.name.starts_with(':') && split_ns_name(&attribute.name, false).0.is_none()
             };
@@ -744,8 +755,8 @@ impl HtmlAstToIvyAst {
                 is_template_binding = true;
                 element_has_inline_template = true;
 
-                let mut parsed_variables: Vec<ParsedVariable> = Vec::new();
-                let mut matchable_attrs: Vec<MatchableAttr> = Vec::new();
+                parsed_variables.clear();
+                matchable_attrs.clear();
                 let absolute_value_offset = attribute.value_span.as_ref().map_or_else(
                     || attribute.source_span.full_start.offset + attribute.name.len(),
                     |vs| vs.full_start.offset,
@@ -761,11 +772,11 @@ impl HtmlAstToIvyAst {
                     &mut parsed_variables,
                     true,
                 );
-                template_variables.extend(parsed_variables.into_iter().map(|v| {
+                template_variables.extend(parsed_variables.drain(..).map(|v| {
                     Variable::new(v.name, v.value, v.source_span, v.key_span, v.value_span)
                 }));
             } else {
-                let mut matchable_attrs: Vec<MatchableAttr> = Vec::new();
+                matchable_attrs.clear();
                 has_binding = self.parse_attribute(
                     is_template_element,
                     attribute,
@@ -1000,6 +1011,18 @@ impl HtmlAstToIvyAst {
             return true;
         }
 
+        if !value.contains("{{")
+            && attribute
+                .value_tokens
+                .as_deref()
+                .is_none_or(|toks| {
+                    !toks.iter().any(|t| {
+                        t.token_type == crate::ml_parser::tokens::TokenType::AttrValueInterpolation
+                    })
+                })
+        {
+            return false;
+        }
         let key_span = create_key_span(src_span, "", name);
         binding_parser.parse_property_interpolation(
             name,

@@ -229,6 +229,7 @@ where
     is_complete: bool,
     prior_results_adopted: bool,
     retain_incremental_state: bool,
+    had_any_inlines_cached: bool,
 }
 
 impl<'a, D, A, IB, MR, LMR, NMI, CSR, S, M, H>
@@ -289,6 +290,7 @@ where
             is_complete: false,
             prior_results_adopted: false,
             retain_incremental_state: true,
+            had_any_inlines_cached: false,
         }
     }
 
@@ -378,6 +380,14 @@ where
     }
 
     fn ensure_all_shims_for_all_files(&mut self) {
+        self.ensure_all_shims_for_all_files_with_parallel(None, false);
+    }
+
+    fn ensure_all_shims_for_all_files_with_parallel(
+        &mut self,
+        par_ctx: Option<&crate::transform::api::ParallelAnalysisContext<'_>>,
+        fast_exported_ts_ok: bool,
+    ) {
         if self.is_complete {
             return;
         }
@@ -417,7 +427,8 @@ where
                 perf,
             )
             .with_core_supports_signal_brand(program_supports_signal_brand(original_program))
-            .with_parallel_codegen(!original_program.single_threaded());
+            .with_parallel_codegen(!original_program.single_threaded())
+            .with_parallel_analysis_context(par_ctx.is_some(), fast_exported_ts_ok);
 
             let mut tcb_sub = std::time::Instant::now();
             for (sf, _) in &files_to_check {
@@ -425,7 +436,7 @@ where
             }
             crate::core::compiler::log_phase("    03d1_tcb_add_directives", &mut tcb_sub);
 
-            let res = ctx.finalize();
+            let res = ctx.finalize_with_parallel(par_ctx);
             crate::core::compiler::log_phase("    03d2_tcb_finalize_and_render", &mut tcb_sub);
             res
         });
@@ -715,6 +726,9 @@ where
     }
 
     fn resolve_node_at_tcb_location(&self, location: &TcbLocation) -> Option<P<Node>> {
+        if let Some(resolved) = location.resolved_node {
+            return Some(resolved);
+        }
         let sf = self
             .program_driver
             .get_program()
@@ -986,8 +1000,8 @@ where
                 })
             }
             Expression::External(ext) => {
-                let module_specifier = ext.value.module_name?;
-                let symbol_name = ext.value.name?;
+                let module_specifier = ext.value.module_name?.into_owned();
+                let symbol_name = ext.value.name?.into_owned();
                 Some(PotentialImport {
                     kind,
                     module_specifier: Some(module_specifier),
@@ -1044,7 +1058,30 @@ where
     }
 
     fn has_any_inline_type_check_blocks(&self) -> bool {
-        self.state.values().any(|fd| fd.has_inlines)
+        self.had_any_inlines_cached || self.state.values().any(|fd| fd.has_inlines)
+    }
+
+    fn drop_transient_one_shot_data(&mut self) {
+        use rayon::prelude::*;
+        self.had_any_inlines_cached = self.has_any_inline_type_check_blocks();
+        let old_state = std::mem::take(&mut self.state);
+        let old_scope = std::mem::take(&mut self.scope_cache);
+        if crate::cli::is_fast_cli_process_mode() {
+            std::mem::forget(old_state);
+            std::mem::forget(old_scope);
+            return;
+        }
+        self.completion_cache.clear();
+        self.symbol_builder_cache.clear();
+        self.element_tag_cache.clear();
+        if old_state.len() > 16 {
+            let state_vec: Vec<_> = old_state.into_iter().collect();
+            let scope_vec: Vec<_> = old_scope.into_iter().collect();
+            tsrs_compiler::worker_pool().install(|| {
+                state_vec.into_par_iter().for_each(drop);
+                scope_vec.into_par_iter().for_each(drop);
+            });
+        }
     }
 
     fn get_shim_paths_for_file(&self, sf: P<SourceFile>) -> Vec<AbsoluteFsPath> {
@@ -1224,6 +1261,14 @@ where
 
     fn generate_all_type_check_blocks(&mut self) {
         self.ensure_all_shims_for_all_files();
+    }
+
+    fn generate_all_type_check_blocks_with_parallel(
+        &mut self,
+        par_ctx: Option<&crate::transform::api::ParallelAnalysisContext<'_>>,
+        fast_exported_ts_ok: bool,
+    ) {
+        self.ensure_all_shims_for_all_files_with_parallel(par_ctx, fast_exported_ts_ok);
     }
 
     fn uncached_type_check_files(&mut self) -> Vec<P<SourceFile>> {
@@ -1740,7 +1785,6 @@ where
             &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration> + Sync),
         )>,
     ) -> Option<Vec<Vec<crate::diagnostics::NgDiagnostic>>> {
-        use crate::typecheck::extended::{ExtendedTemplateChecker, ExtendedTemplateCheckerImpl};
         use rayon::prelude::*;
 
         self.ensure_all_shims_for_all_files();
@@ -1749,8 +1793,87 @@ where
         let tc_program = self.program_driver.get_program();
         let inlining_mode = self.program_driver.inlining_mode();
         let config_ref = &self.config;
+        let prepared_ext_plan = extended_check.map(|(ext_opts, _)| {
+            crate::typecheck::extended::extended_template_checker::PreparedExtendedCheckPlan::from_options(
+                ext_opts,
+            )
+        });
+        let prepared_ext_ref = prepared_ext_plan.as_ref();
 
-        let results: Vec<Vec<crate::diagnostics::NgDiagnostic>> =
+        let can_group_by_checker = !tc_program.single_threaded()
+            && files
+                .iter()
+                .all(|sf| tc_program.get_source_file_by_path(sf.path()).is_some());
+
+        let results: Vec<Vec<crate::diagnostics::NgDiagnostic>> = if can_group_by_checker {
+            let tc_sfs: Vec<P<SourceFile>> = files
+                .iter()
+                .map(|sf| {
+                    let sf_path = source_file_to_abs_path(sf);
+                    if let Some(file_rec) = state_ref.get(&sf_path)
+                        && let Some(shim_path) = file_rec.shim_data.keys().next()
+                        && let Some(shim_sf) = tc_program.get_source_file(shim_path.as_str())
+                    {
+                        return shim_sf;
+                    }
+                    tc_program
+                        .get_source_file_by_path(sf.path())
+                        .expect("verified above")
+                })
+                .collect();
+            let slots: Vec<std::sync::Mutex<Vec<crate::diagnostics::NgDiagnostic>>> =
+                (0..files.len())
+                    .map(|_| std::sync::Mutex::new(Vec::new()))
+                    .collect();
+            tc_program.for_each_checker_group(&tc_sfs, |checker, idx, _| {
+                tsrs_ast::use_id_blocks();
+                let sf = files[idx];
+                let checker_addr = std::ptr::from_ref(checker) as usize;
+                let saved_brand_cache = GROUP_SIGNAL_BRAND_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    if guard.0 != checker_addr {
+                        guard.0 = checker_addr;
+                        guard.1.clear();
+                    }
+                    std::mem::take(&mut guard.1)
+                });
+                let mut worker_ttc = WorkerReadOnlyTypeChecker {
+                    state: state_ref,
+                    tc_program,
+                    inlining_mode,
+                    config: config_ref,
+                    par_scope_reader,
+                    par_tc_scope_reg,
+                    symbol_builder_cache: FxHashMap::default(),
+                    type_at_node_cache: FxHashMap::default(),
+                    signal_brand_cache: saved_brand_cache,
+                    borrowed_checker: Some(std::ptr::from_mut(checker)),
+                    last_component_data: std::cell::Cell::new(None),
+                };
+                let mut per_file_ng = Vec::new();
+                if let Some(val_diags) = par_validator(sf) {
+                    per_file_ng.extend(val_diags);
+                }
+                for tpl_diag in worker_ttc.collect_file_diagnostics(sf, precomputed_shims) {
+                    per_file_ng.push(tpl_diag.into_ng_diagnostic());
+                }
+                if let (Some((ext_opts, get_ext_classes)), Some(plan)) =
+                    (extended_check, prepared_ext_ref)
+                {
+                    let ext_classes = get_ext_classes(sf);
+                    for cls in &ext_classes {
+                        for tpl_diag in plan.check_component(&mut worker_ttc, ext_opts, cls) {
+                            per_file_ng.push(tpl_diag.into_ng_diagnostic());
+                        }
+                    }
+                }
+                GROUP_SIGNAL_BRAND_CACHE.with(|cell| {
+                    cell.borrow_mut().1 = std::mem::take(&mut worker_ttc.signal_brand_cache);
+                });
+                *slots[idx].lock().unwrap() = per_file_ng;
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+        } else {
             tsrs_compiler::worker_pool().install(|| {
                 files
                     .par_iter()
@@ -1763,6 +1886,10 @@ where
                             par_scope_reader,
                             par_tc_scope_reg,
                             symbol_builder_cache: FxHashMap::default(),
+                            type_at_node_cache: FxHashMap::default(),
+                            signal_brand_cache: FxHashMap::default(),
+                            borrowed_checker: None,
+                            last_component_data: std::cell::Cell::new(None),
                         },
                         |worker_ttc, &sf| {
                             tsrs_ast::use_id_blocks();
@@ -1778,28 +1905,201 @@ where
                                 per_file_ng.push(tpl_diag.into_ng_diagnostic());
                             }
 
-                            if let Some((ext_opts, get_ext_classes)) = extended_check {
+                            if let (Some((ext_opts, get_ext_classes)), Some(plan)) =
+                                (extended_check, prepared_ext_ref)
+                            {
                                 let ext_classes = get_ext_classes(sf);
-                                if !ext_classes.is_empty() {
-                                    let mut ext_checker =
-                                        ExtendedTemplateCheckerImpl::new(worker_ttc, ext_opts);
-                                    for cls in &ext_classes {
-                                        for tpl_diag in
-                                            ext_checker.get_diagnostics_for_component(cls)
-                                        {
-                                            per_file_ng.push(tpl_diag.into_ng_diagnostic());
-                                        }
+                                for cls in &ext_classes {
+                                    for tpl_diag in
+                                        plan.check_component(worker_ttc, ext_opts, cls)
+                                    {
+                                        per_file_ng.push(tpl_diag.into_ng_diagnostic());
                                     }
                                 }
                             }
+                            worker_ttc.symbol_builder_cache.clear();
+                            worker_ttc.type_at_node_cache.clear();
+                            worker_ttc.signal_brand_cache.clear();
 
                             per_file_ng
                         },
                     )
                     .collect()
-            });
+            })
+        };
 
         Some(results)
+    }
+
+    fn collect_fused_whole_program_diagnostics_parallel(
+        &mut self,
+        orig_program: &'static Program,
+        files: &[P<SourceFile>],
+        par_scope_reader: &(dyn ComponentScopeReader + Sync),
+        par_tc_scope_reg: &(dyn crate::scope::TypeCheckScopeLookup + Sync),
+        par_validator: &(dyn Fn(P<SourceFile>) -> Option<Vec<crate::diagnostics::NgDiagnostic>>
+              + Sync),
+        extended_check: Option<(
+            &crate::core::NgCompilerOptions,
+            &(dyn Fn(P<SourceFile>) -> Vec<ClassDeclaration> + Sync),
+        )>,
+    ) -> Option<crate::typecheck::api::FusedWholeProgramDiagnostics> {
+        use rayon::prelude::*;
+
+        self.ensure_all_shims_for_all_files();
+
+        let tc_program = self.program_driver.get_program();
+        if tc_program.single_threaded() || self.has_any_inline_type_check_blocks() {
+            return None;
+        }
+
+        let state_ref = &self.state;
+        let mut tc_sfs = Vec::with_capacity(files.len());
+        let mut group_anchors = Vec::with_capacity(files.len());
+        for &orig_sf in files {
+            let tc_sf = tc_program.get_source_file_by_path(orig_sf.path())?;
+            let tc_t = tc_sf.text();
+            let orig_t = orig_sf.text();
+            if tc_t.len() != orig_t.len()
+                || (!std::ptr::eq(tc_t.as_ptr(), orig_t.as_ptr()) && tc_t != orig_t)
+            {
+                return None;
+            }
+            let sf_path = source_file_to_abs_path(&orig_sf);
+            let anchor = state_ref
+                .get(&sf_path)
+                .and_then(|rec| rec.shim_data.keys().next())
+                .and_then(|shim_path| tc_program.get_source_file(shim_path.as_str()))
+                .unwrap_or(tc_sf);
+            tc_sfs.push(tc_sf);
+            group_anchors.push(anchor);
+        }
+
+        tc_program.bind_source_files();
+
+        let inlining_mode = self.program_driver.inlining_mode();
+        let config_ref = &self.config;
+        let prepared_ext_plan = extended_check.map(|(ext_opts, _)| {
+            crate::typecheck::extended::extended_template_checker::PreparedExtendedCheckPlan::from_options(
+                ext_opts,
+            )
+        });
+        let prepared_ext_ref = prepared_ext_plan.as_ref();
+
+        type SlotPair = (
+            Vec<P<tsrs_ast::Diagnostic>>,
+            Vec<crate::diagnostics::NgDiagnostic>,
+        );
+        let slots: Vec<std::sync::Mutex<SlotPair>> = (0..files.len())
+            .map(|_| std::sync::Mutex::new((Vec::new(), Vec::new())))
+            .collect();
+
+        let val_results: Vec<Option<Vec<crate::diagnostics::NgDiagnostic>>> =
+            tsrs_compiler::worker_pool().install(|| {
+                let (_, vals) = rayon::join(
+                    || {
+                        tc_program.for_each_checker_group(&group_anchors, |checker, idx, _| {
+                            tsrs_ast::use_id_blocks();
+                            let orig_sf = files[idx];
+                            let tc_sf = tc_sfs[idx];
+                            let ctx = TsCompilerContext::default();
+
+                            let syn = orig_program.get_syntactic_diagnostics(&ctx, Some(orig_sf));
+                            let bind = tc_program.get_bind_diagnostics(&ctx, Some(tc_sf));
+                            let sem_raw =
+                                tc_program.get_semantic_diagnostics_with_checker(&ctx, checker, tc_sf);
+                            let sem = tsrs_compiler::sort_and_deduplicate_diagnostics(&sem_raw);
+                            let mut raw_ts =
+                                Vec::with_capacity(syn.len() + bind.len() + sem.len());
+                            raw_ts.extend_from_slice(&syn);
+                            raw_ts.extend_from_slice(&bind);
+                            raw_ts.extend(sem);
+
+                            let checker_addr = std::ptr::from_ref(checker) as usize;
+                            let saved_brand_cache = GROUP_SIGNAL_BRAND_CACHE.with(|cell| {
+                                let mut guard = cell.borrow_mut();
+                                if guard.0 != checker_addr {
+                                    guard.0 = checker_addr;
+                                    guard.1.clear();
+                                }
+                                std::mem::take(&mut guard.1)
+                            });
+
+                            let mut worker_ttc = WorkerReadOnlyTypeChecker {
+                                state: state_ref,
+                                tc_program,
+                                inlining_mode,
+                                config: config_ref,
+                                par_scope_reader,
+                                par_tc_scope_reg,
+                                symbol_builder_cache: FxHashMap::default(),
+                                type_at_node_cache: FxHashMap::default(),
+                                signal_brand_cache: saved_brand_cache,
+                                borrowed_checker: Some(std::ptr::from_mut(checker)),
+                                last_component_data: std::cell::Cell::new(None),
+                            };
+
+                            let mut per_file_ng = Vec::new();
+                            for tpl_diag in worker_ttc
+                                .collect_file_diagnostics_with_borrowed_checker(orig_sf, checker)
+                            {
+                                per_file_ng.push(tpl_diag.into_ng_diagnostic());
+                            }
+                            if let (Some((ext_opts, get_ext_classes)), Some(plan)) =
+                                (extended_check, prepared_ext_ref)
+                            {
+                                let ext_classes = get_ext_classes(orig_sf);
+                                for cls in &ext_classes {
+                                    for tpl_diag in
+                                        plan.check_component(&mut worker_ttc, ext_opts, cls)
+                                    {
+                                        per_file_ng.push(tpl_diag.into_ng_diagnostic());
+                                    }
+                                }
+                            }
+
+                            GROUP_SIGNAL_BRAND_CACHE.with(|cell| {
+                                cell.borrow_mut().1 =
+                                    std::mem::take(&mut worker_ttc.signal_brand_cache);
+                            });
+
+                            *slots[idx].lock().unwrap() = (raw_ts, per_file_ng);
+                        });
+                    },
+                    || {
+                        files
+                            .par_iter()
+                            .map(|&sf| {
+                                tsrs_ast::use_id_blocks();
+                                par_validator(sf)
+                            })
+                            .collect()
+                    },
+                );
+                vals
+            });
+
+        let mut per_file_raw_ts = Vec::with_capacity(files.len());
+        let mut per_file_ng = Vec::with_capacity(files.len());
+        for (slot, val_opt) in slots.into_iter().zip(val_results) {
+            let (raw_ts, tpl_and_ext) = slot.into_inner().unwrap();
+            per_file_raw_ts.push(raw_ts);
+            let combined_ng = match val_opt {
+                Some(mut v) => {
+                    if !tpl_and_ext.is_empty() {
+                        v.extend(tpl_and_ext);
+                    }
+                    v
+                }
+                None => tpl_and_ext,
+            };
+            per_file_ng.push(combined_ng);
+        }
+
+        Some(crate::typecheck::api::FusedWholeProgramDiagnostics {
+            per_file_raw_ts,
+            per_file_ng,
+        })
     }
 
     fn make_template_diagnostic(
@@ -1995,11 +2295,66 @@ fn find_class_decl_containing(root: P<Node>, pos: u32) -> Option<P<Node>> {
 
 fn collect_classes_in_source_file(sf: P<SourceFile>) -> Vec<ClassDeclaration> {
     let mut out = Vec::new();
-    collect_classes_recursive(sf.as_node(), &mut out);
+    let src = sf.text();
+    for &stmt in sf.statements().nodes() {
+        let k = stmt.kind();
+        if matches!(
+            k,
+            tsrs_ast::Kind::ImportDeclaration
+                | tsrs_ast::Kind::InterfaceDeclaration
+                | tsrs_ast::Kind::TypeAliasDeclaration
+                | tsrs_ast::Kind::EnumDeclaration
+        ) {
+            continue;
+        }
+        if k == tsrs_ast::Kind::ClassDeclaration {
+            if let Some(cls) = ClassDeclaration::try_from_node(stmt) {
+                out.push(cls);
+            }
+            // Only recurse into class members if a nested `class` keyword exists inside the class body.
+            if let (Some(pos), Some(end)) = (stmt.pos().source_offset(), stmt.end().source_offset())
+                && let Some(slice) = src.get(pos as usize..end as usize)
+            {
+                let mut matches_it = slice.match_indices("class");
+                let _ = matches_it.next();
+                if matches_it.next().is_some() {
+                    stmt.for_each_child(&mut |child| {
+                        collect_classes_recursive(child, &mut out);
+                        false
+                    });
+                }
+            } else {
+                stmt.for_each_child(&mut |child| {
+                    collect_classes_recursive(child, &mut out);
+                    false
+                });
+            }
+            continue;
+        }
+        if let (Some(pos), Some(end)) = (stmt.pos().source_offset(), stmt.end().source_offset())
+            && let Some(slice) = src.get(pos as usize..end as usize)
+            && !slice.contains("class")
+        {
+            continue;
+        }
+        collect_classes_recursive(stmt, &mut out);
+    }
     out
 }
 
 fn collect_classes_recursive(node: P<Node>, out: &mut Vec<ClassDeclaration>) {
+    if matches!(
+        node.kind(),
+        tsrs_ast::Kind::ImportDeclaration
+            | tsrs_ast::Kind::InterfaceDeclaration
+            | tsrs_ast::Kind::TypeAliasDeclaration
+            | tsrs_ast::Kind::EnumDeclaration
+            | tsrs_ast::Kind::TypeReference
+            | tsrs_ast::Kind::Decorator
+            | tsrs_ast::Kind::PropertyDeclaration
+    ) {
+        return;
+    }
     if let Some(cls) = ClassDeclaration::try_from_node(node) {
         out.push(cls);
     }
@@ -2010,11 +2365,23 @@ fn collect_classes_recursive(node: P<Node>, out: &mut Vec<ClassDeclaration>) {
 }
 
 fn program_supports_signal_brand(program: &Program) -> bool {
-    program.get_source_files().iter().copied().any(|sf| {
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<FxHashMap<usize, bool>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(FxHashMap::default()));
+    let key = std::ptr::from_ref(program) as usize;
+    if let Some(&cached) = CACHE.lock().unwrap().get(&key) {
+        return cached;
+    }
+    let val = program.get_source_files().iter().copied().any(|sf| {
         let name = sf.file_name();
         (name.contains("@angular/core") || name.contains("packages/core"))
             && sf.text().contains("ɵINPUT_SIGNAL_BRAND_WRITE_TYPE")
-    })
+    });
+    let mut guard = CACHE.lock().unwrap();
+    if guard.len() > 32 {
+        guard.clear();
+    }
+    guard.insert(key, val);
+    val
 }
 
 fn build_missing_nolib_ambient_dts(program: &Program) -> Option<String> {
@@ -2264,6 +2631,11 @@ fn core_version_at_least(version: &str, min: (u32, u32, u32)) -> bool {
 // Worker-Local Read-Only `TemplateTypeChecker` View for Parallel Diagnostics
 // ============================================================================
 
+thread_local! {
+    static GROUP_SIGNAL_BRAND_CACHE: std::cell::RefCell<(usize, FxHashMap<P<TsType>, bool>)> =
+        std::cell::RefCell::new((0, FxHashMap::default()));
+}
+
 struct WorkerReadOnlyTypeChecker<'a> {
     state: &'a IndexMap<AbsoluteFsPath, FileTypeCheckingData>,
     tc_program: &'static Program,
@@ -2272,9 +2644,68 @@ struct WorkerReadOnlyTypeChecker<'a> {
     par_scope_reader: &'a (dyn ComponentScopeReader + Sync),
     par_tc_scope_reg: &'a (dyn crate::scope::TypeCheckScopeLookup + Sync),
     symbol_builder_cache: FxHashMap<NodeId, SymbolBuilder>,
+    type_at_node_cache: FxHashMap<P<Node>, P<TsType>>,
+    signal_brand_cache: FxHashMap<P<TsType>, bool>,
+    borrowed_checker: Option<*mut tsrs_checker::Checker>,
+    last_component_data: std::cell::Cell<Option<(NodeId, Option<&'a TypeCheckData>)>>,
 }
 
-impl WorkerReadOnlyTypeChecker<'_> {
+impl<'a> WorkerReadOnlyTypeChecker<'a> {
+    #[inline]
+    fn with_worker_checker<R>(
+        &self,
+        sf_hint: Option<P<SourceFile>>,
+        f: impl FnOnce(&mut tsrs_checker::Checker) -> R,
+    ) -> R {
+        if let Some(ptr) = self.borrowed_checker {
+            return f(unsafe { &mut *ptr });
+        }
+        let ctx = TsCompilerContext::default();
+        let mut checker = if let Some(prog_sf) =
+            sf_hint.and_then(|sf| self.tc_program.get_source_file_by_path(sf.path()))
+        {
+            self.tc_program.get_type_checker_for_file(&ctx, prog_sf)
+        } else {
+            self.tc_program.get_type_checker(&ctx)
+        };
+        f(&mut checker)
+    }
+
+    #[inline]
+    fn get_component_data(&self, component: &ClassDeclaration) -> Option<&'a TypeCheckData> {
+        if let Some((last_id, cached)) = self.last_component_data.get()
+            && last_id == component.id
+        {
+            return cached;
+        }
+
+        let sf_path = get_source_file_of_node(component.node).map_or_else(
+            || {
+                AbsoluteFsPath::try_new(&component.source_file_path)
+                    .unwrap_or_else(|_| AbsoluteFsPath::new_unchecked(&component.source_file_path))
+            },
+            |sf| source_file_to_abs_path(&sf),
+        );
+        let found = self.state.get(&sf_path).and_then(|file_record| {
+            let id = file_record.source_manager.get_type_check_id(component);
+            if file_record.shim_data.len() == 1 {
+                file_record
+                    .shim_data
+                    .values()
+                    .next()
+                    .and_then(|shim_rec| shim_rec.data.get(&id))
+            } else {
+                let shim_path = TypeCheckShimGenerator::shim_for(&sf_path);
+                file_record
+                    .shim_data
+                    .get(&shim_path)
+                    .and_then(|shim_rec| shim_rec.data.get(&id))
+            }
+        });
+        self.last_component_data.set(Some((component.id, found)));
+        found
+    }
+
     fn get_component_state(&self, component: &ClassDeclaration) -> LatestComponentState {
         let sf_path = get_source_file_of_node(component.node).map_or_else(
             || {
@@ -2367,6 +2798,9 @@ impl WorkerReadOnlyTypeChecker<'_> {
     }
 
     fn resolve_node_at_tcb_location(&self, location: &TcbLocation) -> Option<P<Node>> {
+        if let Some(resolved) = location.resolved_node {
+            return Some(resolved);
+        }
         let sf = self
             .tc_program
             .get_source_file(location.tcb_path.as_str())?;
@@ -2399,14 +2833,9 @@ impl WorkerReadOnlyTypeChecker<'_> {
         let sf = self.tc_program.get_source_file(&sym_ref.file_path)?;
         let class_decl = find_class_decl_containing(sf.as_node(), sym_ref.position)?;
         let name_node = class_decl.name().unwrap_or(class_decl);
-        let ctx = TsCompilerContext::default();
-        let mut checker = if let Some(prog_sf) = self.tc_program.get_source_file_by_path(sf.path())
-        {
-            self.tc_program.get_type_checker_for_file(&ctx, prog_sf)
-        } else {
-            self.tc_program.get_type_checker(&ctx)
-        };
-        checker.get_symbol_at_location_exported(name_node)
+        self.with_worker_checker(Some(sf), |checker| {
+            checker.get_symbol_at_location_exported(name_node)
+        })
     }
 
     fn ensure_symbol_builder(&mut self, component: &ClassDeclaration) -> Option<&SymbolBuilder> {
@@ -2417,17 +2846,16 @@ impl WorkerReadOnlyTypeChecker<'_> {
 
             let mut module_map = FxHashMap::default();
             for dir in data.bound_target.get_used_directives() {
-                let ng_mod = if dir.is_standalone {
-                    None
-                } else {
-                    self.par_scope_reader
+                if !dir.is_standalone {
+                    let ng_mod = self
+                        .par_scope_reader
                         .get_scope_for_component(&dir.r#ref.node)
                         .and_then(|s| match s {
                             ComponentScope::NgModule(m) => Some(m.ng_module),
                             ComponentScope::Standalone(_) => None,
-                        })
-                };
-                module_map.insert(dir.r#ref.node.id, ng_mod);
+                        });
+                    module_map.insert(dir.r#ref.node.id, ng_mod);
+                }
             }
 
             let adapter = BoundTargetSymbolAdapter {
@@ -2472,19 +2900,96 @@ impl WorkerReadOnlyTypeChecker<'_> {
             }
 
             for (shim_path, shim_record) in &file_record.shim_data {
-                if let Some(shim_sf) = self.tc_program.get_source_file(shim_path.as_str()) {
-                    let semantic_diags = if let Some(pre) = precomputed_shims.get(shim_path) {
-                        pre.clone()
-                    } else {
-                        self.tc_program
-                            .get_semantic_diagnostics(&ctx, Some(shim_sf))
-                    };
-                    let filtered = self.filter_shim_diagnostics(shim_sf, semantic_diags);
-                    for diag in filtered {
+                if let Some(pre) = precomputed_shims.get(shim_path) {
+                    if !pre.is_empty()
+                        && let Some(shim_sf) = self.tc_program.get_source_file(shim_path.as_str())
+                    {
+                        let filtered = self.filter_shim_diagnostics(shim_sf, pre.clone());
+                        for diag in filtered {
+                            if let Some(converted) =
+                                convert_diagnostic(diag, file_record.source_manager.as_ref())
+                            {
+                                out.push(converted);
+                            }
+                        }
+                    }
+                } else if let Some(shim_sf) = self.tc_program.get_source_file(shim_path.as_str()) {
+                    let semantic_diags = self
+                        .tc_program
+                        .get_semantic_diagnostics(&ctx, Some(shim_sf));
+                    if !semantic_diags.is_empty() {
+                        let filtered = self.filter_shim_diagnostics(shim_sf, semantic_diags);
+                        for diag in filtered {
+                            if let Some(converted) =
+                                convert_diagnostic(diag, file_record.source_manager.as_ref())
+                            {
+                                out.push(converted);
+                            }
+                        }
+                    }
+                }
+                out.extend(shim_record.genesis_diagnostics.iter().cloned());
+                for template_data in shim_record.data.values() {
+                    out.extend(template_data.template_parsing_diagnostics.iter().cloned());
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let classes_in_sf = collect_classes_in_source_file(sf);
+        for cls in classes_in_sf {
+            if let Some(tpl) = self.get_template(&cls, OptimizeFor::WholeProgram) {
+                let sem_diags =
+                    TemplateSemanticsCheckerImpl::check_template_nodes(self, &cls, &tpl);
+                diagnostics.extend(sem_diags);
+            }
+        }
+        diagnostics
+    }
+
+    fn collect_file_diagnostics_with_borrowed_checker(
+        &mut self,
+        sf: P<SourceFile>,
+        checker: &mut tsrs_checker::Checker,
+    ) -> Vec<TemplateDiagnostic> {
+        let sf_path = source_file_to_abs_path(&sf);
+        let mut diagnostics = if let Some(file_record) = self.state.get(&sf_path) {
+            let ctx = TsCompilerContext::default();
+            let mut out: Vec<TemplateDiagnostic> = Vec::new();
+
+            if file_record.has_inlines
+                && let Some(inline_sf) = self.tc_program.get_source_file(sf_path.as_str())
+            {
+                let raw = self
+                    .tc_program
+                    .get_semantic_diagnostics_with_checker(&ctx, checker, inline_sf);
+                if !raw.is_empty() {
+                    for diag in tsrs_compiler::sort_and_deduplicate_diagnostics(&raw) {
                         if let Some(converted) =
                             convert_diagnostic(diag, file_record.source_manager.as_ref())
                         {
                             out.push(converted);
+                        }
+                    }
+                }
+            }
+
+            for (shim_path, shim_record) in &file_record.shim_data {
+                if let Some(shim_sf) = self.tc_program.get_source_file(shim_path.as_str()) {
+                    let raw = self
+                        .tc_program
+                        .get_semantic_diagnostics_with_checker(&ctx, checker, shim_sf);
+                    if !raw.is_empty() {
+                        let sorted = tsrs_compiler::sort_and_deduplicate_diagnostics(&raw);
+                        let filtered = self.filter_shim_diagnostics(shim_sf, sorted);
+                        for diag in filtered {
+                            if let Some(converted) =
+                                convert_diagnostic(diag, file_record.source_manager.as_ref())
+                            {
+                                out.push(converted);
+                            }
                         }
                     }
                 }
@@ -2516,9 +3021,8 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         component: &ClassDeclaration,
         _optimize_for: OptimizeFor,
     ) -> Option<Arc<[r3_ast::Node]>> {
-        self.get_component_state(component)
-            .data
-            .and_then(|d| d.template)
+        self.get_component_data(component)
+            .and_then(|d| d.template.as_ref().map(Arc::clone))
     }
 
     fn get_host_element(
@@ -2526,9 +3030,8 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         directive: &ClassDeclaration,
         _optimize_for: OptimizeFor,
     ) -> Option<HostElement> {
-        self.get_component_state(directive)
-            .data
-            .and_then(|d| d.host_element)
+        self.get_component_data(directive)
+            .and_then(|d| d.host_element.clone())
     }
 
     fn get_diagnostics_for_file(
@@ -2593,15 +3096,58 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
 
     fn get_type_at_tcb_location(&mut self, location: &TcbLocation) -> Option<P<TsType>> {
         let node = self.resolve_node_at_tcb_location(location)?;
-        let ctx = TsCompilerContext::default();
-        let mut checker = if let Some(prog_sf) = get_source_file_of_node(node)
-            .and_then(|sf| self.tc_program.get_source_file_by_path(sf.path()))
-        {
-            self.tc_program.get_type_checker_for_file(&ctx, prog_sf)
+        if let Some(&cached) = self.type_at_node_cache.get(&node) {
+            return Some(cached);
+        }
+        let sf_opt = if self.borrowed_checker.is_some() {
+            None
         } else {
-            self.tc_program.get_type_checker(&ctx)
+            get_source_file_of_node(node)
         };
-        Some(checker.get_type_at_location(node))
+        let ty = self.with_worker_checker(sf_opt, |checker| checker.get_type_at_location(node));
+        self.type_at_node_cache.insert(node, ty);
+        Some(ty)
+    }
+
+    fn has_callable_signal_brand(&mut self, ts_type: P<TsType>, location: &TcbLocation) -> bool {
+        let non_callable = tsrs_checker::TypeFlags::Intrinsic
+            | tsrs_checker::TypeFlags::PossiblyFalsy
+            | tsrs_checker::TypeFlags::Enum
+            | tsrs_checker::TypeFlags::UniqueESSymbol
+            | tsrs_checker::TypeFlags::StringLike;
+        if !ts_type
+            .flags()
+            .intersects(tsrs_checker::TypeFlags::Union | tsrs_checker::TypeFlags::Intersection)
+            && ts_type.flags().intersects(non_callable)
+        {
+            return false;
+        }
+        if let Some(&cached) = self.signal_brand_cache.get(&ts_type) {
+            return cached;
+        }
+        let sf_opt = if self.borrowed_checker.is_some() {
+            None
+        } else {
+            self.tc_program.get_source_file(location.tcb_path.as_str())
+        };
+        let res = self.with_worker_checker(sf_opt, |checker| {
+            let call_sigs =
+                checker.get_signatures_of_type_exported(ts_type, tsrs_checker::SignatureKind::Call);
+            if !call_sigs.is_empty() {
+                let props = checker.get_properties_of_type(ts_type);
+                return props.iter().copied().any(|prop| {
+                    let name = prop.name();
+                    name == "SIGNAL"
+                        || name == "ɵSIGNAL"
+                        || name == "ɵINPUT_SIGNAL_BRAND_WRITE_TYPE"
+                        || name.contains("__@SIGNAL")
+                        || name.contains("ɵINPUT_SIGNAL_BRAND")
+                });
+            }
+            false
+        });
+        self.signal_brand_cache.insert(ts_type, res);
+        res
     }
 
     fn get_ts_symbol_of_symbol(&mut self, symbol: &Symbol) -> Option<P<TsSymbol>> {
@@ -2625,7 +3171,14 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
             }
         }
 
-        resolve_ts_symbol_at_node_free(self.tc_program, node, false)
+        let sf_opt = if self.borrowed_checker.is_some() {
+            None
+        } else {
+            get_source_file_of_node(node)
+        };
+        self.with_worker_checker(sf_opt, |checker| {
+            resolve_ts_symbol_at_node_with_checker(checker, node, false)
+        })
     }
 
     fn get_ts_symbol_of_binding(
@@ -2633,7 +3186,14 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         binding: &super::api::BindingSymbol,
     ) -> Option<P<TsSymbol>> {
         let node = self.resolve_node_at_tcb_location(&binding.tcb_location)?;
-        resolve_ts_symbol_at_node_free(self.tc_program, node, false)
+        let sf_opt = if self.borrowed_checker.is_some() {
+            None
+        } else {
+            get_source_file_of_node(node)
+        };
+        self.with_worker_checker(sf_opt, |checker| {
+            resolve_ts_symbol_at_node_with_checker(checker, node, false)
+        })
     }
 
     fn get_ts_symbol_of_class_symbol(
@@ -2641,7 +3201,15 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         class_symbol: &super::api::ClassSymbol,
     ) -> Option<P<TsSymbol>> {
         let node = self.resolve_node_at_tcb_location(&class_symbol.tcb_location)?;
-        resolve_ts_symbol_at_node_free(self.tc_program, node, class_symbol.is_pipe_class_symbol)
+        let sf_opt = if self.borrowed_checker.is_some() {
+            None
+        } else {
+            get_source_file_of_node(node)
+        };
+        let is_pipe = class_symbol.is_pipe_class_symbol;
+        self.with_worker_checker(sf_opt, |checker| {
+            resolve_ts_symbol_at_node_with_checker(checker, node, is_pipe)
+        })
     }
 
     fn get_global_completions(
@@ -2769,8 +3337,7 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         component: &ClassDeclaration,
         node: &DirectiveOwner,
     ) -> Option<Vec<TypeCheckableDirectiveMeta>> {
-        self.get_component_state(component)
-            .data?
+        self.get_component_data(component)?
             .bound_target
             .get_directives_of_node(node)
             .map(<[TypeCheckableDirectiveMeta]>::to_vec)
@@ -2781,8 +3348,7 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         component: &ClassDeclaration,
         element: &Element,
     ) -> Option<T2ForeignComponentMeta> {
-        self.get_component_state(component)
-            .data?
+        self.get_component_data(component)?
             .bound_target
             .get_foreign_component(element)
             .cloned()
@@ -2793,8 +3359,7 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         component: &ClassDeclaration,
     ) -> Option<Vec<TypeCheckableDirectiveMeta>> {
         Some(
-            self.get_component_state(component)
-                .data?
+            self.get_component_data(component)?
                 .bound_target
                 .get_used_directives(),
         )
@@ -2802,8 +3367,7 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
 
     fn get_used_pipes(&mut self, component: &ClassDeclaration) -> Option<Vec<String>> {
         Some(
-            self.get_component_state(component)
-                .data?
+            self.get_component_data(component)?
                 .bound_target
                 .get_used_pipes(),
         )
@@ -2816,8 +3380,7 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
         expression: &AST,
         clazz: &ClassDeclaration,
     ) -> Option<TemplateEntity> {
-        self.get_component_state(clazz)
-            .data?
+        self.get_component_data(clazz)?
             .bound_target
             .get_expression_target(expression)
             .cloned()
@@ -2863,20 +3426,11 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
     }
 }
 
-fn resolve_ts_symbol_at_node_free(
-    program: &Program,
+fn resolve_ts_symbol_at_node_with_checker(
+    checker: &mut tsrs_checker::Checker,
     node: P<Node>,
     is_pipe_class_symbol: bool,
 ) -> Option<P<TsSymbol>> {
-    let ctx = TsCompilerContext::default();
-    let mut checker = if let Some(prog_sf) =
-        get_source_file_of_node(node).and_then(|sf| program.get_source_file_by_path(sf.path()))
-    {
-        program.get_type_checker_for_file(&ctx, prog_sf)
-    } else {
-        program.get_type_checker(&ctx)
-    };
-
     if is_pipe_class_symbol {
         let t = checker.get_type_at_location(node);
         if let Some(sym) = t.symbol() {

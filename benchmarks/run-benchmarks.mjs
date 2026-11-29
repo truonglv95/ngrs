@@ -23,7 +23,7 @@ import { gzipSync } from 'node:zlib';
 const __filename = fileURLToPath(import.meta.url);
 const BENCH_DIR = path.dirname(__filename);
 const REPO_ROOT = path.resolve(BENCH_DIR, '..');
-const TMP_DIR = path.join(BENCH_DIR, '.tmp');
+const TMP_DIR = path.join(os.tmpdir(), 'ngrs-bench.noindex');
 const RESULTS_PATH = path.join(BENCH_DIR, 'results.json');
 
 const QUICK_MODE = process.argv.includes('--quick');
@@ -174,7 +174,7 @@ function collectSystemInfo() {
     nodeVersion: process.version,
     versions: {
       ngrs: reqRoot('@ngrs/compiler').version(),
-      tsrs: '7.1.0-beta.tsrs4',
+      tsrs: '7.1.0-beta.tsrs5',
       vite: vitePkg.version,
       rolldown: safeExec(
         `node --input-type=module -e 'import * as v from "vite"; process.stdout.write(String(v.rolldownVersion || ""))'`,
@@ -1103,6 +1103,13 @@ function runSuite1() {
       components: 500,
       features: 50,
       dir: path.join(TMP_DIR, 'suite1-large-500'),
+    },
+    {
+      id: 'enterprise-1000',
+      label: 'Enterprise App (1,000 Components)',
+      components: 1000,
+      features: 100,
+      dir: path.join(TMP_DIR, 'suite1-enterprise-1000'),
     },
   ];
 

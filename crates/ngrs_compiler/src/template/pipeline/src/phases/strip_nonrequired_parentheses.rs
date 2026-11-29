@@ -2,11 +2,24 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/strip_nonrequired_parentheses.ts`
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use crate::output::output_ast as o;
 use crate::template::pipeline::ir;
 use crate::template::pipeline::src::compilation::CompilationJob;
+
+#[inline]
+fn take_expr(slot: &mut o::Expression) -> o::Expression {
+    std::mem::replace(slot, o::NULL_EXPR)
+}
+
+#[inline]
+fn strip_slot(slot: &mut o::Expression) {
+    if expr_contains_parens(slot) {
+        let taken = take_expr(slot);
+        *slot = strip_in_expr_known_parens(taken);
+    }
+}
 
 /// Strips user-added `ParenthesizedExpr` nodes except where parentheses are required for valid
 /// JavaScript syntax, operator precedence, or TypeScript printer correctness.
@@ -23,7 +36,7 @@ pub fn strip_nonrequired_parentheses(job: &mut (impl CompilationJob + ?Sized)) {
 fn strip_in_create_op(op: &mut ir::CreateOp) {
     match op {
         ir::CreateOp::Statement(s) => strip_in_statement(&mut s.statement),
-        ir::CreateOp::Variable(v) => v.initializer = strip_in_expr(v.initializer.clone()),
+        ir::CreateOp::Variable(v) => strip_slot(&mut v.initializer),
         ir::CreateOp::AnimationString(a) => strip_in_binding_expr(&mut a.expression),
         ir::CreateOp::Animation(a) => a.handler_ops.for_each_mut(strip_in_update_op),
         ir::CreateOp::AnimationListener(l) => l.handler_ops.for_each_mut(strip_in_update_op),
@@ -31,44 +44,44 @@ fn strip_in_create_op(op: &mut ir::CreateOp) {
         ir::CreateOp::TwoWayListener(l) => l.handler_ops.for_each_mut(strip_in_update_op),
         ir::CreateOp::ExtractedAttribute(attr) => {
             if let Some(expr) = &mut attr.expression {
-                *expr = strip_in_expr(expr.clone());
+                strip_slot(expr);
             }
             if let Some(tv) = &mut attr.trusted_value_fn {
-                *tv = strip_in_expr(tv.clone());
+                strip_slot(tv);
             }
         }
         ir::CreateOp::RepeaterCreate(rep) => {
             if let Some(track_ops) = &mut rep.track_by_ops {
                 track_ops.for_each_mut(strip_in_update_op);
             } else {
-                rep.track = strip_in_expr(rep.track.clone());
+                strip_slot(&mut rep.track);
             }
             if let Some(track_fn) = &mut rep.track_by_fn {
-                *track_fn = strip_in_expr(track_fn.clone());
+                strip_slot(track_fn);
             }
         }
         ir::CreateOp::Defer(d) => {
             if let Some(lc) = &mut d.loading_config {
-                *lc = strip_in_expr(lc.clone());
+                strip_slot(lc);
             }
             if let Some(pc) = &mut d.placeholder_config {
-                *pc = strip_in_expr(pc.clone());
+                strip_slot(pc);
             }
             if let Some(rf) = &mut d.resolver_fn {
-                *rf = strip_in_expr(rf.clone());
+                strip_slot(rf);
             }
         }
         ir::CreateOp::I18nMessage(msg) => {
             for (_, expr) in &mut msg.params {
-                *expr = strip_in_expr(expr.clone());
+                strip_slot(expr);
             }
             for (_, expr) in &mut msg.postprocessing_params {
-                *expr = strip_in_expr(expr.clone());
+                strip_slot(expr);
             }
         }
         ir::CreateOp::ForeignComponent(fc) => {
             for (_, expr) in &mut fc.props {
-                *expr = strip_in_expr(expr.clone());
+                strip_slot(expr);
             }
         }
         _ => {}
@@ -79,68 +92,68 @@ fn strip_in_update_op(op: &mut ir::UpdateOp) {
     match op {
         ir::UpdateOp::StyleProp(s) => strip_in_binding_expr(&mut s.expression),
         ir::UpdateOp::StyleMap(s) => strip_in_binding_expr(&mut s.expression),
-        ir::UpdateOp::ClassProp(c) => c.expression = strip_in_expr(c.expression.clone()),
+        ir::UpdateOp::ClassProp(c) => strip_slot(&mut c.expression),
         ir::UpdateOp::ClassMap(c) => strip_in_binding_expr(&mut c.expression),
         ir::UpdateOp::AnimationBinding(a) => strip_in_binding_expr(&mut a.expression),
         ir::UpdateOp::Binding(b) => strip_in_binding_expr(&mut b.expression),
         ir::UpdateOp::Property(p) => {
             strip_in_binding_expr(&mut p.expression);
             if let Some(san) = &mut p.sanitizer {
-                *san = strip_in_expr(san.clone());
+                strip_slot(san);
             }
         }
         ir::UpdateOp::DomProperty(p) => {
             strip_in_binding_expr(&mut p.expression);
             if let Some(san) = &mut p.sanitizer {
-                *san = strip_in_expr(san.clone());
+                strip_slot(san);
             }
         }
         ir::UpdateOp::Attribute(a) => {
             strip_in_binding_expr(&mut a.expression);
             if let Some(san) = &mut a.sanitizer {
-                *san = strip_in_expr(san.clone());
+                strip_slot(san);
             }
         }
         ir::UpdateOp::TwoWayProperty(p) => {
-            p.expression = strip_in_expr(p.expression.clone());
+            strip_slot(&mut p.expression);
             if let Some(san) = &mut p.sanitizer {
-                *san = strip_in_expr(san.clone());
+                strip_slot(san);
             }
         }
-        ir::UpdateOp::I18nExpression(e) => e.expression = strip_in_expr(e.expression.clone()),
+        ir::UpdateOp::I18nExpression(e) => strip_slot(&mut e.expression),
         ir::UpdateOp::InterpolateText(t) => {
             for expr in &mut t.interpolation.expressions {
-                *expr = strip_in_expr(expr.clone());
+                strip_slot(expr);
             }
         }
         ir::UpdateOp::Statement(s) => strip_in_statement(&mut s.statement),
-        ir::UpdateOp::Variable(v) => v.initializer = strip_in_expr(v.initializer.clone()),
+        ir::UpdateOp::Variable(v) => strip_slot(&mut v.initializer),
         ir::UpdateOp::Conditional(c) => {
             for cond in &mut c.conditions {
                 if let Some(expr) = &mut cond.expr {
-                    **expr = strip_in_expr((**expr).clone());
+                    strip_slot(expr);
                 }
             }
             if let Some(proc_expr) = &mut c.processed {
-                *proc_expr = strip_in_expr(proc_expr.clone());
+                strip_slot(proc_expr);
             }
             if let Some(ctx_val) = &mut c.context_value {
-                *ctx_val = strip_in_expr(ctx_val.clone());
+                strip_slot(ctx_val);
             }
         }
         ir::UpdateOp::Boundary(b) => {
             for cond in &mut b.conditions {
                 if let Some(expr) = &mut cond.expr {
-                    **expr = strip_in_expr((**expr).clone());
+                    strip_slot(expr);
                 }
             }
             if let Some(proc_expr) = &mut b.processed {
-                *proc_expr = strip_in_expr(proc_expr.clone());
+                strip_slot(proc_expr);
             }
         }
-        ir::UpdateOp::Repeater(r) => r.collection = strip_in_expr(r.collection.clone()),
-        ir::UpdateOp::DeferWhen(w) => w.expr = strip_in_expr(w.expr.clone()),
-        ir::UpdateOp::StoreLet(s) => s.value = strip_in_expr(s.value.clone()),
+        ir::UpdateOp::Repeater(r) => strip_slot(&mut r.collection),
+        ir::UpdateOp::DeferWhen(w) => strip_slot(&mut w.expr),
+        ir::UpdateOp::StoreLet(s) => strip_slot(&mut s.value),
         ir::UpdateOp::ListEnd(_)
         | ir::UpdateOp::Advance(_)
         | ir::UpdateOp::I18nApply(_)
@@ -152,22 +165,22 @@ fn strip_in_binding_expr(binding_expr: &mut ir::BindingExpression) {
     match binding_expr {
         ir::BindingExpression::Interpolation(interp) => {
             for expr in &mut interp.expressions {
-                *expr = strip_in_expr(expr.clone());
+                strip_slot(expr);
             }
         }
         ir::BindingExpression::Expression(expr) => {
-            *expr = strip_in_expr(expr.clone());
+            strip_slot(expr);
         }
     }
 }
 
 fn strip_in_statement(stmt: &mut o::Statement) {
     match stmt {
-        o::Statement::Expression(s) => s.expr = strip_in_expr(s.expr.clone()),
-        o::Statement::Return(s) => s.value = strip_in_expr(s.value.clone()),
+        o::Statement::Expression(s) => strip_slot(&mut s.expr),
+        o::Statement::Return(s) => strip_slot(&mut s.value),
         o::Statement::DeclareVar(s) => {
             if let Some(val) = &mut s.value {
-                *val = strip_in_expr(val.clone());
+                strip_slot(val);
             }
         }
         o::Statement::DeclareFunction(s) => {
@@ -176,7 +189,7 @@ fn strip_in_statement(stmt: &mut o::Statement) {
             }
         }
         o::Statement::If(s) => {
-            s.condition = strip_in_expr(s.condition.clone());
+            strip_slot(&mut s.condition);
             for case_stmt in &mut s.true_case {
                 strip_in_statement(case_stmt);
             }
@@ -187,9 +200,124 @@ fn strip_in_statement(stmt: &mut o::Statement) {
     }
 }
 
-fn strip_in_expr(expr: o::Expression) -> o::Expression {
+fn expr_contains_parens(expr: &o::Expression) -> bool {
+    if let Some(ir_expr) = ir::as_ir_expression(expr) {
+        return match ir_expr {
+            ir::IrExpression::StoreLet(e) => expr_contains_parens(&e.value),
+            ir::IrExpression::RestoreView(e) => match &e.view {
+                ir::RestoreViewTarget::Dynamic(d) => expr_contains_parens(d),
+                ir::RestoreViewTarget::View(_) => false,
+            },
+            ir::IrExpression::ResetView(e) => expr_contains_parens(&e.expr),
+            ir::IrExpression::TwoWayBindingSet(e) => {
+                expr_contains_parens(&e.target) || expr_contains_parens(&e.value)
+            }
+            ir::IrExpression::PureFunction(e) => {
+                e.body.as_deref().is_some_and(expr_contains_parens)
+                    || e.fn_ref.as_deref().is_some_and(expr_contains_parens)
+                    || e.args.iter().any(expr_contains_parens)
+            }
+            ir::IrExpression::PipeBinding(e) => e.args.iter().any(expr_contains_parens),
+            ir::IrExpression::PipeBindingVariadic(e) => expr_contains_parens(&e.args),
+            ir::IrExpression::SafePropertyRead(e) => expr_contains_parens(&e.receiver),
+            ir::IrExpression::SafeKeyedRead(e) => {
+                expr_contains_parens(&e.receiver) || expr_contains_parens(&e.index)
+            }
+            ir::IrExpression::SafeNavigationMigration(e) => expr_contains_parens(&e.expr),
+            ir::IrExpression::SafeTernary(e) => {
+                expr_contains_parens(&e.guard) || expr_contains_parens(&e.expr)
+            }
+            ir::IrExpression::AssignTemporary(e) => expr_contains_parens(&e.expr),
+            ir::IrExpression::ConditionalCase(e) => {
+                e.expr.as_deref().is_some_and(expr_contains_parens)
+            }
+            ir::IrExpression::ConstCollected(e) => expr_contains_parens(&e.expr),
+            ir::IrExpression::ArrowFunction(_) => true,
+            _ => false,
+        };
+    }
+
+    match expr {
+        o::Expression::Parenthesized(_) => true,
+        o::Expression::BinaryOperator(b) => {
+            expr_contains_parens(&b.lhs) || expr_contains_parens(&b.rhs)
+        }
+        o::Expression::UnaryOperator(u) => expr_contains_parens(&u.expr),
+        o::Expression::ReadProp(p) => expr_contains_parens(&p.receiver),
+        o::Expression::ReadKey(k) => {
+            expr_contains_parens(&k.receiver) || expr_contains_parens(&k.index)
+        }
+        o::Expression::WriteVar(w) => expr_contains_parens(&w.value),
+        o::Expression::WriteProp(w) => {
+            expr_contains_parens(&w.receiver) || expr_contains_parens(&w.value)
+        }
+        o::Expression::WriteKey(w) => {
+            expr_contains_parens(&w.receiver)
+                || expr_contains_parens(&w.index)
+                || expr_contains_parens(&w.value)
+        }
+        o::Expression::InvokeFunction(call) => {
+            expr_contains_parens(&call.fn_expr) || call.args.iter().any(expr_contains_parens)
+        }
+        o::Expression::Instantiate(inst) => {
+            expr_contains_parens(&inst.class_expr) || inst.args.iter().any(expr_contains_parens)
+        }
+        o::Expression::LiteralArray(arr) => arr.entries.iter().any(expr_contains_parens),
+        o::Expression::LiteralMap(map) => map.entries.iter().any(|entry| match entry {
+            o::LiteralMapEntry::Spread(s) => expr_contains_parens(&s.expression),
+            o::LiteralMapEntry::Property(p) => expr_contains_parens(&p.value),
+        }),
+        o::Expression::Conditional(c) => {
+            expr_contains_parens(&c.condition)
+                || expr_contains_parens(&c.true_case)
+                || c.false_case.as_deref().is_some_and(expr_contains_parens)
+        }
+        o::Expression::Typeof(t) => expr_contains_parens(&t.expr),
+        o::Expression::Void(v) => expr_contains_parens(&v.expr),
+        o::Expression::Localized(loc) => loc.expressions.iter().any(expr_contains_parens),
+        o::Expression::Not(n) => expr_contains_parens(&n.condition),
+        o::Expression::TaggedTemplateLiteral(t) => {
+            expr_contains_parens(&t.tag) || t.template.expressions.iter().any(expr_contains_parens)
+        }
+        o::Expression::ArrowFunction(arrow) => match &arrow.body {
+            o::ArrowFunctionBody::Statements(stmts) => stmts.iter().any(stmt_contains_parens),
+            o::ArrowFunctionBody::Expr(body) => expr_contains_parens(body),
+        },
+        o::Expression::TemplateLiteral(tpl) => tpl.expressions.iter().any(expr_contains_parens),
+        o::Expression::SpreadElement(s) => expr_contains_parens(&s.expression),
+        o::Expression::Comma(c) => c.parts.iter().any(expr_contains_parens),
+        o::Expression::DynamicImport(d) => match &d.url {
+            o::DynamicImportUrl::Expr(url_expr) => expr_contains_parens(url_expr),
+            o::DynamicImportUrl::String(_) => false,
+        },
+        o::Expression::Function(f) => f.statements.iter().any(stmt_contains_parens),
+        o::Expression::ReadVar(_)
+        | o::Expression::External(_)
+        | o::Expression::Literal(_)
+        | o::Expression::RegularExpressionLiteral(_)
+        | o::Expression::TemplateLiteralElement(_)
+        | o::Expression::WrappedNode(_)
+        | o::Expression::Fixup(_) => false,
+    }
+}
+
+fn stmt_contains_parens(stmt: &o::Statement) -> bool {
+    match stmt {
+        o::Statement::Expression(s) => expr_contains_parens(&s.expr),
+        o::Statement::Return(s) => expr_contains_parens(&s.value),
+        o::Statement::DeclareVar(s) => s.value.as_ref().is_some_and(expr_contains_parens),
+        o::Statement::DeclareFunction(s) => s.statements.iter().any(stmt_contains_parens),
+        o::Statement::If(s) => {
+            expr_contains_parens(&s.condition)
+                || s.true_case.iter().any(stmt_contains_parens)
+                || s.false_case.iter().any(stmt_contains_parens)
+        }
+    }
+}
+
+fn strip_in_expr_known_parens(expr: o::Expression) -> o::Expression {
     let mut next_id = 0usize;
-    let mut required = HashSet::new();
+    let mut required = FxHashSet::default();
     collect_required_parens(&expr, &mut next_id, &mut required);
 
     let mut cur_id = 0usize;
@@ -201,7 +329,7 @@ fn strip_in_expr(expr: o::Expression) -> o::Expression {
 fn collect_required_parens(
     expr: &o::Expression,
     next_id: &mut usize,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) -> Option<usize> {
     if let Some(ir_expr) = ir::as_ir_expression(expr) {
         collect_in_ir_expr(ir_expr, next_id, required);
@@ -383,7 +511,7 @@ fn collect_required_parens(
     }
 }
 
-fn collect_in_statement(stmt: &o::Statement, next_id: &mut usize, required: &mut HashSet<usize>) {
+fn collect_in_statement(stmt: &o::Statement, next_id: &mut usize, required: &mut FxHashSet<usize>) {
     match stmt {
         o::Statement::Expression(s) => {
             collect_required_parens(&s.expr, next_id, required);
@@ -416,7 +544,7 @@ fn collect_in_statement(stmt: &o::Statement, next_id: &mut usize, required: &mut
 fn collect_in_ir_expr(
     ir_expr: &ir::IrExpression,
     next_id: &mut usize,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) {
     match ir_expr {
         ir::IrExpression::StoreLet(e) => {
@@ -484,95 +612,94 @@ fn collect_in_ir_expr(
 fn rewrite_parens(
     mut expr: o::Expression,
     cur_id: &mut usize,
-    required: &HashSet<usize>,
+    required: &FxHashSet<usize>,
 ) -> o::Expression {
-    if let Some(ir_expr) = ir::as_ir_expression(&expr) {
-        let mut updated = ir_expr.clone();
-        rewrite_in_ir_expr(&mut updated, cur_id, required);
-        return updated.into_expr();
+    if let Some(ir_expr) = ir::as_ir_expression_mut(&mut expr) {
+        rewrite_in_ir_expr(ir_expr, cur_id, required);
+        return expr;
     }
 
     match &mut expr {
         o::Expression::BinaryOperator(b) => {
-            *b.lhs = rewrite_parens((*b.lhs).clone(), cur_id, required);
-            *b.rhs = rewrite_parens((*b.rhs).clone(), cur_id, required);
+            *b.lhs = rewrite_parens(take_expr(&mut b.lhs), cur_id, required);
+            *b.rhs = rewrite_parens(take_expr(&mut b.rhs), cur_id, required);
         }
         o::Expression::UnaryOperator(u) => {
-            *u.expr = rewrite_parens((*u.expr).clone(), cur_id, required);
+            *u.expr = rewrite_parens(take_expr(&mut u.expr), cur_id, required);
         }
         o::Expression::ReadProp(p) => {
-            *p.receiver = rewrite_parens((*p.receiver).clone(), cur_id, required);
+            *p.receiver = rewrite_parens(take_expr(&mut p.receiver), cur_id, required);
         }
         o::Expression::ReadKey(k) => {
-            *k.receiver = rewrite_parens((*k.receiver).clone(), cur_id, required);
-            *k.index = rewrite_parens((*k.index).clone(), cur_id, required);
+            *k.receiver = rewrite_parens(take_expr(&mut k.receiver), cur_id, required);
+            *k.index = rewrite_parens(take_expr(&mut k.index), cur_id, required);
         }
         o::Expression::WriteVar(w) => {
-            *w.value = rewrite_parens((*w.value).clone(), cur_id, required);
+            *w.value = rewrite_parens(take_expr(&mut w.value), cur_id, required);
         }
         o::Expression::WriteProp(w) => {
-            *w.receiver = rewrite_parens((*w.receiver).clone(), cur_id, required);
-            *w.value = rewrite_parens((*w.value).clone(), cur_id, required);
+            *w.receiver = rewrite_parens(take_expr(&mut w.receiver), cur_id, required);
+            *w.value = rewrite_parens(take_expr(&mut w.value), cur_id, required);
         }
         o::Expression::WriteKey(w) => {
-            *w.receiver = rewrite_parens((*w.receiver).clone(), cur_id, required);
-            *w.index = rewrite_parens((*w.index).clone(), cur_id, required);
-            *w.value = rewrite_parens((*w.value).clone(), cur_id, required);
+            *w.receiver = rewrite_parens(take_expr(&mut w.receiver), cur_id, required);
+            *w.index = rewrite_parens(take_expr(&mut k_or_w(&mut w.index)), cur_id, required);
+            *w.value = rewrite_parens(take_expr(&mut w.value), cur_id, required);
         }
         o::Expression::InvokeFunction(call) => {
-            *call.fn_expr = rewrite_parens((*call.fn_expr).clone(), cur_id, required);
+            *call.fn_expr = rewrite_parens(take_expr(&mut call.fn_expr), cur_id, required);
             for arg in &mut call.args {
-                *arg = rewrite_parens(arg.clone(), cur_id, required);
+                *arg = rewrite_parens(take_expr(arg), cur_id, required);
             }
         }
         o::Expression::Instantiate(inst) => {
-            *inst.class_expr = rewrite_parens((*inst.class_expr).clone(), cur_id, required);
+            *inst.class_expr = rewrite_parens(take_expr(&mut inst.class_expr), cur_id, required);
             for arg in &mut inst.args {
-                *arg = rewrite_parens(arg.clone(), cur_id, required);
+                *arg = rewrite_parens(take_expr(arg), cur_id, required);
             }
         }
         o::Expression::LiteralArray(arr) => {
             for entry in &mut arr.entries {
-                *entry = rewrite_parens(entry.clone(), cur_id, required);
+                *entry = rewrite_parens(take_expr(entry), cur_id, required);
             }
         }
         o::Expression::LiteralMap(map) => {
             for entry in &mut map.entries {
                 match entry {
                     o::LiteralMapEntry::Spread(s) => {
-                        s.expression = rewrite_parens(s.expression.clone(), cur_id, required);
+                        s.expression = rewrite_parens(take_expr(&mut s.expression), cur_id, required);
                     }
                     o::LiteralMapEntry::Property(p) => {
-                        p.value = rewrite_parens(p.value.clone(), cur_id, required);
+                        p.value = rewrite_parens(take_expr(&mut p.value), cur_id, required);
                     }
                 }
             }
         }
         o::Expression::Conditional(c) => {
-            *c.condition = rewrite_parens((*c.condition).clone(), cur_id, required);
-            *c.true_case = rewrite_parens((*c.true_case).clone(), cur_id, required);
+            *c.condition = rewrite_parens(take_expr(&mut c.condition), cur_id, required);
+            *c.true_case = rewrite_parens(take_expr(&mut c.true_case), cur_id, required);
             if let Some(fc) = &mut c.false_case {
-                **fc = rewrite_parens((**fc).clone(), cur_id, required);
+                **fc = rewrite_parens(take_expr(fc), cur_id, required);
             }
         }
         o::Expression::Typeof(t) => {
-            *t.expr = rewrite_parens((*t.expr).clone(), cur_id, required);
+            *t.expr = rewrite_parens(take_expr(&mut t.expr), cur_id, required);
         }
         o::Expression::Void(v) => {
-            *v.expr = rewrite_parens((*v.expr).clone(), cur_id, required);
+            *v.expr = rewrite_parens(take_expr(&mut v.expr), cur_id, required);
         }
         o::Expression::Localized(loc) => {
             for e in &mut loc.expressions {
-                *e = rewrite_parens(e.clone(), cur_id, required);
+                *e = rewrite_parens(take_expr(e), cur_id, required);
             }
         }
         o::Expression::Not(n) => {
-            *n.condition = rewrite_parens((*n.condition).clone(), cur_id, required);
+            *n.condition = rewrite_parens(take_expr(&mut n.condition), cur_id, required);
         }
         o::Expression::TaggedTemplateLiteral(t) => {
-            *t.tag = rewrite_parens((*t.tag).clone(), cur_id, required);
+            *t.tag = rewrite_parens(take_expr(&mut t.tag), cur_id, required);
             for e in &mut t.template.expressions {
-                *e = rewrite_parens(e.clone(), cur_id, required);
+                *e = rewrite_parens(take_expr(e), cur_id, required);
             }
         }
         o::Expression::ArrowFunction(arrow) => match &mut arrow.body {
@@ -582,16 +709,16 @@ fn rewrite_parens(
                 }
             }
             o::ArrowFunctionBody::Expr(body) => {
-                **body = rewrite_parens((**body).clone(), cur_id, required);
+                **body = rewrite_parens(take_expr(body), cur_id, required);
             }
         },
         o::Expression::TemplateLiteral(tpl) => {
             for e in &mut tpl.expressions {
-                *e = rewrite_parens(e.clone(), cur_id, required);
+                *e = rewrite_parens(take_expr(e), cur_id, required);
             }
         }
         o::Expression::Parenthesized(p) => {
-            let inner = rewrite_parens((*p.expr).clone(), cur_id, required);
+            let inner = rewrite_parens(take_expr(&mut p.expr), cur_id, required);
             let id = *cur_id;
             *cur_id += 1;
             if required.contains(&id) {
@@ -601,16 +728,16 @@ fn rewrite_parens(
             return inner;
         }
         o::Expression::SpreadElement(s) => {
-            *s.expression = rewrite_parens((*s.expression).clone(), cur_id, required);
+            *s.expression = rewrite_parens(take_expr(&mut s.expression), cur_id, required);
         }
         o::Expression::Comma(c) => {
             for part in &mut c.parts {
-                *part = rewrite_parens(part.clone(), cur_id, required);
+                *part = rewrite_parens(take_expr(part), cur_id, required);
             }
         }
         o::Expression::DynamicImport(d) => {
             if let o::DynamicImportUrl::Expr(url_expr) = &mut d.url {
-                **url_expr = rewrite_parens((**url_expr).clone(), cur_id, required);
+                **url_expr = rewrite_parens(take_expr(url_expr), cur_id, required);
             }
         }
         o::Expression::Function(f) => {
@@ -630,13 +757,18 @@ fn rewrite_parens(
     expr
 }
 
-fn rewrite_in_statement(stmt: &mut o::Statement, cur_id: &mut usize, required: &HashSet<usize>) {
+#[inline]
+fn k_or_w(e: &mut Box<o::Expression>) -> &mut o::Expression {
+    e
+}
+
+fn rewrite_in_statement(stmt: &mut o::Statement, cur_id: &mut usize, required: &FxHashSet<usize>) {
     match stmt {
-        o::Statement::Expression(s) => s.expr = rewrite_parens(s.expr.clone(), cur_id, required),
-        o::Statement::Return(s) => s.value = rewrite_parens(s.value.clone(), cur_id, required),
+        o::Statement::Expression(s) => s.expr = rewrite_parens(take_expr(&mut s.expr), cur_id, required),
+        o::Statement::Return(s) => s.value = rewrite_parens(take_expr(&mut s.value), cur_id, required),
         o::Statement::DeclareVar(s) => {
             if let Some(val) = &mut s.value {
-                *val = rewrite_parens(val.clone(), cur_id, required);
+                *val = rewrite_parens(take_expr(val), cur_id, required);
             }
         }
         o::Statement::DeclareFunction(s) => {
@@ -645,7 +777,7 @@ fn rewrite_in_statement(stmt: &mut o::Statement, cur_id: &mut usize, required: &
             }
         }
         o::Statement::If(s) => {
-            s.condition = rewrite_parens(s.condition.clone(), cur_id, required);
+            s.condition = rewrite_parens(take_expr(&mut s.condition), cur_id, required);
             for case_stmt in &mut s.true_case {
                 rewrite_in_statement(case_stmt, cur_id, required);
             }
@@ -659,66 +791,66 @@ fn rewrite_in_statement(stmt: &mut o::Statement, cur_id: &mut usize, required: &
 fn rewrite_in_ir_expr(
     ir_expr: &mut ir::IrExpression,
     cur_id: &mut usize,
-    required: &HashSet<usize>,
+    required: &FxHashSet<usize>,
 ) {
     match ir_expr {
         ir::IrExpression::StoreLet(e) => {
-            *e.value = rewrite_parens((*e.value).clone(), cur_id, required);
+            *e.value = rewrite_parens(take_expr(&mut e.value), cur_id, required);
         }
         ir::IrExpression::RestoreView(e) => {
             if let ir::RestoreViewTarget::Dynamic(expr) = &mut e.view {
-                **expr = rewrite_parens((**expr).clone(), cur_id, required);
+                **expr = rewrite_parens(take_expr(expr), cur_id, required);
             }
         }
         ir::IrExpression::ResetView(e) => {
-            *e.expr = rewrite_parens((*e.expr).clone(), cur_id, required);
+            *e.expr = rewrite_parens(take_expr(&mut e.expr), cur_id, required);
         }
         ir::IrExpression::TwoWayBindingSet(e) => {
-            *e.target = rewrite_parens((*e.target).clone(), cur_id, required);
-            *e.value = rewrite_parens((*e.value).clone(), cur_id, required);
+            *e.target = rewrite_parens(take_expr(&mut e.target), cur_id, required);
+            *e.value = rewrite_parens(take_expr(&mut e.value), cur_id, required);
         }
         ir::IrExpression::PureFunction(e) => {
             if let Some(body) = &mut e.body {
-                **body = rewrite_parens((**body).clone(), cur_id, required);
+                **body = rewrite_parens(take_expr(body), cur_id, required);
             } else if let Some(fn_ref) = &mut e.fn_ref {
-                **fn_ref = rewrite_parens((**fn_ref).clone(), cur_id, required);
+                **fn_ref = rewrite_parens(take_expr(fn_ref), cur_id, required);
             }
             for arg in &mut e.args {
-                *arg = rewrite_parens(arg.clone(), cur_id, required);
+                *arg = rewrite_parens(take_expr(arg), cur_id, required);
             }
         }
         ir::IrExpression::PipeBinding(e) => {
             for arg in &mut e.args {
-                *arg = rewrite_parens(arg.clone(), cur_id, required);
+                *arg = rewrite_parens(take_expr(arg), cur_id, required);
             }
         }
         ir::IrExpression::PipeBindingVariadic(e) => {
-            *e.args = rewrite_parens((*e.args).clone(), cur_id, required);
+            *e.args = rewrite_parens(take_expr(&mut e.args), cur_id, required);
         }
         ir::IrExpression::SafePropertyRead(e) => {
-            *e.receiver = rewrite_parens((*e.receiver).clone(), cur_id, required);
+            *e.receiver = rewrite_parens(take_expr(&mut e.receiver), cur_id, required);
         }
         ir::IrExpression::SafeKeyedRead(e) => {
-            *e.receiver = rewrite_parens((*e.receiver).clone(), cur_id, required);
-            *e.index = rewrite_parens((*e.index).clone(), cur_id, required);
+            *e.receiver = rewrite_parens(take_expr(&mut e.receiver), cur_id, required);
+            *e.index = rewrite_parens(take_expr(&mut e.index), cur_id, required);
         }
         ir::IrExpression::SafeNavigationMigration(e) => {
-            *e.expr = rewrite_parens((*e.expr).clone(), cur_id, required);
+            *e.expr = rewrite_parens(take_expr(&mut e.expr), cur_id, required);
         }
         ir::IrExpression::SafeTernary(e) => {
-            *e.guard = rewrite_parens((*e.guard).clone(), cur_id, required);
-            *e.expr = rewrite_parens((*e.expr).clone(), cur_id, required);
+            *e.guard = rewrite_parens(take_expr(&mut e.guard), cur_id, required);
+            *e.expr = rewrite_parens(take_expr(&mut e.expr), cur_id, required);
         }
         ir::IrExpression::AssignTemporary(e) => {
-            *e.expr = rewrite_parens((*e.expr).clone(), cur_id, required);
+            *e.expr = rewrite_parens(take_expr(&mut e.expr), cur_id, required);
         }
         ir::IrExpression::ConditionalCase(e) => {
             if let Some(case_expr) = &mut e.expr {
-                **case_expr = rewrite_parens((**case_expr).clone(), cur_id, required);
+                **case_expr = rewrite_parens(take_expr(case_expr), cur_id, required);
             }
         }
         ir::IrExpression::ConstCollected(e) => {
-            *e.expr = rewrite_parens((*e.expr).clone(), cur_id, required);
+            *e.expr = rewrite_parens(take_expr(&mut e.expr), cur_id, required);
         }
         ir::IrExpression::ArrowFunction(e) => {
             e.ops.for_each_mut(strip_in_update_op);
@@ -730,7 +862,7 @@ fn rewrite_in_ir_expr(
 fn check_exponentiation_parens(
     expr: &o::BinaryOperatorExpr,
     lhs_id: Option<usize>,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) {
     if let (Some(id), o::Expression::Parenthesized(lhs)) = (lhs_id, &*expr.lhs)
         && (matches!(&*lhs.expr, o::Expression::UnaryOperator(_)) || is_unary_like_expr(&lhs.expr))
@@ -743,7 +875,7 @@ fn check_nullish_coalescing_parens(
     expr: &o::BinaryOperatorExpr,
     lhs_id: Option<usize>,
     rhs_id: Option<usize>,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) {
     if let (Some(id), o::Expression::Parenthesized(lhs)) = (lhs_id, &*expr.lhs)
         && (is_logical_and_or(&lhs.expr) || matches!(&*lhs.expr, o::Expression::Conditional(_)))
@@ -760,7 +892,7 @@ fn check_nullish_coalescing_parens(
 fn check_and_or_parens(
     expr: &o::BinaryOperatorExpr,
     lhs_id: Option<usize>,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) {
     if let (Some(id), o::Expression::Parenthesized(lhs)) = (lhs_id, &*expr.lhs)
         && matches!(
@@ -783,7 +915,7 @@ fn is_logical_and_or(expr: &o::Expression) -> bool {
 fn check_target_parens(
     target: &o::Expression,
     target_id: Option<usize>,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) {
     if let (Some(id), o::Expression::Parenthesized(paren)) = (target_id, target)
         && (is_unary_like_expr(&paren.expr)
@@ -802,7 +934,7 @@ fn check_arrow_function_operand_parens(
     expr: &o::BinaryOperatorExpr,
     lhs_id: Option<usize>,
     rhs_id: Option<usize>,
-    required: &mut HashSet<usize>,
+    required: &mut FxHashSet<usize>,
 ) {
     if let (Some(id), o::Expression::Parenthesized(lhs)) = (lhs_id, &*expr.lhs)
         && is_any_arrow_function(&lhs.expr)

@@ -13,7 +13,9 @@ use ngrs_compiler::directive_matching::{CssSelector, SelectorMatcher, Selectorle
 use ngrs_compiler::render3::view::t2_api::ForeignComponentMeta as T2ForeignComponentMeta;
 use ngrs_compiler::render3::view::t2_binder::R3TargetBinder;
 use ngrs_compiler::typecheck::api::{TcbDirectiveMetadata, TcbPipeMetadata};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_ast::Node;
+use tsrs_core::P;
 
 use crate::imports::Reference;
 use crate::metadata::{
@@ -107,9 +109,9 @@ pub struct TypeCheckScopeRegistry<S, M, H> {
     scope_reader: S,
     meta_reader: M,
     host_directives_resolver: H,
-    flattened_directive_meta_cache: Arc<RwLock<FxHashMap<ClassDeclaration, DirectiveMeta>>>,
-    directive_matcher_entry_cache: Arc<RwLock<FxHashMap<ClassDeclaration, CachedMatcherEntry>>>,
-    scope_cache: Arc<RwLock<FxHashMap<ClassDeclaration, CachedScopeCore>>>,
+    flattened_directive_meta_cache: Arc<RwLock<FxHashMap<P<Node>, DirectiveMeta>>>,
+    directive_matcher_entry_cache: Arc<RwLock<FxHashMap<P<Node>, CachedMatcherEntry>>>,
+    scope_cache: Arc<RwLock<FxHashMap<P<Node>, CachedScopeCore>>>,
 }
 
 impl<S, M, H> TypeCheckScopeRegistry<S, M, H> {
@@ -226,8 +228,8 @@ where
         };
 
         let cache_key = match &scope {
-            ComponentScope::NgModule(s) => s.ng_module.clone(),
-            ComponentScope::Standalone(s) => s.component.clone(),
+            ComponentScope::NgModule(s) => s.ng_module.node,
+            ComponentScope::Standalone(s) => s.component.node,
         };
 
         if let Some(cached) = self.scope_cache.read().unwrap().get(&cache_key).cloned() {
@@ -253,11 +255,13 @@ where
                 .collect(),
             ComponentScope::Standalone(st_scope) => {
                 let mut deps = st_scope.dependencies.clone();
-                let mut seen: indexmap::IndexSet<ClassDeclaration> =
-                    deps.iter().map(|d| d.ref_().node.clone()).collect();
-                for def_dep in &st_scope.deferred_dependencies {
-                    if seen.insert(def_dep.ref_().node.clone()) {
-                        deps.push(StandaloneScopeDependency::from(def_dep.clone()));
+                if !st_scope.deferred_dependencies.is_empty() {
+                    let mut seen: FxHashSet<P<Node>> =
+                        deps.iter().map(|d| d.ref_().node.node).collect();
+                    for def_dep in &st_scope.deferred_dependencies {
+                        if seen.insert(def_dep.ref_().node.node) {
+                            deps.push(StandaloneScopeDependency::from(def_dep.clone()));
+                        }
                     }
                 }
                 deps
@@ -332,7 +336,7 @@ where
             .flattened_directive_meta_cache
             .read()
             .unwrap()
-            .get(&ref_.node)
+            .get(&ref_.node.node)
         {
             return Some(cached.clone());
         }
@@ -341,7 +345,7 @@ where
         self.flattened_directive_meta_cache
             .write()
             .unwrap()
-            .insert(ref_.node.clone(), meta.clone());
+            .insert(ref_.node.node, meta.clone());
         Some(meta)
     }
 
@@ -351,7 +355,7 @@ where
                 .directive_matcher_entry_cache
                 .read()
                 .unwrap()
-                .get(&meta.r#ref.node)
+                .get(&meta.r#ref.node.node)
             {
                 let mut entry = cached.clone();
                 if let Some((_, selectables)) = &mut entry
@@ -375,7 +379,7 @@ where
             self.directive_matcher_entry_cache
                 .write()
                 .unwrap()
-                .insert(meta.r#ref.node.clone(), computed.clone());
+                .insert(meta.r#ref.node.node, computed.clone());
             return computed;
         }
 
@@ -440,6 +444,19 @@ pub struct PreparedTypeCheckScope {
 }
 
 impl PreparedTypeCheckScope {
+    /// Consumes `matcher_entries` to build the [`SelectorMatcher`] on the current worker thread
+    /// without cloning `Vec<DirectiveMeta>` a second time.
+    pub fn take_selector_matcher(&mut self) -> Option<SelectorMatcher<Vec<DirectiveMeta>>> {
+        if !self.has_scope {
+            return None;
+        }
+        let mut matcher = SelectorMatcher::new();
+        for (parsed, selectables) in std::mem::take(&mut self.matcher_entries) {
+            matcher.add_selectables(&parsed, selectables);
+        }
+        Some(matcher)
+    }
+
     /// Builds the [`SelectorMatcher`] on the current (possibly Rayon worker) thread.
     pub fn build_selector_matcher(&self) -> Option<SelectorMatcher<Vec<DirectiveMeta>>> {
         if !self.has_scope {
@@ -462,6 +479,22 @@ pub trait TypeCheckScopeLookup {
         &self,
         ref_: &Reference<ClassDeclaration>,
     ) -> PreparedTypeCheckScope;
+    fn prepare_type_check_scope_with_resolved_scope(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+        _scope: Option<ComponentScope>,
+    ) -> PreparedTypeCheckScope {
+        self.prepare_type_check_scope(ref_)
+    }
+    fn prepare_type_check_scope_with_options(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+        scope: Option<ComponentScope>,
+        _need_host_directives: bool,
+        _has_foreign_imports: bool,
+    ) -> PreparedTypeCheckScope {
+        self.prepare_type_check_scope_with_resolved_scope(ref_, scope)
+    }
     fn get_type_check_directive_metadata(
         &self,
         ref_: &Reference<ClassDeclaration>,
@@ -483,13 +516,41 @@ where
         ref_: &Reference<ClassDeclaration>,
     ) -> PreparedTypeCheckScope {
         let scope = self.scope_reader.get_scope_for_component(&ref_.node);
-        let host_meta = self.get_type_check_directive_metadata(ref_);
-        let directives_on_host = host_meta
-            .as_ref()
-            .map(|meta| self.combine_with_host_directives(meta));
-        let t2_foreign_matcher = host_meta
-            .as_ref()
-            .and_then(|m| create_t2_foreign_component_matcher(m.foreign_imports.as_deref()));
+        self.prepare_type_check_scope_with_resolved_scope(ref_, scope)
+    }
+
+    fn prepare_type_check_scope_with_resolved_scope(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+        scope: Option<ComponentScope>,
+    ) -> PreparedTypeCheckScope {
+        self.prepare_type_check_scope_with_options(ref_, scope, true, true)
+    }
+
+    fn prepare_type_check_scope_with_options(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+        scope: Option<ComponentScope>,
+        need_host_directives: bool,
+        has_foreign_imports: bool,
+    ) -> PreparedTypeCheckScope {
+        let host_meta = (need_host_directives || has_foreign_imports)
+            .then(|| self.get_type_check_directive_metadata(ref_))
+            .flatten();
+        let directives_on_host = if need_host_directives {
+            host_meta
+                .as_ref()
+                .map(|meta| self.combine_with_host_directives(meta))
+        } else {
+            None
+        };
+        let t2_foreign_matcher = if has_foreign_imports {
+            host_meta
+                .as_ref()
+                .and_then(|m| create_t2_foreign_component_matcher(m.foreign_imports.as_deref()))
+        } else {
+            None
+        };
 
         let Some(scope) = scope else {
             return PreparedTypeCheckScope {
@@ -513,11 +574,13 @@ where
                 .collect(),
             ComponentScope::Standalone(st_scope) => {
                 let mut deps = st_scope.dependencies.clone();
-                let mut seen: indexmap::IndexSet<ClassDeclaration> =
-                    deps.iter().map(|d| d.ref_().node.clone()).collect();
-                for def_dep in &st_scope.deferred_dependencies {
-                    if seen.insert(def_dep.ref_().node.clone()) {
-                        deps.push(StandaloneScopeDependency::from(def_dep.clone()));
+                if !st_scope.deferred_dependencies.is_empty() {
+                    let mut seen: FxHashSet<P<Node>> =
+                        deps.iter().map(|d| d.ref_().node.node).collect();
+                    for def_dep in &st_scope.deferred_dependencies {
+                        if seen.insert(def_dep.ref_().node.node) {
+                            deps.push(StandaloneScopeDependency::from(def_dep.clone()));
+                        }
                     }
                 }
                 deps

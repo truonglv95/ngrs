@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/var_counting.ts`
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::output::output_ast as o;
 use crate::template::pipeline::ir;
@@ -15,7 +15,7 @@ use crate::template::pipeline::src::compilation::{
 /// `vars` to embedded-view template creation ops.
 pub fn count_variables(job: &mut (impl CompilationJob + ?Sized)) {
     let is_tmpl = job.kind() == CompilationJobKind::Tmpl;
-    let mut view_vars: HashMap<ir::XrefId, usize> = HashMap::new();
+    let mut view_vars: FxHashMap<ir::XrefId, usize> = FxHashMap::default();
 
     for unit in job.units_mut() {
         let mut var_count = 0usize;
@@ -33,32 +33,28 @@ pub fn count_variables(job: &mut (impl CompilationJob + ?Sized)) {
         }
 
         let mut arrow_var_offsets: Vec<usize> = Vec::new();
+        let mut saw_pure_fn = false;
         {
-            let mut first_pass = |expr: o::Expression, _flags: ir::VisitorContextFlag| {
-                let Some(ir_expr) = ir::as_ir_expression(&expr) else {
+            let mut first_pass = |mut expr: o::Expression, _flags: ir::VisitorContextFlag| {
+                let Some(ir_expr) = ir::as_ir_expression_mut(&mut expr) else {
                     return expr;
                 };
                 if matches!(ir_expr, ir::IrExpression::PureFunction(_)) {
+                    saw_pure_fn = true;
                     return expr;
                 }
 
-                let mut updated = ir_expr.clone();
-                let mut modified = false;
-                if let Some(uses_offset) = updated.as_uses_var_offset_mut() {
+                let is_arrow = matches!(ir_expr, ir::IrExpression::ArrowFunction(_));
+                if let Some(uses_offset) = ir_expr.as_uses_var_offset_mut() {
                     uses_offset.set_var_offset(Some(var_count));
-                    if matches!(updated, ir::IrExpression::ArrowFunction(_)) {
+                    if is_arrow {
                         arrow_var_offsets.push(var_count);
                     }
-                    modified = true;
                 }
-                if ir::has_consumes_vars_trait_ir_expr(&updated) {
-                    var_count += vars_used_by_ir_expression(&updated);
+                if ir::has_consumes_vars_trait_ir_expr(ir_expr) {
+                    var_count += vars_used_by_ir_expression(ir_expr);
                 }
-                if modified {
-                    updated.into_expr()
-                } else {
-                    expr
-                }
+                expr
             };
 
             unit.create_mut().for_each_mut(|create_op| {
@@ -83,15 +79,15 @@ pub fn count_variables(job: &mut (impl CompilationJob + ?Sized)) {
             }
         }
 
-        {
-            let mut second_pass = |expr: o::Expression, _flags: ir::VisitorContextFlag| {
-                let Some(ir::IrExpression::PureFunction(pf)) = ir::as_ir_expression(&expr) else {
-                    return expr;
-                };
-                let mut updated = pf.clone();
-                updated.var_offset = Some(var_count);
-                var_count += 1 + updated.args.len();
-                updated.into_expr()
+        if saw_pure_fn {
+            let mut second_pass = |mut expr: o::Expression, _flags: ir::VisitorContextFlag| {
+                if let Some(ir::IrExpression::PureFunction(pf)) =
+                    ir::as_ir_expression_mut(&mut expr)
+                {
+                    pf.var_offset = Some(var_count);
+                    var_count += 1 + pf.args.len();
+                }
+                expr
             };
 
             unit.create_mut().for_each_mut(|create_op| {

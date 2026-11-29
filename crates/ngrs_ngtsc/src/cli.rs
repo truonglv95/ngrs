@@ -31,6 +31,26 @@ use crate::perform_watch::{FsPerformWatchHost, PerformWatchHost, perform_watch_c
 /// Version string reported by `ngrs --version`.
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+static FAST_CLI_PROCESS_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` when running inside the standalone `bins/ngrs` CLI process mode.
+#[inline]
+pub fn is_fast_cli_process_mode() -> bool {
+    FAST_CLI_PROCESS_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables `tsrs` fast multi-core checker scheduling (`Locality` assignment, full core count up to
+/// 16 checkers, and `lazymembers`) and optionally lazy `.d.ts` member list parsing/binding for CLI
+/// builds. Call once at process startup before constructing any `tsrs_compiler::Program`.
+pub fn enable_fast_cli_mode(enable_lazy_dts: bool) {
+    FAST_CLI_PROCESS_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+    tsrs_core::fast::set_enabled(true);
+    if enable_lazy_dts {
+        tsrs_compiler::enable_lazy_dts();
+    }
+}
+
 const HELP_TEXT: &str = "\
 ngrs — Angular Compiler CLI in Rust (1:1 port of @angular/compiler-cli)
 
@@ -491,6 +511,11 @@ fn main_with_config_internal(
     let result = perform_compilation(compile_opts);
     let code = report_errors_and_exit(&result.diagnostics, Some(&base_path), use_colors, stderr);
     if forget_on_exit {
+        if is_fast_cli_process_mode() {
+            let _ = stderr.flush();
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
         std::mem::forget(result);
     }
     code

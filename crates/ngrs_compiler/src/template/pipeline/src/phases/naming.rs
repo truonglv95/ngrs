@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/naming.ts`
 
-use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::output::output_ast as o;
 use crate::render3::view::util::CONTEXT_NAME;
@@ -29,8 +29,7 @@ fn find_unit(
     job: &(impl CompilationJob + ?Sized),
     xref: ir::XrefId,
 ) -> &dyn CompilationUnit {
-    job.units()
-        .find(|u| u.xref() == xref)
+    job.unit(xref)
         .unwrap_or_else(|| panic!("AssertionError: compilation unit {xref} not found"))
 }
 
@@ -38,8 +37,7 @@ fn find_unit_mut(
     job: &mut (impl CompilationJob + ?Sized),
     xref: ir::XrefId,
 ) -> &mut dyn CompilationUnit {
-    job.units_mut()
-        .find(|u| u.xref() == xref)
+    job.unit_mut(xref)
         .unwrap_or_else(|| panic!("AssertionError: compilation unit {xref} not found"))
 }
 
@@ -124,7 +122,7 @@ fn add_names_to_view(
 
     let is_component = job.kind() == CompilationJobKind::Tmpl;
     let cursors = collect_op_cursors(find_unit(job, unit_xref));
-    let mut var_names: IndexMap<ir::XrefId, String> = IndexMap::new();
+    let mut var_names: FxHashMap<ir::XrefId, String> = FxHashMap::default();
 
     for cursor in cursors {
         let mut descent = ChildDescent::None;
@@ -195,33 +193,68 @@ fn add_names_to_view(
     }
 
     // Propagate variable names into ReadVariableExprs across all ops in this unit.
-    let unit = find_unit_mut(job, unit_xref);
-    let mut propagate = |expr: o::Expression, _flags: ir::VisitorContextFlag| -> o::Expression {
-        let Some(ir::IrExpression::ReadVariable(read_var)) = ir::as_ir_expression(&expr) else {
-            return expr;
-        };
-        if read_var.name.is_some() {
-            return expr;
-        }
-        let Some(assigned_name) = var_names.get(&read_var.xref) else {
-            panic!("Variable {} not yet named", read_var.xref);
-        };
-        let mut updated = read_var.clone();
-        updated.name = Some(assigned_name.clone());
-        updated.into_expr()
-    };
+    if !var_names.is_empty() {
+        let unit = find_unit_mut(job, unit_xref);
+        let mut propagate =
+            |mut expr: o::Expression, _flags: ir::VisitorContextFlag| -> o::Expression {
+                let Some(ir::IrExpression::ReadVariable(read_var)) =
+                    ir::as_ir_expression_mut(&mut expr)
+                else {
+                    return expr;
+                };
+                if read_var.name.is_some() {
+                    return expr;
+                }
+                let Some(assigned_name) = var_names.get(&read_var.xref) else {
+                    panic!("Variable {} not yet named", read_var.xref);
+                };
+                read_var.name = Some(assigned_name.clone());
+                expr
+            };
 
-    for func in unit.functions_mut() {
-        func.ops.for_each_mut(|op| {
-            ir::transform_expressions_in_update_op(op, &mut propagate, ir::VisitorContextFlag::None);
+        for func in unit.functions_mut() {
+            func.ops.for_each_mut(|op| {
+                ir::transform_expressions_in_update_op(
+                    op,
+                    &mut propagate,
+                    ir::VisitorContextFlag::None,
+                );
+            });
+        }
+        unit.create_mut().for_each_mut(|op| {
+            if !matches!(
+                op,
+                ir::CreateOp::Text(_)
+                    | ir::CreateOp::ElementStart(_)
+                    | ir::CreateOp::Element(_)
+                    | ir::CreateOp::ElementEnd(_)
+                    | ir::CreateOp::ContainerStart(_)
+                    | ir::CreateOp::Container(_)
+                    | ir::CreateOp::ContainerEnd(_)
+                    | ir::CreateOp::Template(_)
+                    | ir::CreateOp::ConditionalCreate(_)
+                    | ir::CreateOp::ConditionalBranchCreate(_)
+                    | ir::CreateOp::Pipe(_)
+                    | ir::CreateOp::DeclareLet(_)
+                    | ir::CreateOp::Namespace(_)
+                    | ir::CreateOp::DisableBindings(_)
+                    | ir::CreateOp::EnableBindings(_)
+            ) {
+                ir::transform_expressions_in_create_op(
+                    op,
+                    &mut propagate,
+                    ir::VisitorContextFlag::None,
+                );
+            }
+        });
+        unit.update_mut().for_each_mut(|op| {
+            ir::transform_expressions_in_update_op(
+                op,
+                &mut propagate,
+                ir::VisitorContextFlag::None,
+            );
         });
     }
-    unit.create_mut().for_each_mut(|op| {
-        ir::transform_expressions_in_create_op(op, &mut propagate, ir::VisitorContextFlag::None);
-    });
-    unit.update_mut().for_each_mut(|op| {
-        ir::transform_expressions_in_update_op(op, &mut propagate, ir::VisitorContextFlag::None);
-    });
 }
 
 fn name_create_op(
@@ -230,7 +263,7 @@ fn name_create_op(
     base_name: &str,
     is_component: bool,
     state: &mut NamingState,
-    var_names: &mut IndexMap<ir::XrefId, String>,
+    var_names: &mut FxHashMap<ir::XrefId, String>,
 ) -> ChildDescent {
     match op {
         ir::CreateOp::Animation(a) => {
@@ -396,7 +429,7 @@ fn name_create_op(
 fn name_update_op(
     op: &mut ir::UpdateOp,
     state: &mut NamingState,
-    var_names: &mut IndexMap<ir::XrefId, String>,
+    var_names: &mut FxHashMap<ir::XrefId, String>,
 ) {
     match op {
         ir::UpdateOp::Property(p) => {

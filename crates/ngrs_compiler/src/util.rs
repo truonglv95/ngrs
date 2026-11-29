@@ -38,12 +38,35 @@ pub struct ParseContext {
 }
 
 /// A 0-based position (byte offset, line, and column) within a [`ParseSourceFile`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct ParseLocation {
     pub file: Arc<ParseSourceFile>,
     pub offset: usize,
     pub line: usize,
     pub col: usize,
+}
+
+impl PartialEq for ParseLocation {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.offset == other.offset
+            && self.line == other.line
+            && self.col == other.col
+            && (Arc::ptr_eq(&self.file, &other.file) || *self.file == *other.file)
+    }
+}
+
+impl Eq for ParseLocation {}
+
+impl std::hash::Hash for ParseLocation {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.offset.hash(state);
+        self.line.hash(state);
+        self.col.hash(state);
+        self.file.content.len().hash(state);
+        self.file.url.len().hash(state);
+    }
 }
 
 impl ParseLocation {
@@ -186,9 +209,10 @@ impl fmt::Display for ParseLocation {
     }
 }
 
-/// Holds information about spans of tokens/nodes captured during lexing/parsing of text.
+/// Inner payload of [`ParseSourceSpan`], heap-shared via [`Arc`] so `ParseSourceSpan` and
+/// `Option<ParseSourceSpan>` occupy 8 bytes instead of 120 bytes across all AST and IR nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ParseSourceSpan {
+pub struct ParseSourceSpanInner {
     /// The location of the start of the span (having skipped leading trivia).
     pub start: ParseLocation,
     /// The location of the end of the span.
@@ -199,32 +223,93 @@ pub struct ParseSourceSpan {
     pub details: Option<String>,
 }
 
+/// Holds information about spans of tokens/nodes captured during lexing/parsing of text.
+#[derive(Clone)]
+pub struct ParseSourceSpan(Arc<ParseSourceSpanInner>);
+
+impl std::ops::Deref for ParseSourceSpan {
+    type Target = ParseSourceSpanInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ParseSourceSpan {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl fmt::Debug for ParseSourceSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl PartialEq for ParseSourceSpan {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for ParseSourceSpan {}
+
+impl std::hash::Hash for ParseSourceSpan {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.start.offset.hash(state);
+        self.0.end.offset.hash(state);
+        self.0.full_start.offset.hash(state);
+        self.0.start.file.content.len().hash(state);
+        self.0.details.hash(state);
+    }
+}
+
 impl ParseSourceSpan {
     /// Creates a new [`ParseSourceSpan`] with `full_start` defaulting to `start` and `details`
     /// set to `None`.
+    #[inline]
     pub fn new(start: ParseLocation, end: ParseLocation) -> Self {
         let full_start = start.clone();
-        Self {
+        Self(Arc::new(ParseSourceSpanInner {
             start,
             end,
             full_start,
             details: None,
-        }
+        }))
     }
 
     /// Creates a new [`ParseSourceSpan`] with explicit `full_start` and `details`.
+    #[inline]
     pub fn with_full_start(
         start: ParseLocation,
         end: ParseLocation,
         full_start: ParseLocation,
         details: Option<String>,
     ) -> Self {
-        Self {
+        Self(Arc::new(ParseSourceSpanInner {
             start,
             end,
             full_start,
             details,
-        }
+        }))
+    }
+
+    /// Returns a shared empty synthetic [`ParseSourceSpan`] without allocating a new
+    /// [`ParseSourceFile`] on every call.
+    pub fn empty() -> Self {
+        static EMPTY: std::sync::OnceLock<ParseSourceSpan> = std::sync::OnceLock::new();
+        EMPTY
+            .get_or_init(|| {
+                let file = Arc::new(ParseSourceFile::new(String::new(), String::new()));
+                let loc = ParseLocation::new(file, 0, 0, 0);
+                Self::new(loc.clone(), loc)
+            })
+            .clone()
     }
 }
 

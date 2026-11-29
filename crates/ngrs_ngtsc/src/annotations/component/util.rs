@@ -2203,14 +2203,16 @@ pub fn get_directive_diagnostics<H: ReflectionHost + ?Sized>(
         diagnostics.push(make_duplicate_declaration_error(node, &dups, kind));
     }
 
-    if let Some(inh_diag) = check_inheritance_of_injectable(
-        node,
-        injectable_registry,
-        reflector,
-        evaluator,
-        strict_injection_parameters,
-        kind,
-    ) {
+    if reflector.has_base_class(node)
+        && let Some(inh_diag) = check_inheritance_of_injectable(
+            node,
+            injectable_registry,
+            reflector,
+            evaluator,
+            strict_injection_parameters,
+            kind,
+        )
+    {
         diagnostics.push(inh_diag);
     }
 

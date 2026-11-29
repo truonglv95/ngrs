@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/reify.ts`
 
-use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::constant_pool::ConstantPool;
 use crate::output::output_ast as o;
@@ -30,7 +30,7 @@ struct ReifyContext<'a> {
     pool: &'a mut ConstantPool,
     mode: TemplateCompilationMode,
     is_component: bool,
-    views: &'a IndexMap<ir::XrefId, ViewMeta>,
+    views: &'a FxHashMap<ir::XrefId, ViewMeta>,
     unit_functions: Vec<ir::ArrowFunctionExpr>,
 }
 
@@ -40,7 +40,8 @@ pub fn reify(job: &mut (impl CompilationJob + ?Sized)) {
     let mode = job.mode();
     let is_component = job.kind() == CompilationJobKind::Tmpl;
 
-    let mut views_meta: IndexMap<ir::XrefId, ViewMeta> = IndexMap::new();
+    let mut views_meta: FxHashMap<ir::XrefId, ViewMeta> = FxHashMap::default();
+    let mut unit_xrefs: Vec<ir::XrefId> = Vec::new();
     for unit in job.units() {
         let decls: usize = unit
             .create()
@@ -49,6 +50,7 @@ pub fn reify(job: &mut (impl CompilationJob + ?Sized)) {
             .map(ir::ConsumesSlotOpTrait::num_slots_used)
             .sum();
         let is_parameterized = unit_has_indexed_context_read(unit);
+        unit_xrefs.push(unit.xref());
         views_meta.insert(
             unit.xref(),
             ViewMeta {
@@ -60,13 +62,9 @@ pub fn reify(job: &mut (impl CompilationJob + ?Sized)) {
         );
     }
 
-    let unit_xrefs: Vec<ir::XrefId> = views_meta.keys().copied().collect();
     for unit_xref in unit_xrefs {
         let (unit_functions, mut create, mut update) = {
-            let unit = job
-                .units_mut()
-                .find(|u| u.xref() == unit_xref)
-                .expect("unit must exist");
+            let unit = job.unit_mut(unit_xref).expect("unit must exist");
             (
                 unit.functions().to_vec(),
                 std::mem::take(unit.create_mut()),
@@ -86,10 +84,7 @@ pub fn reify(job: &mut (impl CompilationJob + ?Sized)) {
             reify_update_operations(&mut ctx, &mut update);
         }
 
-        let unit = job
-            .units_mut()
-            .find(|u| u.xref() == unit_xref)
-            .expect("unit must exist");
+        let unit = job.unit_mut(unit_xref).expect("unit must exist");
         *unit.create_mut() = create;
         *unit.update_mut() = update;
     }
@@ -99,7 +94,8 @@ pub fn reify(job: &mut (impl CompilationJob + ?Sized)) {
 /// from [`ComponentCompilationJob::views`].
 pub fn reify_component(job: &mut ComponentCompilationJob<'_>) {
     let mode = job.mode;
-    let mut views_meta: IndexMap<ir::XrefId, ViewMeta> = IndexMap::with_capacity(job.views.len());
+    let mut views_meta: FxHashMap<ir::XrefId, ViewMeta> =
+        FxHashMap::with_capacity_and_hasher(job.views.len(), rustc_hash::FxBuildHasher);
     for (&xref, view) in &job.views {
         views_meta.insert(
             xref,
@@ -112,32 +108,18 @@ pub fn reify_component(job: &mut ComponentCompilationJob<'_>) {
         );
     }
 
-    let view_xrefs: Vec<ir::XrefId> = job.views.keys().copied().collect();
-    for view_xref in view_xrefs {
-        let (unit_functions, mut create, mut update) = {
-            let view = job.views.get_mut(&view_xref).expect("view must exist");
-            (
-                view.functions.clone(),
-                std::mem::take(&mut view.create),
-                std::mem::take(&mut view.update),
-            )
+    let ComponentCompilationJob { views, pool, .. } = job;
+    for view in views.values_mut() {
+        let unit_functions = std::mem::take(&mut view.functions);
+        let mut ctx = ReifyContext {
+            pool,
+            mode,
+            is_component: true,
+            views: &views_meta,
+            unit_functions,
         };
-
-        {
-            let mut ctx = ReifyContext {
-                pool: job.pool,
-                mode,
-                is_component: true,
-                views: &views_meta,
-                unit_functions,
-            };
-            reify_create_operations(&mut ctx, &mut create);
-            reify_update_operations(&mut ctx, &mut update);
-        }
-
-        let view = job.views.get_mut(&view_xref).expect("view must exist");
-        view.create = create;
-        view.update = update;
+        reify_create_operations(&mut ctx, &mut view.create);
+        reify_update_operations(&mut ctx, &mut view.update);
     }
 }
 
@@ -248,16 +230,52 @@ fn extract_local_ref_const_index(local_refs: &ir::LocalRefs) -> Option<usize> {
     }
 }
 
-fn reify_create_operations(ctx: &mut ReifyContext<'_>, ops: &mut ir::OpList<ir::CreateOp>) {
-    let op_ids = ops.ids();
-    for op_id in op_ids {
-        ir::transform_expressions_in_create_op(
-            &mut ops[op_id],
-            &mut |expr, _| reify_ir_expression(ctx, expr),
-            ir::VisitorContextFlag::None,
-        );
+#[inline]
+fn create_op_may_have_expressions(op: &ir::CreateOp) -> bool {
+    !matches!(
+        op,
+        ir::CreateOp::Text(_)
+            | ir::CreateOp::ElementStart(_)
+            | ir::CreateOp::Element(_)
+            | ir::CreateOp::ElementEnd(_)
+            | ir::CreateOp::ContainerStart(_)
+            | ir::CreateOp::Container(_)
+            | ir::CreateOp::ContainerEnd(_)
+            | ir::CreateOp::Template(_)
+            | ir::CreateOp::ConditionalCreate(_)
+            | ir::CreateOp::ConditionalBranchCreate(_)
+            | ir::CreateOp::Pipe(_)
+            | ir::CreateOp::DeclareLet(_)
+            | ir::CreateOp::Namespace(_)
+            | ir::CreateOp::DisableBindings(_)
+            | ir::CreateOp::EnableBindings(_)
+            | ir::CreateOp::Projection(_)
+            | ir::CreateOp::ProjectionDef(_)
+            | ir::CreateOp::I18nStart(_)
+            | ir::CreateOp::I18nEnd(_)
+            | ir::CreateOp::I18n(_)
+            | ir::CreateOp::I18nAttributes(_)
+            | ir::CreateOp::SourceLocation(_)
+            | ir::CreateOp::ControlCreate(_)
+            | ir::CreateOp::BoundaryCreate(_)
+            | ir::CreateOp::BoundaryErrorCreate(_)
+    )
+}
 
-        let current_op = ops[op_id].clone();
+fn reify_create_operations(ctx: &mut ReifyContext<'_>, ops: &mut ir::OpList<ir::CreateOp>) {
+    ops.for_each_mut(|op_slot| {
+        if create_op_may_have_expressions(op_slot) {
+            ir::transform_expressions_in_create_op(
+                op_slot,
+                &mut |expr, _| reify_ir_expression(ctx, expr),
+                ir::VisitorContextFlag::None,
+            );
+        }
+
+        if matches!(op_slot, ir::CreateOp::Statement(_)) {
+            return;
+        }
+        let current_op = std::mem::replace(op_slot, ir::CreateOp::ListEnd(ir::ListEndOp));
         let replacement: Option<ir::CreateOp> = match current_op {
             ir::CreateOp::Text(op) => Some(ng::text(
                 op.handle.get().expect("TextOp must have an assigned slot"),
@@ -870,21 +888,23 @@ fn reify_create_operations(ctx: &mut ReifyContext<'_>, ops: &mut ir::OpList<ir::
         };
 
         if let Some(new_op) = replacement {
-            ops.replace(op_id, new_op);
+            *op_slot = new_op;
         }
-    }
+    });
 }
 
 fn reify_update_operations(ctx: &mut ReifyContext<'_>, ops: &mut ir::OpList<ir::UpdateOp>) {
-    let op_ids = ops.ids();
-    for op_id in op_ids {
+    ops.for_each_mut(|op_slot| {
         ir::transform_expressions_in_update_op(
-            &mut ops[op_id],
+            op_slot,
             &mut |expr, _| reify_ir_expression(ctx, expr),
             ir::VisitorContextFlag::None,
         );
 
-        let current_op = ops[op_id].clone();
+        if matches!(op_slot, ir::UpdateOp::Statement(_)) {
+            return;
+        }
+        let current_op = std::mem::replace(op_slot, ir::UpdateOp::ListEnd(ir::ListEndOp));
         let replacement: Option<ir::UpdateOp> = match current_op {
             ir::UpdateOp::Advance(op) => Some(ng::advance(op.delta, op.source_span)),
             ir::UpdateOp::Property(op) => Some(
@@ -1016,9 +1036,9 @@ fn reify_update_operations(ctx: &mut ReifyContext<'_>, ops: &mut ir::OpList<ir::
         };
 
         if let Some(new_op) = replacement {
-            ops.replace(op_id, new_op);
+            *op_slot = new_op;
         }
-    }
+    });
 }
 
 fn reify_dom_property(
@@ -1048,8 +1068,9 @@ fn reify_control(op: ir::ControlOp) -> ir::UpdateOp {
 }
 
 fn reify_ir_expression(ctx: &mut ReifyContext<'_>, expr: o::Expression) -> o::Expression {
-    let Some(ir_expr) = ir::as_ir_expression(&expr).cloned() else {
-        return expr;
+    let ir_expr = match ir::unwrap_ir_expression(expr) {
+        Ok(ir_expr) => ir_expr,
+        Err(expr) => return expr,
     };
 
     match ir_expr {
@@ -1186,14 +1207,14 @@ fn reify_listener_handler(
     reify_update_operations(ctx, handler_ops);
 
     let mut handler_stmts = Vec::with_capacity(handler_ops.len());
-    for op in handler_ops.iter() {
+    for op in handler_ops.drain_items() {
         let ir::UpdateOp::Statement(stmt_op) = op else {
             panic!(
                 "AssertionError: expected reified statements, but found op {:?}",
                 op.kind()
             );
         };
-        handler_stmts.push(stmt_op.statement.clone());
+        handler_stmts.push(stmt_op.statement);
     }
 
     let mut params = Vec::new();
@@ -1224,14 +1245,14 @@ fn reify_track_by(ctx: &mut ReifyContext<'_>, op: &mut ir::RepeaterCreateOp) -> 
         reify_update_operations(ctx, track_by_ops);
 
         let mut statements = Vec::with_capacity(track_by_ops.len());
-        for track_op in track_by_ops.iter() {
+        for track_op in track_by_ops.drain_items() {
             let ir::UpdateOp::Statement(stmt_op) = track_op else {
                 panic!(
                     "AssertionError: expected reified statements, but found op {:?}",
                     track_op.kind()
                 );
             };
-            statements.push(stmt_op.statement.clone());
+            statements.push(stmt_op.statement);
         }
 
         if !op.uses_component_instance
@@ -1284,14 +1305,14 @@ fn get_arrow_function_factory(
     reify_update_operations(ctx, &mut expr.ops);
 
     let mut statements = Vec::with_capacity(expr.ops.len());
-    for op in &expr.ops {
+    for op in expr.ops.drain_items() {
         let ir::UpdateOp::Statement(stmt_op) = op else {
             panic!(
                 "AssertionError: expected reified statements, but found op {:?}",
                 op.kind()
             );
         };
-        statements.push(stmt_op.statement.clone());
+        statements.push(stmt_op.statement);
     }
 
     let inner_body: o::ArrowFunctionBody = if statements.len() == 1

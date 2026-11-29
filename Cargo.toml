@@ -18,27 +18,29 @@ ngrs_ngtsc = { path = "crates/ngrs_ngtsc" }
 ngrs_napi = { path = "napi" }
 
 # tsrs — TypeScript compiler in Rust (full type checker + parser + codegen)
-tsrs_core = "7.1.0-beta.tsrs4"
-tsrs_ast = "7.1.0-beta.tsrs4"
-tsrs_scanner = "7.1.0-beta.tsrs4"
-tsrs_parser = "7.1.0-beta.tsrs4"
-tsrs_binder = "7.1.0-beta.tsrs4"
-tsrs_checker = "7.1.0-beta.tsrs4"
-tsrs_printer = "7.1.0-beta.tsrs4"
-tsrs_sourcemap = "7.1.0-beta.tsrs4"
-tsrs_diagnostics = "7.1.0-beta.tsrs4"
-tsrs_vfs = "7.1.0-beta.tsrs4"
-tsrs_module = "7.1.0-beta.tsrs4"
-tsrs_tsoptions = "7.1.0-beta.tsrs4"
-tsrs_contentmapper = "7.1.0-beta.tsrs4"
-tsrs_compiler = "7.1.0-beta.tsrs4"
-tsrs_transformers = "7.1.0-beta.tsrs4"
-tsrs_declarations = "7.1.0-beta.tsrs4"
+tsrs_core = "7.1.0-beta.tsrs5"
+tsrs_ast = "7.1.0-beta.tsrs5"
+tsrs_scanner = "7.1.0-beta.tsrs5"
+tsrs_parser = "7.1.0-beta.tsrs5"
+tsrs_binder = "7.1.0-beta.tsrs5"
+tsrs_checker = "7.1.0-beta.tsrs5"
+tsrs_printer = "7.1.0-beta.tsrs5"
+tsrs_sourcemap = "7.1.0-beta.tsrs5"
+tsrs_diagnostics = "7.1.0-beta.tsrs5"
+tsrs_vfs = "7.1.0-beta.tsrs5"
+tsrs_module = "7.1.0-beta.tsrs5"
+tsrs_tsoptions = "7.1.0-beta.tsrs5"
+tsrs_contentmapper = "7.1.0-beta.tsrs5"
+tsrs_compiler = "7.1.0-beta.tsrs5"
+tsrs_transformers = "7.1.0-beta.tsrs5"
+tsrs_declarations = "7.1.0-beta.tsrs5"
 
 # Core
 rayon = "1"
 rustc-hash = "2"
 indexmap = "2"
+memchr = "2"
+smallvec = { version = "1.15", features = ["union"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"

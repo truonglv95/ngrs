@@ -2,7 +2,9 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/typecheck/api.ts`
 
-use std::sync::OnceLock;
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock};
 
 use indexmap::{IndexMap, IndexSet};
 
@@ -241,9 +243,9 @@ impl PartialEq for BaseInputsCache {
 
 impl Eq for BaseInputsCache {}
 
-/// Directive/component metadata consumed by the TCB generator and [`BoundTarget`].
+/// Shared heap payload of [`TcbDirectiveMetadata`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TcbDirectiveMetadata {
+pub struct TcbDirectiveMetadataInner {
     pub r#ref: TcbReferenceMetadata,
     pub name: String,
     pub selector: Option<String>,
@@ -274,6 +276,58 @@ pub struct TcbDirectiveMetadata {
     #[doc(hidden)]
     pub base_inputs_cache: BaseInputsCache,
 }
+
+/// Directive/component metadata consumed by the TCB generator and [`BoundTarget`], backed by
+/// [`Arc<TcbDirectiveMetadataInner>`] for O(1) cloning and shared [`BaseInputsCache`] reuse.
+#[derive(Clone)]
+pub struct TcbDirectiveMetadata(pub Arc<TcbDirectiveMetadataInner>);
+
+impl TcbDirectiveMetadata {
+    #[inline]
+    pub fn new(inner: TcbDirectiveMetadataInner) -> Self {
+        Self(Arc::new(inner))
+    }
+}
+
+impl Default for TcbDirectiveMetadata {
+    fn default() -> Self {
+        static EMPTY: OnceLock<TcbDirectiveMetadata> = OnceLock::new();
+        EMPTY
+            .get_or_init(|| Self(Arc::new(TcbDirectiveMetadataInner::default())))
+            .clone()
+    }
+}
+
+impl Deref for TcbDirectiveMetadata {
+    type Target = TcbDirectiveMetadataInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for TcbDirectiveMetadata {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl fmt::Debug for TcbDirectiveMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl PartialEq for TcbDirectiveMetadata {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for TcbDirectiveMetadata {}
 
 impl DirectiveMeta for TcbDirectiveMetadata {
     fn name(&self) -> &str {

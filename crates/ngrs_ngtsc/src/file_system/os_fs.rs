@@ -139,6 +139,24 @@ impl PathManipulation for OsFileSystem {
     }
 
     fn resolve(&self, paths: &[&str]) -> AbsoluteFsPath {
+        if let [single] = paths
+            && self.style == PathStyle::Posix
+            && single.starts_with('/')
+            && !single.contains('\\')
+            && !single.contains("/.")
+            && !single.contains("//")
+            && (single.len() == 1 || !single.ends_with('/'))
+        {
+            return AbsoluteFsPath::new_unchecked(*single);
+        }
+        if paths.iter().any(|p| self.style.is_rooted(p)) {
+            let dummy_root = if self.style == PathStyle::Windows {
+                "C:/"
+            } else {
+                "/"
+            };
+            return self.style.resolve(dummy_root, paths);
+        }
         let cwd = self.pwd();
         self.style.resolve(cwd.as_str(), paths)
     }
@@ -257,6 +275,21 @@ impl FileSystem for OsFileSystem {
             fs::write(path.as_str(), data)
                 .map_err(|err| FileSystemError::from_io_error(path.as_str(), &err))
         }
+    }
+
+    #[inline]
+    fn write_file_str_fast(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        if self.style == PathStyle::Posix
+            && path.starts_with('/')
+            && !path.contains('\\')
+            && !path.contains("/.")
+            && !path.contains("//")
+        {
+            return fs::write(path, data)
+                .map_err(|err| FileSystemError::from_io_error(path, &err));
+        }
+        let abs = self.resolve(&[path]);
+        FileSystem::write_file(self, &abs, data, false)
     }
 
     fn remove_file(&self, path: &AbsoluteFsPath) -> FsResult<()> {

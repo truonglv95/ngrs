@@ -105,6 +105,8 @@ pub struct ComponentResolutionData {
     pub defer_block_deps_emit_mode: DeferBlockDepsEmitMode,
     pub defer_per_component_dependencies: Vec<R3DeferPerComponentDependency>,
     pub has_directive_dependencies: bool,
+    pub used_directive_decls: rustc_hash::FxHashSet<ClassDeclaration>,
+    pub used_pipe_names: Vec<String>,
 }
 
 impl Default for ComponentResolutionData {
@@ -117,6 +119,8 @@ impl Default for ComponentResolutionData {
             defer_block_deps_emit_mode: DeferBlockDepsEmitMode::PerBlock,
             defer_per_component_dependencies: Vec::new(),
             has_directive_dependencies: true,
+            used_directive_decls: rustc_hash::FxHashSet::default(),
+            used_pipe_names: Vec::new(),
         }
     }
 }

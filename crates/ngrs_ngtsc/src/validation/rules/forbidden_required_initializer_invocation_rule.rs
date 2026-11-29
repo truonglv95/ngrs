@@ -31,8 +31,8 @@ struct RequiredPropEntry {
 ///
 /// Mirrors `ForbiddenRequiredInitializersInvocationRule` in
 /// `@angular/compiler-cli/src/ngtsc/validation/src/rules/forbidden_required_initializer_invocation_rule.ts`.
-pub struct ForbiddenRequiredInitializerInvocationRule<'a> {
-    reflector: &'a dyn ReflectionHost,
+pub struct ForbiddenRequiredInitializerInvocationRule<'a, R: ?Sized = dyn ReflectionHost> {
+    reflector: &'a R,
     imported_symbols_tracker: &'a ImportedSymbolsTracker,
 }
 
@@ -40,10 +40,35 @@ pub struct ForbiddenRequiredInitializerInvocationRule<'a> {
 pub type ForbiddenRequiredInitializersInvocationRule<'a> =
     ForbiddenRequiredInitializerInvocationRule<'a>;
 
-impl<'a> ForbiddenRequiredInitializerInvocationRule<'a> {
+/// Thread-safe alias of [`ForbiddenRequiredInitializerInvocationRule`] backed by
+/// `dyn ReflectionHost + Sync + 'a`.
+pub type SyncForbiddenRequiredInitializerInvocationRule<'a> =
+    ForbiddenRequiredInitializerInvocationRule<'a, dyn ReflectionHost + Sync + 'a>;
+
+pub trait AsDynReflectionHost {
+    fn as_dyn_host(&self) -> &dyn ReflectionHost;
+}
+
+impl AsDynReflectionHost for dyn ReflectionHost + '_ {
+    #[inline]
+    fn as_dyn_host(&self) -> &dyn ReflectionHost {
+        self
+    }
+}
+
+impl AsDynReflectionHost for dyn ReflectionHost + Sync + '_ {
+    #[inline]
+    fn as_dyn_host(&self) -> &dyn ReflectionHost {
+        self
+    }
+}
+
+impl<'a, R: ReflectionHost + ?Sized + AsDynReflectionHost>
+    ForbiddenRequiredInitializerInvocationRule<'a, R>
+{
     /// Creates a new [`ForbiddenRequiredInitializerInvocationRule`].
     pub fn new(
-        reflector: &'a dyn ReflectionHost,
+        reflector: &'a R,
         imported_symbols_tracker: &'a ImportedSymbolsTracker,
     ) -> Self {
         Self {
@@ -60,7 +85,7 @@ impl<'a> ForbiddenRequiredInitializerInvocationRule<'a> {
         let identified = try_parse_initializer_api(
             REQUIRED_INITIALIZER_FNS,
             init,
-            self.reflector,
+            self.reflector.as_dyn_host(),
             self.imported_symbols_tracker,
         )?;
         if !identified.is_required {
@@ -83,7 +108,9 @@ impl<'a> ForbiddenRequiredInitializerInvocationRule<'a> {
     }
 }
 
-impl SourceFileValidationRule for ForbiddenRequiredInitializerInvocationRule<'_> {
+impl<R: ReflectionHost + ?Sized + AsDynReflectionHost> SourceFileValidationRule
+    for ForbiddenRequiredInitializerInvocationRule<'_, R>
+{
     fn should_check(&self, source_file: P<SourceFile>) -> bool {
         REQUIRED_INITIALIZER_FNS.iter().any(|api| {
             self.imported_symbols_tracker.has_named_import(

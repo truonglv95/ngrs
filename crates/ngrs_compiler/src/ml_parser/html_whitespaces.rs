@@ -33,13 +33,19 @@ fn has_preserve_whitespaces_attr(attrs: &[ast::Attribute]) -> bool {
 
 /// Replaces the `\u{E500}` NGSP pseudo-entity character with a regular space.
 pub fn replace_ngsp(value: &str) -> String {
+    if !value.contains(NGSP_UNICODE) {
+        return value.to_string();
+    }
     value.replace(NGSP_UNICODE, " ")
 }
 
 /// Collapses consecutive whitespace characters into a single space.
 /// Also replaces NGSP pseudo-entity with space.
 fn process_whitespace(text: &str) -> String {
-    let replaced = replace_ngsp(text);
+    if !text.contains(NGSP_UNICODE) {
+        return collapse_whitespace(text);
+    }
+    let replaced = text.replace(NGSP_UNICODE, " ");
     collapse_whitespace(&replaced)
 }
 
@@ -566,6 +572,141 @@ pub fn remove_whitespace_nodes_without_root_context(
         .iter()
         .filter_map(|node| node.visit(&mut visitor, &mut empty_ctx))
         .collect()
+}
+
+fn process_nodes_in_place_with_siblings(
+    nodes: &mut Vec<ast::Node>,
+    preserve_sig_ws: bool,
+    icu_depth: usize,
+) {
+    let len = nodes.len();
+    if len == 0 {
+        return;
+    }
+    let mut is_exp: smallvec::SmallVec<[bool; 16]> = smallvec::SmallVec::with_capacity(len);
+    for n in nodes.iter() {
+        is_exp.push(is_expansion_node(n));
+    }
+
+    let mut write_idx = 0usize;
+    for i in 0..len {
+        let ctx = SiblingVisitorContext {
+            has_prev: i > 0,
+            has_next: i + 1 < len,
+            prev_is_expansion: i > 0 && is_exp[i - 1],
+            next_is_expansion: i + 1 < len && is_exp[i + 1],
+        };
+        if process_single_node_in_place(&mut nodes[i], &ctx, preserve_sig_ws, icu_depth) {
+            if write_idx != i {
+                nodes.swap(write_idx, i);
+            }
+            write_idx += 1;
+        }
+    }
+    nodes.truncate(write_idx);
+}
+
+fn process_single_node_in_place(
+    node: &mut ast::Node,
+    ctx: &SiblingVisitorContext,
+    preserve_sig_ws: bool,
+    icu_depth: usize,
+) -> bool {
+    match node {
+        ast::Node::Element(el) => {
+            if SKIP_WS_TRIM_TAGS.contains(el.name.as_str())
+                || has_preserve_whitespaces_attr(&el.attrs)
+            {
+                el.attrs.retain(|a| a.name != PRESERVE_WS_ATTR_NAME);
+            } else {
+                process_nodes_in_place_with_siblings(&mut el.children, preserve_sig_ws, icu_depth);
+            }
+            true
+        }
+        ast::Node::Block(block) => {
+            process_nodes_in_place_with_siblings(&mut block.children, preserve_sig_ws, icu_depth);
+            true
+        }
+        ast::Node::Text(text) => {
+            if icu_depth > 0 && preserve_sig_ws {
+                return true;
+            }
+            let is_not_blank = has_non_ws(&text.value);
+            let has_expansion_sibling = ctx.prev_is_expansion || ctx.next_is_expansion;
+            if !is_not_blank && !has_expansion_sibling {
+                return false;
+            }
+            for token in &mut text.tokens {
+                if token.token_type == TokenType::Text && !token.parts.is_empty() {
+                    let p = process_whitespace(&token.parts[0]);
+                    token.parts.clear();
+                    token.parts.push(p);
+                }
+            }
+            if !preserve_sig_ws && !text.tokens.is_empty() {
+                if text.tokens[0].token_type == TokenType::Text && !ctx.has_prev {
+                    let t = trim_start_ws(&text.tokens[0].parts[0]);
+                    text.tokens[0].parts[0] = t;
+                }
+                let last_idx = text.tokens.len() - 1;
+                if text.tokens[last_idx].token_type == TokenType::Text && !ctx.has_next {
+                    let t = trim_end_ws(&text.tokens[last_idx].parts[0]);
+                    text.tokens[last_idx].parts[0] = t;
+                }
+            }
+            let processed = process_whitespace(&text.value);
+            text.value = if preserve_sig_ws {
+                processed
+            } else {
+                trim_leading_and_trailing_whitespace(&processed, ctx)
+            };
+            true
+        }
+        ast::Node::Attribute(attr) => attr.name != PRESERVE_WS_ATTR_NAME,
+        ast::Node::Expansion(exp) => {
+            for case in &mut exp.cases {
+                process_nodes_in_place_with_siblings(
+                    &mut case.expression,
+                    preserve_sig_ws,
+                    icu_depth + 1,
+                );
+            }
+            true
+        }
+        ast::Node::ExpansionCase(case) => {
+            process_nodes_in_place_with_siblings(&mut case.expression, preserve_sig_ws, icu_depth);
+            true
+        }
+        ast::Node::Comment(_)
+        | ast::Node::StartTagComment(_)
+        | ast::Node::BlockParameter(_)
+        | ast::Node::LetDeclaration(_) => true,
+    }
+}
+
+/// In-place counterpart of [`remove_whitespace_nodes_without_root_context`] avoiding cloning the
+/// entire HTML AST when `parse_template` owns `root_nodes`.
+pub fn remove_whitespace_nodes_without_root_context_in_place(
+    nodes: &mut Vec<ast::Node>,
+    preserve_significant_whitespace: bool,
+) {
+    let empty_ctx = SiblingVisitorContext::default();
+    let len = nodes.len();
+    let mut write_idx = 0usize;
+    for i in 0..len {
+        if process_single_node_in_place(
+            &mut nodes[i],
+            &empty_ctx,
+            preserve_significant_whitespace,
+            0,
+        ) {
+            if write_idx != i {
+                nodes.swap(write_idx, i);
+            }
+            write_idx += 1;
+        }
+    }
+    nodes.truncate(write_idx);
 }
 
 /// Removes whitespace from a parsed HTML AST.

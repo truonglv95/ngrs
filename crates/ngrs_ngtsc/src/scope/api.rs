@@ -256,7 +256,7 @@ pub struct StandaloneScope {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComponentScope {
     NgModule(LocalModuleScope),
-    Standalone(StandaloneScope),
+    Standalone(Arc<StandaloneScope>),
 }
 
 impl ComponentScope {
@@ -280,7 +280,7 @@ impl ComponentScope {
 
     /// Returns whether this scope is poisoned.
     #[inline]
-    pub const fn is_poisoned(&self) -> bool {
+    pub fn is_poisoned(&self) -> bool {
         match self {
             Self::NgModule(s) => s.compilation.is_poisoned || s.exported.is_poisoned,
             Self::Standalone(s) => s.is_poisoned,
@@ -298,9 +298,9 @@ impl ComponentScope {
 
     /// Returns the underlying [`StandaloneScope`] if `Standalone`.
     #[inline]
-    pub const fn as_standalone(&self) -> Option<&StandaloneScope> {
+    pub fn as_standalone(&self) -> Option<&StandaloneScope> {
         match self {
-            Self::Standalone(s) => Some(s),
+            Self::Standalone(s) => Some(s.as_ref()),
             Self::NgModule(_) => None,
         }
     }
@@ -314,6 +314,12 @@ impl From<LocalModuleScope> for ComponentScope {
 
 impl From<StandaloneScope> for ComponentScope {
     fn from(value: StandaloneScope) -> Self {
+        Self::Standalone(Arc::new(value))
+    }
+}
+
+impl From<Arc<StandaloneScope>> for ComponentScope {
+    fn from(value: Arc<StandaloneScope>) -> Self {
         Self::Standalone(value)
     }
 }

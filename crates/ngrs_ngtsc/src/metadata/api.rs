@@ -3,6 +3,7 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/metadata/src/api.ts`.
 
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -18,8 +19,8 @@ use ngrs_compiler::render3::view::t2_api::{
     LegacyAnimationTriggerNames, MatchSource, SimpleDirectiveMeta,
 };
 use ngrs_compiler::typecheck::api::{
-    BaseInputsCache as TcbBaseInputsCache, TcbDirectiveMetadata, TcbInputMapping, TcbPipeMetadata,
-    TcbReferenceMetadata, TcbTypeParameter, TemplateGuardMeta,
+    BaseInputsCache as TcbBaseInputsCache, TcbDirectiveMetadata, TcbDirectiveMetadataInner,
+    TcbInputMapping, TcbPipeMetadata, TcbReferenceMetadata, TcbTypeParameter, TemplateGuardMeta,
 };
 use tsrs_ast::Node;
 use tsrs_core::P;
@@ -380,15 +381,11 @@ impl PartialEq for BaseInputsCache {
 
 impl Eq for BaseInputsCache {}
 
-/// Metadata collected for a directive or component within an `NgModule` or standalone scope.
-///
-/// Implements [`ngrs_compiler::render3::view::t2_api::DirectiveMeta`] directly for seamless template
-/// binding with `R3TargetBinder`, and converts cleanly to [`TcbDirectiveMetadata`].
+/// Shared immutable payload of [`DirectiveMeta`] so cloning across scopes, `SelectorMatcher`s, and
+/// `R3BoundTarget` elements is an O(1) `Arc::clone` and preserves [`BaseInputsCache`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct DirectiveMeta {
+pub struct DirectiveMetaInner {
     pub kind: MetaKind,
-    pub match_source: MatchSource,
-    pub r#ref: Reference<ClassDeclaration>,
     pub name: String,
     pub selector: Option<String>,
     pub is_component: bool,
@@ -421,10 +418,48 @@ pub struct DirectiveMeta {
     pub decorator: Option<P<Node>>,
     pub host_directives: Option<Vec<HostDirectiveMeta>>,
     pub assumed_to_export_providers: bool,
-    pub is_explicitly_deferred: bool,
-    pub deferred_blocks: Option<IndexSet<String>>,
     #[doc(hidden)]
     pub base_inputs_cache: BaseInputsCache,
+}
+
+/// Metadata collected for a directive or component within an `NgModule` or standalone scope.
+///
+/// Implements [`ngrs_compiler::render3::view::t2_api::DirectiveMeta`] directly for seamless template
+/// binding with `R3TargetBinder`, and converts cleanly to [`TcbDirectiveMetadata`].
+#[derive(Debug, Clone)]
+pub struct DirectiveMeta {
+    pub match_source: MatchSource,
+    pub r#ref: Reference<ClassDeclaration>,
+    pub is_explicitly_deferred: bool,
+    pub deferred_blocks: Option<IndexSet<String>>,
+    pub inner: Arc<DirectiveMetaInner>,
+}
+
+impl Deref for DirectiveMeta {
+    type Target = DirectiveMetaInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for DirectiveMeta {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.inner)
+    }
+}
+
+impl PartialEq for DirectiveMeta {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.match_source == other.match_source
+            && self.r#ref == other.r#ref
+            && self.is_explicitly_deferred == other.is_explicitly_deferred
+            && self.deferred_blocks == other.deferred_blocks
+            && (Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner)
+    }
 }
 
 impl DirectiveMeta {
@@ -432,44 +467,46 @@ impl DirectiveMeta {
     pub fn new(ref_: Reference<ClassDeclaration>) -> Self {
         let name = ref_.node.name.clone();
         Self {
-            kind: MetaKind::Directive,
             match_source: MatchSource::Selector,
             r#ref: ref_,
-            name,
-            selector: None,
-            is_component: false,
-            queries: Vec::new(),
-            inputs: ClassPropertyMapping::empty(),
-            input_field_names_from_metadata_array: None,
-            outputs: ClassPropertyMapping::empty(),
-            export_as: None,
-            ng_template_guards: Vec::new(),
-            has_ng_template_context_guard: false,
-            coerced_input_fields: IndexSet::new(),
-            restricted_input_fields: IndexSet::new(),
-            string_literal_input_fields: IndexSet::new(),
-            undeclared_input_fields: IndexSet::new(),
-            public_methods: IndexSet::new(),
-            is_generic: false,
-            base_class: None,
-            is_poisoned: false,
-            is_structural: false,
-            is_standalone: false,
-            animation_trigger_names: None,
-            ng_content_selectors: None,
-            preserve_whitespaces: false,
-            imports: None,
-            foreign_imports: None,
-            raw_imports: None,
-            deferred_imports: None,
-            deferred_imports_by_block: None,
-            schemas: None,
-            decorator: None,
-            host_directives: None,
-            assumed_to_export_providers: false,
             is_explicitly_deferred: false,
             deferred_blocks: None,
-            base_inputs_cache: BaseInputsCache::new(),
+            inner: Arc::new(DirectiveMetaInner {
+                kind: MetaKind::Directive,
+                name,
+                selector: None,
+                is_component: false,
+                queries: Vec::new(),
+                inputs: ClassPropertyMapping::empty(),
+                input_field_names_from_metadata_array: None,
+                outputs: ClassPropertyMapping::empty(),
+                export_as: None,
+                ng_template_guards: Vec::new(),
+                has_ng_template_context_guard: false,
+                coerced_input_fields: IndexSet::new(),
+                restricted_input_fields: IndexSet::new(),
+                string_literal_input_fields: IndexSet::new(),
+                undeclared_input_fields: IndexSet::new(),
+                public_methods: IndexSet::new(),
+                is_generic: false,
+                base_class: None,
+                is_poisoned: false,
+                is_structural: false,
+                is_standalone: false,
+                animation_trigger_names: None,
+                ng_content_selectors: None,
+                preserve_whitespaces: false,
+                imports: None,
+                foreign_imports: None,
+                raw_imports: None,
+                deferred_imports: None,
+                deferred_imports_by_block: None,
+                schemas: None,
+                decorator: None,
+                host_directives: None,
+                assumed_to_export_providers: false,
+                base_inputs_cache: BaseInputsCache::new(),
+            }),
         }
     }
 
@@ -549,7 +586,7 @@ impl DirectiveMeta {
                 entry.to_tcb_input_mapping(None),
             )
         }));
-        TcbDirectiveMetadata {
+        TcbDirectiveMetadata::new(TcbDirectiveMetadataInner {
             r#ref: tcb_ref,
             name: self.name.clone(),
             selector: self.selector.clone(),
@@ -577,7 +614,7 @@ impl DirectiveMeta {
             ng_content_selectors: self.ng_content_selectors.clone(),
             animation_trigger_names: self.animation_trigger_names.clone(),
             base_inputs_cache: TcbBaseInputsCache::new(),
-        }
+        })
     }
 
     /// Convenience conversion into [`TcbDirectiveMetadata`] using [`Self::default_tcb_reference`].

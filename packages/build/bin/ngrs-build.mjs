@@ -595,12 +595,22 @@ async function main() {
   throw new Error(`Unsupported command "${parsed.command}".`);
 }
 
+function exitAfterFlush(code) {
+  const flushStream = (stream) =>
+    stream.writableLength > 0
+      ? new Promise((resolve) => stream.once('drain', resolve))
+      : Promise.resolve();
+  Promise.all([flushStream(process.stdout), flushStream(process.stderr)]).finally(() => {
+    process.exit(code);
+  });
+}
+
 main().then(
   (code) => {
-    process.exitCode = code;
+    exitAfterFlush(code);
   },
   (err) => {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    exitAfterFlush(1);
   },
 );

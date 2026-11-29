@@ -132,32 +132,7 @@ pub fn is_signal_reference(symbol: &Symbol, type_checker: &mut dyn TemplateTypeC
 
     // Also recognize callable Signal types carrying a `[SIGNAL]` / `ɵSIGNAL` /
     // `ɵINPUT_SIGNAL_BRAND_WRITE_TYPE` brand property (e.g. intersection types or custom stubs).
-    let program = type_checker.get_type_check_program();
-    let ctx = tsrs_compiler::Context::default();
-    let mut checker = if let Some(prog_sf) = program
-        .get_source_file(location.tcb_path.as_str())
-        .and_then(|sf| program.get_source_file_by_path(sf.path()))
-    {
-        program.get_type_checker_for_file(&ctx, prog_sf)
-    } else {
-        program.get_type_checker(&ctx)
-    };
-    let call_sigs = checker.get_signatures_of_type_exported(ts_type, tsrs_checker::SignatureKind::Call);
-    if !call_sigs.is_empty() {
-        let props = checker.get_properties_of_type(ts_type);
-        if props.iter().copied().any(|prop| {
-            let name = prop.name();
-            name == "SIGNAL"
-                || name == "ɵSIGNAL"
-                || name == "ɵINPUT_SIGNAL_BRAND_WRITE_TYPE"
-                || name.contains("__@SIGNAL")
-                || name.contains("ɵINPUT_SIGNAL_BRAND")
-        }) {
-            return true;
-        }
-    }
-
-    false
+    type_checker.has_callable_signal_brand(ts_type, location)
 }
 
 fn is_signal_ts_symbol(symbol: P<TsSymbol>) -> bool {

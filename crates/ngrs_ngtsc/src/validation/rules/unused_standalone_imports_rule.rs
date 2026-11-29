@@ -288,10 +288,13 @@ impl<'a, T: StandaloneImportUsageTracker> UnusedStandaloneImportsRule<'a, T> {
         let mut unused: Vec<Reference<ClassDeclaration>> = Vec::new();
 
         for current in imports {
+            if used_directives.contains(&current.node) {
+                continue;
+            }
+
             if let Some(dir_meta) = self.template_type_checker.get_directive_metadata(&current.node)
             {
                 if dir_meta.is_standalone
-                    && !used_directives.contains(&current.node)
                     && !is_potential_shared_reference(current, raw_imports)
                 {
                     unused.push(current.clone());

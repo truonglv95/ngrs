@@ -13,7 +13,7 @@ pub use rules::{
     SimpleTemplateUsageTracker, SourceFileValidationRule, SourceFileValidatorRule,
     StandaloneImportUsageTracker, UnusedStandaloneImportsRule, try_parse_initializer_api,
 };
-pub use source_file_validator::SourceFileValidator;
+pub use source_file_validator::{ParallelSourceFileValidator, SourceFileValidator};
 
 #[cfg(test)]
 mod tests {

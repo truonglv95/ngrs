@@ -26,6 +26,7 @@ use crate::schema::DomElementSchemaRegistry;
 use crate::template_parser::binding_parser::BindingParser;
 use crate::util::{ParseLocation, ParseSourceFile, ParseSourceSpan};
 
+use crate::typecheck::api::TcbDirectiveMetadataInner;
 use super::*;
 
 const SYNTHETIC_MODULE: &str = "./synthetic";
@@ -112,7 +113,7 @@ fn to_directive_metadata(decl: &TestDirective) -> TcbDirectiveMetadata {
     let outputs = ClassPropertyMapping::from_mapped_object(
         decl.outputs.iter().map(|(k, v)| (k.clone(), v.as_str())),
     );
-    TcbDirectiveMetadata {
+    TcbDirectiveMetadata::new(TcbDirectiveMetadataInner {
         r#ref: create_reference(&decl.name),
         name: decl.name.clone(),
         selector: decl.selector.clone(),
@@ -130,8 +131,8 @@ fn to_directive_metadata(decl: &TestDirective) -> TcbDirectiveMetadata {
         coerced_input_fields: decl.coerced_input_fields.iter().cloned().collect(),
         restricted_input_fields: decl.restricted_input_fields.iter().cloned().collect(),
         string_literal_input_fields: decl.string_literal_input_fields.iter().cloned().collect(),
-        ..TcbDirectiveMetadata::default()
-    }
+        ..TcbDirectiveMetadataInner::default()
+    })
 }
 
 struct TestTcbEnvironment {

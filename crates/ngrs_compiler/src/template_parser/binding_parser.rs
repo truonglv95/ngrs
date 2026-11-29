@@ -174,6 +174,9 @@ impl<'a> BindingParser<'a> {
         source_span: &ParseSourceSpan,
         interpolated_tokens: Option<&[MlToken]>,
     ) -> Option<ASTWithSource> {
+        if !value.contains("{{") {
+            return None;
+        }
         let absolute_offset = source_span.full_start.offset;
         let converted = interpolated_tokens.map(convert_interpolated_tokens);
         let ast = self.expr_parser.parse_interpolation(

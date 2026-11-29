@@ -645,7 +645,7 @@ fn to_directive_metadata(decl: &TestDirective, match_source: MatchSource) -> Tcb
     let export_as = decl.export_as.clone().filter(|v| !v.is_empty());
     let ng_content_selectors = decl.ng_content_selectors.clone().filter(|v| !v.is_empty());
 
-    TcbDirectiveMetadata {
+    TcbDirectiveMetadata::new(ngrs_compiler::typecheck::api::TcbDirectiveMetadataInner {
         r#ref: create_reference(&decl.name),
         name: decl.name.clone(),
         selector,
@@ -674,8 +674,8 @@ fn to_directive_metadata(decl: &TestDirective, match_source: MatchSource) -> Tcb
         public_methods: decl.public_methods.iter().cloned().collect(),
         ng_content_selectors,
         animation_trigger_names: None,
-        ..TcbDirectiveMetadata::default()
-    }
+        ..ngrs_compiler::typecheck::api::TcbDirectiveMetadataInner::default()
+    })
 }
 
 fn resolve_host_directives(decl: &TestDirective, results: &mut Vec<TcbDirectiveMetadata>) {

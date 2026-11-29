@@ -1,10 +1,8 @@
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { angular, formatDiagnostics } from '@ngrs/vite';
-import * as vite from 'vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
 import { transformIndexHtmlContent } from '../../index-html.mjs';
@@ -27,11 +25,152 @@ import {
 } from '../../workspace.mjs';
 
 const localRequire = createRequire(import.meta.url);
-const { compileSass: nativeCompileSass, compileSassString: nativeCompileSassString } =
-  localRequire('@ngrs/compiler');
+const {
+  NgrsProgram,
+  needsLinking,
+  linkFile,
+  linkFileAsync,
+  linkFilesAsync,
+  compileSass: nativeCompileSass,
+  compileSassString: nativeCompileSassString,
+  compileSassWithDeps,
+  version: getCompilerVersion,
+} = localRequire('@ngrs/compiler');
 
-const { build: viteBuild } = vite;
-const isRolldownVite = 'rolldownVersion' in vite && Boolean(vite.rolldownVersion);
+const COMPILER_CACHE_VERSION =
+  typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.2.0';
+
+const fastSha1Hex =
+  typeof crypto.hash === 'function'
+    ? (prefix, source) => crypto.hash('sha1', prefix + source, 'hex')
+    : (prefix, source) => crypto.createHash('sha1').update(prefix).update(source).digest('hex');
+
+/** @type {Map<string, { code: string, sourceMap: string | null }>} */
+const directLinkerMemoryCache = new Map();
+const pendingDirectLinkerBatches = new Map();
+
+function enqueueDirectLinkFileRayon(filePath, source, opts) {
+  if (typeof linkFilesAsync !== 'function') {
+    return typeof linkFileAsync === 'function'
+      ? linkFileAsync(filePath, source, opts)
+      : Promise.resolve(linkFile(filePath, source, opts));
+  }
+  const optsKey = `${opts?.sourceMapping ? 1 : 0}:${opts?.linkerJitMode ? 1 : 0}:${opts?.unknownDeclarationVersionHandling ?? ''}:${opts?.optimizeForBundling ? 1 : 0}`;
+  let batch = pendingDirectLinkerBatches.get(optsKey);
+  if (!batch) {
+    batch = { opts, items: [] };
+    pendingDirectLinkerBatches.set(optsKey, batch);
+    queueMicrotask(() => {
+      pendingDirectLinkerBatches.delete(optsKey);
+      const items = batch.items;
+      if (items.length === 1) {
+        const single = items[0];
+        const p =
+          typeof linkFileAsync === 'function'
+            ? linkFileAsync(single.path, single.content, batch.opts)
+            : Promise.resolve(linkFile(single.path, single.content, batch.opts));
+        p.then(single.resolve, single.reject);
+        return;
+      }
+      linkFilesAsync(
+        items.map((it) => ({ path: it.path, content: it.content })),
+        batch.opts,
+      ).then(
+        (results) => {
+          for (let i = 0; i < items.length; i++) {
+            items[i].resolve(results[i]);
+          }
+        },
+        (err) => {
+          for (const it of items) {
+            it.reject(err);
+          }
+        },
+      );
+    });
+  }
+  return new Promise((resolve, reject) => {
+    batch.items.push({ path: filePath, content: source, resolve, reject });
+  });
+}
+
+function stripQueryAndHash(id) {
+  const qIdx = id.indexOf('?');
+  const withoutQuery = qIdx === -1 ? id : id.slice(0, qIdx);
+  const hIdx = withoutQuery.indexOf('#');
+  return hIdx === -1 ? withoutQuery : withoutQuery.slice(0, hIdx);
+}
+
+function formatCompilerDiagnostics(diagnostics, rootDir = process.cwd()) {
+  const warnings = [];
+  const errors = [];
+  let firstError;
+  for (const diag of diagnostics || []) {
+    if (diag.code === 5101 || diag.code === 5107) {
+      continue;
+    }
+    const codePrefix =
+      diag.code < 0 ? `NG${Math.abs(diag.code)}` : diag.code > 0 ? `TS${diag.code}` : 'NGRS';
+    let location = '';
+    if (diag.file) {
+      const rel = path.isAbsolute(diag.file) ? path.relative(rootDir, diag.file) : diag.file;
+      const displayFile = rel.startsWith('..') ? diag.file : rel;
+      if (diag.line && diag.column) {
+        location = `${toPosixPath(displayFile)}:${diag.line}:${diag.column} - `;
+      } else {
+        location = `${toPosixPath(displayFile)} - `;
+      }
+    }
+    const formatted = `${location}${diag.category} ${codePrefix}: ${diag.message}`;
+    if (diag.category === 'error') {
+      errors.push(formatted);
+      if (!firstError) {
+        firstError = diag;
+      }
+    } else {
+      warnings.push(formatted);
+    }
+  }
+  return { warnings, errors, firstError };
+}
+
+let cachedDirectRolldownPromise = null;
+function loadDirectRolldown() {
+  if (cachedDirectRolldownPromise !== null) {
+    return cachedDirectRolldownPromise;
+  }
+  cachedDirectRolldownPromise = (async () => {
+    try {
+      const vitePkgPath = localRequire.resolve('vite/package.json');
+      const viteReq = createRequire(vitePkgPath);
+      const rolldownEntry = viteReq.resolve('rolldown');
+      const mod = await import(rolldownEntry);
+      if (mod && typeof mod.rolldown === 'function') {
+        return mod;
+      }
+    } catch {
+      // Fallback to vite.build on non-Rolldown Vite versions
+    }
+    return null;
+  })();
+  return cachedDirectRolldownPromise;
+}
+
+let cachedViteDepsPromise = null;
+function loadViteAndPlugin() {
+  if (!cachedViteDepsPromise) {
+    cachedViteDepsPromise = Promise.all([import('vite'), import('@ngrs/vite')]).then(
+      ([viteMod, ngrsViteMod]) => ({
+        vite: viteMod,
+        viteBuild: viteMod.build,
+        isRolldownVite: 'rolldownVersion' in viteMod && Boolean(viteMod.rolldownVersion),
+        angular: ngrsViteMod.angular,
+        formatDiagnostics: ngrsViteMod.formatDiagnostics,
+      }),
+    );
+  }
+  return cachedViteDepsPromise;
+}
 
 const VIRTUAL_POLYFILLS_ID = '/@ngrs/polyfills.js';
 const VIRTUAL_ENTRY_ID = '/@ngrs/entry.js';
@@ -207,30 +346,33 @@ export async function compileGlobalStyleBundle(bundle, appOptions) {
   let css = parts.join('\n');
   if (appOptions.optimization.styles.minify && css.trim().length > 0) {
     try {
-      if (isRolldownVite) {
-        const lcss = loadLightningCss();
-        if (lcss && typeof lcss.transform === 'function') {
-          const out = lcss.transform({
-            filename: `${bundle.name}.css`,
-            code: Buffer.from(css, 'utf8'),
-            minify: true,
-          });
-          css = Buffer.from(out.code).toString('utf8');
-        } else if (typeof nativeCompileSassString === 'function') {
-          css = nativeCompileSassString(css, null, true, false);
-        } else {
-          const sass = await loadDartSassFallback(appOptions.workspaceRoot);
-          if (sass) {
-            css = sass.compileString(css, { style: 'compressed' }).css;
-          }
-        }
-      } else if (typeof vite.transformWithEsbuild === 'function') {
-        const minified = await vite.transformWithEsbuild(css, `${bundle.name}.css`, {
-          loader: 'css',
+      const lcss = loadLightningCss();
+      if (lcss && typeof lcss.transform === 'function') {
+        const out = lcss.transform({
+          filename: `${bundle.name}.css`,
+          code: Buffer.from(css, 'utf8'),
           minify: true,
-          legalComments: appOptions.optimization.styles.removeSpecialComments ? 'none' : 'inline',
         });
-        css = minified.code;
+        css = Buffer.from(out.code).toString('utf8');
+      } else {
+        const { vite, isRolldownVite } = await loadViteAndPlugin();
+        if (isRolldownVite) {
+          if (typeof nativeCompileSassString === 'function') {
+            css = nativeCompileSassString(css, null, true, false);
+          } else {
+            const sass = await loadDartSassFallback(appOptions.workspaceRoot);
+            if (sass) {
+              css = sass.compileString(css, { style: 'compressed' }).css;
+            }
+          }
+        } else if (typeof vite.transformWithEsbuild === 'function') {
+          const minified = await vite.transformWithEsbuild(css, `${bundle.name}.css`, {
+            loader: 'css',
+            minify: true,
+            legalComments: appOptions.optimization.styles.removeSpecialComments ? 'none' : 'inline',
+          });
+          css = minified.code;
+        }
       }
     } catch {
       // Keep compiled CSS if minifier encounters non-standard syntax
@@ -255,6 +397,7 @@ async function compileGlobalScriptBundle(bundle, appOptions) {
 
   let js = parts.join('\n;\n');
   if (appOptions.optimization.scripts && js.trim().length > 0) {
+    const { vite } = await loadViteAndPlugin();
     if ('minify' in vite && typeof vite.minify === 'function') {
       const minified = await vite.minify(`${bundle.name}.js`, js, {
         sourcemap: false,
@@ -350,10 +493,400 @@ function classifyBundlerOutputs(emittedOutputs) {
   return classified;
 }
 
+const DIRECT_STATIC_ASSET_MODULE_TYPES = {
+  '.png': 'asset',
+  '.jpg': 'asset',
+  '.jpeg': 'asset',
+  '.gif': 'asset',
+  '.svg': 'asset',
+  '.webp': 'asset',
+  '.avif': 'asset',
+  '.ico': 'asset',
+  '.woff': 'asset',
+  '.woff2': 'asset',
+  '.ttf': 'asset',
+  '.eot': 'asset',
+};
+
+async function executeDirectRolldownBrowserBuild({
+  rolldownMod,
+  appOptions,
+  browserOutDir,
+  entryInputs,
+  externalPatterns,
+  defineMap,
+  browserBundlerOptions,
+  resolvedTsconfig,
+  programOpts,
+  prewarmedCompilerPromise,
+  hasComponentStyleBudget,
+  hasCustomJsSass,
+  recordDiagnostics,
+  compilerErrors,
+  setCollectedStyles,
+}) {
+  const enableSourceMap = Boolean(appOptions.sourceMap.scripts);
+  const linkerJitMode = !appOptions.aot;
+  const optimizeForBundling = Boolean(appOptions.optimization.scripts && !linkerJitMode);
+  const includePaths = programOpts.styleIncludePaths || [];
+
+  const opened = await (
+    prewarmedCompilerPromise ??
+    Promise.resolve().then(() => NgrsProgram.open(resolvedTsconfig, programOpts))
+  );
+
+  // Handle custom JS Sass callbacks or external `.scss` fallback if needed
+  const fallbackScss = !hasCustomJsSass
+    ? opened.getUncompiledExternalSassFiles?.() || []
+    : (opened.getAllResources?.() || []).filter((r) => /\.(?:scss|sass)$/i.test(r));
+  if (fallbackScss.length > 0) {
+    const sassOverrides = [];
+    for (const rawStylePath of fallbackScss) {
+      const absStylePath = path.resolve(appOptions.workspaceRoot, rawStylePath);
+      if (!fs.existsSync(absStylePath)) continue;
+      let cssText = null;
+      if (!hasCustomJsSass && typeof compileSassWithDeps === 'function') {
+        try {
+          cssText = compileSassWithDeps(absStylePath, includePaths, false).css;
+        } catch {
+          cssText = null;
+        }
+      }
+      if (cssText === null) {
+        const sass = await loadDartSassFallback(appOptions.workspaceRoot);
+        if (!sass) {
+          throw new Error(
+            `Component stylesheet "${absStylePath}" requires installing the "sass" package.`,
+          );
+        }
+        cssText = sass.compile(absStylePath, {
+          loadPaths: includePaths,
+          syntax: absStylePath.toLowerCase().endsWith('.sass') ? 'indented' : 'scss',
+          style: 'expanded',
+          ...(appOptions.stylePreprocessorOptions?.sass || {}),
+        }).css;
+      }
+      sassOverrides.push({ path: absStylePath, content: cssText });
+    }
+    if (sassOverrides.length > 0) {
+      opened.setResourceOverrides(sassOverrides);
+      opened.rebuild(sassOverrides.map((o) => o.path));
+    }
+  }
+
+  if (hasComponentStyleBudget) {
+    const collected = [];
+    for (const resPath of opened.getAllResources()) {
+      if (!/\.(?:css|scss|sass|less)$/i.test(resPath)) continue;
+      const absRes = path.resolve(appOptions.workspaceRoot, resPath);
+      const norm = toPosixPath(absRes);
+      const cssText = opened.getCompiledStyleCss?.(absRes) ?? null;
+      if (cssText !== null && cssText !== undefined) {
+        collected.push({ file: norm, css: cssText, size: Buffer.byteLength(cssText, 'utf8') });
+      } else {
+        let size = 0;
+        try {
+          size = fs.statSync(norm).size;
+        } catch {
+          size = 0;
+        }
+        collected.push({ file: norm, css: '', size });
+      }
+    }
+    setCollectedStyles(collected);
+  }
+
+  const linkerCacheDir = path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-linker');
+  const linkerCacheDirExists = fs.existsSync(linkerCacheDir);
+  if (linkerCacheDirExists) {
+    opened.startDeferredTypecheck();
+  }
+  let pendingDeferredTypecheck = true;
+  const pendingLinkerCacheWrites = [];
+
+  const polyfillImports = appOptions.polyfills.map((spec) =>
+    resolvePolyfillImportSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
+  );
+  const jitImport = appOptions.aot === false ? `import '@angular/compiler';\n` : '';
+  const polyfillCode =
+    jitImport + polyfillImports.map((imp) => `import ${JSON.stringify(imp)};`).join('\n') + '\n';
+  const entryCode =
+    (polyfillImports.length > 0 ? `import ${JSON.stringify(VIRTUAL_POLYFILLS_ID)};\n` : jitImport) +
+    `import ${JSON.stringify(toPosixPath(appOptions.browserEntry))};\n`;
+
+  const aliasRecord = {};
+  let hasAliasEntries = false;
+  for (const r of appOptions.fileReplacements || []) {
+    const repAbs = path.resolve(appOptions.workspaceRoot, r.replace);
+    if (/\.[cm]?tsx?$/i.test(repAbs) && !/\.d\.[cm]?ts$/i.test(repAbs)) {
+      // `.ts` `fileReplacements` are overlaid inside `NgrsProgram` under `repAbs` so full Angular
+      // AOT compilation & typechecking apply to `r.with`!
+      continue;
+    }
+    const withAbs = path.resolve(appOptions.workspaceRoot, r.with);
+    aliasRecord[repAbs] = [withAbs];
+    hasAliasEntries = true;
+  }
+
+  const modeEnv = appOptions.optimization.scripts ? 'production' : 'development';
+  const defaultConditions = ['es2022', 'es2015', 'module', 'import', 'browser', modeEnv, 'default'];
+
+  let bundle = null;
+  try {
+    bundle = await rolldownMod.rolldown({
+      cwd: appOptions.workspaceRoot,
+      input: entryInputs,
+      platform: 'browser',
+      external: externalPatterns.length > 0 ? externalPatterns : undefined,
+      moduleTypes: DIRECT_STATIC_ASSET_MODULE_TYPES,
+      onLog(level, log, defaultHandler) {
+        if (level === 'error') {
+          defaultHandler(level, log);
+        }
+      },
+      resolve: {
+        symlinks: !appOptions.preserveSymlinks,
+        tsconfigFilename: fs.existsSync(resolvedTsconfig) ? resolvedTsconfig : undefined,
+        alias: hasAliasEntries ? aliasRecord : undefined,
+        conditionNames: appOptions.conditions?.length ? appOptions.conditions : defaultConditions,
+        mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
+      },
+      transform: {
+        target: 'es2022',
+        define: {
+          ...defineMap,
+          'process.env.NODE_ENV': JSON.stringify(modeEnv),
+        },
+      },
+      plugins: [
+        {
+          name: 'ngrs:application-virtual-entry',
+          resolveId: {
+            filter: { id: /^\/@ngrs\/(?:polyfills|entry)\.js$/ },
+            handler(source) {
+              if (source === VIRTUAL_POLYFILLS_ID) return RESOLVED_POLYFILLS_ID;
+              if (source === VIRTUAL_ENTRY_ID) return RESOLVED_ENTRY_ID;
+              return null;
+            },
+          },
+          load: {
+            filter: { id: /^\0ngrs:(?:polyfills|entry)\.js$/ },
+            handler(id) {
+              if (id === RESOLVED_POLYFILLS_ID) return polyfillCode;
+              if (id === RESOLVED_ENTRY_ID) return entryCode;
+              return null;
+            },
+          },
+        },
+        {
+          name: 'ngrs:angular-compiler',
+          load: {
+            filter: {
+              id: {
+                include: /\.[cm]?tsx?(?:$|\?)/,
+                exclude: [/[\\/]node_modules[\\/]/, /\.d\.[cm]?ts$/],
+              },
+            },
+            handler(id) {
+              if (id.startsWith('\0')) return null;
+              const cleanId = stripQueryAndHash(id);
+              const posixId = toPosixPath(cleanId);
+              if (posixId.includes('/node_modules/') || /\.d\.[cm]?ts$/.test(posixId)) {
+                return null;
+              }
+              const mod = opened.getEmittedModule(cleanId);
+              if (!mod) return null;
+              if (!enableSourceMap || !mod.map) {
+                return { code: mod.code, map: null };
+              }
+              try {
+                return { code: mod.code, map: JSON.parse(mod.map) };
+              } catch {
+                return { code: mod.code, map: null };
+              }
+            },
+          },
+          renderStart() {
+            if (pendingDeferredTypecheck) {
+              opened.startDeferredTypecheck();
+            }
+          },
+          async generateBundle() {
+            if (pendingDeferredTypecheck) {
+              pendingDeferredTypecheck = false;
+              const diags = await opened.finishDeferredTypecheckAsync();
+              recordDiagnostics(diags);
+              if (compilerErrors.length > 0) {
+                this.error(compilerErrors.join('\n'));
+              }
+            }
+          },
+        },
+        {
+          name: 'ngrs:ivy-linker',
+          transform: {
+            filter: {
+              id: /\.[cm]?js(?:$|\?)/,
+              code: /(?:ngDeclare|setClassMetadata|setClassDebugInfo|static\s+ɵ|InjectionToken|\\u0275)/,
+            },
+            handler(code, id) {
+              if (id.startsWith('\0')) return null;
+              const cleanId = stripQueryAndHash(id);
+              const posixId = toPosixPath(cleanId);
+              if (!/\.[cm]?js$/.test(posixId)) return null;
+              const isNodeModules = posixId.includes('/node_modules/');
+
+              const canOptimizeWithoutLinking =
+                isNodeModules &&
+                optimizeForBundling &&
+                (posixId.includes('/node_modules/@angular/') ||
+                  code.includes('setClassMetadata') ||
+                  code.includes('setClassDebugInfo') ||
+                  code.includes('static ɵ') ||
+                  code.includes('InjectionToken'));
+
+              if (
+                !canOptimizeWithoutLinking &&
+                !needsLinking(cleanId, code) &&
+                !code.includes('\\u0275')
+              ) {
+                return null;
+              }
+
+              const linkOpts = {
+                sourceMapping: enableSourceMap,
+                linkerJitMode,
+                unknownDeclarationVersionHandling: 'error',
+                optimizeForBundling,
+              };
+              const cachePrefix = `${COMPILER_CACHE_VERSION}|${enableSourceMap ? 1 : 0}|${linkerJitMode ? 1 : 0}|error|${optimizeForBundling ? 1 : 0}|`;
+              const cacheKey = isNodeModules ? fastSha1Hex(cachePrefix, code) : '';
+
+              if (cacheKey) {
+                let cached = directLinkerMemoryCache.get(cacheKey) ?? null;
+                if (!cached && linkerCacheDirExists) {
+                  try {
+                    if (!enableSourceMap) {
+                      const cachedCode = fs.readFileSync(
+                        path.join(linkerCacheDir, `${cacheKey}.js`),
+                        'utf8',
+                      );
+                      cached = { code: cachedCode, sourceMap: null };
+                      directLinkerMemoryCache.set(cacheKey, cached);
+                    } else {
+                      const raw = fs.readFileSync(
+                        path.join(linkerCacheDir, `${cacheKey}.json`),
+                        'utf8',
+                      );
+                      const parsed = JSON.parse(raw);
+                      if (parsed && typeof parsed.code === 'string') {
+                        cached = parsed;
+                        directLinkerMemoryCache.set(cacheKey, cached);
+                      }
+                    }
+                  } catch {
+                    cached = null;
+                  }
+                }
+                if (cached) {
+                  let map = null;
+                  if (enableSourceMap && cached.sourceMap) {
+                    try {
+                      map = JSON.parse(cached.sourceMap);
+                    } catch {
+                      map = null;
+                    }
+                  }
+                  return { code: cached.code, map };
+                }
+              }
+
+              const pluginCtx = this;
+              return (async () => {
+                const result = await enqueueDirectLinkFileRayon(cleanId, code, linkOpts);
+                if (result.diagnostics?.length) {
+                  recordDiagnostics(result.diagnostics);
+                  const hasErr = result.diagnostics.some((d) => d.category === 'error');
+                  if (hasErr) {
+                    pluginCtx.error(compilerErrors.join('\n') || 'Angular Ivy Linker failed.');
+                  }
+                }
+                if (!result.linked) {
+                  return null;
+                }
+                if (cacheKey && (!result.diagnostics || result.diagnostics.length === 0)) {
+                  const entry = {
+                    code: result.code,
+                    sourceMap: enableSourceMap ? (result.sourceMap ?? null) : null,
+                  };
+                  directLinkerMemoryCache.set(cacheKey, entry);
+                  pendingLinkerCacheWrites.push({
+                    key: cacheKey,
+                    entry,
+                    sourceMapping: enableSourceMap,
+                  });
+                }
+                let map = null;
+                if (enableSourceMap && result.sourceMap) {
+                  try {
+                    map = JSON.parse(result.sourceMap);
+                  } catch {
+                    map = null;
+                  }
+                }
+                return { code: result.code, map };
+              })();
+            },
+          },
+        },
+      ],
+    });
+
+    const writeOut = await bundle.write({
+      dir: browserOutDir,
+      format: 'es',
+      minify: Boolean(appOptions.optimization.scripts),
+      sourcemap: appOptions.sourceMap.scripts
+        ? appOptions.sourceMap.hidden
+          ? 'hidden'
+          : true
+        : false,
+      entryFileNames: browserBundlerOptions.output.entryFileNames,
+      chunkFileNames: browserBundlerOptions.output.chunkFileNames,
+      assetFileNames: browserBundlerOptions.output.assetFileNames,
+    });
+
+    if (pendingLinkerCacheWrites.length > 0) {
+      try {
+        await mkdir(linkerCacheDir, { recursive: true });
+        await Promise.all(
+          pendingLinkerCacheWrites.map(({ key, entry, sourceMapping }) =>
+            sourceMapping
+              ? writeFile(path.join(linkerCacheDir, `${key}.json`), JSON.stringify(entry), 'utf8')
+              : writeFile(path.join(linkerCacheDir, `${key}.js`), entry.code, 'utf8'),
+          ),
+        );
+      } catch {
+        // Ignore read-only cache dir errors
+      }
+    }
+
+    return writeOut;
+  } finally {
+    if (bundle) {
+      await bundle.close().catch(() => {});
+    }
+    if (pendingDeferredTypecheck) {
+      pendingDeferredTypecheck = false;
+      await opened.finishDeferredTypecheckAsync().catch(() => {});
+    }
+  }
+}
+
 /**
  * Executes a single production/development browser (and optional server) build for a normalized
- * `@ngrs/build` application configuration using Vite 8's native Rust Rolldown bundler
- * (`build.rolldownOptions`, with `build.rollupOptions` fallback on Vite 6/7).
+ * `@ngrs/build` application configuration using native Rust Rolldown directly in one-shot builds
+ * (with `vite.build` fallback when watch mode, custom Vite plugins, or Vite 6/7 is active).
  *
  * @param {import('../../workspace.mjs').NormalizedApplicationOptions} appOptions
  * @param {object} [logger]
@@ -374,7 +907,7 @@ export async function executeApplicationBuild(
   const compilerErrors = [];
 
   const recordDiagnostics = (diags) => {
-    const formatted = formatDiagnostics(diags, appOptions.workspaceRoot);
+    const formatted = formatCompilerDiagnostics(diags, appOptions.workspaceRoot);
     for (const w of formatted.warnings) {
       if (!compilerWarnings.includes(w)) compilerWarnings.push(w);
     }
@@ -391,6 +924,73 @@ export async function executeApplicationBuild(
       colors,
       logger,
       async () => {
+        /** @type {Array<{ file: string, css: string, size: number }>} */
+        let collectedComponentStyles = [];
+        const hasComponentStyleBudget =
+          Array.isArray(appOptions.budgets) &&
+          appOptions.budgets.some((b) => b?.type === 'anyComponentStyle');
+        const hasCustomJsSass = Boolean(
+          appOptions.stylePreprocessorOptions?.sass?.functions !== undefined ||
+            appOptions.stylePreprocessorOptions?.sass?.importers !== undefined,
+        );
+        const resolvedTsconfig = appOptions.tsconfigPath
+          ? path.resolve(appOptions.workspaceRoot, appOptions.tsconfigPath)
+          : path.resolve(appOptions.workspaceRoot, 'tsconfig.app.json');
+        const programOpts = {
+          fileReplacements: (appOptions.fileReplacements || []).map((entry) => ({
+            replace: path.resolve(appOptions.workspaceRoot, entry.replace),
+            with: path.resolve(appOptions.workspaceRoot, entry.with),
+          })),
+          hmr: false,
+          sourceMap: Boolean(appOptions.sourceMap.scripts),
+          compilationMode: 'full',
+          emitDts: false,
+          deferTypecheck: true,
+          oneShot: true,
+          trackResources: hasComponentStyleBudget || hasCustomJsSass,
+          inlineStyleLanguage: appOptions.inlineStyleLanguage,
+          styleIncludePaths: (appOptions.stylePreprocessorOptions?.includePaths || []).map((p) =>
+            path.resolve(appOptions.workspaceRoot, p),
+          ),
+          disableNativeExternalSass: hasCustomJsSass,
+          ...(appOptions.optimization.scripts
+            ? {
+                supportTestBed: false,
+                supportJitMode: !appOptions.aot,
+              }
+            : {}),
+        };
+
+        const canTryDirectRolldown =
+          !appOptions.watch && !(Array.isArray(extensions?.plugins) && extensions.plugins.length > 0);
+        const prewarmedCompilerPromise =
+          !appOptions.watch && typeof NgrsProgram?.openAsync === 'function'
+            ? NgrsProgram.openAsync(resolvedTsconfig, programOpts)
+            : null;
+        prewarmedCompilerPromise?.catch(() => {});
+
+        // Load direct `rolldown` (`~22 ms`, skipping Vite's 50-module wrapper & 25 built-in JS plugins!)
+        // on the JS thread while `NgrsProgram.openAsync` compiles across all Rust CPU cores in parallel!
+        const directRolldownPromise = canTryDirectRolldown
+          ? loadDirectRolldown()
+          : Promise.resolve(null);
+        directRolldownPromise.catch(() => {});
+
+        const prebuildGlobalStylesPromise = Promise.all(
+          appOptions.globalStyles.map((styleBundle) =>
+            compileGlobalStyleBundle(styleBundle, appOptions),
+          ),
+        );
+        const prebuildGlobalScriptsPromise = Promise.all(
+          appOptions.globalScripts.map((scriptBundle) =>
+            compileGlobalScriptBundle(scriptBundle, appOptions),
+          ),
+        );
+        const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
+        prebuildGlobalStylesPromise.catch(() => {});
+        prebuildGlobalScriptsPromise.catch(() => {});
+        prebuildAssetsPromise.catch(() => {});
+
         if (
           outputOptions.clean &&
           outputOptions.base !== appOptions.workspaceRoot &&
@@ -404,12 +1004,6 @@ export async function executeApplicationBuild(
           appOptions.outputHashing === 'all' || appOptions.outputHashing === 'bundles';
         const hashMedia =
           appOptions.outputHashing === 'all' || appOptions.outputHashing === 'media';
-
-        /** @type {Array<{ file: string, css: string, size: number }>} */
-        let collectedComponentStyles = [];
-        const hasComponentStyleBudget =
-          Array.isArray(appOptions.budgets) &&
-          appOptions.budgets.some((b) => b?.type === 'anyComponentStyle');
 
         const entryInputs = {
           ...(appOptions.polyfills.length > 0 ? { polyfills: VIRTUAL_POLYFILLS_ID } : {}),
@@ -432,7 +1026,6 @@ export async function executeApplicationBuild(
           (dep) => new RegExp(`^${dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|\\/)`),
         );
 
-        const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
         const browserBundlerOptions = {
           input: entryInputs,
           external: externalPatterns.length > 0 ? externalPatterns : undefined,
@@ -452,86 +1045,102 @@ export async function executeApplicationBuild(
           },
         };
 
-        const prebuildGlobalStylesPromise = Promise.all(
-          appOptions.globalStyles.map((styleBundle) =>
-            compileGlobalStyleBundle(styleBundle, appOptions),
-          ),
-        );
-        const prebuildGlobalScriptsPromise = Promise.all(
-          appOptions.globalScripts.map((scriptBundle) =>
-            compileGlobalScriptBundle(scriptBundle, appOptions),
-          ),
-        );
-        const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
-        prebuildGlobalStylesPromise.catch(() => {});
-        prebuildGlobalScriptsPromise.catch(() => {});
-        prebuildAssetsPromise.catch(() => {});
-
-        const buildOutput = await viteBuild({
-          configFile: false,
-          envDir: false,
-          root: appOptions.workspaceRoot,
-          base: appOptions.deployUrl || appOptions.baseHref || './',
-          mode: appOptions.optimization.scripts ? 'production' : 'development',
-          logLevel: 'silent',
-          publicDir: false,
-          define: defineMap,
-          resolve: {
-            preserveSymlinks: appOptions.preserveSymlinks,
-            alias: appOptions.fileReplacements.map((r) => ({
-              find: r.replace,
-              replacement: r.with,
-            })),
-            ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
-          },
-          css: {
-            preprocessorOptions: {
-              scss: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
-              sass: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
+        const directRolldownMod = await directRolldownPromise;
+        let buildOutput;
+        if (directRolldownMod) {
+          buildOutput = await executeDirectRolldownBrowserBuild({
+            rolldownMod: directRolldownMod,
+            appOptions,
+            browserOutDir,
+            entryInputs,
+            externalPatterns,
+            defineMap,
+            browserBundlerOptions,
+            resolvedTsconfig,
+            programOpts,
+            prewarmedCompilerPromise,
+            hasComponentStyleBudget,
+            hasCustomJsSass,
+            recordDiagnostics,
+            compilerErrors,
+            setCollectedStyles(styles) {
+              collectedComponentStyles = styles;
             },
-          },
-          plugins: [
-            createVirtualEntryPlugin(appOptions),
-            ...angular({
-              tsconfig: appOptions.tsconfigPath,
-              workspaceRoot: appOptions.workspaceRoot,
-              fileReplacements: appOptions.fileReplacements,
-              hmr: false,
-              sourceMap: appOptions.sourceMap.scripts,
-              inlineStyleLanguage: appOptions.inlineStyleLanguage,
-              stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
-              jit: !appOptions.aot,
-              suppressViteDiagnosticsLog: true,
-              _skipBuildTransform: !appOptions.watch,
-              onDiagnostics: recordDiagnostics,
-              ...(hasComponentStyleBudget
-                ? {
-                    onComponentStylesCollected(styles) {
-                      collectedComponentStyles = styles;
-                    },
-                  }
-                : {}),
-            }),
-            ...(extensions?.plugins || []),
-          ],
-          build: {
-            outDir: browserOutDir,
-            emptyOutDir: false,
-            target: 'es2022',
-            minify: appOptions.optimization.scripts ? (isRolldownVite ? 'oxc' : 'esbuild') : false,
-            cssMinify: appOptions.optimization.styles.minify
-              ? isRolldownVite
-                ? 'lightningcss'
-                : true
-              : false,
-            sourcemap: appOptions.sourceMap.scripts
-              ? appOptions.sourceMap.hidden
-                ? 'hidden'
-                : true
-              : false,
-            [bundlerOptionsKey]: browserBundlerOptions,
-          },
-        });
+          });
+        } else {
+          const { viteBuild, isRolldownVite, angular } = await loadViteAndPlugin();
+          const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
+          buildOutput = await viteBuild({
+            configFile: false,
+            envDir: false,
+            root: appOptions.workspaceRoot,
+            base: appOptions.deployUrl || appOptions.baseHref || './',
+            mode: appOptions.optimization.scripts ? 'production' : 'development',
+            logLevel: 'silent',
+            publicDir: false,
+            define: defineMap,
+            resolve: {
+              preserveSymlinks: appOptions.preserveSymlinks,
+              alias: appOptions.fileReplacements.map((r) => ({
+                find: r.replace,
+                replacement: r.with,
+              })),
+              ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
+            },
+            css: {
+              preprocessorOptions: {
+                scss: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
+                sass: { loadPaths: appOptions.stylePreprocessorOptions.includePaths },
+              },
+            },
+            plugins: [
+              createVirtualEntryPlugin(appOptions),
+              ...angular({
+                tsconfig: appOptions.tsconfigPath,
+                workspaceRoot: appOptions.workspaceRoot,
+                fileReplacements: appOptions.fileReplacements,
+                hmr: false,
+                sourceMap: appOptions.sourceMap.scripts,
+                inlineStyleLanguage: appOptions.inlineStyleLanguage,
+                stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
+                jit: !appOptions.aot,
+                suppressViteDiagnosticsLog: true,
+                _skipBuildTransform: !appOptions.watch,
+                _prewarmedCompilerPromise: prewarmedCompilerPromise,
+                onDiagnostics: recordDiagnostics,
+                ...(hasComponentStyleBudget
+                  ? {
+                      onComponentStylesCollected(styles) {
+                        collectedComponentStyles = styles;
+                      },
+                    }
+                  : {}),
+              }),
+              ...(extensions?.plugins || []),
+            ],
+            build: {
+              outDir: browserOutDir,
+              emptyOutDir: false,
+              target: 'es2022',
+              minify: appOptions.optimization.scripts
+                ? isRolldownVite
+                  ? 'oxc'
+                  : 'esbuild'
+                : false,
+              cssMinify: appOptions.optimization.styles.minify
+                ? isRolldownVite
+                  ? 'lightningcss'
+                  : true
+                : false,
+              sourcemap: appOptions.sourceMap.scripts
+                ? appOptions.sourceMap.hidden
+                  ? 'hidden'
+                  : true
+                : false,
+              [bundlerOptionsKey]: browserBundlerOptions,
+            },
+          });
+        }
 
         const bundlerResults = Array.isArray(buildOutput) ? buildOutput : [buildOutput];
         const emittedOutputs = bundlerResults.flatMap((r) => r.output || []);
@@ -710,7 +1319,13 @@ export async function executeApplicationBuild(
         const serverStats = [];
         if (appOptions.ssr && appOptions.serverEntry && fs.existsSync(appOptions.serverEntry)) {
           await mkdir(outputOptions.serverDir, { recursive: true });
-          const serverBuildOut = await viteBuild({
+          const {
+            viteBuild: srvViteBuild,
+            isRolldownVite: srvIsRolldown,
+            angular: srvAngular,
+          } = await loadViteAndPlugin();
+          const srvBundlerKey = srvIsRolldown ? 'rolldownOptions' : 'rollupOptions';
+          const serverBuildOut = await srvViteBuild({
             configFile: false,
             envDir: false,
             root: appOptions.workspaceRoot,
@@ -729,7 +1344,7 @@ export async function executeApplicationBuild(
               })),
             },
             plugins: [
-              ...angular({
+              ...srvAngular({
                 tsconfig: appOptions.tsconfigPath,
                 workspaceRoot: appOptions.workspaceRoot,
                 fileReplacements: appOptions.fileReplacements,
@@ -749,7 +1364,7 @@ export async function executeApplicationBuild(
               target: 'es2022',
               minify: false,
               sourcemap: appOptions.sourceMap.scripts,
-              [bundlerOptionsKey]: {
+              [srvBundlerKey]: {
                 output: {
                   format: 'es',
                   entryFileNames: '[name].mjs',

@@ -54,7 +54,7 @@ struct OverlayVfs {
     base_host: Arc<dyn CompilerHost>,
     current_directory: String,
     use_case_sensitive: bool,
-    overlays: FxHashMap<Path, OverlayFile>,
+    overlays: FxHashMap<Path, Arc<OverlayFile>>,
     overlay_dirs: FxHashSet<Path>,
     overlays_by_dir: FxHashMap<Path, Vec<String>>,
 }
@@ -63,7 +63,7 @@ impl OverlayVfs {
     fn new(
         original_program: &'static Program,
         base_host: Arc<dyn CompilerHost>,
-        overlays: FxHashMap<Path, OverlayFile>,
+        overlays: FxHashMap<Path, Arc<OverlayFile>>,
     ) -> Self {
         let current_directory = base_host.get_current_directory().to_owned();
         let use_case_sensitive = base_host.fs().use_case_sensitive_file_names();
@@ -475,7 +475,7 @@ pub struct TsCreateProgramDriver {
     shim_suffixes: Vec<String>,
     inlining_mode: InliningMode,
     /// Active overlay files keyed by insertion-ordered `AbsoluteFsPath`.
-    overlays: IndexMap<AbsoluteFsPath, OverlayFile>,
+    overlays: IndexMap<AbsoluteFsPath, Arc<OverlayFile>>,
     /// Latest type-checking `Program` incorporating `overlays`.
     program: &'static Program,
     /// When `true`, unchanged user `.ts` `SourceFile` ASTs from `original_program` are shared
@@ -720,13 +720,13 @@ impl ProgramDriver for TsCreateProgramDriver {
 
             self.overlays.insert(
                 abs_path,
-                OverlayFile {
+                Arc::new(OverlayFile {
                     file_name: normalized_name,
                     path,
                     new_text: update.new_text,
                     original_text: update.original_text,
                     original_file: resolved_original_file,
-                },
+                }),
             );
         }
 
@@ -743,7 +743,7 @@ impl ProgramDriver for TsCreateProgramDriver {
         let mut all_overlay_paths =
             FxHashSet::with_capacity_and_hasher(self.overlays.len(), rustc_hash::FxBuildHasher);
         for entry in self.overlays.values() {
-            overlay_map.insert(entry.path.clone(), entry.clone());
+            overlay_map.insert(entry.path.clone(), Arc::clone(entry));
             all_overlay_paths.insert(entry.path.clone());
         }
 

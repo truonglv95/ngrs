@@ -116,6 +116,11 @@ pub trait NgCompilerAdapter: SourceFileTypeIdentifier {
     /// Component template and stylesheet loader (`AdapterResourceLoader`).
     fn resource_loader(&self) -> &dyn ComponentResourceLoader;
 
+    /// Thread-safe component resource loader when supported by the underlying host.
+    fn parallel_resource_loader(&self) -> Option<&(dyn ComponentResourceLoader + Sync)> {
+        None
+    }
+
     /// Optional set of modified resource file paths during an incremental rebuild.
     fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
         None
@@ -416,9 +421,9 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
         if self.write_file_observer.is_some() {
             return self.write_file(file_name, data);
         }
-        let fs = self.host.fs_arc();
-        let abs_path = fs.resolve(&[file_name]);
-        fs.write_file(&abs_path, data.as_bytes(), false)
+        self.host
+            .fs()
+            .write_file_str_fast(file_name, data.as_bytes())
             .map_err(|e| e.to_string())
     }
 
@@ -446,42 +451,15 @@ impl NgCompilerAdapter for NgtscCompilerAdapter {
         &self.resource_loader
     }
 
+    fn parallel_resource_loader(&self) -> Option<&(dyn ComponentResourceLoader + Sync)> {
+        Some(&self.resource_loader)
+    }
+
     fn get_modified_resource_files(&self) -> Option<FxHashSet<String>> {
         self.modified_resource_files.clone()
     }
 
     fn preload_resources_parallel(&self, requests: &[(String, String)]) {
-        use crate::resource::{ComponentResourceType, ResourceLoaderContext};
-        use rayon::prelude::*;
-        if requests.len() <= 1 || !self.resource_loader.can_preload() {
-            return;
-        }
-        let loader = &self.resource_loader;
-        let can_preprocess = loader.can_preprocess();
-        tsrs_compiler::worker_pool().install(|| {
-            requests.par_iter().for_each(|(url, containing_file)| {
-                if let Ok(resolved) = loader.resolve(url, containing_file) {
-                    let is_style = std::path::Path::new(&resolved)
-                        .extension()
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("css")
-                                || ext.eq_ignore_ascii_case("scss")
-                                || ext.eq_ignore_ascii_case("sass")
-                                || ext.eq_ignore_ascii_case("less")
-                                || ext.eq_ignore_ascii_case("styl")
-                        });
-                    if can_preprocess && is_style {
-                        let ctx = ResourceLoaderContext::new(
-                            ComponentResourceType::Style,
-                            containing_file.clone(),
-                            String::new(),
-                        );
-                        let _ = loader.preload(&resolved, &ctx);
-                    } else {
-                        let _ = loader.load(&resolved);
-                    }
-                }
-            });
-        });
+        self.resource_loader.preload_batch_parallel(requests);
     }
 }

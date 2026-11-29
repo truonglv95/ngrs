@@ -7,8 +7,8 @@
 
 use std::sync::{Arc, RwLock};
 
-use indexmap::{IndexMap, IndexSet};
-use rustc_hash::FxHashMap;
+use indexmap::IndexSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::diagnostics::NgDiagnostic;
 use crate::imports::Reference;
@@ -28,9 +28,29 @@ use super::util::{
 };
 
 #[derive(Default)]
-struct StandaloneScopeCache {
-    scopes: FxHashMap<ClassDeclaration, Option<Arc<StandaloneScope>>>,
-    diagnostics: FxHashMap<ClassDeclaration, Vec<NgDiagnostic>>,
+struct StandaloneScopeCacheShard {
+    scopes: FxHashMap<tsrs_core::P<tsrs_ast::Node>, Option<Arc<StandaloneScope>>>,
+    diagnostics: FxHashMap<tsrs_core::P<tsrs_ast::Node>, Vec<NgDiagnostic>>,
+}
+
+struct ShardedStandaloneScopeCache {
+    shards: [RwLock<StandaloneScopeCacheShard>; 16],
+}
+
+impl Default for ShardedStandaloneScopeCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(StandaloneScopeCacheShard::default())),
+        }
+    }
+}
+
+impl ShardedStandaloneScopeCache {
+    #[inline]
+    fn shard_for(&self, node: tsrs_core::P<tsrs_ast::Node>) -> &RwLock<StandaloneScopeCacheShard> {
+        let h = (std::ptr::from_ref(&*node) as usize) >> 4;
+        &self.shards[(h ^ (h >> 5)) & 15]
+    }
 }
 
 /// Computes [`StandaloneScope`]s for standalone components based on their `imports` and
@@ -42,7 +62,7 @@ pub struct StandaloneComponentScopeReader<M, L, D> {
     meta_reader: M,
     local_module_reader: L,
     dts_module_reader: D,
-    cache: Arc<RwLock<StandaloneScopeCache>>,
+    cache: Arc<ShardedStandaloneScopeCache>,
 }
 
 impl<M, L, D> StandaloneComponentScopeReader<M, L, D> {
@@ -75,38 +95,40 @@ where
             meta_reader,
             local_module_reader,
             dts_module_reader,
-            cache: Arc::new(RwLock::new(StandaloneScopeCache::default())),
+            cache: Arc::new(ShardedStandaloneScopeCache::default()),
         }
     }
 
     /// Computes and returns a shared [`Arc<StandaloneScope>`] for `clazz`, or `None` if `clazz` is
     /// not a standalone component.
     pub fn get_standalone_scope_arc(&self, clazz: &ClassDeclaration) -> Option<Arc<StandaloneScope>> {
-        if let Some(cached) = self.cache.read().unwrap().scopes.get(clazz) {
+        let shard = self.cache.shard_for(clazz.node);
+        if let Some(cached) = shard.read().unwrap().scopes.get(&clazz.node) {
             return cached.clone();
         }
 
         let clazz_ref = Reference::new(clazz.clone());
         let Some(clazz_meta) = self.meta_reader.get_directive_metadata(&clazz_ref) else {
-            self.cache.write().unwrap().scopes.insert(clazz.clone(), None);
+            shard.write().unwrap().scopes.insert(clazz.node, None);
             return None;
         };
 
         if !clazz_meta.is_component || !clazz_meta.is_standalone {
-            self.cache.write().unwrap().scopes.insert(clazz.clone(), None);
+            shard.write().unwrap().scopes.insert(clazz.node, None);
             return None;
         }
 
         let mut dependencies: Vec<StandaloneScopeDependency> =
             vec![StandaloneScopeDependency::Directive(clazz_meta.clone())];
         let mut deferred_dependencies: Vec<ScopeDependency> = Vec::new();
-        let mut seen: IndexSet<ClassDeclaration> = IndexSet::from([clazz.clone()]);
+        let mut seen: FxHashSet<tsrs_core::P<tsrs_ast::Node>> = FxHashSet::default();
+        seen.insert(clazz.node);
         let mut is_poisoned = clazz_meta.is_poisoned;
         let mut diagnostics: Vec<NgDiagnostic> = Vec::new();
 
         if let Some(imports) = &clazz_meta.imports {
             for ref_ in imports {
-                if !seen.insert(ref_.node.clone()) {
+                if !seen.insert(ref_.node.node) {
                     continue;
                 }
 
@@ -172,7 +194,7 @@ where
                     }
 
                     for dep in ng_module_scope.exported.dependencies {
-                        if seen.insert(dep.ref_().node.clone()) {
+                        if seen.insert(dep.ref_().node.node) {
                             dependencies.push(dep.into());
                         }
                     }
@@ -189,24 +211,25 @@ where
         }
 
         if let Some(deferred_imports) = &clazz_meta.deferred_imports {
-            let mut ref_to_blocks: IndexMap<ClassDeclaration, IndexSet<String>> = IndexMap::new();
+            let mut ref_to_blocks: FxHashMap<tsrs_core::P<tsrs_ast::Node>, IndexSet<String>> =
+                FxHashMap::default();
             if let Some(by_block) = &clazz_meta.deferred_imports_by_block {
                 for (block_name, refs) in by_block {
                     for r in refs {
                         ref_to_blocks
-                            .entry(r.node.clone())
+                            .entry(r.node.node)
                             .or_default()
                             .insert(block_name.clone());
                     }
                 }
             }
 
-            let mut seen_deferred: IndexSet<ClassDeclaration> = IndexSet::new();
+            let mut seen_deferred: FxHashSet<tsrs_core::P<tsrs_ast::Node>> = FxHashSet::default();
             for ref_ in deferred_imports {
-                if !seen_deferred.insert(ref_.node.clone()) {
+                if !seen_deferred.insert(ref_.node.node) {
                     continue;
                 }
-                let deferred_blocks = ref_to_blocks.get(&ref_.node).cloned();
+                let deferred_blocks = ref_to_blocks.get(&ref_.node.node).cloned();
 
                 if let Some(mut dir_meta) = self.meta_reader.get_directive_metadata(ref_) {
                     if !dir_meta.is_standalone {
@@ -262,15 +285,15 @@ where
             component: clazz.clone(),
             dependencies,
             deferred_dependencies,
-            schemas: clazz_meta.schemas.unwrap_or_default(),
+            schemas: clazz_meta.schemas.clone().unwrap_or_default(),
             is_poisoned,
         });
 
-        let mut cache = self.cache.write().unwrap();
+        let mut cache = shard.write().unwrap();
         if !diagnostics.is_empty() {
-            cache.diagnostics.insert(clazz.clone(), diagnostics);
+            cache.diagnostics.insert(clazz.node, diagnostics);
         }
-        cache.scopes.insert(clazz.clone(), Some(Arc::clone(&scope)));
+        cache.scopes.insert(clazz.node, Some(Arc::clone(&scope)));
         Some(scope)
     }
 
@@ -287,7 +310,13 @@ where
         clazz: &ClassDeclaration,
     ) -> Option<Vec<NgDiagnostic>> {
         let _ = self.get_standalone_scope_arc(clazz);
-        self.cache.read().unwrap().diagnostics.get(clazz).cloned()
+        self.cache
+            .shard_for(clazz.node)
+            .read()
+            .unwrap()
+            .diagnostics
+            .get(&clazz.node)
+            .cloned()
     }
 }
 
@@ -301,7 +330,7 @@ where
         if let Some(mod_scope) = self.local_module_reader.get_scope_for_component(clazz) {
             return Some(mod_scope);
         }
-        self.get_standalone_scope(clazz)
+        self.get_standalone_scope_arc(clazz)
             .map(ComponentScope::Standalone)
     }
 

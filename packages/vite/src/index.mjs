@@ -280,14 +280,41 @@ function loadEmittedModuleFromCompiler(compilerInstance, cleanId, wantSourceMap)
 /** @type {Map<string, { code: string, sourceMap: string | null }>} */
 const linkerMemoryCache = new Map();
 
+const fastSha1Hex =
+  typeof crypto.hash === 'function'
+    ? (prefix, source) => crypto.hash('sha1', prefix + source, 'hex')
+    : (prefix, source) => crypto.createHash('sha1').update(prefix).update(source).digest('hex');
+
 function computeLinkerCacheKey(source, { sourceMapping, linkerJitMode, unknownDeclarationVersionHandling, optimizeForBundling }) {
-  return crypto
-    .createHash('md5')
-    .update(
-      `${COMPILER_CACHE_VERSION}|${sourceMapping ? 1 : 0}|${linkerJitMode ? 1 : 0}|${unknownDeclarationVersionHandling || 'error'}|${optimizeForBundling ? 1 : 0}|`,
-    )
-    .update(source)
-    .digest('hex');
+  const prefix = `${COMPILER_CACHE_VERSION}|${sourceMapping ? 1 : 0}|${linkerJitMode ? 1 : 0}|${unknownDeclarationVersionHandling || 'error'}|${optimizeForBundling ? 1 : 0}|`;
+  return fastSha1Hex(prefix, source);
+}
+
+function readLinkerCacheSync(cacheDir, cacheDirExistsOnDisk, key, sourceMapping) {
+  const mem = linkerMemoryCache.get(key);
+  if (mem) {
+    return mem;
+  }
+  if (!cacheDir || !cacheDirExistsOnDisk) {
+    return null;
+  }
+  try {
+    if (!sourceMapping) {
+      const code = fs.readFileSync(path.join(cacheDir, `${key}.js`), 'utf8');
+      const entry = { code, sourceMap: null };
+      linkerMemoryCache.set(key, entry);
+      return entry;
+    }
+    const raw = fs.readFileSync(path.join(cacheDir, `${key}.json`), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.code === 'string') {
+      linkerMemoryCache.set(key, parsed);
+      return parsed;
+    }
+  } catch {
+    // Cache miss
+  }
+  return null;
 }
 
 async function readLinkerCache(cacheDir, cacheDirExistsOnDisk, key, sourceMapping) {
@@ -633,14 +660,21 @@ export function angularCompilerPlugin(options = {}) {
   const fileContentSnapshots = new Map();
 
   const initialIsTestMode = Boolean(options.test || process.env.VITEST);
+  const initialTsconfigCandidate = resolveDefaultTsconfig(
+    workspaceRoot,
+    options.tsconfig,
+    initialIsTestMode,
+  );
+  const initialMappings = options._skipBuildTransform
+    ? loadTsconfigPathMappings(initialTsconfigCandidate)
+    : null;
   const initialSkipResolveId =
-    Boolean(options._skipBuildTransform) &&
-    loadTsconfigPathMappings(
-      resolveDefaultTsconfig(workspaceRoot, options.tsconfig, initialIsTestMode),
-    ).length === 0;
+    Boolean(options._skipBuildTransform) && initialMappings !== null && initialMappings.length === 0;
 
   /** @type {Set<string>} clean paths already served via `load` during one-shot build */
   const servedViaLoad = new Set();
+  let compilerReadyPromise = null;
+  let pendingPrewarmedCompilerPromise = options._prewarmedCompilerPromise ?? null;
   let pendingDeferredTypecheck = false;
   let pendingHandledComponentHtmlCount = 0;
   let hasSeenHotUpdate = false;
@@ -1081,7 +1115,22 @@ export function angularCompilerPlugin(options = {}) {
         options.test || process.env.VITEST || config.mode === 'test' || config.test,
       );
       tsconfigPath = resolveDefaultTsconfig(workspaceRoot, options.tsconfig, isTestMode);
-      refreshTsconfigMappings(tsconfigPath);
+      if (initialMappings !== null && tsconfigPath === initialTsconfigCandidate) {
+        tsconfigPathMappings = initialMappings;
+        tsconfigResolveCache.clear();
+        tsconfigExactPatterns = new Set();
+        const prefixes = new Set();
+        for (const m of tsconfigPathMappings) {
+          if (m.hasWildcard) {
+            prefixes.add(m.prefix);
+          } else {
+            tsconfigExactPatterns.add(m.pattern);
+          }
+        }
+        tsconfigWildcardPrefixes = [...prefixes];
+      } else {
+        refreshTsconfigMappings(tsconfigPath);
+      }
       includePaths = resolveIncludePaths(workspaceRoot);
       normalizedReplacements = resolveFileReplacements(workspaceRoot);
       enableHmr = isTestMode
@@ -1149,10 +1198,13 @@ export function angularCompilerPlugin(options = {}) {
       compiledComponentStyleCss.clear();
       fileContentSnapshots.clear();
       servedViaLoad.clear();
+      compiler = null;
+      compilerReadyPromise = null;
       pendingDeferredTypecheck = false;
       pendingHandledComponentHtmlCount = 0;
       hasSeenHotUpdate = false;
 
+      const pluginCtx = this;
       const oneShot = isOneShotBuild();
       const oneShotExec = isOneShotExecution();
       const isTestMode = isTestEnvironment();
@@ -1171,14 +1223,17 @@ export function angularCompilerPlugin(options = {}) {
       const canUseNativeExternalSass =
         !hasCustomJsSass &&
         typeof NgrsProgram.prototype.getUncompiledExternalSassFiles === 'function';
+      const needCollectedComponentStyles = typeof options.onComponentStylesCollected === 'function';
 
-      compiler = NgrsProgram.open(tsconfigPath, {
+      const programOptions = {
         fileReplacements: normalizedReplacements,
         hmr: enableHmr,
         sourceMap: enableSourceMap,
         compilationMode: modeName,
         emitDts: options.emitDts ?? false,
         deferTypecheck: useDeferredTypecheck,
+        oneShot: oneShotExec && !isTestMode,
+        trackResources: !oneShotExec || isTestMode || needCollectedComponentStyles || hasCustomJsSass,
         inlineStyleLanguage: options.inlineStyleLanguage,
         styleIncludePaths: includePaths,
         disableNativeExternalSass: hasCustomJsSass,
@@ -1193,81 +1248,123 @@ export function angularCompilerPlugin(options = {}) {
                   supportJitMode: options.supportJitMode ?? Boolean(options.jit),
                 }
               : {}),
-      });
+      };
 
-      const allResources = compiler.getAllResources();
-      if (!oneShotExec) {
-        for (const res of allResources) {
-          recordSnapshot(res);
+      const prewarmed = pendingPrewarmedCompilerPromise;
+      pendingPrewarmedCompilerPromise = null;
+      const openPromise =
+        prewarmed ??
+        (oneShotExec && !isTestMode && typeof NgrsProgram.openAsync === 'function'
+          ? NgrsProgram.openAsync(tsconfigPath, programOptions)
+          : Promise.resolve().then(() => NgrsProgram.open(tsconfigPath, programOptions)));
+
+      compilerReadyPromise = (async () => {
+        const opened = await openPromise;
+        const fallbackScss = canUseNativeExternalSass
+          ? opened.getUncompiledExternalSassFiles()
+          : [];
+        const needAllResources =
+          !oneShotExec || needCollectedComponentStyles || !canUseNativeExternalSass;
+        const allResources = needAllResources ? opened.getAllResources() : [];
+
+        if (!oneShotExec) {
+          for (const res of allResources) {
+            recordSnapshot(res);
+          }
         }
-      }
 
-      if (canUseNativeExternalSass) {
-        if (!oneShotExec || typeof options.onComponentStylesCollected === 'function') {
-          for (const rawRes of allResources) {
-            if (!SASS_FILE_RE.test(rawRes)) continue;
-            const absRes = path.resolve(workspaceRoot, rawRes);
-            const normStylePath = toPosixPath(absRes);
-            const compiledCss = compiler.getCompiledStyleCss(absRes);
-            if (compiledCss !== null && compiledCss !== undefined) {
-              compiledComponentStyleCss.set(normStylePath, compiledCss);
-            }
-            if (!oneShotExec) {
-              const partials = compiler.getSassPartialsForStyle(absRes) || [];
-              const nextPartials = new Set();
-              for (const loaded of partials) {
-                const normLoaded = toPosixPath(loaded);
-                if (normLoaded !== normStylePath) {
-                  nextPartials.add(normLoaded);
-                  recordSnapshot(normLoaded);
-                  let dependents = partialToComponentStyles.get(normLoaded);
-                  if (!dependents) {
-                    dependents = new Set();
-                    partialToComponentStyles.set(normLoaded, dependents);
-                  }
-                  dependents.add(normStylePath);
-                }
+        if (canUseNativeExternalSass) {
+          if (!oneShotExec || needCollectedComponentStyles) {
+            for (const rawRes of allResources) {
+              if (!SASS_FILE_RE.test(rawRes)) continue;
+              const absRes = path.resolve(workspaceRoot, rawRes);
+              const normStylePath = toPosixPath(absRes);
+              const compiledCss = opened.getCompiledStyleCss(absRes);
+              if (compiledCss !== null && compiledCss !== undefined) {
+                compiledComponentStyleCss.set(normStylePath, compiledCss);
               }
-              componentStyleToPartials.set(normStylePath, nextPartials);
+              if (!oneShotExec) {
+                const partials = opened.getSassPartialsForStyle(absRes) || [];
+                const nextPartials = new Set();
+                for (const loaded of partials) {
+                  const normLoaded = toPosixPath(loaded);
+                  if (normLoaded !== normStylePath) {
+                    nextPartials.add(normLoaded);
+                    recordSnapshot(normLoaded);
+                    let dependents = partialToComponentStyles.get(normLoaded);
+                    if (!dependents) {
+                      dependents = new Set();
+                      partialToComponentStyles.set(normLoaded, dependents);
+                    }
+                    dependents.add(normStylePath);
+                  }
+                }
+                componentStyleToPartials.set(normStylePath, nextPartials);
+              }
             }
           }
-        }
 
-        const fallbackScss = compiler.getUncompiledExternalSassFiles();
-        if (fallbackScss.length > 0) {
-          const sassOverrides = await preprocessComponentStyles(fallbackScss);
+          if (fallbackScss.length > 0) {
+            const sassOverrides = await preprocessComponentStyles(fallbackScss);
+            if (sassOverrides.length > 0) {
+              opened.setResourceOverrides(sassOverrides);
+              opened.rebuild(sassOverrides.map((o) => o.path));
+            }
+          }
+        } else {
+          const sassOverrides = await preprocessComponentStyles(allResources);
           if (sassOverrides.length > 0) {
-            compiler.setResourceOverrides(sassOverrides);
-            compiler.rebuild(sassOverrides.map((o) => o.path));
+            opened.setResourceOverrides(sassOverrides);
+            opened.rebuild(sassOverrides.map((o) => o.path));
           }
         }
-      } else {
-        const sassOverrides = await preprocessComponentStyles(allResources);
-        if (sassOverrides.length > 0) {
-          compiler.setResourceOverrides(sassOverrides);
-          compiler.rebuild(sassOverrides.map((o) => o.path));
-        }
-      }
 
-      collectComponentStylesForBudgets();
-      if (useDeferredTypecheck) {
-        compiler.startDeferredTypecheck();
-        pendingDeferredTypecheck = true;
-        options.onDeferredTypecheckReady?.(async () => {
-          if (!compiler || !pendingDeferredTypecheck) {
-            return { warnings: [], errors: [] };
+        compiler = opened;
+        if (needCollectedComponentStyles) {
+          collectComponentStylesForBudgets();
+        }
+        if (useDeferredTypecheck) {
+          const linkerCachePath =
+            options.linkerCache === false
+              ? ''
+              : path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
+          const hasWarmLinkerCache = Boolean(linkerCachePath && fs.existsSync(linkerCachePath));
+          if (!oneShot || isTestMode || hasWarmLinkerCache) {
+            opened.startDeferredTypecheck();
           }
-          pendingDeferredTypecheck = false;
-          const diags = await compiler.finishDeferredTypecheckAsync();
-          return surfaceDiagnostics(diags, null, null);
-        });
-      } else {
-        surfaceDiagnostics(compiler.getDiagnostics(), this, null);
+          pendingDeferredTypecheck = true;
+          options.onDeferredTypecheckReady?.(async () => {
+            if (!compiler || !pendingDeferredTypecheck) {
+              return { warnings: [], errors: [] };
+            }
+            pendingDeferredTypecheck = false;
+            const diags = await compiler.finishDeferredTypecheckAsync();
+            return surfaceDiagnostics(diags, null, null);
+          });
+        } else {
+          surfaceDiagnostics(opened.getDiagnostics(), pluginCtx, null);
+        }
+        options.onCompilerReady?.(opened);
+        return opened;
+      })();
+
+      if (options._deferCompilerOpen && oneShotExec && !isTestMode) {
+        compilerReadyPromise.catch(() => {});
+        return;
       }
-      options.onCompilerReady?.(compiler);
+      await compilerReadyPromise;
+    },
+
+    renderStart() {
+      if (compiler && pendingDeferredTypecheck) {
+        compiler.startDeferredTypecheck();
+      }
     },
 
     async generateBundle() {
+      if (!compiler && compilerReadyPromise) {
+        await compilerReadyPromise;
+      }
       if (compiler && pendingDeferredTypecheck) {
         pendingDeferredTypecheck = false;
         const diags = await compiler.finishDeferredTypecheckAsync();
@@ -1276,6 +1373,13 @@ export function angularCompilerPlugin(options = {}) {
     },
 
     async buildEnd(err) {
+      if (!compiler && compilerReadyPromise) {
+        if (err) {
+          await compilerReadyPromise.catch(() => {});
+        } else {
+          await compilerReadyPromise;
+        }
+      }
       if (compiler && pendingDeferredTypecheck) {
         if (err) {
           pendingDeferredTypecheck = false;
@@ -1334,11 +1438,11 @@ export function angularCompilerPlugin(options = {}) {
       filter: {
         id: {
           include: TS_FILE_RE,
-          exclude: [/\/node_modules\//, DTS_FILE_RE],
+          exclude: [/[\\/]node_modules[\\/]/, DTS_FILE_RE],
         },
       },
       handler(id) {
-        if (!compiler || !isOneShotExecution() || id.startsWith('\0')) {
+        if ((!compiler && !compilerReadyPromise) || !isOneShotExecution() || id.startsWith('\0')) {
           return null;
         }
         const query = getQueryString(id);
@@ -1354,12 +1458,22 @@ export function angularCompilerPlugin(options = {}) {
         ) {
           return null;
         }
-        const out = loadEmittedModuleFromCompiler(compiler, cleanId, enableSourceMap);
-        if (!out) {
-          return null;
+        if (compiler) {
+          const out = loadEmittedModuleFromCompiler(compiler, cleanId, enableSourceMap);
+          if (!out) {
+            return null;
+          }
+          servedViaLoad.add(cleanId);
+          return isRolldownVite ? { ...out, moduleType: 'js' } : out;
         }
-        servedViaLoad.add(cleanId);
-        return isRolldownVite ? { ...out, moduleType: 'js' } : out;
+        return compilerReadyPromise.then((readyCompiler) => {
+          const out = loadEmittedModuleFromCompiler(readyCompiler, cleanId, enableSourceMap);
+          if (!out) {
+            return null;
+          }
+          servedViaLoad.add(cleanId);
+          return isRolldownVite ? { ...out, moduleType: 'js' } : out;
+        });
       },
     },
 
@@ -1370,7 +1484,7 @@ export function angularCompilerPlugin(options = {}) {
             filter: {
               id: {
                 include: TS_FILE_RE,
-                exclude: [/\/node_modules\//, DTS_FILE_RE],
+                exclude: [/[\\/]node_modules[\\/]/, DTS_FILE_RE],
               },
             },
             async handler(_code, id) {
@@ -1790,7 +1904,7 @@ export function angularLinkerPlugin(options = {}) {
             }
           : {}),
       },
-      async handler(code, id) {
+      handler(code, id) {
         if (id.startsWith('\0')) {
           return null;
         }
@@ -1800,13 +1914,11 @@ export function angularLinkerPlugin(options = {}) {
           return null;
         }
         const isNodeModules = posixId.includes('/node_modules/');
+        const isOneShot = resolvedConfig?.command === 'build' && !resolvedConfig?.build?.watch;
 
         const optimizeForBundling =
           options.optimizeForBundling ??
-          (resolvedConfig?.command === 'build' &&
-            !resolvedConfig?.build?.watch &&
-            resolvedConfig?.define?.ngDevMode === 'false' &&
-            !linkerJitMode);
+          (isOneShot && resolvedConfig?.define?.ngDevMode === 'false' && !linkerJitMode);
 
         const canOptimizeWithoutLinking =
           isNodeModules &&
@@ -1828,8 +1940,8 @@ export function angularLinkerPlugin(options = {}) {
           optimizeForBundling,
         };
         const cacheKey = isNodeModules ? computeLinkerCacheKey(code, linkOpts) : '';
-        if (cacheKey) {
-          const cached = await readLinkerCache(
+        if (cacheKey && isOneShot) {
+          const cached = readLinkerCacheSync(
             linkerCacheDir,
             linkerCacheDirExists,
             cacheKey,
@@ -1848,59 +1960,82 @@ export function angularLinkerPlugin(options = {}) {
           }
         }
 
-        const result = await linkFileAsyncFn(cleanId, code, linkOpts);
-
-        if (result.diagnostics?.length) {
-          const { warnings, errors } = formatDiagnostics(
-            result.diagnostics,
-            resolvedConfig?.root ?? process.cwd(),
-          );
-          const logger = resolvedConfig?.logger ?? console;
-          for (const warn of warnings) {
-            logger.warn(warn);
-          }
-          if (errors.length > 0) {
-            const msg = errors.join('\n');
-            if (resolvedConfig?.command === 'build') {
-              this.error(msg);
-            } else {
-              logger.error(msg);
+        const pluginContext = this;
+        return (async () => {
+          if (cacheKey && !isOneShot) {
+            const cached = await readLinkerCache(
+              linkerCacheDir,
+              linkerCacheDirExists,
+              cacheKey,
+              sourceMapping,
+            );
+            if (cached) {
+              let map = null;
+              if (sourceMapping && cached.sourceMap) {
+                try {
+                  map = JSON.parse(cached.sourceMap);
+                } catch {
+                  map = null;
+                }
+              }
+              return { code: cached.code, map };
             }
           }
-        }
 
-        if (!result.linked) {
-          return null;
-        }
+          const result = await linkFileAsyncFn(cleanId, code, linkOpts);
 
-        if (cacheKey && (!result.diagnostics || result.diagnostics.length === 0)) {
-          const entry = {
+          if (result.diagnostics?.length) {
+            const { warnings, errors } = formatDiagnostics(
+              result.diagnostics,
+              resolvedConfig?.root ?? process.cwd(),
+            );
+            const logger = resolvedConfig?.logger ?? console;
+            for (const warn of warnings) {
+              logger.warn(warn);
+            }
+            if (errors.length > 0) {
+              const msg = errors.join('\n');
+              if (resolvedConfig?.command === 'build') {
+                pluginContext.error(msg);
+              } else {
+                logger.error(msg);
+              }
+            }
+          }
+
+          if (!result.linked) {
+            return null;
+          }
+
+          if (cacheKey && (!result.diagnostics || result.diagnostics.length === 0)) {
+            const entry = {
+              code: result.code,
+              sourceMap: sourceMapping ? (result.sourceMap ?? null) : null,
+            };
+            linkerMemoryCache.set(cacheKey, entry);
+            if (linkerCacheDir) {
+              if (resolvedConfig?.command === 'build') {
+                pendingLinkerCacheWrites.push({ key: cacheKey, entry, sourceMapping });
+              } else {
+                flushLinkerCacheWrites(linkerCacheDir, [{ key: cacheKey, entry, sourceMapping }]);
+              }
+            }
+          }
+
+          let map = null;
+          if (sourceMapping && result.sourceMap) {
+            try {
+              map = JSON.parse(result.sourceMap);
+            } catch {
+              map = null;
+            }
+          }
+
+          return {
             code: result.code,
-            sourceMap: sourceMapping ? (result.sourceMap ?? null) : null,
+            map,
           };
-          linkerMemoryCache.set(cacheKey, entry);
-          if (linkerCacheDir) {
-            if (resolvedConfig?.command === 'build') {
-              pendingLinkerCacheWrites.push({ key: cacheKey, entry, sourceMapping });
-            } else {
-              flushLinkerCacheWrites(linkerCacheDir, [{ key: cacheKey, entry, sourceMapping }]);
-            }
-          }
-        }
-
-        let map = null;
-        if (sourceMapping && result.sourceMap) {
-          try {
-            map = JSON.parse(result.sourceMap);
-          } catch {
-            map = null;
-          }
-        }
-
-        return {
-          code: result.code,
-          map,
-        };
+        })();
       },
     },
 

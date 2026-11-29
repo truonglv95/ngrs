@@ -482,6 +482,167 @@ impl ImportManager {
             .insert(export_symbol_name.to_owned());
     }
 
+    /// Fast path for `ReferenceEmitEnvironment::reference_external_symbol`: returns the rendered
+    /// expression string (`"i0.Sym"` or `"Sym"`) directly, avoiding intermediate `ImportRequest`
+    /// and `PropertyAccessExpression` AST allocations when generating namespace imports in an
+    /// empty `.ngtypecheck.ts` shim file.
+    pub fn add_value_import_expr_str(
+        &mut self,
+        requested_file: P<SourceFile>,
+        module_specifier: &str,
+        symbol_name: &str,
+    ) -> String {
+        if self.config.force_generate_namespaces_for_new_imports
+            && self.config.rewriter.is_none()
+            && requested_file.text().is_empty()
+            && self.removed_imports.is_empty()
+            && self.updated_existing_imports.is_empty()
+        {
+            if let Some(file_imports) = self.new_imports.get_mut(&requested_file)
+                && let Some(ns) = file_imports.namespace_imports.get_mut(module_specifier)
+            {
+                ns.is_type_only = false;
+                let ns_text = ns.node.as_namespace_import().name().text();
+                let mut out = String::with_capacity(ns_text.len() + 1 + symbol_name.len());
+                out.push_str(ns_text);
+                out.push('.');
+                out.push_str(symbol_name);
+                return out;
+            }
+
+            let index = self.next_unique_index;
+            self.next_unique_index += 1;
+            let namespace_import_name =
+                format!("{}{index}", self.config.namespace_import_prefix);
+            let ns_ident = self
+                .generate_unique_identifier(requested_file, &namespace_import_name)
+                .unwrap_or_else(|| {
+                    self.factory
+                        .new_identifier(self.factory.alloc_text(&namespace_import_name))
+                });
+            let ns_text = ns_ident.text().to_owned();
+            let namespace_import = self.factory.new_namespace_import(ns_ident);
+
+            self.new_imports
+                .entry(requested_file)
+                .or_default()
+                .namespace_imports
+                .insert(
+                    module_specifier.to_owned(),
+                    PendingNamespaceImport {
+                        node: namespace_import,
+                        is_type_only: false,
+                    },
+                );
+            self.namespace_import_reuse_cache.insert(
+                (
+                    requested_file.file_name().to_owned(),
+                    module_specifier.to_owned(),
+                ),
+                ns_ident,
+            );
+
+            let mut out = String::with_capacity(ns_text.len() + 1 + symbol_name.len());
+            out.push_str(&ns_text);
+            out.push('.');
+            out.push_str(symbol_name);
+            return out;
+        }
+
+        let import_result = self.add_import(ImportRequest::named(
+            requested_file,
+            module_specifier,
+            symbol_name,
+        ));
+        if tsrs_ast::is_identifier(import_result) {
+            import_result.text().to_owned()
+        } else if tsrs_ast::is_property_access_expression(import_result) {
+            let pa = import_result.as_property_access_expression();
+            let lhs = pa.expression();
+            assert!(
+                tsrs_ast::is_identifier(lhs),
+                "Unexpected non-identifier receiver in import property access"
+            );
+            format!("{}.{}", lhs.text(), pa.name().text())
+        } else {
+            panic!(
+                "Unexpected value returned by ImportManager: {:?}",
+                import_result.kind()
+            );
+        }
+    }
+
+    /// Directly renders newly generated side-effect and namespace imports for a fresh file (such as
+    /// `.ngtypecheck.ts`) into `out` without allocating `ImportDeclaration` AST nodes or spawning
+    /// `tsrs_printer::Printer` instances. Returns `false` if named imports, updated imports, or
+    /// deleted imports require the full [`Self::finalize`] AST printer path.
+    pub fn try_render_fresh_file_imports(
+        &self,
+        source_file: P<SourceFile>,
+        out: &mut String,
+    ) -> bool {
+        if !self.updated_existing_imports.is_empty() || !self.removed_imports.is_empty() {
+            return false;
+        }
+        let Some(file_imports) = self.new_imports.get(&source_file) else {
+            return true;
+        };
+        if !file_imports.named_imports.is_empty() {
+            return false;
+        }
+        // Bail out to full `tsrs_printer` if any module specifier contains characters needing
+        // escape handling beyond simple quotes.
+        let has_special_chars = |s: &str| {
+            s.bytes()
+                .any(|b| b < 0x20 || b == b'\\' || b == b'\'' || b == b'"' || b >= 0x7F)
+        };
+        if file_imports
+            .side_effect_imports
+            .iter()
+            .any(|m| has_special_chars(m))
+            || file_imports
+                .namespace_imports
+                .keys()
+                .any(|m| has_special_chars(m))
+        {
+            return false;
+        }
+
+        let single_quote = (self.config.should_use_single_quotes)(source_file);
+        let q = if single_quote { '\'' } else { '"' };
+        let mut first = true;
+
+        for module_name in &file_imports.side_effect_imports {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            out.push_str("import \"");
+            out.push_str(module_name);
+            out.push_str("\";");
+        }
+
+        for (module_name, ns_import) in &file_imports.namespace_imports {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            if ns_import.is_type_only {
+                out.push_str("import type * as ");
+            } else {
+                out.push_str("import * as ");
+            }
+            out.push_str(ns_import.node.as_namespace_import().name().text());
+            out.push_str(" from ");
+            out.push(q);
+            out.push_str(module_name);
+            out.push(q);
+            out.push(';');
+        }
+
+        true
+    }
+
     /// Finalizes all pending import additions, updates, reuse records, and deletions across all
     /// affected [`SourceFile`]s.
     pub fn finalize(&self) -> FinalizedImports {

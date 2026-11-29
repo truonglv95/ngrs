@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_compiler"
-version = "0.3.4"
+version = "0.3.5"
 description = "Angular template compiler in Rust (@angular/compiler)"
 authors.workspace = true
 repository.workspace = true
@@ -24,6 +24,8 @@ tsrs_diagnostics = { workspace = true }
 # Core
 rustc-hash = { workspace = true }
 indexmap = { workspace = true }
+memchr = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

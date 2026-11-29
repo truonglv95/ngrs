@@ -2,8 +2,6 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/ir/src/expression.ts`
 
-use std::cell::Cell;
-use std::fmt::{self, Write as _};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use crate::output::output_ast as o;
@@ -999,7 +997,7 @@ impl IrExpression {
     pub fn into_expr(self) -> o::Expression {
         let span = self.source_span().cloned();
         o::Expression::WrappedNode(o::WrappedNodeExpr::from_wrapped(
-            o::WrappedNode::new(IrExprWrapper(self)),
+            o::WrappedNode::new_ir(self),
             None,
             span,
             Vec::new(),
@@ -1366,65 +1364,34 @@ impl From<IrExpression> for o::Expression {
 // IR / Output AST Inspection & Transformation Helpers
 // ============================================================================
 
-thread_local! {
-    static IR_PROBE_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static IR_PROBE_PTR: Cell<Option<*const IrExpression>> = const { Cell::new(None) };
-}
-
-struct IrExprWrapper(IrExpression);
-
-impl fmt::Debug for IrExprWrapper {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if IR_PROBE_ACTIVE.get() {
-            IR_PROBE_PTR.set(Some(std::ptr::from_ref(&self.0)));
-            return Ok(());
-        }
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
-
-struct ProbeGuard;
-
-impl Drop for ProbeGuard {
-    fn drop(&mut self) {
-        IR_PROBE_ACTIVE.set(false);
-    }
-}
-
-struct NoopFmtWrite;
-
-impl fmt::Write for NoopFmtWrite {
-    fn write_str(&mut self, _s: &str) -> fmt::Result {
-        Ok(())
-    }
-}
-
 /// Returns `true` if `expr` is an [`o::Expression`] wrapping a logical [`IrExpression`].
+#[inline]
 pub fn is_ir_expression(expr: &o::Expression) -> bool {
     as_ir_expression(expr).is_some()
 }
 
 /// Downcasts an [`o::WrappedNodeExpr`] to `&IrExpression` if it wraps an IR expression.
+#[inline]
 fn as_ir_expression_wrapped(wrapped: &o::WrappedNodeExpr) -> Option<&IrExpression> {
-    if let Some(wrapper) = wrapped.node.downcast_ref::<IrExprWrapper>() {
-        return Some(&wrapper.0);
-    }
-    IR_PROBE_PTR.set(None);
-    IR_PROBE_ACTIVE.set(true);
-    let guard = ProbeGuard;
-    let _ = write!(NoopFmtWrite, "{:?}", wrapped.node);
-    drop(guard);
-    // SAFETY: `wrapped.node` holds an `Arc` owning the `IrExprWrapper` allocation for at least the
-    // lifetime of `wrapped`, and `IrExprWrapper` never mutates `self.0` through shared references.
-    IR_PROBE_PTR.take().map(|ptr| unsafe { &*ptr })
+    wrapped.node.as_ir()
 }
 
 /// Downcasts an [`o::Expression`] to `&IrExpression` if it wraps an IR expression.
+#[inline]
 pub fn as_ir_expression(expr: &o::Expression) -> Option<&IrExpression> {
     let o::Expression::WrappedNode(wrapped) = expr else {
         return None;
     };
-    as_ir_expression_wrapped(wrapped)
+    wrapped.node.as_ir()
+}
+
+/// Mutably downcasts an [`o::Expression`] to `&mut IrExpression` in place without cloning.
+#[inline]
+pub fn as_ir_expression_mut(expr: &mut o::Expression) -> Option<&mut IrExpression> {
+    let o::Expression::WrappedNode(wrapped) = expr else {
+        return None;
+    };
+    wrapped.node.as_ir_mut()
 }
 
 #[inline]
@@ -1432,12 +1399,21 @@ fn take_expr(slot: &mut o::Expression) -> o::Expression {
     std::mem::replace(slot, o::NULL_EXPR)
 }
 
-/// Extracts an owned [`IrExpression`] from `expr`, or returns `Err(expr)` if not an IR expression.
+/// Extracts an owned [`IrExpression`] from `expr` without cloning, or returns `Err(expr)` if not
+/// an IR expression.
+#[inline]
 pub fn unwrap_ir_expression(expr: o::Expression) -> Result<IrExpression, o::Expression> {
-    if let Some(ir_expr) = as_ir_expression(&expr) {
-        Ok(ir_expr.clone())
-    } else {
-        Err(expr)
+    match expr {
+        o::Expression::WrappedNode(wrapped) => match wrapped.node.into_ir() {
+            Ok(ir_box) => Ok(*ir_box),
+            Err(node) => Err(o::Expression::WrappedNode(o::WrappedNodeExpr {
+                node,
+                r#type: wrapped.r#type,
+                source_span: wrapped.source_span,
+                leading_comments: wrapped.leading_comments,
+            })),
+        },
+        other => Err(other),
     }
 }
 
@@ -2236,12 +2212,9 @@ where
 {
     match &mut expr {
         o::Expression::WrappedNode(wrapped) => {
-            if let Some(wrapper) = wrapped.node.downcast_mut::<IrExprWrapper>() {
-                wrapper.0.transform_internal_expressions(transform, flags);
-                wrapped.source_span = wrapper.0.source_span().cloned();
-            } else if let Some(mut updated) = as_ir_expression_wrapped(wrapped).cloned() {
-                updated.transform_internal_expressions(transform, flags);
-                expr = updated.into_expr();
+            if let Some(ir_mut) = wrapped.node.as_ir_mut() {
+                ir_mut.transform_internal_expressions(transform, flags);
+                wrapped.source_span = ir_mut.source_span().cloned();
             }
         }
         o::Expression::BinaryOperator(b) => {

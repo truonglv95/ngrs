@@ -149,6 +149,8 @@ pub struct TypeScriptReflectionHost<'a, B = CheckerBackend<'a>> {
     skip_private_value_declaration_types: bool,
     local_exports_cache: Arc<RwLock<FxHashMap<NodeId, FxHashSet<P<Node>>>>>,
     module_export_cache: Arc<RwLock<FxHashMap<(P<SourceFile>, String), CachedModuleExport>>>,
+    module_exports_map_cache:
+        Arc<RwLock<FxHashMap<NodeId, Option<IndexMap<String, Declaration>>>>>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -161,6 +163,7 @@ impl Clone for ParallelProgramReflectionHost {
             skip_private_value_declaration_types: self.skip_private_value_declaration_types,
             local_exports_cache: Arc::clone(&self.local_exports_cache),
             module_export_cache: Arc::clone(&self.module_export_cache),
+            module_exports_map_cache: Arc::clone(&self.module_exports_map_cache),
             _marker: PhantomData,
         }
     }
@@ -188,6 +191,7 @@ impl<'a> TypeScriptReflectionHost<'a, CheckerBackend<'a>> {
             skip_private_value_declaration_types,
             local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            module_exports_map_cache: Arc::new(RwLock::new(FxHashMap::default())),
             _marker: PhantomData,
         }
     }
@@ -206,6 +210,7 @@ impl<'a> TypeScriptReflectionHost<'a, CheckerBackend<'a>> {
             skip_private_value_declaration_types: self.skip_private_value_declaration_types,
             local_exports_cache: Arc::clone(&self.local_exports_cache),
             module_export_cache: Arc::clone(&self.module_export_cache),
+            module_exports_map_cache: Arc::clone(&self.module_exports_map_cache),
             _marker: PhantomData,
         })
     }
@@ -348,7 +353,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
         }
 
         if target_sf.statements().nodes().iter().any(|&s| {
-            matches!(s.kind(), Kind::ModuleDeclaration | Kind::ExportAssignment)
+            is_non_global_module_decl(s) || s.kind() == Kind::ExportAssignment
         }) {
             return None;
         }
@@ -505,12 +510,11 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
             return None;
         }
         let sf = tsrs_ast::get_source_file_of_node(id)?;
-        if sf.is_declaration_file()
-            || sf
-                .statements()
-                .nodes()
-                .iter()
-                .any(|&s| s.kind() == Kind::ModuleDeclaration)
+        if sf
+            .statements()
+            .nodes()
+            .iter()
+            .any(|&s| is_non_global_module_decl(s))
         {
             return None;
         }
@@ -610,7 +614,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
             .statements()
             .nodes()
             .iter()
-            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+            .any(|&s| is_non_global_module_decl(s))
         {
             return None;
         }
@@ -789,6 +793,10 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
         namespace_identifier: Option<P<Node>>,
     ) -> Option<Import> {
         let namespace_identifier = namespace_identifier?;
+
+        if let Some(res) = try_bound_namespaced_import_lookup(id, namespace_identifier, true) {
+            return res;
+        }
 
         if let Some(ns_symbol) = self.checker_symbol_at_location(namespace_identifier) {
             if ns_symbol.declarations().len() != 1 {
@@ -1145,6 +1153,7 @@ impl TypeScriptReflectionHost<'static, CheckerBackend<'static>> {
             skip_private_value_declaration_types,
             local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            module_exports_map_cache: Arc::new(RwLock::new(FxHashMap::default())),
             _marker: PhantomData,
         }
     }
@@ -1172,6 +1181,7 @@ impl TypeScriptReflectionHost<'static, CheckerBackend<'static>> {
             skip_private_value_declaration_types: false,
             local_exports_cache: Arc::new(RwLock::new(FxHashMap::default())),
             module_export_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            module_exports_map_cache: Arc::new(RwLock::new(FxHashMap::default())),
             _marker: PhantomData,
         }
     }
@@ -1305,9 +1315,22 @@ impl<B: ReflectionBackend> ReflectionHost for TypeScriptReflectionHost<'_, B> {
             }
         });
 
-        let signature_count = self
-            .checker_call_signature_count(node)
-            .unwrap_or_else(|| syntactic_signature_count(node));
+        let signature_count = if matches!(node.kind(), Kind::ArrowFunction | Kind::FunctionExpression)
+        {
+            1
+        } else {
+            let syn_count = syntactic_signature_count(node);
+            if syn_count == 1
+                && node
+                    .symbol()
+                    .is_some_and(|sym| sym.declarations().len() == 1)
+            {
+                1
+            } else {
+                self.checker_call_signature_count(node)
+                    .unwrap_or(syn_count)
+            }
+        };
 
         let type_parameters = node
             .type_parameter_list()
@@ -1383,6 +1406,64 @@ impl<B: ReflectionBackend> ReflectionHost for TypeScriptReflectionHost<'_, B> {
             "get_exports_of_module() called on non-SourceFile in TS code"
         );
 
+        let sf_id = tsrs_ast::get_node_id(node);
+        if let Some(cached) = self.module_exports_map_cache.read().unwrap().get(&sf_id) {
+            return cached.clone();
+        }
+
+        let sf = node.as_source_file_p();
+        if let Some(program) = self.backend.as_program()
+            && !self.skip_private_value_declaration_types
+            && !sf
+                .statements()
+                .nodes()
+                .iter()
+                .any(|&s| is_non_global_module_decl(s) || s.kind() == Kind::ExportAssignment)
+        {
+            if sf.symbol().is_none() {
+                tsrs_binder::bind_source_file(sf);
+            }
+            if let Some(sf_sym) = sf.symbol()
+                && let Some(exports_table) = sf_sym.exports()
+            {
+                let has_wildcard_reexport = sf.statements().nodes().iter().any(|&s| {
+                    tsrs_ast::is_export_declaration(s)
+                        && s.as_export_declaration().export_clause().is_none()
+                        && !s.as_export_declaration().is_type_only()
+                });
+                if !has_wildcard_reexport {
+                    let mut fast_map = IndexMap::with_capacity(exports_table.len());
+                    let mut all_ok = true;
+                    for export_symbol in exports_table.values() {
+                        let name = export_symbol.name();
+                        if let Some((decl_node, _)) =
+                            self.resolve_module_export_zero_checker(program, sf, name, 0)
+                        {
+                            fast_map.insert(
+                                name.to_string(),
+                                Declaration {
+                                    node: decl_node,
+                                    via_module: None,
+                                    identity: None,
+                                },
+                            );
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        let out = Some(fast_map);
+                        self.module_exports_map_cache
+                            .write()
+                            .unwrap()
+                            .insert(sf_id, out.clone());
+                        return out;
+                    }
+                }
+            }
+        }
+
         if self.has_checker() {
             let symbol = self.checker_symbol_at_location(node)?;
             let exports = self.checker_exports_of_module(node, symbol)?;
@@ -1392,15 +1473,28 @@ impl<B: ReflectionBackend> ReflectionHost for TypeScriptReflectionHost<'_, B> {
                     map.insert(export_symbol.name().to_string(), decl);
                 }
             }
-            return Some(map);
+            let out = Some(map);
+            self.module_exports_map_cache
+                .write()
+                .unwrap()
+                .insert(sf_id, out.clone());
+            return out;
         }
 
         // Syntactic fallback when running without a Checker.
-        let sf = node.as_source_file_p();
         if !tsrs_ast::is_external_or_common_js_module(sf) {
+            self.module_exports_map_cache
+                .write()
+                .unwrap()
+                .insert(sf_id, None);
             return None;
         }
-        Some(collect_syntactic_exports_of_source_file(sf, &self.source_files))
+        let out = Some(collect_syntactic_exports_of_source_file(sf, &self.source_files));
+        self.module_exports_map_cache
+            .write()
+            .unwrap()
+            .insert(sf_id, out.clone());
+        out
     }
 
     fn is_class(&self, node: P<Node>) -> bool {
@@ -2063,7 +2157,12 @@ fn collect_syntactic_exports_of_source_file(
     exports
 }
 
-/// Pure read-only lookup of a direct ES import on an already-bound non-`.d.ts` `SourceFile`
+#[inline]
+pub(crate) fn is_non_global_module_decl(stmt: P<Node>) -> bool {
+    stmt.kind() == Kind::ModuleDeclaration && !tsrs_ast::is_global_scope_augmentation(stmt)
+}
+
+/// Pure read-only lookup of a direct ES import on an already-bound `SourceFile`
 /// (`Some(Some(imp))` = imported, `Some(None)` = definitely local/unimported, `None` = requires
 /// `ReflectionHost` / `Checker`).
 pub(crate) fn try_bound_direct_import_lookup(
@@ -2071,12 +2170,11 @@ pub(crate) fn try_bound_direct_import_lookup(
     allow_bind_if_needed: bool,
 ) -> Option<Option<Import>> {
     let sf = tsrs_ast::get_source_file_of_node(id)?;
-    if sf.is_declaration_file()
-        || sf
-            .statements()
-            .nodes()
-            .iter()
-            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+    if sf
+        .statements()
+        .nodes()
+        .iter()
+        .any(|&s| is_non_global_module_decl(s))
     {
         return None;
     }
@@ -2085,6 +2183,11 @@ pub(crate) fn try_bound_direct_import_lookup(
             && p.as_property_access_expression().name() == id)
             || (p.kind() == Kind::QualifiedName && p.as_qualified_name().right() == id)
             || (p.kind() == Kind::PropertyAssignment && p.as_property_assignment().name() == id)
+            || (p.kind() == Kind::ImportSpecifier
+                && p.as_import_specifier().property_name() == Some(id))
+            || (p.kind() == Kind::ExportSpecifier
+                && p.as_export_specifier().property_name().is_some()
+                && p.as_export_specifier().name() == id)
     });
     if is_member_rhs || is_shadowed_locally(id, id.text()) {
         return Some(None);
@@ -2127,6 +2230,54 @@ pub(crate) fn try_bound_direct_import_lookup(
     }))
 }
 
+fn try_bound_namespaced_import_lookup(
+    id: P<Node>,
+    namespace_identifier: P<Node>,
+    allow_bind_if_needed: bool,
+) -> Option<Option<Import>> {
+    let sf = tsrs_ast::get_source_file_of_node(namespace_identifier)?;
+    if sf
+        .statements()
+        .nodes()
+        .iter()
+        .any(|&s| is_non_global_module_decl(s))
+    {
+        return None;
+    }
+    if is_shadowed_locally(namespace_identifier, namespace_identifier.text()) {
+        return Some(None);
+    }
+    if sf.symbol().is_none() {
+        if !allow_bind_if_needed {
+            return None;
+        }
+        tsrs_binder::bind_source_file(sf);
+    }
+    let locals = sf.locals()?;
+    let Some(ns_sym) = (*locals).get(namespace_identifier.text()) else {
+        return Some(None);
+    };
+    if ns_sym.declarations().len() != 1 {
+        return Some(None);
+    }
+    let declaration = ns_sym.declarations()[0];
+    if !tsrs_ast::is_namespace_import(declaration) {
+        return Some(None);
+    }
+    let Some(import_declaration) = declaration.parent().and_then(|p| p.parent()) else {
+        return Some(None);
+    };
+    if !tsrs_ast::is_import_declaration(import_declaration) {
+        return Some(None);
+    }
+    let spec = import_declaration.as_import_declaration().module_specifier();
+    Some(tsrs_ast::is_string_literal(spec).then(|| Import {
+        name: id.text().to_string(),
+        from: spec.text().to_string(),
+        node: import_declaration,
+    }))
+}
+
 pub(crate) fn can_resolve_bound_identifier_parallel(id: P<Node>) -> bool {
     if !tsrs_ast::is_identifier(id) {
         return false;
@@ -2134,13 +2285,19 @@ pub(crate) fn can_resolve_bound_identifier_parallel(id: P<Node>) -> bool {
     if id.parent().is_none() {
         return true;
     }
-    let is_namespaced_rhs = id.parent().is_some_and(|p| {
-        (tsrs_ast::is_qualified_name(p) && p.as_qualified_name().right() == id)
-            || (tsrs_ast::is_property_access_expression(p)
-                && p.as_property_access_expression().name() == id)
-    });
-    if is_namespaced_rhs {
-        return false;
+    if let Some(p) = id.parent() {
+        if tsrs_ast::is_qualified_name(p) && p.as_qualified_name().right() == id {
+            return get_qualified_name_root(p)
+                .and_then(|ns| try_bound_namespaced_import_lookup(id, ns, false))
+                .is_some();
+        }
+        if tsrs_ast::is_property_access_expression(p)
+            && p.as_property_access_expression().name() == id
+        {
+            return get_far_left_identifier(p)
+                .and_then(|ns| try_bound_namespaced_import_lookup(id, ns, false))
+                .is_some();
+        }
     }
     try_bound_direct_import_lookup(id, false).is_some()
 }

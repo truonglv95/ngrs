@@ -53,7 +53,7 @@ pub(crate) struct DeferredTcbBlock {
 }
 
 pub(crate) struct ParallelShimJob {
-    pub context_file: P<SourceFile>,
+    pub context_file_or_name: Result<P<SourceFile>, String>,
     pub config: TypeCheckingConfig,
     pub core_supports_signal_brand: bool,
     pub source_content: String,
@@ -264,9 +264,20 @@ impl OutOfBandDiagnosticRecorder for FlaggingDomAndOob {
 }
 
 impl ParallelShimJob {
-    pub fn run(self) -> ParallelShimResult {
+    pub fn run_with_parallel_ctx(
+        self,
+        par_ctx: Option<(
+            &dyn ReflectionHost,
+            &ReferenceEmitter<'_>,
+            &mut super::tcb_adapter::SharedTcbAdapterCache,
+        )>,
+    ) -> ParallelShimResult {
         tsrs_ast::use_id_blocks();
         let dummy_emitter = ReferenceEmitter::new(Vec::new());
+        let ref_emitter = match &par_ctx {
+            Some((_, emitter, _)) => *emitter,
+            None => &dummy_emitter,
+        };
         let import_manager = ImportManager::new(
             ImportManagerConfig {
                 force_generate_namespaces_for_new_imports: true,
@@ -274,16 +285,17 @@ impl ParallelShimJob {
             }
             .with_single_quotes(true),
         );
+        let env = match self.context_file_or_name {
+            Ok(sf) => Environment::new(self.config, import_manager, ref_emitter, sf, None),
+            Err(canonical) => {
+                Environment::new_lazy_empty(self.config, import_manager, ref_emitter, canonical)
+            }
+        }
+        .with_core_supports_signal_brand(self.core_supports_signal_brand);
+
         let mut temp_file = TypeCheckFile {
             file_name: AbsoluteFsPath::new_unchecked(String::new()),
-            env: Environment::new(
-                self.config,
-                import_manager,
-                &dummy_emitter,
-                self.context_file,
-                None,
-            )
-            .with_core_supports_signal_brand(self.core_supports_signal_brand),
+            env,
             next_tcb_id: 1,
             tcb_statements: Vec::with_capacity(self.blocks.len()),
             source_content: self.source_content,
@@ -292,10 +304,23 @@ impl ParallelShimJob {
 
         let mut dom_checker = FlaggingDomAndOob::default();
         let mut oob_checker = FlaggingDomAndOob::default();
+        let mut local_fallback_cache = super::tcb_adapter::SharedTcbAdapterCache::default();
+        let mut par_ctx = par_ctx;
 
         let mut pending_iter = self.blocks.into_iter();
         while let Some(block) = pending_iter.next() {
-            let adapted = block.adapted.into_adapted();
+            let adapted = match &mut par_ctx {
+                Some((reflector, _, shared_cache)) => block.adapted.into_adapted_with_env(
+                    &block.class_ref,
+                    &mut temp_file.env,
+                    *reflector,
+                    shared_cache,
+                ),
+                None => {
+                    let _ = &mut local_fallback_cache;
+                    block.adapted.into_adapted_prepared()
+                }
+            };
             let tcb_meta = adapted.as_tcb_meta();
             let fn_code = generate_type_check_block(
                 &mut temp_file,
@@ -340,7 +365,7 @@ pub struct TypeCheckFile<'a> {
 }
 
 impl<'a> TypeCheckFile<'a> {
-    /// Creates a new [`TypeCheckFile`] at `file_name`.
+    /// Creates a new [`TypeCheckFile`] at `file_name` without eagerly invoking `parse_source_file`.
     pub fn new(
         file_name: AbsoluteFsPath,
         config: TypeCheckingConfig,
@@ -348,15 +373,6 @@ impl<'a> TypeCheckFile<'a> {
         use_case_sensitive_file_names: bool,
     ) -> Self {
         let canonical = get_canonical_file_name(file_name.as_str(), use_case_sensitive_file_names);
-        let context_file = parse_source_file(
-            SourceFileParseOptions {
-                file_name: canonical.clone(),
-                path: Path::new(&canonical),
-                ..Default::default()
-            },
-            "",
-            ScriptKind::TS,
-        );
         let import_manager = ImportManager::new(
             ImportManagerConfig {
                 force_generate_namespaces_for_new_imports: true,
@@ -367,7 +383,7 @@ impl<'a> TypeCheckFile<'a> {
 
         Self {
             file_name,
-            env: Environment::new(config, import_manager, ref_emitter, context_file, None),
+            env: Environment::new_lazy_empty(config, import_manager, ref_emitter, canonical),
             next_tcb_id: 1,
             tcb_statements: Vec::new(),
             source_content: String::new(),
@@ -387,9 +403,9 @@ impl<'a> TypeCheckFile<'a> {
         if self.env.emit_env.copied_source_origin_path.as_ref() == Some(&origin_path) {
             return;
         }
-        let ctx_name = self.env.context_file().file_name().to_owned();
+        let ctx_name = self.env.emit_env.canonical_file_name().to_owned();
         self.env.emit_env.copied_source_origin_path = Some(origin_path);
-        self.env.emit_env.context_file = parse_source_file(
+        self.env.emit_env.set_context_file(parse_source_file(
             SourceFileParseOptions {
                 file_name: ctx_name.clone(),
                 path: Path::new(&ctx_name),
@@ -397,7 +413,7 @@ impl<'a> TypeCheckFile<'a> {
             },
             source_file.text(),
             ScriptKind::TS,
-        );
+        ));
     }
 
     /// Sets pre-rendered copied source text before [`Self::render`].
@@ -454,6 +470,7 @@ impl<'a> TypeCheckFile<'a> {
     /// Adapts `meta`'s unique directive references on the main thread and queues both
     /// `TargetPrepopulator` and `generate_type_check_block` for parallel execution during
     /// [`super::context::TypeCheckContextImpl::finalize`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_deferred_type_check_block(
         &mut self,
         ref_: Reference<ClassDeclaration>,
@@ -461,7 +478,7 @@ impl<'a> TypeCheckFile<'a> {
         meta: &TypeCheckBlockMetadata,
         generic_context_behavior: TcbGenericContextBehavior,
         reflector: &dyn ReflectionHost,
-        shim_dir: &str,
+        shim_dir_id: u32,
         shared_cache: &mut super::tcb_adapter::SharedTcbAdapterCache,
     ) {
         let fn_id = format!("{TCB_FUNCTION_PREFIX}{}", self.next_tcb_id);
@@ -473,7 +490,7 @@ impl<'a> TypeCheckFile<'a> {
             &mut self.env,
             reflector,
             generic_context_behavior,
-            shim_dir,
+            shim_dir_id,
             shared_cache,
         );
         self.deferred_blocks.push(DeferredTcbBlock {
@@ -484,15 +501,48 @@ impl<'a> TypeCheckFile<'a> {
         });
     }
 
+    /// Queues `meta` with zero main-thread reference adaptation so both
+    /// `prepare_deferred_tcb_block_metadata` and `generate_type_check_block` execute in parallel on
+    /// Rayon workers during [`super::context::TypeCheckContextImpl::finalize`].
+    pub(crate) fn add_unprepared_type_check_block(
+        &mut self,
+        ref_: Reference<ClassDeclaration>,
+        source_file: P<SourceFile>,
+        meta: TypeCheckBlockMetadata,
+        behavior: TcbGenericContextBehavior,
+        shim_dir: &str,
+    ) {
+        let fn_id = format!("{TCB_FUNCTION_PREFIX}{}", self.next_tcb_id);
+        self.next_tcb_id += 1;
+
+        self.deferred_blocks.push(DeferredTcbBlock {
+            fn_id,
+            class_ref: ref_,
+            source_file,
+            adapted: DeferredAdaptedTcbBundle::Unprepared {
+                meta,
+                behavior,
+                shim_dir: shim_dir.to_owned(),
+            },
+        });
+    }
+
     pub(crate) fn flush_deferred_blocks_sync(
         &mut self,
         blocks: Vec<DeferredTcbBlock>,
+        reflector: &dyn ReflectionHost,
+        shared_cache: &mut super::tcb_adapter::SharedTcbAdapterCache,
         dom_schema_checker: &mut dyn DomSchemaChecker,
         oob_recorder: &mut dyn OutOfBandDiagnosticRecorder,
         shim_diagnostics: &mut Vec<TemplateDiagnostic>,
     ) {
         for block in blocks {
-            let adapted = block.adapted.into_adapted();
+            let adapted = block.adapted.into_adapted_with_env(
+                &block.class_ref,
+                &mut self.env,
+                reflector,
+                shared_cache,
+            );
             let tcb_meta = adapted.as_tcb_meta();
             let fn_code = generate_type_check_block(
                 self,
@@ -527,7 +577,7 @@ impl<'a> TypeCheckFile<'a> {
 
     pub(crate) fn take_parallel_job(&mut self) -> ParallelShimJob {
         ParallelShimJob {
-            context_file: self.env.context_file(),
+            context_file_or_name: self.env.emit_env.peek_context_file().map_err(str::to_owned),
             config: self.env.config.clone(),
             core_supports_signal_brand: self.env.core_supports_signal_brand,
             source_content: self.source_content.clone(),
@@ -537,40 +587,48 @@ impl<'a> TypeCheckFile<'a> {
 
     /// Renders the complete TypeScript source text of this `.ngtypecheck.ts` shim file.
     pub fn render(&mut self) -> String {
-        let mut source = self.source_content.clone();
+        let estimated_tcb_len: usize = self.tcb_statements.iter().map(|s| s.len() + 1).sum();
+        let mut source = String::with_capacity(self.source_content.len() + estimated_tcb_len + 256);
+        source.push_str(&self.source_content);
 
         if !self.has_copied_source() {
             if self.env.core_supports_signal_brand {
                 ensure_type_check_file_preparation_imports(&mut self.env.emit_env);
             }
 
-            let import_changes = self.env.emit_env.import_manager.finalize();
-            debug_assert!(
-                import_changes.updated_imports.is_empty(),
-                "Expected no existing imports to be updated for a fresh .ngtypecheck.ts file"
-            );
-
             let context_file = self.env.context_file();
-            if let Some(new_imports) = import_changes.new_imports.get(context_file.file_name()) {
-                let rendered_imports = new_imports
-                    .iter()
-                    .copied()
-                    .map(|imp| print_node_with_context(imp, Some(context_file), None))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                source.push_str(&rendered_imports);
+            if !self
+                .env
+                .emit_env
+                .import_manager
+                .try_render_fresh_file_imports(context_file, &mut source)
+            {
+                let import_changes = self.env.emit_env.import_manager.finalize();
+                debug_assert!(
+                    import_changes.updated_imports.is_empty(),
+                    "Expected no existing imports to be updated for a fresh .ngtypecheck.ts file"
+                );
+                if let Some(new_imports) = import_changes.new_imports.get(context_file.file_name())
+                {
+                    for (idx, &imp) in new_imports.iter().enumerate() {
+                        if idx > 0 {
+                            source.push('\n');
+                        }
+                        source.push_str(&print_node_with_context(imp, Some(context_file), None));
+                    }
+                }
             }
         }
 
         source.push('\n');
 
         for expr in &self.env.pipe_inst_statements {
-            source.push_str(&expr.print());
+            expr.append_to(&mut source);
             source.push_str(";\n");
         }
 
         for expr in &self.env.type_ctor_statements {
-            source.push_str(&expr.print());
+            expr.append_to(&mut source);
             source.push_str(";\n");
         }
 

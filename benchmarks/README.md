@@ -15,6 +15,7 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
      - **Small App**: 25 components (~3,255 lines of `.ts` / `.html` / `.css`)
      - **Medium App**: 150 components across 15 feature areas (~19,469 lines)
      - **Large Enterprise App**: 500 components across 50 feature areas (~64,864 lines)
+     - **Enterprise App**: 1,000 components across 100 feature areas (~129,714 lines)
    - Measures clean subprocess wall-clock time (ms) and kernel-reported Peak RSS (MiB via `/usr/bin/time -l` on macOS).
 
 2. **Suite 2 — Partial Ivy Library Linking (`@ngrs/compiler` vs `@babel/core` + `@angular/compiler-cli/linker/babel`)**
@@ -32,7 +33,7 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
    - Builds two realistic Angular CLI (`angular.json`) production applications (`bootstrapApplication`, `provideRouter` with lazy-loaded feature routes, global `styles.scss`, component style encapsulation, asset copying, production tree-shaking, code-splitting, JS/CSS minification, and Brotli estimated transfer size calculation):
      - **Case 4A (`prod-100-css`)**: 100-component Angular CLI app (`13,029` lines across 10 lazy routes with `.css` component styles)
      - **Case 4B (`prod-250-scss`)**: 250-`.scss` component Angular CLI app (`32,492` lines across 25 lazy routes with shared `src/styles/_tokens.scss` `@use` partials and `@mixin`s)
-     - **`@ngrs/build` (Cold & Warm `.angular/cache/ngrs-linker`)**: Rust `ngrs` AOT + `grass_compiler` Sass (with shared thread-safe FS cache) + native Rust Ivy Linker + Vite 8 Rolldown + Oxc + LightningCSS
+     - **`@ngrs/build` (Cold & Warm `.angular/cache/ngrs-linker`)**: Rust `ngrs` AOT (`NgrsProgram.openAsync` one-shot fast path) + `grass_compiler` Sass (with shared thread-safe FS cache) + native Rust Ivy Linker + direct native Rust Rolldown + Oxc + LightningCSS
      - **`@angular/build`**: TypeScript `ngtsc` AOT + `sass` + `@babel/core` Linker + `esbuild`
    - Measures clean subprocess wall-clock build time (ms), Peak RSS memory (MiB), and emitted `dist/.../browser` JS/CSS raw & gzipped bundle sizes (kB).
 

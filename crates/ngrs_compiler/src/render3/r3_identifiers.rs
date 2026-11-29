@@ -7,8 +7,8 @@ use crate::output::output_ast::ExternalReference;
 pub const CORE: &str = "@angular/core";
 
 #[inline]
-fn core_ref(name: &str) -> ExternalReference {
-    ExternalReference::new(Some(CORE), Some(name))
+const fn core_ref(name: &'static str) -> ExternalReference {
+    ExternalReference::new_static(Some(CORE), Some(name))
 }
 
 /// Render3 runtime instruction and declaration external references from `@angular/core`.
@@ -16,8 +16,8 @@ fn core_ref(name: &str) -> ExternalReference {
 pub struct Identifiers;
 
 impl Identifiers {
-    pub fn core() -> ExternalReference {
-        ExternalReference::new(Some(CORE), None::<String>)
+    pub const fn core() -> ExternalReference {
+        ExternalReference::new_static(Some(CORE), None)
     }
 
     pub fn namespace_html() -> ExternalReference {

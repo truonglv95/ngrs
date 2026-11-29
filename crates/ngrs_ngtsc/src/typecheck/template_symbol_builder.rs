@@ -129,6 +129,40 @@ pub trait SymbolBoundTarget {
     fn get_expression_target(&self, expr: &AST) -> Option<TemplateEntity>;
 }
 
+#[derive(Default)]
+enum SpanNodeList {
+    #[default]
+    Empty,
+    One(P<Node>),
+    Two([P<Node>; 2]),
+    Many(Vec<P<Node>>),
+}
+
+impl SpanNodeList {
+    #[inline]
+    fn push(&mut self, node: P<Node>) {
+        *self = match std::mem::take(self) {
+            Self::Empty => Self::One(node),
+            Self::One(a) => Self::Two([a, node]),
+            Self::Two([a, b]) => Self::Many(vec![a, b, node]),
+            Self::Many(mut v) => {
+                v.push(node);
+                Self::Many(v)
+            }
+        };
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[P<Node>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(a) => std::slice::from_ref(a),
+            Self::Two(arr) => arr.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
 /// Resolves and builds template [`Symbol`]s for a component's Type Check Block.
 ///
 /// Mirrors `SymbolBuilder` in
@@ -142,7 +176,7 @@ pub struct SymbolBuilder {
     /// Lazy pre-order index mapping `/*start,end*/` span comments inside `type_check_block` to AST
     /// nodes, turning repeated `ExtendedTemplateChecker` symbol lookups from $O(N)$ tree walks into
     /// $O(1)$ hash lookups.
-    span_index: OnceCell<FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>>>,
+    span_index: OnceCell<FxHashMap<AbsoluteSourceSpan, SpanNodeList>>,
 }
 
 impl SymbolBuilder {
@@ -164,11 +198,11 @@ impl SymbolBuilder {
         }
     }
 
-    fn span_nodes_map(&self) -> &FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>> {
+    fn span_nodes_map(&self) -> &FxHashMap<AbsoluteSourceSpan, SpanNodeList> {
         fn index_rec(
             node: P<Node>,
             sf: P<tsrs_ast::SourceFile>,
-            map: &mut FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>>,
+            map: &mut FxHashMap<AbsoluteSourceSpan, SpanNodeList>,
         ) {
             if let Some(span) = read_span_comment(node, Some(sf)) {
                 map.entry(span).or_default().push(node);
@@ -180,7 +214,8 @@ impl SymbolBuilder {
         }
 
         self.span_index.get_or_init(|| {
-            let mut map: FxHashMap<AbsoluteSourceSpan, Vec<P<Node>>> = FxHashMap::default();
+            let mut map: FxHashMap<AbsoluteSourceSpan, SpanNodeList> =
+                FxHashMap::default();
             let Some(sf) = get_source_file_of_node(self.type_check_block) else {
                 return map;
             };
@@ -196,7 +231,7 @@ impl SymbolBuilder {
     {
         let (start, end) = span.span_offsets();
         let key = AbsoluteSourceSpan::new(start, end);
-        let candidates = self.span_nodes_map().get(&key)?;
+        let candidates = self.span_nodes_map().get(&key)?.as_slice();
         let root = self.type_check_block;
         candidates
             .iter()
@@ -215,7 +250,7 @@ impl SymbolBuilder {
             return Vec::new();
         };
         let mut results: Vec<P<Node>> = Vec::new();
-        for &n in candidates {
+        for &n in candidates.as_slice() {
             if !filter(n) {
                 continue;
             }
@@ -777,7 +812,7 @@ impl SymbolBuilder {
         let sf = get_source_file_of_node(node);
         let start = node_start(node, sf).unwrap_or(0);
         let end = node.end().source_offset().unwrap_or(start);
-        TcbLocation::with_end(self.tcb_path.clone(), self.tcb_is_shim, start, end)
+        TcbLocation::with_end_and_node(self.tcb_path.clone(), self.tcb_is_shim, start, end, node)
     }
 
     fn get_tcb_location_for_node(&self, mut node: P<Node>) -> TcbLocation {
@@ -787,38 +822,39 @@ impl SymbolBuilder {
             };
             node = inner;
         }
-        TcbLocation::new(
-            self.tcb_path.clone(),
-            self.tcb_is_shim,
-            self.get_tcb_position_for_node(node),
-        )
+        let pos_node = self.get_tcb_position_node(node);
+        let pos = node_start(pos_node, get_source_file_of_node(pos_node)).unwrap_or(0);
+        TcbLocation::new_with_node(self.tcb_path.clone(), self.tcb_is_shim, pos, pos_node)
+    }
+
+    #[allow(clippy::self_only_used_in_recursion)]
+    fn get_tcb_position_node(&self, node: P<Node>) -> P<Node> {
+        if is_type_reference_node(node) {
+            self.get_tcb_position_node(node.as_type_reference_node().type_name())
+        } else if is_qualified_name(node) {
+            node.as_qualified_name().right()
+        } else if is_property_access_expression(node) {
+            node.as_property_access_expression().name()
+        } else if is_element_access_expression(node) {
+            node.as_element_access_expression().argument_expression
+        } else if is_call_expression(node) {
+            self.get_tcb_position_node(node.as_call_expression().expression)
+        } else if node.kind() == Kind::AsExpression {
+            self.get_tcb_position_node(node.as_as_expression().expression)
+        } else if is_non_null_expression(node) {
+            match node.expression() {
+                Some(inner) => self.get_tcb_position_node(inner),
+                None => node,
+            }
+        } else {
+            node
+        }
     }
 
     #[allow(clippy::self_only_used_in_recursion)]
     fn get_tcb_position_for_node(&self, node: P<Node>) -> u32 {
-        if is_type_reference_node(node) {
-            self.get_tcb_position_for_node(node.as_type_reference_node().type_name())
-        } else if is_qualified_name(node) {
-            let right = node.as_qualified_name().right();
-            node_start(right, get_source_file_of_node(right)).unwrap_or(0)
-        } else if is_property_access_expression(node) {
-            let name = node.as_property_access_expression().name();
-            node_start(name, get_source_file_of_node(name)).unwrap_or(0)
-        } else if is_element_access_expression(node) {
-            let arg = node.as_element_access_expression().argument_expression;
-            node_start(arg, get_source_file_of_node(arg)).unwrap_or(0)
-        } else if is_call_expression(node) {
-            self.get_tcb_position_for_node(node.as_call_expression().expression)
-        } else if node.kind() == Kind::AsExpression {
-            self.get_tcb_position_for_node(node.as_as_expression().expression)
-        } else if is_non_null_expression(node) {
-            match node.expression() {
-                Some(inner) => self.get_tcb_position_for_node(inner),
-                None => node_start(node, get_source_file_of_node(node)).unwrap_or(0),
-            }
-        } else {
-            node_start(node, get_source_file_of_node(node)).unwrap_or(0)
-        }
+        let pos_node = self.get_tcb_position_node(node);
+        node_start(pos_node, get_source_file_of_node(pos_node)).unwrap_or(0)
     }
 }
 

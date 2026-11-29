@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::expression_parser::lexer::Lexer;
 use crate::expression_parser::parser::Parser;
 use crate::ml_parser::html_parser::HtmlParser;
-use crate::ml_parser::html_whitespaces::remove_whitespace_nodes_without_root_context;
+use crate::ml_parser::html_whitespaces::remove_whitespace_nodes_without_root_context_in_place;
 use crate::ml_parser::lexer::{LexerRange, TokenizeOptions};
 use crate::render3::r3_ast as t;
 use crate::render3::r3_template_transform::{Render3ParseOptions, html_ast_to_render3_ast};
@@ -129,8 +129,10 @@ pub fn parse_template(
     let retain_empty_tokens = !preserve_sig_ws;
 
     // Fast-skip `I18nMetaVisitor` (avoiding a full HTML AST clone) when no `i18n`/`i18n-*`
-    // attributes or ICU expansion nodes exist anywhere in `root_nodes`.
-    let needs_i18n_pass = (template.contains("i18n") || template.contains('{'))
+    // attributes or ICU expansion nodes (`{expr, plural|select|selectordinal, ...}`) exist
+    // anywhere in `root_nodes`.
+    let needs_i18n_pass = (template.contains("i18n")
+        || (template.contains('{') && template.contains(',')))
         && I18nMetaVisitor::contains_i18n_or_expansion(&root_nodes);
 
     let (mut has_i18n_meta, i18n_errors) = (false, Vec::new());
@@ -163,7 +165,7 @@ pub fn parse_template(
     }
 
     if !keep_whitespaces {
-        root_nodes = remove_whitespace_nodes_without_root_context(&root_nodes, true);
+        remove_whitespace_nodes_without_root_context_in_place(&mut root_nodes, true);
 
         if has_i18n_meta {
             let mut second_i18n_visitor =

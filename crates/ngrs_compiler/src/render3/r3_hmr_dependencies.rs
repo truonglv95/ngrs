@@ -155,7 +155,7 @@ impl<T, E: WrappedNodeReadsExtractor<T>> RecursiveAstVisitor
 
     fn visit_external_expr(&mut self, ast: &ExternalExpr, context: &mut Self::Context) {
         if let Some(module_name) = &ast.value.module_name {
-            self.namespace_reads.insert(module_name.clone());
+            self.namespace_reads.insert(module_name.to_string());
         }
         if let Some(params) = &ast.type_params {
             for param in params {

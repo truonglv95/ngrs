@@ -513,9 +513,194 @@ impl<H: ResourceHost> AdapterResourceLoader<H> {
         Ok(content)
     }
 
+    /// Loads `resolved_url` without inserting into `self.cache` on a cache miss, avoiding an
+    /// exclusive `RwLock::write()` lock and `String` clone during parallel one-shot analysis.
+    pub fn load_ephemeral(&self, resolved_url: &str) -> Result<String, ResourceLoaderError> {
+        {
+            let guard = self.cache.read().unwrap();
+            if !guard.is_empty()
+                && let Some(cached) = guard.get(resolved_url)
+            {
+                return Ok(cached.clone());
+            }
+        }
+
+        if self.can_preload() {
+            self.host
+                .read_resource(resolved_url)
+                .map_err(|msg| ResourceLoaderError::new(resolved_url, msg))
+        } else {
+            self.host.read_file(resolved_url).ok_or_else(|| {
+                ResourceLoaderError::new(resolved_url, "Resource file could not be read")
+            })
+        }
+    }
+
+    /// Resolves and loads `url` relative to `from_file` in a single fused operation, avoiding an
+    /// extra `stat` syscall on the common relative-path fast path when preprocessing is inactive.
+    pub fn resolve_and_load(
+        &self,
+        url: &str,
+        from_file: &str,
+    ) -> Result<(String, String), ResourceLoaderError> {
+        let single_root = self.host.root_dirs().len() <= 1
+            && self.options.root_dirs.as_ref().is_none_or(|r| r.len() <= 1);
+        if self.can_preload() && !self.can_preprocess() && single_root && !url.starts_with('/') {
+            let normalized_url = normalize_slashes(url);
+            let rel_url = if normalized_url.starts_with('.') {
+                normalized_url
+            } else {
+                format!("./{normalized_url}")
+            };
+            let resolved_from = if from_file.starts_with('/') {
+                normalize_slashes(from_file)
+            } else {
+                resolve_path(&self.host.get_current_directory(), &[from_file])
+            };
+            let from_dir = get_directory_path(&resolved_from);
+            let primary = resolve_path(&from_dir, &[&rel_url]);
+            if let Some(cached) = self.cache.read().unwrap().get(&primary) {
+                return Ok((primary, cached.clone()));
+            }
+            if let Ok(content) = self.host.read_resource(&primary) {
+                self.cache
+                    .write()
+                    .unwrap()
+                    .insert(primary.clone(), content.clone());
+                return Ok((primary, content));
+            }
+        }
+        let resolved = self.resolve(url, from_file)?;
+        let content = self.load(&resolved)?;
+        Ok((resolved, content))
+    }
+
+    /// Resolves and loads `url` relative to `from_file` without inserting into `self.cache` on a
+    /// cache miss, eliminating `RwLock::write()` contention and `String` clones across parallel
+    /// worker threads in one-shot builds.
+    pub fn resolve_and_load_ephemeral(
+        &self,
+        url: &str,
+        from_file: &str,
+    ) -> Result<(String, String), ResourceLoaderError> {
+        let single_root = self.host.root_dirs().len() <= 1
+            && self.options.root_dirs.as_ref().is_none_or(|r| r.len() <= 1);
+        if self.can_preload() && !self.can_preprocess() && single_root && !url.starts_with('/') {
+            let normalized_url = normalize_slashes(url);
+            let rel_url = if normalized_url.starts_with('.') {
+                normalized_url
+            } else {
+                format!("./{normalized_url}")
+            };
+            let resolved_from = if from_file.starts_with('/') {
+                normalize_slashes(from_file)
+            } else {
+                resolve_path(&self.host.get_current_directory(), &[from_file])
+            };
+            let from_dir = get_directory_path(&resolved_from);
+            let primary = resolve_path(&from_dir, &[&rel_url]);
+            {
+                let guard = self.cache.read().unwrap();
+                if !guard.is_empty()
+                    && let Some(cached) = guard.get(&primary)
+                {
+                    return Ok((primary, cached.clone()));
+                }
+            }
+            if let Ok(content) = self.host.read_resource(&primary) {
+                return Ok((primary, content));
+            }
+        }
+        let resolved = self.resolve(url, from_file)?;
+        let content = self.load_ephemeral(&resolved)?;
+        Ok((resolved, content))
+    }
+
     /// Invalidates the entire resource cache.
     pub fn invalidate(&self) {
         self.cache.write().unwrap().clear();
+    }
+
+    /// Batch-preloads `(url, containing_file)` resource pairs in parallel across the shared Rayon
+    /// worker pool, avoiding duplicate `stat` syscalls when `can_preprocess()` is `false` and
+    /// inserting all newly read files into the cache under a single write lock.
+    pub fn preload_batch_parallel(&self, requests: &[(String, String)])
+    where
+        H: Sync,
+    {
+        use rayon::prelude::*;
+
+        if requests.len() <= 1 || !self.can_preload() {
+            return;
+        }
+        let can_preprocess = self.can_preprocess();
+        let single_root = self.effective_root_dirs().len() <= 1;
+        let cwd = self.host.get_current_directory();
+
+        let newly_loaded: Vec<(String, String)> = tsrs_compiler::worker_pool().install(|| {
+            requests
+                .par_iter()
+                .filter_map(|(url, containing_file)| {
+                    if !can_preprocess && single_root && !url.starts_with('/') {
+                        let normalized_url = normalize_slashes(url);
+                        let rel_url = if normalized_url.starts_with('.') {
+                            normalized_url
+                        } else {
+                            format!("./{normalized_url}")
+                        };
+                        let resolved_from = resolve_path(&cwd, &[containing_file]);
+                        let from_dir = get_directory_path(&resolved_from);
+                        let primary = resolve_path(&from_dir, &[&rel_url]);
+                        if self.is_cached(&primary) {
+                            return None;
+                        }
+                        if let Ok(content) = self.host.read_resource(&primary) {
+                            return Some((primary, content));
+                        }
+                    }
+
+                    let resolved = self.resolve(url, containing_file).ok()?;
+                    if self.is_cached(&resolved) {
+                        return None;
+                    }
+                    let mut content = self.host.read_resource(&resolved).ok()?;
+                    if can_preprocess {
+                        let is_style = std::path::Path::new(&resolved)
+                            .extension()
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("css")
+                                    || ext.eq_ignore_ascii_case("scss")
+                                    || ext.eq_ignore_ascii_case("sass")
+                                    || ext.eq_ignore_ascii_case("less")
+                                    || ext.eq_ignore_ascii_case("styl")
+                            });
+                        if is_style {
+                            let host_ctx = ResourceHostContext {
+                                resource_type: ComponentResourceType::Style,
+                                resource_file: Some(resolved.clone()),
+                                containing_file: containing_file.clone(),
+                                order: None,
+                                class_name: String::new(),
+                            };
+                            if let Ok(Some(transformed)) =
+                                self.host.transform_resource(&content, &host_ctx)
+                            {
+                                content = transformed.content;
+                            }
+                        }
+                    }
+                    Some((resolved, content))
+                })
+                .collect()
+        });
+
+        if !newly_loaded.is_empty() {
+            let mut cache = self.cache.write().unwrap();
+            cache.reserve(newly_loaded.len());
+            for (resolved, content) in newly_loaded {
+                cache.insert(resolved, content);
+            }
+        }
     }
 
     /// Invalidates modified resources reported by [`ResourceHost::get_modified_resource_files`], or
@@ -556,23 +741,51 @@ impl<H: ResourceHost> AdapterResourceLoader<H> {
 
     fn fallback_resolve(&self, url: &str, from_file: &str) -> Option<String> {
         let normalized_url = normalize_slashes(url);
-        let candidates = if normalized_url.starts_with('/') {
-            self.get_rooted_candidate_locations(&normalized_url)
-        } else {
+        if !normalized_url.starts_with('/') {
             let rel_url = if normalized_url.starts_with('.') {
                 normalized_url
             } else {
                 format!("./{normalized_url}")
             };
-            self.get_resolved_candidate_locations(&rel_url, from_file)
-        };
+            let resolved_from = if from_file.starts_with('/') {
+                normalize_slashes(from_file)
+            } else {
+                resolve_path(&self.host.get_current_directory(), &[from_file])
+            };
+            let from_dir = get_directory_path(&resolved_from);
+            let primary = resolve_path(&from_dir, &[&rel_url]);
+            if self.is_cached(&primary) || self.host.file_exists(&primary) {
+                return Some(primary);
+            }
+            if let Some(css_fallback) = replace_css_preprocessor_ext(&primary)
+                && (self.is_cached(&css_fallback) || self.host.file_exists(&css_fallback))
+            {
+                return Some(css_fallback);
+            }
+            let single_root = self.host.root_dirs().len() <= 1
+                && self.options.root_dirs.as_ref().is_none_or(|r| r.len() <= 1);
+            if single_root {
+                return None;
+            }
+            for candidate in self.get_resolved_candidate_locations(&rel_url, from_file) {
+                if self.is_cached(&candidate) || self.host.file_exists(&candidate) {
+                    return Some(candidate);
+                }
+                if let Some(css_fallback) = replace_css_preprocessor_ext(&candidate)
+                    && (self.is_cached(&css_fallback) || self.host.file_exists(&css_fallback))
+                {
+                    return Some(css_fallback);
+                }
+            }
+            return None;
+        }
 
-        for candidate in candidates {
-            if self.host.file_exists(&candidate) {
+        for candidate in self.get_rooted_candidate_locations(&normalized_url) {
+            if self.is_cached(&candidate) || self.host.file_exists(&candidate) {
                 return Some(candidate);
             }
             if let Some(css_fallback) = replace_css_preprocessor_ext(&candidate)
-                && self.host.file_exists(&css_fallback)
+                && (self.is_cached(&css_fallback) || self.host.file_exists(&css_fallback))
             {
                 return Some(css_fallback);
             }

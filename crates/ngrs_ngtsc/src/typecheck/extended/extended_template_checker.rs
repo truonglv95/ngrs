@@ -2,7 +2,7 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/typecheck/extended/src/extended_template_checker.ts`.
 
-use ngrs_compiler::expression_parser::ast::AST;
+use ngrs_compiler::expression_parser::ast::{AST, BindingType, ParsedEventType};
 use ngrs_compiler::render3::r3_ast::{self, DeferredTrigger, TemplateAttr};
 
 use crate::core::{DiagnosticCategoryLabel, NgCompilerOptions};
@@ -16,16 +16,32 @@ use super::checks::interpolated_signal_not_invoked::{
     ast_has_signal_property_read, bound_attr_has_signal_candidate,
 };
 
+fn event_ast_has_uninvoked_candidate(ast: &AST) -> bool {
+    match ast {
+        AST::ArrowFunction(_) | AST::PropertyRead(_) | AST::SafePropertyRead(_) => true,
+        AST::Chain(c) => c
+            .expressions
+            .iter()
+            .any(event_ast_has_uninvoked_candidate),
+        AST::Conditional(c) => {
+            event_ast_has_uninvoked_candidate(&c.true_exp)
+                || event_ast_has_uninvoked_candidate(&c.false_exp)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct TemplatePresenceSummary {
-    has_bound_event: bool,
+    has_uninvoked_event_candidate: bool,
     has_banana_candidate: bool,
     has_structural_template_attr: bool,
     has_prefixed_text_attr: bool,
     has_skip_hydration_attr: bool,
-    has_bound_attr: bool,
+    has_attr_suffix_candidate: bool,
+    has_unitless_style_binding: bool,
     has_let_decl: bool,
-    has_defer_block: bool,
+    has_misconfigured_defer_candidate: bool,
     has_bound_text: bool,
     has_nullish_coalescing: bool,
     has_optional_chain: bool,
@@ -148,9 +164,22 @@ impl TemplatePresenceSummary {
     }
 
     fn visit_bound_attr(&mut self, attr: &r3_ast::BoundAttribute) {
-        self.has_bound_attr = true;
         if attr.name == "ngSkipHydration" {
             self.has_skip_hydration_attr = true;
+        }
+        if !self.has_attr_suffix_candidate
+            && attr.r#type == BindingType::Attribute
+            && (attr.name.ends_with(".px")
+                || attr.name.ends_with(".%")
+                || attr.name.ends_with(".em"))
+        {
+            self.has_attr_suffix_candidate = true;
+        }
+        if !self.has_unitless_style_binding
+            && attr.r#type == BindingType::Style
+            && attr.unit.is_none()
+        {
+            self.has_unitless_style_binding = true;
         }
         if !self.has_uninvoked_signal_candidate && bound_attr_has_signal_candidate(attr) {
             self.has_uninvoked_signal_candidate = true;
@@ -176,7 +205,15 @@ impl TemplatePresenceSummary {
     }
 
     fn visit_bound_event(&mut self, ev: &r3_ast::BoundEvent) {
-        self.has_bound_event = true;
+        if !self.has_uninvoked_event_candidate
+            && matches!(
+                ev.r#type,
+                ParsedEventType::Regular | ParsedEventType::LegacyAnimation
+            )
+            && event_ast_has_uninvoked_candidate(&ev.handler.ast)
+        {
+            self.has_uninvoked_event_candidate = true;
+        }
         if ev.name.starts_with('[') && ev.name.ends_with(']') {
             self.has_banana_candidate = true;
         }
@@ -243,7 +280,17 @@ impl TemplatePresenceSummary {
                 }
                 r3_ast::Node::ContentBlock(cb) => self.visit_slice(&cb.children),
                 r3_ast::Node::DeferredBlock(d) => {
-                    self.has_defer_block = true;
+                    if !self.has_misconfigured_defer_candidate {
+                        let has_prefetch = !d.prefetch_triggers.ordered_triggers().is_empty();
+                        let mains = d.triggers.ordered_triggers();
+                        let has_multi_immediate = mains.len() > 1
+                            && mains
+                                .iter()
+                                .any(|t| matches!(t, DeferredTrigger::Immediate(_)));
+                        if has_prefetch || has_multi_immediate {
+                            self.has_misconfigured_defer_candidate = true;
+                        }
+                    }
                     self.visit_defer_triggers(&d.triggers);
                     self.visit_defer_triggers(&d.prefetch_triggers);
                     self.visit_defer_triggers(&d.hydrate_triggers);
@@ -259,7 +306,6 @@ impl TemplatePresenceSummary {
                     }
                 }
                 r3_ast::Node::DeferredTrigger(dt) => {
-                    self.has_defer_block = true;
                     if let DeferredTrigger::Bound(b) = dt {
                         self.visit_ast(&b.value.ast);
                     }
@@ -389,19 +435,96 @@ impl TemplatePresenceSummary {
             | ErrorCode::MissingStructuralDirective
             | ErrorCode::MissingNgForOfLet => self.has_structural_template_attr,
             ErrorCode::TextAttributeNotBinding => self.has_prefixed_text_attr,
-            ErrorCode::SuffixNotSupported | ErrorCode::NumericCssPropertyRequiresUnit => {
-                self.has_bound_attr
-            }
-            ErrorCode::UninvokedFunctionInEventBinding => self.has_bound_event,
+            ErrorCode::SuffixNotSupported => self.has_attr_suffix_candidate,
+            ErrorCode::NumericCssPropertyRequiresUnit => self.has_unitless_style_binding,
+            ErrorCode::UninvokedFunctionInEventBinding => self.has_uninvoked_event_candidate,
             ErrorCode::UnusedLetDeclaration => self.has_let_decl,
             ErrorCode::SkipHydrationNotStatic => self.has_skip_hydration_attr,
-            ErrorCode::DeferTriggerMisconfiguration => self.has_defer_block,
+            ErrorCode::DeferTriggerMisconfiguration => self.has_misconfigured_defer_candidate,
             ErrorCode::UninvokedFunctionInTextInterpolation => self.has_bound_text,
             ErrorCode::InterpolatedSignalNotInvoked => self.has_uninvoked_signal_candidate,
-            ErrorCode::NullishCoalescingNotNullable => self.has_nullish_coalescing,
+            ErrorCode::NullishCoalescingNotNullable
+            | ErrorCode::UnparenthesizedNullishCoalescing => self.has_nullish_coalescing,
             ErrorCode::OptionalChainNotNullable => self.has_optional_chain,
             _ => true,
         }
+    }
+}
+
+/// Pre-filtered, thread-safe (`Sync`) plan of active extended template checks so parallel
+/// diagnostic collection across 1,000+ components avoids allocating `Vec<ConfiguredCheck>` and
+/// `Box<dyn TemplateCheck>` for skipped checks on every source file.
+pub struct PreparedExtendedCheckPlan {
+    entries: Vec<(
+        &'static TemplateCheckFactory,
+        DiagnosticCategoryLabel,
+        NgDiagnosticCategory,
+    )>,
+}
+
+impl PreparedExtendedCheckPlan {
+    pub fn from_options(options: &NgCompilerOptions) -> Self {
+        let factories = all_diagnostic_factories();
+        let mut entries = Vec::with_capacity(factories.len());
+        for factory in factories {
+            let category_label = options
+                .extended_diagnostics
+                .as_ref()
+                .map_or(DiagnosticCategoryLabel::Warning, |cfg| {
+                    cfg.get_check_category(factory.name)
+                });
+            let Some(category) = category_label.to_diagnostic_category() else {
+                continue;
+            };
+            // Probe once that `factory` is enabled under `options`.
+            if factory.create(options).is_some() {
+                entries.push((factory, category_label, category));
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn check_component(
+        &self,
+        template_type_checker: &mut dyn TemplateTypeChecker,
+        options: &NgCompilerOptions,
+        component: &ClassDeclaration,
+    ) -> Vec<TemplateDiagnostic> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let Some(template) =
+            template_type_checker.get_template(component, OptimizeFor::SingleFile)
+        else {
+            return Vec::new();
+        };
+
+        let summary = TemplatePresenceSummary::scan(&template);
+        let mut diagnostics = Vec::new();
+        for &(factory, category_label, category) in &self.entries {
+            if !summary.may_match_check(factory.code) {
+                continue;
+            }
+            let mut ctx = TemplateContext::new(
+                template_type_checker,
+                component,
+                factory.code,
+                category_label,
+                category,
+            );
+            if factory.code == ErrorCode::InterpolatedSignalNotInvoked {
+                let mut check =
+                    super::checks::interpolated_signal_not_invoked::InterpolatedSignalNotInvokedCheck;
+                diagnostics.extend(check.run(&mut ctx, component, &template));
+            } else if factory.code == ErrorCode::UninvokedFunctionInEventBinding {
+                let mut check =
+                    super::checks::uninvoked_function_in_event_binding::UninvokedFunctionInEventBindingCheck;
+                diagnostics.extend(check.run(&mut ctx, component, &template));
+            } else if let Some(mut check) = factory.create(options) {
+                diagnostics.extend(check.run(&mut ctx, component, &template));
+            }
+        }
+        diagnostics
     }
 }
 

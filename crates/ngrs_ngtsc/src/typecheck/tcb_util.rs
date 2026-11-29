@@ -15,7 +15,7 @@ use tsrs_core::P;
 
 use crate::imports::Reference;
 use crate::reflection::{ClassDeclaration, ReflectionHost};
-use crate::translator::{ImportRequest, print_node_with_context};
+use crate::translator::print_node_with_context;
 use crate::util::get_token_at_position;
 
 use super::api::{FullTemplateMapping, SourceLocation, TemplateId};
@@ -68,18 +68,29 @@ pub fn requires_inline_type_check_block(
     }
 }
 
-/// Cached variant of [`requires_inline_type_check_block`] reusing `(dep.node.id, shim_dir)`
-/// reachability across all components sharing the same directory.
+/// Cached variant of [`requires_inline_type_check_block`] reusing `(dep.node.id, shim_dir_id)`
+/// reachability across components (and globally across the whole program for external module
+/// symbols).
 pub fn requires_inline_type_check_block_cached(
     ref_: &Reference<ClassDeclaration>,
     env: &ReferenceEmitEnvironment<'_>,
     used_dependencies: &[Reference<ClassDeclaration>],
     reflector: &dyn ReflectionHost,
-    shim_dir: &str,
-    can_ref_cache: &mut rustc_hash::FxHashMap<(tsrs_ast::NodeId, String), bool>,
+    shim_dir_id: u32,
+    can_ref_cache: &mut rustc_hash::FxHashMap<(tsrs_ast::NodeId, u32), bool>,
+    fast_exported_ts_ok: bool,
 ) -> TcbInliningRequirement {
     let mut check_dep = |dep: &Reference<ClassDeclaration>| -> bool {
-        let key = (dep.node.id, shim_dir.to_owned());
+        if fast_exported_ts_ok
+            && dep.owned_by_module_guess().is_none()
+            && dep.node.node.parent().is_some_and(tsrs_ast::is_source_file)
+            && tsrs_ast::has_syntactic_modifier(dep.node.node, tsrs_ast::ModifierFlags::Export)
+            && !tsrs_ast::has_syntactic_modifier(dep.node.node, tsrs_ast::ModifierFlags::Default)
+            && get_source_file_of_node(dep.node.node).is_some_and(|sf| !sf.is_declaration_file())
+        {
+            return true;
+        }
+        let key = super::tcb_adapter::SharedTcbAdapterCache::key_for_ref(dep, shim_dir_id);
         if let Some(&cached) = can_ref_cache.get(&key) {
             return cached;
         }
@@ -255,11 +266,7 @@ pub fn get_type_check_id_from_tcb(
 pub fn ensure_type_check_file_preparation_imports(env: &mut ReferenceEmitEnvironment<'_>) {
     let ident = R3Identifiers::input_signal_brand_write_type();
     if let (Some(module_name), Some(name)) = (ident.module_name.as_deref(), ident.name.as_deref()) {
-        let _ = env.import_manager.add_import(ImportRequest::named(
-            env.context_file,
-            module_name,
-            name,
-        ));
+        let _ = env.reference_external_symbol(module_name, name);
     }
 }
 

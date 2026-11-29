@@ -2,9 +2,9 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/variable_optimization.ts`
 
-use std::collections::{HashMap, HashSet};
-
 use indexmap::IndexMap;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::output::output_ast as o;
 use crate::render3::view::util::CONTEXT_NAME;
@@ -19,8 +19,24 @@ const FENCE_SIDE_EFFECTFUL: u8 = 0b100;
 
 #[derive(Clone, Default)]
 struct OpInfo {
-    variables_used: HashSet<ir::XrefId>,
+    variables_used: SmallVec<[ir::XrefId; 4]>,
     fences: u8,
+}
+
+impl OpInfo {
+    #[inline]
+    fn insert_used(&mut self, xref: ir::XrefId) {
+        if !self.variables_used.contains(&xref) {
+            self.variables_used.push(xref);
+        }
+    }
+
+    #[inline]
+    fn remove_used(&mut self, xref: ir::XrefId) {
+        if let Some(pos) = self.variables_used.iter().position(|&x| x == xref) {
+            self.variables_used.swap_remove(pos);
+        }
+    }
 }
 
 type ExpressionPredicate = fn(ir::VisitorContextFlag) -> bool;
@@ -35,37 +51,26 @@ fn skip_arrow_function_ops(flags: ir::VisitorContextFlag) -> bool {
 /// `restoreView`/`resetView` pairs.
 pub fn optimize_variables(job: &mut (impl CompilationJob + ?Sized)) {
     for unit in job.units_mut() {
-        for func in unit.functions_mut() {
-            inline_always_inline_update(&mut func.ops);
-        }
         inline_always_inline_create(unit.create_mut());
         inline_always_inline_update(unit.update_mut());
 
-        unit.create_mut().for_each_mut(|op| match op {
-            ir::CreateOp::Listener(l) => inline_always_inline_update(&mut l.handler_ops),
-            ir::CreateOp::Animation(a) => inline_always_inline_update(&mut a.handler_ops),
-            ir::CreateOp::AnimationListener(l) => inline_always_inline_update(&mut l.handler_ops),
-            ir::CreateOp::TwoWayListener(l) => inline_always_inline_update(&mut l.handler_ops),
-            ir::CreateOp::RepeaterCreate(rep) => {
-                if let Some(track_ops) = &mut rep.track_by_ops {
-                    inline_always_inline_update(track_ops);
-                }
+        let has_unit_functions = !unit.functions().is_empty();
+        if has_unit_functions {
+            for func in unit.functions_mut() {
+                inline_always_inline_update(&mut func.ops);
+                optimize_variables_in_update_list(&mut func.ops, None);
+                optimize_save_restore_view(&mut func.ops);
             }
-            _ => {}
-        });
 
-        for func in unit.functions_mut() {
-            optimize_variables_in_update_list(&mut func.ops, None);
-            optimize_save_restore_view(&mut func.ops);
+            // Keep any value-cloned `IrExpression::ArrowFunction` nodes inside `create` / `update`
+            // optimized in the same way as `unit.functions`.
+            optimize_inline_arrow_functions_in_create(unit.create_mut());
+            optimize_inline_arrow_functions_in_update(unit.update_mut());
         }
-
-        // Keep any value-cloned `IrExpression::ArrowFunction` nodes inside `create` / `update`
-        // optimized in the same way as `unit.functions`.
-        optimize_inline_arrow_functions_in_create(unit.create_mut());
-        optimize_inline_arrow_functions_in_update(unit.update_mut());
 
         unit.create_mut().for_each_mut(|op| match op {
             ir::CreateOp::Listener(l) => {
+                inline_always_inline_update(&mut l.handler_ops);
                 optimize_variables_in_update_list(
                     &mut l.handler_ops,
                     Some(skip_arrow_function_ops),
@@ -73,6 +78,7 @@ pub fn optimize_variables(job: &mut (impl CompilationJob + ?Sized)) {
                 optimize_save_restore_view(&mut l.handler_ops);
             }
             ir::CreateOp::Animation(a) => {
+                inline_always_inline_update(&mut a.handler_ops);
                 optimize_variables_in_update_list(
                     &mut a.handler_ops,
                     Some(skip_arrow_function_ops),
@@ -80,6 +86,7 @@ pub fn optimize_variables(job: &mut (impl CompilationJob + ?Sized)) {
                 optimize_save_restore_view(&mut a.handler_ops);
             }
             ir::CreateOp::AnimationListener(l) => {
+                inline_always_inline_update(&mut l.handler_ops);
                 optimize_variables_in_update_list(
                     &mut l.handler_ops,
                     Some(skip_arrow_function_ops),
@@ -87,6 +94,7 @@ pub fn optimize_variables(job: &mut (impl CompilationJob + ?Sized)) {
                 optimize_save_restore_view(&mut l.handler_ops);
             }
             ir::CreateOp::TwoWayListener(l) => {
+                inline_always_inline_update(&mut l.handler_ops);
                 optimize_variables_in_update_list(
                     &mut l.handler_ops,
                     Some(skip_arrow_function_ops),
@@ -95,6 +103,7 @@ pub fn optimize_variables(job: &mut (impl CompilationJob + ?Sized)) {
             }
             ir::CreateOp::RepeaterCreate(rep) => {
                 if let Some(track_ops) = &mut rep.track_by_ops {
+                    inline_always_inline_update(track_ops);
                     optimize_variables_in_update_list(track_ops, Some(skip_arrow_function_ops));
                 }
             }
@@ -117,15 +126,13 @@ fn optimize_inline_arrow_functions_in_create(ops: &mut ir::OpList<ir::CreateOp>)
         ) {
             ir::transform_expressions_in_create_op(
                 op,
-                &mut |expr, _flags| {
+                &mut |mut expr, _flags| {
                     if let Some(ir::IrExpression::ArrowFunction(arrow)) =
-                        ir::as_ir_expression(&expr)
+                        ir::as_ir_expression_mut(&mut expr)
                     {
-                        let mut updated = arrow.clone();
-                        inline_always_inline_update(&mut updated.ops);
-                        optimize_variables_in_update_list(&mut updated.ops, None);
-                        optimize_save_restore_view(&mut updated.ops);
-                        return updated.into_expr();
+                        inline_always_inline_update(&mut arrow.ops);
+                        optimize_variables_in_update_list(&mut arrow.ops, None);
+                        optimize_save_restore_view(&mut arrow.ops);
                     }
                     expr
                 },
@@ -139,13 +146,13 @@ fn optimize_inline_arrow_functions_in_update(ops: &mut ir::OpList<ir::UpdateOp>)
     ops.for_each_mut(|op| {
         ir::transform_expressions_in_update_op(
             op,
-            &mut |expr, _flags| {
-                if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression(&expr) {
-                    let mut updated = arrow.clone();
-                    inline_always_inline_update(&mut updated.ops);
-                    optimize_variables_in_update_list(&mut updated.ops, None);
-                    optimize_save_restore_view(&mut updated.ops);
-                    return updated.into_expr();
+            &mut |mut expr, _flags| {
+                if let Some(ir::IrExpression::ArrowFunction(arrow)) =
+                    ir::as_ir_expression_mut(&mut expr)
+                {
+                    inline_always_inline_update(&mut arrow.ops);
+                    optimize_variables_in_update_list(&mut arrow.ops, None);
+                    optimize_save_restore_view(&mut arrow.ops);
                 }
                 expr
             },
@@ -155,10 +162,34 @@ fn optimize_inline_arrow_functions_in_update(ops: &mut ir::OpList<ir::UpdateOp>)
 }
 
 fn inline_always_inline_create(ops: &mut ir::OpList<ir::CreateOp>) {
-    let mut vars: IndexMap<ir::XrefId, (ir::OpId, o::Expression)> = IndexMap::new();
+    if !ops.iter().any(|op| {
+        matches!(
+            op,
+            ir::CreateOp::Variable(v) if v.flags.contains(ir::VariableFlags::AlwaysInline)
+        )
+    }) {
+        return;
+    }
+    let mut vars: IndexMap<ir::XrefId, (ir::OpId, o::Expression), FxBuildHasher> =
+        IndexMap::with_hasher(FxBuildHasher);
     let ids = ops.ids();
 
     for op_id in ids {
+        if !vars.is_empty() {
+            ir::transform_expressions_in_create_op(
+                &mut ops[op_id],
+                &mut |expr, _flags| {
+                    if let Some(ir::IrExpression::ReadVariable(rv)) = ir::as_ir_expression(&expr)
+                        && let Some((_, init)) = vars.get(&rv.xref)
+                    {
+                        return init.clone();
+                    }
+                    expr
+                },
+                ir::VisitorContextFlag::None,
+            );
+        }
+
         if let ir::CreateOp::Variable(v) = &ops[op_id]
             && v.flags.contains(ir::VariableFlags::AlwaysInline)
         {
@@ -171,19 +202,6 @@ fn inline_always_inline_create(ops: &mut ir::OpList<ir::CreateOp>) {
             });
             vars.insert(v.xref, (op_id, v.initializer.clone()));
         }
-
-        ir::transform_expressions_in_create_op(
-            &mut ops[op_id],
-            &mut |expr, _flags| {
-                if let Some(ir::IrExpression::ReadVariable(rv)) = ir::as_ir_expression(&expr)
-                    && let Some((_, init)) = vars.get(&rv.xref)
-                {
-                    return init.clone();
-                }
-                expr
-            },
-            ir::VisitorContextFlag::None,
-        );
     }
 
     for (_, (op_id, _)) in vars {
@@ -192,10 +210,34 @@ fn inline_always_inline_create(ops: &mut ir::OpList<ir::CreateOp>) {
 }
 
 fn inline_always_inline_update(ops: &mut ir::OpList<ir::UpdateOp>) {
-    let mut vars: IndexMap<ir::XrefId, (ir::OpId, o::Expression)> = IndexMap::new();
+    if !ops.iter().any(|op| {
+        matches!(
+            op,
+            ir::UpdateOp::Variable(v) if v.flags.contains(ir::VariableFlags::AlwaysInline)
+        )
+    }) {
+        return;
+    }
+    let mut vars: IndexMap<ir::XrefId, (ir::OpId, o::Expression), FxBuildHasher> =
+        IndexMap::with_hasher(FxBuildHasher);
     let ids = ops.ids();
 
     for op_id in ids {
+        if !vars.is_empty() {
+            ir::transform_expressions_in_update_op(
+                &mut ops[op_id],
+                &mut |expr, _flags| {
+                    if let Some(ir::IrExpression::ReadVariable(rv)) = ir::as_ir_expression(&expr)
+                        && let Some((_, init)) = vars.get(&rv.xref)
+                    {
+                        return init.clone();
+                    }
+                    expr
+                },
+                ir::VisitorContextFlag::None,
+            );
+        }
+
         if let ir::UpdateOp::Variable(v) = &ops[op_id]
             && v.flags.contains(ir::VariableFlags::AlwaysInline)
         {
@@ -208,19 +250,6 @@ fn inline_always_inline_update(ops: &mut ir::OpList<ir::UpdateOp>) {
             });
             vars.insert(v.xref, (op_id, v.initializer.clone()));
         }
-
-        ir::transform_expressions_in_update_op(
-            &mut ops[op_id],
-            &mut |expr, _flags| {
-                if let Some(ir::IrExpression::ReadVariable(rv)) = ir::as_ir_expression(&expr)
-                    && let Some((_, init)) = vars.get(&rv.xref)
-                {
-                    return init.clone();
-                }
-                expr
-            },
-            ir::VisitorContextFlag::None,
-        );
     }
 
     for (_, (op_id, _)) in vars {
@@ -231,10 +260,14 @@ fn inline_always_inline_update(ops: &mut ir::OpList<ir::UpdateOp>) {
 macro_rules! impl_optimize_variables_in_list {
     ($fn_name:ident, $op_ty:ident, $visit_fn:path, $transform_fn:path) => {
         fn $fn_name(ops: &mut ir::OpList<ir::$op_ty>, predicate: Option<ExpressionPredicate>) {
-            let mut var_decls: IndexMap<ir::XrefId, ir::OpId> = IndexMap::new();
-            let mut var_usages: IndexMap<ir::XrefId, usize> = IndexMap::new();
-            let mut var_remote_usages: HashSet<ir::XrefId> = HashSet::new();
-            let mut op_map: HashMap<ir::OpId, OpInfo> = HashMap::new();
+            if !ops.iter().any(|op| matches!(op, ir::$op_ty::Variable(_))) {
+                return;
+            }
+            let mut var_decls: FxHashMap<ir::XrefId, ir::OpId> = FxHashMap::default();
+            let mut var_usages: IndexMap<ir::XrefId, usize, FxBuildHasher> =
+                IndexMap::with_hasher(FxBuildHasher);
+            let mut var_remote_usages: FxHashSet<ir::XrefId> = FxHashSet::default();
+            let mut op_map: Vec<OpInfo> = vec![OpInfo::default(); ops.nodes_len()];
 
             let ids = ops.ids();
             for &op_id in &ids {
@@ -259,50 +292,46 @@ macro_rules! impl_optimize_variables_in_list {
                         return;
                     }
                     if let ir::IrExpression::ReadVariable(rv) = ir_expr {
-                        info.variables_used.insert(rv.xref);
+                        info.insert_used(rv.xref);
+                        if let Some(count) = var_usages.get_mut(&rv.xref) {
+                            *count += 1;
+                            if flags.contains(ir::VisitorContextFlag::InChildOperation) {
+                                var_remote_usages.insert(rv.xref);
+                            }
+                        }
                     } else if !flags.contains(ir::VisitorContextFlag::InChildOperation) {
                         info.fences |= fences_for_ir_expression(ir_expr);
                     }
                 });
-                op_map.insert(op_id, info);
-
-                $visit_fn(&ops[op_id], |expr, flags| {
-                    let Some(ir::IrExpression::ReadVariable(rv)) = ir::as_ir_expression(expr)
-                    else {
-                        return;
-                    };
-                    if let Some(pred) = predicate
-                        && !pred(flags)
-                    {
-                        return;
-                    }
-                    if let Some(count) = var_usages.get_mut(&rv.xref) {
-                        *count += 1;
-                        if flags.contains(ir::VisitorContextFlag::InChildOperation) {
-                            var_remote_usages.insert(rv.xref);
-                        }
-                    }
-                });
+                op_map[op_id.index()] = info;
             }
 
             let mut context_is_used = false;
             for &op_id in ids.iter().rev() {
-                let op_info = op_map[&op_id].clone();
+                let fences = op_map[op_id.index()].fences;
 
-                let unused_var = match &ops[op_id] {
-                    ir::$op_ty::Variable(v) if var_usages.get(&v.xref).copied() == Some(0) => {
-                        Some((v.xref, v.initializer.clone()))
-                    }
-                    _ => None,
-                };
+                let is_unused_var = matches!(
+                    &ops[op_id],
+                    ir::$op_ty::Variable(v) if var_usages.get(&v.xref).copied() == Some(0)
+                );
 
-                if let Some((xref, initializer)) = unused_var {
-                    if (context_is_used && (op_info.fences & FENCE_VIEW_CONTEXT_WRITE) != 0)
-                        || (op_info.fences & FENCE_SIDE_EFFECTFUL) != 0
+                if is_unused_var {
+                    let xref = match &ops[op_id] {
+                        ir::$op_ty::Variable(v) => v.xref,
+                        _ => unreachable!(),
+                    };
+                    if (context_is_used && (fences & FENCE_VIEW_CONTEXT_WRITE) != 0)
+                        || (fences & FENCE_SIDE_EFFECTFUL) != 0
                     {
+                        let initializer = match &mut ops[op_id] {
+                            ir::$op_ty::Variable(v) => {
+                                std::mem::replace(&mut v.initializer, o::NULL_EXPR)
+                            }
+                            _ => unreachable!(),
+                        };
                         let stmt_op =
                             ir::$op_ty::from(ir::create_statement_op(initializer.to_stmt()));
-                        ops.replace(op_id, stmt_op);
+                        ops[op_id] = stmt_op;
                     } else {
                         $visit_fn(&ops[op_id], |expr, _flags| {
                             if let Some(ir::IrExpression::ReadVariable(rv)) =
@@ -318,15 +347,15 @@ macro_rules! impl_optimize_variables_in_list {
                             }
                         });
                         ops.remove(op_id);
-                        op_map.remove(&op_id);
+                        op_map[op_id.index()] = OpInfo::default();
                     }
 
-                    var_decls.shift_remove(&xref);
+                    var_decls.remove(&xref);
                     var_usages.shift_remove(&xref);
                     continue;
                 }
 
-                if (op_info.fences & FENCE_VIEW_CONTEXT_READ) != 0 {
+                if (fences & FENCE_VIEW_CONTEXT_READ) != 0 {
                     context_is_used = true;
                 }
             }
@@ -349,29 +378,42 @@ macro_rules! impl_optimize_variables_in_list {
 
             while let Some(candidate) = to_inline.pop() {
                 let decl_id = var_decls[&candidate];
-                let var_info = op_map[&decl_id].clone();
-                let (decl_clone, initializer) = match &ops[decl_id] {
-                    ir::$op_ty::Variable(decl) => {
-                        assert!(
-                            !decl.flags.contains(ir::VariableFlags::AlwaysInline),
-                            "AssertionError: Found an 'AlwaysInline' variable after the always inlining pass."
-                        );
-                        (decl.clone(), decl.initializer.clone())
-                    }
-                    _ => unreachable!("var_decls must point to VariableOp"),
-                };
+                let var_info = op_map[decl_id.index()].clone();
+                if let ir::$op_ty::Variable(decl) = &ops[decl_id] {
+                    assert!(
+                        !decl.flags.contains(ir::VariableFlags::AlwaysInline),
+                        "AssertionError: Found an 'AlwaysInline' variable after the always inlining pass."
+                    );
+                } else {
+                    unreachable!("var_decls must point to VariableOp");
+                }
 
                 let mut cursor = ops.next_id(decl_id);
                 while let Some(target_id) = cursor {
-                    let target_info = op_map[&target_id].clone();
+                    let target_fences = op_map[target_id.index()].fences;
+                    let uses_candidate =
+                        op_map[target_id.index()].variables_used.contains(&candidate);
 
-                    if target_info.variables_used.contains(&candidate) {
-                        if !allow_conservative_inlining(&decl_clone, ops[target_id].kind()) {
+                    if uses_candidate {
+                        let target_kind = ops[target_id].kind();
+                        let allowed = match &ops[decl_id] {
+                            ir::$op_ty::Variable(decl) => {
+                                allow_conservative_inlining(decl, target_kind)
+                            }
+                            _ => unreachable!(),
+                        };
+                        if !allowed {
                             break;
                         }
 
+                        let initializer = match &ops[decl_id] {
+                            ir::$op_ty::Variable(decl) => decl.initializer.clone(),
+                            _ => unreachable!(),
+                        };
+
                         let mut inlined = false;
                         let mut inlining_allowed = true;
+                        let mut opt_init = Some(initializer);
 
                         $transform_fn(
                             &mut ops[target_id],
@@ -381,7 +423,7 @@ macro_rules! impl_optimize_variables_in_list {
                                 };
                                 if inlined || !inlining_allowed {
                                     return expr;
-                                }
+                                };
                                 if flags.contains(ir::VisitorContextFlag::InChildOperation)
                                     && (var_info.fences & FENCE_VIEW_CONTEXT_READ) != 0
                                 {
@@ -392,7 +434,7 @@ macro_rules! impl_optimize_variables_in_list {
                                     ir::IrExpression::ReadVariable(rv) => {
                                         if rv.xref == candidate {
                                             inlined = true;
-                                            return initializer.clone();
+                                            return opt_init.take().unwrap();
                                         }
                                     }
                                     other => {
@@ -410,23 +452,23 @@ macro_rules! impl_optimize_variables_in_list {
                         );
 
                         if inlined {
-                            let updated_target_info = op_map.get_mut(&target_id).unwrap();
-                            updated_target_info.variables_used.remove(&candidate);
-                            updated_target_info
-                                .variables_used
-                                .extend(var_info.variables_used.iter().copied());
+                            let updated_target_info = &mut op_map[target_id.index()];
+                            updated_target_info.remove_used(candidate);
+                            for &v_xref in &var_info.variables_used {
+                                updated_target_info.insert_used(v_xref);
+                            }
                             updated_target_info.fences |= var_info.fences;
 
-                            var_decls.shift_remove(&candidate);
+                            var_decls.remove(&candidate);
                             var_usages.shift_remove(&candidate);
-                            op_map.remove(&decl_id);
+                            op_map[decl_id.index()] = OpInfo::default();
                             ops.remove(decl_id);
                         }
 
                         break;
                     }
 
-                    if !safe_to_inline_past_fences(target_info.fences, var_info.fences) {
+                    if !safe_to_inline_past_fences(target_fences, var_info.fences) {
                         break;
                     }
 

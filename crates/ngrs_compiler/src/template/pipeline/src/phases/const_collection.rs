@@ -2,9 +2,9 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/const_collection.ts`
 
-use std::collections::{HashMap, HashSet};
-
 use indexmap::IndexMap;
+use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
 
 use crate::core::{AttributeMarker, SelectorFlags};
 use crate::directive_matching::CssSelector;
@@ -15,86 +15,107 @@ use crate::template::pipeline::src::compilation::{
 };
 use crate::template::pipeline::src::conversion::{LiteralType, literal_or_array_literal};
 
+type ElementAttrMap = IndexMap<ir::XrefId, ElementAttributes, FxBuildHasher>;
+
 /// Trait enabling [`collect_element_consts`] to dispatch to either [`ComponentCompilationJob`] or
 /// [`HostBindingCompilationJob`] (matching `job instanceof ComponentCompilationJob` vs
 /// `job instanceof HostBindingCompilationJob` in TypeScript).
 pub trait ConstCollectionJob: CompilationJob {
-    fn serialize_element_consts(
-        &mut self,
-        all_element_attributes: &IndexMap<ir::XrefId, ElementAttributes>,
-    );
+    fn serialize_element_consts(&mut self, all_element_attributes: &ElementAttrMap);
+}
+
+fn add_const_to_vec(
+    consts: &mut Vec<o::Expression>,
+    new_const: o::Expression,
+) -> ir::ConstIndex {
+    for (idx, existing) in consts.iter().enumerate() {
+        if ir::ir_expr_is_equivalent(existing, &new_const) {
+            return ir::ConstIndex::from(idx);
+        }
+    }
+    let idx = consts.len();
+    consts.push(new_const);
+    ir::ConstIndex::from(idx)
+}
+
+#[inline]
+fn get_const_index_in_vec(
+    consts: &mut Vec<o::Expression>,
+    all_element_attributes: &ElementAttrMap,
+    xref: ir::XrefId,
+) -> Option<ir::ConstIndex> {
+    let attributes = all_element_attributes.get(&xref)?;
+    let attr_array = serialize_attributes(attributes);
+    if !attr_array.entries.is_empty() {
+        Some(add_const_to_vec(consts, o::Expression::LiteralArray(attr_array)))
+    } else {
+        None
+    }
 }
 
 impl ConstCollectionJob for ComponentCompilationJob<'_> {
-    fn serialize_element_consts(
-        &mut self,
-        all_element_attributes: &IndexMap<ir::XrefId, ElementAttributes>,
-    ) {
-        let view_xrefs: Vec<ir::XrefId> = self.views.keys().copied().collect();
-        for view_xref in view_xrefs {
-            let mut create_list = std::mem::take(
-                &mut self
-                    .view_mut(view_xref)
-                    .expect("view must exist")
-                    .create,
-            );
-
-            create_list.for_each_mut(|op| match op {
+    fn serialize_element_consts(&mut self, all_element_attributes: &ElementAttrMap) {
+        if all_element_attributes.is_empty() {
+            return;
+        }
+        let ComponentCompilationJob {
+            views,
+            pool,
+            consts,
+            ..
+        } = self;
+        for view in views.values_mut() {
+            view.create.for_each_mut(|op| match op {
                 ir::CreateOp::Projection(proj) => {
                     if let Some(attributes) = all_element_attributes.get(&proj.xref) {
                         let attr_array = serialize_attributes(attributes);
                         if !attr_array.entries.is_empty() {
                             proj.attributes = Some(
-                                self.pool
-                                    .get_const_literal(o::Expression::LiteralArray(attr_array), true),
+                                pool.get_const_literal(o::Expression::LiteralArray(attr_array), true),
                             );
                         }
                     }
                 }
                 ir::CreateOp::Element(el) => {
-                    el.attributes = get_const_index(self, all_element_attributes, el.xref);
+                    el.attributes = get_const_index_in_vec(consts, all_element_attributes, el.xref);
                 }
                 ir::CreateOp::ElementStart(el) => {
-                    el.attributes = get_const_index(self, all_element_attributes, el.xref);
+                    el.attributes = get_const_index_in_vec(consts, all_element_attributes, el.xref);
                 }
                 ir::CreateOp::Container(c) => {
-                    c.attributes = get_const_index(self, all_element_attributes, c.xref);
+                    c.attributes = get_const_index_in_vec(consts, all_element_attributes, c.xref);
                 }
                 ir::CreateOp::ContainerStart(c) => {
-                    c.attributes = get_const_index(self, all_element_attributes, c.xref);
+                    c.attributes = get_const_index_in_vec(consts, all_element_attributes, c.xref);
                 }
                 ir::CreateOp::Template(t) => {
-                    t.attributes = get_const_index(self, all_element_attributes, t.xref);
+                    t.attributes = get_const_index_in_vec(consts, all_element_attributes, t.xref);
                 }
                 ir::CreateOp::ConditionalCreate(c) => {
-                    c.attributes = get_const_index(self, all_element_attributes, c.xref);
+                    c.attributes = get_const_index_in_vec(consts, all_element_attributes, c.xref);
                 }
                 ir::CreateOp::ConditionalBranchCreate(c) => {
-                    c.attributes = get_const_index(self, all_element_attributes, c.xref);
+                    c.attributes = get_const_index_in_vec(consts, all_element_attributes, c.xref);
                 }
                 ir::CreateOp::BoundaryCreate(b) => {
-                    b.attributes = get_const_index(self, all_element_attributes, b.xref);
+                    b.attributes = get_const_index_in_vec(consts, all_element_attributes, b.xref);
                 }
                 ir::CreateOp::RepeaterCreate(rep) => {
-                    rep.attributes = get_const_index(self, all_element_attributes, rep.xref);
+                    rep.attributes =
+                        get_const_index_in_vec(consts, all_element_attributes, rep.xref);
                     if let Some(empty_view) = rep.empty_view {
                         rep.empty_attributes =
-                            get_const_index(self, all_element_attributes, empty_view);
+                            get_const_index_in_vec(consts, all_element_attributes, empty_view);
                     }
                 }
                 _ => {}
             });
-
-            self.view_mut(view_xref).expect("view must exist").create = create_list;
         }
     }
 }
 
 impl ConstCollectionJob for HostBindingCompilationJob<'_> {
-    fn serialize_element_consts(
-        &mut self,
-        all_element_attributes: &IndexMap<ir::XrefId, ElementAttributes>,
-    ) {
+    fn serialize_element_consts(&mut self, all_element_attributes: &ElementAttrMap) {
         for (&xref, attributes) in all_element_attributes {
             assert_eq!(
                 xref, self.root.xref,
@@ -117,7 +138,33 @@ pub fn collect_element_consts<J: ConstCollectionJob + ?Sized>(job: &mut J) {
 
 /// Convenience entry point specialized for [`ComponentCompilationJob`].
 pub fn collect_element_consts_for_component(job: &mut ComponentCompilationJob<'_>) {
-    collect_element_consts(job);
+    let mut all_element_attributes: ElementAttrMap = IndexMap::with_hasher(FxBuildHasher);
+    for view in job.views.values_mut() {
+        let has_extracted = view
+            .create
+            .iter()
+            .any(|op| matches!(op, ir::CreateOp::ExtractedAttribute(_)));
+        if !has_extracted {
+            continue;
+        }
+        let ids = view.create.ids();
+        for op_id in ids {
+            if matches!(&view.create[op_id], ir::CreateOp::ExtractedAttribute(_)) {
+                let ir::CreateOp::ExtractedAttribute(op) = view.create.remove(op_id) else {
+                    unreachable!()
+                };
+                let attributes = all_element_attributes.entry(op.target).or_default();
+                attributes.add(
+                    op.binding_kind,
+                    &op.name,
+                    op.expression,
+                    op.namespace.as_deref(),
+                    op.trusted_value_fn,
+                );
+            }
+        }
+    }
+    job.serialize_element_consts(&all_element_attributes);
 }
 
 /// Convenience entry point specialized for [`HostBindingCompilationJob`].
@@ -125,10 +172,8 @@ pub fn collect_element_consts_for_host(job: &mut HostBindingCompilationJob<'_>) 
     collect_element_consts(job);
 }
 
-fn extract_all_element_attributes<J: CompilationJob + ?Sized>(
-    job: &mut J,
-) -> IndexMap<ir::XrefId, ElementAttributes> {
-    let mut all_element_attributes: IndexMap<ir::XrefId, ElementAttributes> = IndexMap::new();
+fn extract_all_element_attributes<J: CompilationJob + ?Sized>(job: &mut J) -> ElementAttrMap {
+    let mut all_element_attributes: ElementAttrMap = IndexMap::with_hasher(FxBuildHasher);
     for unit in job.units_mut() {
         let ids = unit.create().ids();
         for op_id in ids {
@@ -150,46 +195,31 @@ fn extract_all_element_attributes<J: CompilationJob + ?Sized>(
     all_element_attributes
 }
 
-fn get_const_index(
-    job: &mut ComponentCompilationJob<'_>,
-    all_element_attributes: &IndexMap<ir::XrefId, ElementAttributes>,
-    xref: ir::XrefId,
-) -> Option<ir::ConstIndex> {
-    let attributes = all_element_attributes.get(&xref)?;
-    let attr_array = serialize_attributes(attributes);
-    if !attr_array.entries.is_empty() {
-        Some(job.add_const(o::Expression::LiteralArray(attr_array), None))
-    } else {
-        None
-    }
-}
-
 /// Container for all of the various kinds of attributes which are applied on an element.
 #[derive(Debug, Default)]
 pub struct ElementAttributes {
-    known: HashMap<ir::BindingKind, HashSet<String>>,
-    by_kind: HashMap<ir::BindingKind, Vec<o::Expression>>,
+    known: SmallVec<[(ir::BindingKind, String); 4]>,
+    attributes: Vec<o::Expression>,
+    classes: Vec<o::Expression>,
+    styles: Vec<o::Expression>,
     property_bindings: Vec<o::Expression>,
+    template: Vec<o::Expression>,
+    i18n: Vec<o::Expression>,
+    other_bindings: Vec<o::Expression>,
     project_as: Option<String>,
 }
 
 impl ElementAttributes {
     fn attributes(&self) -> &[o::Expression] {
-        self.by_kind
-            .get(&ir::BindingKind::Attribute)
-            .map_or(&[], Vec::as_slice)
+        &self.attributes
     }
 
     fn classes(&self) -> &[o::Expression] {
-        self.by_kind
-            .get(&ir::BindingKind::ClassName)
-            .map_or(&[], Vec::as_slice)
+        &self.classes
     }
 
     fn styles(&self) -> &[o::Expression] {
-        self.by_kind
-            .get(&ir::BindingKind::StyleProperty)
-            .map_or(&[], Vec::as_slice)
+        &self.styles
     }
 
     fn bindings(&self) -> &[o::Expression] {
@@ -197,23 +227,18 @@ impl ElementAttributes {
     }
 
     fn template(&self) -> &[o::Expression] {
-        self.by_kind
-            .get(&ir::BindingKind::Template)
-            .map_or(&[], Vec::as_slice)
+        &self.template
     }
 
     fn i18n(&self) -> &[o::Expression] {
-        self.by_kind
-            .get(&ir::BindingKind::I18n)
-            .map_or(&[], Vec::as_slice)
+        &self.i18n
     }
 
     fn is_known(&mut self, kind: ir::BindingKind, name: &str) -> bool {
-        let set = self.known.entry(kind).or_default();
-        if set.contains(name) {
+        if self.known.iter().any(|(k, n)| *k == kind && n == name) {
             return true;
         }
-        set.insert(name.to_string());
+        self.known.push((kind, name.to_string()));
         false
     }
 
@@ -274,10 +299,16 @@ impl ElementAttributes {
     }
 
     fn array_for(&mut self, kind: ir::BindingKind) -> &mut Vec<o::Expression> {
-        if kind == ir::BindingKind::Property || kind == ir::BindingKind::TwoWayProperty {
-            &mut self.property_bindings
-        } else {
-            self.by_kind.entry(kind).or_default()
+        match kind {
+            ir::BindingKind::Attribute => &mut self.attributes,
+            ir::BindingKind::ClassName => &mut self.classes,
+            ir::BindingKind::StyleProperty => &mut self.styles,
+            ir::BindingKind::Property | ir::BindingKind::TwoWayProperty => {
+                &mut self.property_bindings
+            }
+            ir::BindingKind::Template => &mut self.template,
+            ir::BindingKind::I18n => &mut self.i18n,
+            _ => &mut self.other_bindings,
         }
     }
 }

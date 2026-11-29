@@ -594,7 +594,7 @@ pub fn prepare_ivy_source_file_transform(
     {
         for (class_node, prep, to_remove) in streamed {
             if let Some(shell) = &prep.streaming_shell
-                && let Some(def_imps) = &shell.deferrable_imports
+                && let Some(def_imps) = shell.deferrable_imports()
             {
                 deferrable_imports.extend(def_imps.iter().copied());
             }
@@ -687,17 +687,85 @@ pub fn prepare_ivy_source_file_transform(
             });
         }
 
-        walk_classes(
-            file.as_node(),
-            compilation,
-            reflector,
-            &mut constant_pool,
-            is_core,
-            &mut class_compilation_map,
-            &mut deferrable_imports,
-            &mut class_decorators_to_remove,
-            &mut core_decorators_by_decl,
-        );
+        let matched_in_file = compilation.matched_class_count_in_file(file);
+        if matched_in_file > 0 {
+            let mut top_level_class_nodes: Vec<P<Node>> = Vec::with_capacity(matched_in_file);
+            for &stmt in file.statements().nodes() {
+                if tsrs_ast::is_class_declaration(stmt) {
+                    top_level_class_nodes.push(stmt);
+                }
+            }
+            if top_level_class_nodes.len() >= matched_in_file {
+                let mut compiled_count = 0usize;
+                for &cls_node in &top_level_class_nodes {
+                    if let Some(results) =
+                        compilation.compile_with_context(cls_node, &mut constant_pool, None)
+                    {
+                        compiled_count += 1;
+                        for class_res in &results {
+                            if let Some(deferrable) = &class_res.deferrable_imports {
+                                deferrable_imports.extend(deferrable.iter().copied());
+                            }
+                        }
+                        let to_remove = compilation.decorators_for(cls_node, None);
+                        if !to_remove.is_empty() {
+                            class_decorators_to_remove.insert(cls_node, to_remove);
+                        }
+                        for &member in cls_node.members() {
+                            collect_core_decorators_of_decl(
+                                member,
+                                reflector,
+                                is_core,
+                                &mut core_decorators_by_decl,
+                            );
+                            if is_constructor_declaration(member)
+                                && let Some(params) =
+                                    member.as_constructor_declaration().parameters()
+                            {
+                                for &param in params.nodes() {
+                                    collect_core_decorators_of_decl(
+                                        param,
+                                        reflector,
+                                        is_core,
+                                        &mut core_decorators_by_decl,
+                                    );
+                                }
+                            }
+                        }
+                        class_compilation_map.insert(cls_node, results);
+                    }
+                }
+                if compiled_count < matched_in_file {
+                    class_compilation_map.clear();
+                    deferrable_imports.clear();
+                    class_decorators_to_remove.clear();
+                    core_decorators_by_decl.clear();
+                    walk_classes(
+                        file.as_node(),
+                        compilation,
+                        reflector,
+                        &mut constant_pool,
+                        is_core,
+                        &mut class_compilation_map,
+                        &mut deferrable_imports,
+                        &mut class_decorators_to_remove,
+                        &mut core_decorators_by_decl,
+                    );
+                }
+            } else {
+                walk_classes(
+                    file.as_node(),
+                    compilation,
+                    reflector,
+                    &mut constant_pool,
+                    is_core,
+                    &mut class_compilation_map,
+                    &mut deferrable_imports,
+                    &mut class_decorators_to_remove,
+                    &mut core_decorators_by_decl,
+                );
+            }
+        }
     }
 
     let verified_signal_calls = if !super::implicit_signal_debug_name_transform::may_contain_angular_signal_call(file.text()) {
@@ -708,7 +776,7 @@ pub fn prepare_ivy_source_file_transform(
             .statements()
             .nodes()
             .iter()
-            .any(|&s| s.kind() == Kind::ModuleDeclaration)
+            .any(|&s| crate::reflection::typescript::is_non_global_module_decl(s))
     {
         // Defer signal call AST walk to the parallel Rayon worker in `materialize_streaming_components`!
         None
@@ -1062,7 +1130,7 @@ pub fn execute_prepared_ivy_source_file_transform(
     (sf, used_default_imports.into_inner())
 }
 
-fn wrapped_ts_node_needs_lowering(
+pub(crate) fn wrapped_ts_node_needs_lowering(
     node: P<Node>,
     const_enum_names: &FxHashSet<&'static str>,
 ) -> bool {
@@ -1555,6 +1623,59 @@ impl PreparedIvyTransform {
                 .streaming_shell
                 .take()
                 .expect("streaming_shell present");
+            let (fac, class_metadata_stmt, debug_info_stmt, input_transform_fields, deferrable_imports) =
+                match shell {
+                    super::api::StreamingComponentShell::Eager {
+                        fac,
+                        class_metadata_stmt,
+                        debug_info_stmt,
+                        input_transform_fields,
+                        deferrable_imports,
+                    } => (
+                        fac,
+                        class_metadata_stmt,
+                        debug_info_stmt,
+                        input_transform_fields,
+                        deferrable_imports,
+                    ),
+                    super::api::StreamingComponentShell::Deferred {
+                        mut class_metadata,
+                        class_debug_info,
+                        input_transform_fields,
+                        deferrable_imports,
+                    } => {
+                        let fac = crate::annotations::common::compile_ng_factory_def_field(
+                            &crate::annotations::component::to_factory_metadata(
+                                &prep.meta.directive,
+                                ngrs_compiler::render3::FactoryTarget::Component,
+                            ),
+                        );
+                        if let (Some(cm), Some(def_deps)) =
+                            (&mut class_metadata, &prep.per_component_deferred_deps)
+                        {
+                            crate::annotations::component::handler::remove_deferrable_types_from_class_metadata(
+                                cm, def_deps,
+                            );
+                        }
+                        let class_metadata_stmt = class_metadata.as_ref().map(|cm| {
+                            ngrs_compiler::render3::r3_class_metadata_compiler::compile_component_class_metadata(
+                                cm,
+                                prep.per_component_deferred_deps.as_deref(),
+                            )
+                            .to_stmt()
+                        });
+                        let debug_info_stmt = class_debug_info
+                            .as_ref()
+                            .map(|di| ngrs_compiler::render3::compile_class_debug_info(di).to_stmt());
+                        (
+                            fac,
+                            class_metadata_stmt,
+                            debug_info_stmt,
+                            input_transform_fields,
+                            deferrable_imports,
+                        )
+                    }
+                };
             let mut binding_parser = make_binding_parser();
             let def = compile_component_from_metadata(
                 &prep.meta,
@@ -1562,13 +1683,13 @@ impl PreparedIvyTransform {
                 &mut binding_parser,
             );
             let results = crate::annotations::common::compile_results(
-                shell.fac,
+                fac,
                 def,
-                shell.class_metadata_stmt,
+                class_metadata_stmt,
                 "ɵcmp",
-                Some(shell.input_transform_fields),
-                shell.deferrable_imports,
-                shell.debug_info_stmt,
+                Some(input_transform_fields),
+                deferrable_imports,
+                debug_info_stmt,
                 None,
             );
             self.class_compilation_map.insert(class_node, results);

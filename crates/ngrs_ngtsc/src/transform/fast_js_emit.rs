@@ -1163,30 +1163,33 @@ fn expr_js_precedence(expr: &Expression, is_stmt_root: bool) -> u8 {
 struct DirectJsEmitter<'a> {
     orig_sf: P<SourceFile>,
     ts_options: P<CompilerOptions>,
-    emit_ctx: P<EmitContext>,
+    emit_ctx: Option<P<EmitContext>>,
+    const_enum_check: Option<&'a FxHashSet<&'static str>>,
+    bailed_needs_lowering: bool,
     imports: FastNamespaceImports,
     used_default_imports: Vec<P<Node>>,
     wrapped_ident_names: FxHashSet<String>,
     lazy_printer: Option<Printer>,
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
-impl DirectJsEmitter<'_> {
+impl<'a> DirectJsEmitter<'a> {
     fn new(
         orig_sf: P<SourceFile>,
         ts_options: P<CompilerOptions>,
-        emit_ctx: P<EmitContext>,
+        emit_ctx: Option<P<EmitContext>>,
+        const_enum_check: Option<&'a FxHashSet<&'static str>>,
         imports: FastNamespaceImports,
     ) -> Self {
         Self {
             orig_sf,
             ts_options,
             emit_ctx,
+            const_enum_check,
+            bailed_needs_lowering: false,
             imports,
             used_default_imports: Vec::new(),
             wrapped_ident_names: FxHashSet::default(),
             lazy_printer: None,
-            _marker: std::marker::PhantomData,
         }
     }
 
@@ -1837,22 +1840,48 @@ impl DirectJsEmitter<'_> {
     }
 
     fn emit_wrapped(&mut self, w: &WrappedNodeExpr, indent: usize, out: &mut String) {
+        if self.bailed_needs_lowering {
+            return;
+        }
         Self::emit_leading_comments(out, &w.leading_comments, indent, false);
         if let Some(import_decl) = get_default_import_declaration(w) {
             self.used_default_imports.push(import_decl);
         }
         let wn = unwrap_node_from_wrapped(&w.node)
             .expect("WrappedNodeExpr must wrap a tsrs_ast::P<Node>");
+        if let Some(ce) = self.const_enum_check
+            && super::transform::wrapped_ts_node_needs_lowering(wn, ce)
+        {
+            self.bailed_needs_lowering = true;
+            return;
+        }
         if is_identifier(wn) {
             let text = wn.text();
             self.wrapped_ident_names.insert(text.to_owned());
             out.push_str(text);
             return;
         }
+        let saved_len = out.len();
+        let saved_idents_len = self.wrapped_ident_names.len();
+        if try_emit_wrapped_ts_node_direct(
+            wn,
+            self.orig_sf,
+            indent,
+            &mut self.wrapped_ident_names,
+            out,
+        ) {
+            return;
+        }
+        out.truncate(saved_len);
+        if self.wrapped_ident_names.len() != saved_idents_len {
+            // Recompute cleanly via AST walk below; extra lexical idents from partial walk are a subset anyway.
+        }
         collect_lexical_idents_in_wrapped(wn, None, &mut self.wrapped_ident_names);
         let orig_sf = self.orig_sf;
         let ts_options = self.ts_options;
-        let emit_ctx = self.emit_ctx;
+        let emit_ctx = *self
+            .emit_ctx
+            .get_or_insert_with(tsrs_printer::new_emit_context);
         let printer = self.lazy_printer.get_or_insert_with(|| {
             new_printer(
                 PrinterOptions {
@@ -1867,6 +1896,398 @@ impl DirectJsEmitter<'_> {
         });
         let sf = get_source_file_of_node(wn).unwrap_or(orig_sf);
         out.push_str(&printer.emit(wn, Some(sf)));
+    }
+}
+
+fn write_single_quoted_js_string(out: &mut String, s: &str) {
+    out.push('\'');
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\0' => {
+                if chars.peek().is_some_and(char::is_ascii_digit) {
+                    out.push_str("\\u0000");
+                } else {
+                    out.push_str("\\0");
+                }
+            }
+            '\u{FFFD}' => out.push_str("\\uFFFD"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if c > '\u{FFFF}' => {
+                let mut buf = [0u16; 2];
+                for code_unit in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "\\u{code_unit:04X}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+}
+
+#[inline]
+fn skip_js_trivia(bytes: &[u8], mut i: usize, end: usize) -> usize {
+    let limit = end.min(bytes.len());
+    while i < limit {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < limit {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < limit && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < limit && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(limit);
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+#[inline]
+fn slice_has_non_bmp_or_replacement(s: &str) -> bool {
+    s.as_bytes().iter().any(|&b| b >= 0xEF)
+        && s.chars().any(|c| c == '\u{FFFD}' || c > '\u{FFFF}')
+}
+
+#[inline]
+fn tpos(p: tsrs_core::TextPos) -> Option<usize> {
+    p.source_offset().map(|o| o as usize)
+}
+
+/// Directly formats common `WrappedNodeExpr` TypeScript AST subtrees (identifiers, literals, arrays,
+/// `@Component` metadata object literals, property accesses, parenthesized expressions, calls, and
+/// simple `() => Expr` arrow functions) into `out` without allocating a `tsrs_printer::Printer`.
+fn try_emit_wrapped_ts_node_direct(
+    wn: P<Node>,
+    orig_sf: P<SourceFile>,
+    indent: usize,
+    wrapped_idents: &mut FxHashSet<String>,
+    out: &mut String,
+) -> bool {
+    match wn.kind() {
+        Kind::Identifier => {
+            let text = wn.text();
+            wrapped_idents.insert(text.to_owned());
+            out.push_str(text);
+            true
+        }
+        Kind::TrueKeyword => {
+            out.push_str("true");
+            true
+        }
+        Kind::FalseKeyword => {
+            out.push_str("false");
+            true
+        }
+        Kind::NullKeyword => {
+            out.push_str("null");
+            true
+        }
+        Kind::NumericLiteral => {
+            let (Some(pos), Some(end_raw)) = (tpos(wn.pos()), tpos(wn.end())) else {
+                out.push_str(wn.text());
+                return true;
+            };
+            let sf = get_source_file_of_node(wn).unwrap_or(orig_sf);
+            let src = sf.text();
+            let start = skip_js_trivia(src.as_bytes(), pos, end_raw);
+            let end = end_raw.min(src.len());
+            if start >= end || !src.is_char_boundary(start) || !src.is_char_boundary(end) {
+                return false;
+            }
+            let raw = &src[start..end];
+            if raw.contains('_') {
+                return false;
+            }
+            out.push_str(raw);
+            true
+        }
+        Kind::StringLiteral => {
+            let (Some(pos), Some(end_raw)) = (tpos(wn.pos()), tpos(wn.end())) else {
+                if wn
+                    .as_string_literal()
+                    .token_flags()
+                    .intersects(tsrs_ast::TokenFlags::SingleQuote)
+                {
+                    write_single_quoted_js_string(out, wn.text());
+                } else {
+                    write_double_quoted_js_string(out, wn.text());
+                }
+                return true;
+            };
+            let sf = get_source_file_of_node(wn).unwrap_or(orig_sf);
+            let src = sf.text();
+            let start = skip_js_trivia(src.as_bytes(), pos, end_raw);
+            let end = end_raw.min(src.len());
+            if start >= end || !src.is_char_boundary(start) || !src.is_char_boundary(end) {
+                return false;
+            }
+            let raw = &src[start..end];
+            if !(raw.starts_with('\'') || raw.starts_with('"'))
+                || slice_has_non_bmp_or_replacement(raw)
+            {
+                return false;
+            }
+            out.push_str(raw);
+            true
+        }
+        Kind::NoSubstitutionTemplateLiteral => {
+            let (Some(pos), Some(end_raw)) = (tpos(wn.pos()), tpos(wn.end())) else {
+                return false;
+            };
+            let sf = get_source_file_of_node(wn).unwrap_or(orig_sf);
+            let src = sf.text();
+            let start = skip_js_trivia(src.as_bytes(), pos, end_raw);
+            let end = end_raw.min(src.len());
+            if start >= end || !src.is_char_boundary(start) || !src.is_char_boundary(end) {
+                return false;
+            }
+            let raw = &src[start..end];
+            if !raw.starts_with('`') || slice_has_non_bmp_or_replacement(raw) {
+                return false;
+            }
+            out.push_str(raw);
+            true
+        }
+        Kind::ArrayLiteralExpression => {
+            let arr = wn.as_array_literal_expression();
+            let elems = arr.elements().nodes();
+            if elems.is_empty() {
+                out.push_str("[]");
+                return true;
+            }
+            if !arr.multi_line {
+                out.push('[');
+                for (idx, &el) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    if !try_emit_wrapped_ts_node_direct(el, orig_sf, indent, wrapped_idents, out) {
+                        return false;
+                    }
+                }
+                out.push(']');
+                true
+            } else {
+                out.push_str("[\n");
+                for (idx, &el) in elems.iter().enumerate() {
+                    write_indent(out, indent + 1);
+                    if !try_emit_wrapped_ts_node_direct(
+                        el,
+                        orig_sf,
+                        indent + 1,
+                        wrapped_idents,
+                        out,
+                    ) {
+                        return false;
+                    }
+                    if idx + 1 < elems.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                write_indent(out, indent);
+                out.push(']');
+                true
+            }
+        }
+        Kind::ObjectLiteralExpression => {
+            let obj = wn.as_object_literal_expression();
+            let props = obj.properties().nodes();
+            if props.is_empty() {
+                out.push_str("{}");
+                return true;
+            }
+            let multi = obj.multi_line;
+            if multi {
+                out.push_str("{\n");
+            } else {
+                out.push_str("{ ");
+            }
+            for (idx, &prop) in props.iter().enumerate() {
+                if multi {
+                    write_indent(out, indent + 1);
+                } else if idx > 0 {
+                    out.push_str(", ");
+                }
+                let child_indent = if multi { indent + 1 } else { indent };
+                match prop.kind() {
+                    Kind::PropertyAssignment => {
+                        let pa = prop.as_property_assignment();
+                        let name_node = pa.name();
+                        match name_node.kind() {
+                            Kind::Identifier | Kind::PrivateIdentifier => {
+                                out.push_str(name_node.text());
+                            }
+                            Kind::StringLiteral | Kind::NumericLiteral => {
+                                if !try_emit_wrapped_ts_node_direct(
+                                    name_node,
+                                    orig_sf,
+                                    child_indent,
+                                    wrapped_idents,
+                                    out,
+                                ) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                        out.push_str(": ");
+                        if !try_emit_wrapped_ts_node_direct(
+                            pa.initializer(),
+                            orig_sf,
+                            child_indent,
+                            wrapped_idents,
+                            out,
+                        ) {
+                            return false;
+                        }
+                    }
+                    Kind::ShorthandPropertyAssignment => {
+                        let spa = prop.as_shorthand_property_assignment();
+                        if spa.object_assignment_initializer().is_some() {
+                            return false;
+                        }
+                        let name_text = spa.name().text();
+                        wrapped_idents.insert(name_text.to_owned());
+                        out.push_str(name_text);
+                    }
+                    Kind::SpreadAssignment => {
+                        out.push_str("...");
+                        if !try_emit_wrapped_ts_node_direct(
+                            prop.as_spread_assignment().expression(),
+                            orig_sf,
+                            child_indent,
+                            wrapped_idents,
+                            out,
+                        ) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                if multi {
+                    if idx + 1 < props.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+            }
+            if multi {
+                write_indent(out, indent);
+                out.push('}');
+            } else {
+                out.push_str(" }");
+            }
+            true
+        }
+        Kind::PropertyAccessExpression => {
+            let pa = wn.as_property_access_expression();
+            if pa.question_dot_token().is_some() || !is_identifier(pa.name()) {
+                return false;
+            }
+            if !try_emit_wrapped_ts_node_direct(
+                pa.expression(),
+                orig_sf,
+                indent,
+                wrapped_idents,
+                out,
+            ) {
+                return false;
+            }
+            out.push('.');
+            out.push_str(pa.name().text());
+            true
+        }
+        Kind::ParenthesizedExpression => {
+            out.push('(');
+            if !try_emit_wrapped_ts_node_direct(
+                wn.as_parenthesized_expression().expression(),
+                orig_sf,
+                indent,
+                wrapped_idents,
+                out,
+            ) {
+                return false;
+            }
+            out.push(')');
+            true
+        }
+        Kind::CallExpression => {
+            let call = wn.as_call_expression();
+            if call.question_dot_token().is_some() || !wn.type_arguments().is_empty() {
+                return false;
+            }
+            if !try_emit_wrapped_ts_node_direct(
+                call.expression(),
+                orig_sf,
+                indent,
+                wrapped_idents,
+                out,
+            ) {
+                return false;
+            }
+            out.push('(');
+            for (idx, &arg) in call.arguments().nodes().iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if !try_emit_wrapped_ts_node_direct(arg, orig_sf, indent, wrapped_idents, out) {
+                    return false;
+                }
+            }
+            out.push(')');
+            true
+        }
+        Kind::ArrowFunction => {
+            let af = wn.as_arrow_function();
+            let Some(af_body) = af.body() else {
+                return false;
+            };
+            if wn.modifiers().is_some()
+                || !wn.type_parameters().is_empty()
+                || af.type_().is_some()
+                || tsrs_ast::is_block(af_body)
+                || !wn.parameters().is_empty()
+            {
+                return false;
+            }
+            out.push_str("() => ");
+            try_emit_wrapped_ts_node_direct(af_body, orig_sf, indent, wrapped_idents, out)
+        }
+        Kind::SpreadElement => {
+            out.push_str("...");
+            try_emit_wrapped_ts_node_direct(
+                wn.as_spread_element().expression(),
+                orig_sf,
+                indent,
+                wrapped_idents,
+                out,
+            )
+        }
+        _ => false,
     }
 }
 
@@ -1974,7 +2395,13 @@ pub fn try_emit_fast_es2022_ivy_js_direct(
     for mod_name in &prepared.extra_side_effect_imports {
         imports.add_side_effect(mod_name);
     }
-    let mut emitter = DirectJsEmitter::new(prepared.file, ts_options, emit_ctx, imports);
+    let mut emitter = DirectJsEmitter::new(
+        prepared.file,
+        ts_options,
+        Some(emit_ctx),
+        None,
+        imports,
+    );
 
     // Note: `PreparedIvyTransform::splice_ivy_into_lowered_js` visits classes FIRST (registering `i0`
     // for `@angular/core`, `i1` for dependencies, etc.) and `constant_pool.statements` SECOND!
@@ -2135,4 +2562,1737 @@ fn escape_replacement_and_astral_chars_str(js: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone)]
+struct SpanEdit {
+    start: usize,
+    end: usize,
+    order: u32,
+    replacement: String,
+}
+
+impl SpanEdit {
+    #[inline]
+    fn delete(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            order: 10,
+            replacement: String::new(),
+        }
+    }
+
+    #[inline]
+    fn replace(start: usize, end: usize, order: u32, replacement: String) -> Self {
+        Self {
+            start,
+            end,
+            order,
+            replacement,
+        }
+    }
+}
+
+struct SpanImportSpecifier<'a> {
+    is_type_only: bool,
+    local_name: &'a str,
+    raw_slice: &'a str,
+}
+
+enum SpanImportBindings<'a> {
+    None,
+    Namespace(&'a str),
+    Named(Vec<SpanImportSpecifier<'a>>),
+}
+
+struct SpanImportDecl<'a> {
+    stmt: P<Node>,
+    line_del: (usize, usize),
+    tok_start: usize,
+    stmt_end: usize,
+    after_line: usize,
+    is_side_effect: bool,
+    is_type_only_clause: bool,
+    is_deferrable: bool,
+    default_name: Option<&'a str>,
+    bindings: SpanImportBindings<'a>,
+    module_raw: &'a str,
+}
+
+#[inline]
+fn skip_spaces_tabs(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn line_delete_bounds(bytes: &[u8], tok_start: usize, node_end: usize) -> (usize, usize) {
+    let mut bol = tok_start;
+    while bol > 0 && bytes[bol - 1] != b'\n' {
+        bol -= 1;
+    }
+    let clean_prefix = bytes[bol..tok_start]
+        .iter()
+        .all(|&b| b == b' ' || b == b'\t');
+    let after_ws = skip_spaces_tabs(bytes, node_end);
+    if clean_prefix && after_ws < bytes.len() && bytes[after_ws] == b'\n' {
+        (bol, after_ws + 1)
+    } else if clean_prefix && after_ws == bytes.len() {
+        (bol, after_ws)
+    } else {
+        (tok_start, after_ws)
+    }
+}
+
+#[inline]
+fn after_stmt_line(bytes: &[u8], mut end: usize) -> usize {
+    if end < bytes.len() && bytes[end] == b';' {
+        end += 1;
+    }
+    let ws = skip_spaces_tabs(bytes, end);
+    if ws < bytes.len() && bytes[ws] == b'\n' {
+        ws + 1
+    } else {
+        end
+    }
+}
+
+fn find_angle_bracket_span(bytes: &[u8], search_from: usize, nodes: &[P<Node>]) -> Option<(usize, usize)> {
+    let first = *nodes.first()?;
+    let last = *nodes.last()?;
+    let open = skip_js_trivia(bytes, search_from, tpos(first.end())?);
+    if open >= bytes.len() || bytes[open] != b'<' {
+        return None;
+    }
+    let mut close = tpos(last.end())?;
+    close = skip_js_trivia(bytes, close, bytes.len());
+    if close < bytes.len() && bytes[close] == b',' {
+        close = skip_js_trivia(bytes, close + 1, bytes.len());
+    }
+    if close >= bytes.len() || bytes[close] != b'>' {
+        return None;
+    }
+    Some((open, close + 1))
+}
+
+fn find_colon_type_span(bytes: &[u8], search_from: usize, ty_node: P<Node>) -> Option<(usize, usize)> {
+    let ty_end = tpos(ty_node.end())?;
+    let colon = skip_js_trivia(bytes, search_from, ty_end);
+    if colon >= ty_end || bytes[colon] != b':' {
+        return None;
+    }
+    Some((search_from, ty_end))
+}
+
+struct SpanEraseCollector<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    prepared: &'a PreparedIvyTransform,
+    verified_signals: &'a FxHashSet<P<Node>>,
+    const_enum_names: &'a FxHashSet<&'static str>,
+    imported_names: FxHashSet<&'a str>,
+    user_used_idents: FxHashSet<&'a str>,
+    used_i_tokens: FxHashSet<String>,
+    edits: Vec<SpanEdit>,
+}
+
+impl<'a> SpanEraseCollector<'a> {
+    #[inline]
+    fn record_i_token(&mut self, s: &str) {
+        if s.starts_with('i') && s.len() <= 16 {
+            self.used_i_tokens.insert(s.to_owned());
+        }
+    }
+
+    #[inline]
+    fn check_not_const_enum(&self, s: &str) -> Option<()> {
+        if !self.const_enum_names.is_empty() && self.const_enum_names.contains(s) {
+            None
+        } else {
+            Some(())
+        }
+    }
+
+    fn check_binding_name(&mut self, name_node: P<Node>) -> Option<()> {
+        match name_node.kind() {
+            Kind::Identifier => {
+                let t = name_node.text();
+                self.check_not_const_enum(t)?;
+                self.record_i_token(t);
+                if self.imported_names.contains(t) {
+                    return None;
+                }
+                Some(())
+            }
+            Kind::ObjectBindingPattern | Kind::ArrayBindingPattern => {
+                let mut ok = true;
+                name_node.for_each_child(&mut |el| {
+                    if el.kind() == Kind::OmittedExpression {
+                        return false;
+                    }
+                    if el.kind() != Kind::BindingElement {
+                        ok = false;
+                        return true;
+                    }
+                    let Some(bn) = el.name() else {
+                        ok = false;
+                        return true;
+                    };
+                    if let Some(prop_n) = el.as_binding_element().property_name()
+                        && prop_n.kind() == Kind::ComputedPropertyName
+                        && self
+                            .visit_expr(prop_n.as_computed_property_name().expression())
+                            .is_none()
+                    {
+                        ok = false;
+                        return true;
+                    }
+                    if self.check_binding_name(bn).is_none() {
+                        ok = false;
+                        return true;
+                    }
+                    if let Some(init) = el.initializer()
+                        && self.visit_expr(init).is_none()
+                    {
+                        ok = false;
+                        return true;
+                    }
+                    false
+                });
+                ok.then_some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn strip_member_or_param_modifiers(
+        &mut self,
+        owner: P<Node>,
+        is_ctor_param: bool,
+    ) -> Option<()> {
+        let mods = owner.modifier_nodes();
+        if mods.is_empty() {
+            return Some(());
+        }
+        let core_decs = self.prepared.core_decorators_by_decl.get(&owner);
+        for &m in mods {
+            let mk = m.kind();
+            let me = tpos(m.end())?;
+            let ms = skip_js_trivia(self.bytes, tpos(m.pos())?, me);
+            match mk {
+                Kind::Decorator => {
+                    if !core_decs.is_some_and(|set| set.contains(&m)) {
+                        return None;
+                    }
+                    let (ds, de) = line_delete_bounds(self.bytes, ms, me);
+                    self.edits.push(SpanEdit::delete(ds, de));
+                }
+                Kind::PublicKeyword
+                | Kind::PrivateKeyword
+                | Kind::ProtectedKeyword
+                | Kind::ReadonlyKeyword
+                | Kind::OverrideKeyword
+                | Kind::AbstractKeyword => {
+                    if is_ctor_param {
+                        return None;
+                    }
+                    self.edits
+                        .push(SpanEdit::delete(ms, skip_spaces_tabs(self.bytes, me)));
+                }
+                Kind::AsyncKeyword | Kind::StaticKeyword => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn visit_parameters(
+        &mut self,
+        params: &[P<Node>],
+        is_ctor: bool,
+        after_open_paren_hint: Option<usize>,
+    ) -> Option<usize> {
+        let mut last_end = after_open_paren_hint.unwrap_or(0);
+        for (idx, &param) in params.iter().enumerate() {
+            self.strip_member_or_param_modifiers(param, is_ctor)?;
+            let pd = param.as_parameter_declaration();
+            let p_name = pd.name();
+            let param_end = tpos(param.end())?;
+            if idx == 0
+                && let Some(hint) = after_open_paren_hint
+                && (pd.question_token().is_some()
+                    || pd.type_().is_some()
+                    || pd.dot_dot_dot_token().is_some()
+                    || pd.initializer().is_some())
+            {
+                let open_p = skip_js_trivia(self.bytes, hint, param_end);
+                if open_p >= self.bytes.len() || self.bytes[open_p] != b'(' {
+                    return None;
+                }
+            }
+            if p_name.kind() == Kind::Identifier && p_name.text() == "this" {
+                // TypeScript `this: Foo` fake parameter -> bail out so `new_type_eraser_transformer` strips it cleanly!
+                return None;
+            }
+            self.check_binding_name(p_name)?;
+            let name_end = tpos(p_name.end())?;
+            if let Some(ty) = pd.type_() {
+                self.edits.push(SpanEdit::delete(name_end, tpos(ty.end())?));
+            } else if let Some(q) = pd.question_token() {
+                self.edits.push(SpanEdit::delete(name_end, tpos(q.end())?));
+            }
+            if let Some(init) = pd.initializer() {
+                self.visit_expr(init)?;
+            }
+            last_end = param_end;
+        }
+        Some(last_end)
+    }
+
+    fn find_closing_paren_after_params(&self, search_from: usize, limit: usize) -> Option<usize> {
+        let mut i = skip_js_trivia(self.bytes, search_from, limit);
+        if i < limit && self.bytes[i] == b',' {
+            i = skip_js_trivia(self.bytes, i + 1, limit);
+        }
+        if i < limit && self.bytes[i] == b')' {
+            Some(i + 1)
+        } else {
+            None
+        }
+    }
+
+    fn emit_signal_debug_name_edit(&mut self, call_node: P<Node>, debug_name: &str) -> Option<()> {
+        let call = call_node.as_call_expression();
+        let callee = call.expression();
+        let args = call.arguments().nodes();
+        if args.last().is_some_and(|&a| tsrs_ast::is_spread_element(a)) {
+            return Some(());
+        }
+        let is_required_input = if tsrs_ast::is_property_access_expression(callee) {
+            let pa = callee.as_property_access_expression();
+            is_identifier(pa.name())
+                && is_identifier(pa.expression())
+                && pa.name().text() == "required"
+                && matches!(pa.expression().text(), "input" | "model")
+        } else {
+            false
+        };
+        let is_obj_only_def = if is_identifier(callee) {
+            let t = callee.text();
+            t == "resource"
+                || (t == "linkedSignal"
+                    && args
+                        .first()
+                        .is_some_and(|&a| tsrs_ast::is_object_literal_expression(a)))
+        } else {
+            false
+        };
+        let has_no_args = args.is_empty();
+        let config_pos = usize::from(!(has_no_args || is_obj_only_def || is_required_input));
+        let existing_arg = args.get(config_pos).copied();
+
+        let mut quoted_debug_name = String::with_capacity(debug_name.len() + 2);
+        write_double_quoted_js_string(&mut quoted_debug_name, debug_name);
+
+        if let Some(existing) = existing_arg {
+            if !tsrs_ast::is_object_literal_expression(existing) {
+                return Some(());
+            }
+            let props = existing
+                .as_object_literal_expression()
+                .properties()
+                .nodes();
+            let already_has_debug_name = props.iter().any(|&prop| {
+                (tsrs_ast::is_property_assignment(prop)
+                    && prop
+                        .name()
+                        .is_some_and(|n| is_identifier(n) && n.text() == "debugName"))
+                    || (tsrs_ast::is_spread_assignment(prop)
+                        && tsrs_ast::is_parenthesized_expression(
+                            prop.as_spread_assignment().expression(),
+                        )
+                        && tsrs_ast::is_conditional_expression(
+                            prop.as_spread_assignment()
+                                .expression()
+                                .as_parenthesized_expression()
+                                .expression(),
+                        ))
+            });
+            if already_has_debug_name {
+                return Some(());
+            }
+            let open_brace = skip_js_trivia(
+                self.bytes,
+                tpos(existing.pos())?,
+                tpos(existing.end())?,
+            );
+            if open_brace >= self.bytes.len() || self.bytes[open_brace] != b'{' {
+                return None;
+            }
+            let insert_pos = open_brace + 1;
+            let text = if props.is_empty() {
+                format!(
+                    " ...(ngDevMode ? {{ debugName: {quoted_debug_name} }} : /* istanbul ignore next */ {{}}) "
+                )
+            } else {
+                format!(
+                    " ...(ngDevMode ? {{ debugName: {quoted_debug_name} }} : /* istanbul ignore next */ {{}}),"
+                )
+            };
+            self.edits.push(SpanEdit::replace(insert_pos, insert_pos, 20, text));
+        } else {
+            let call_end = tpos(call_node.end())?;
+            if call_end == 0 || self.bytes[call_end - 1] != b')' {
+                return None;
+            }
+            let close_paren = call_end - 1;
+            if let Some(&last_arg) = args.last() {
+                let after_last = skip_js_trivia(self.bytes, tpos(last_arg.end())?, close_paren);
+                let (rep_start, rep_end) = if after_last == close_paren {
+                    (close_paren, close_paren)
+                } else if after_last < close_paren
+                    && self.bytes[after_last] == b','
+                    && skip_js_trivia(self.bytes, after_last + 1, close_paren) == close_paren
+                {
+                    (after_last, close_paren)
+                } else {
+                    // Unexpected trivia before `)` -> let AST fallback handle it.
+                    return None;
+                };
+                let text = format!(
+                    ", /* @ts-ignore */\n...(ngDevMode ? [{{ debugName: {quoted_debug_name} }}] : /* istanbul ignore next */ [])"
+                );
+                self.edits
+                    .push(SpanEdit::replace(rep_start, rep_end, 20, text));
+            } else {
+                let prefix = if has_no_args && !is_required_input {
+                    "undefined, "
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "/* @ts-ignore */\n...(ngDevMode ? [{prefix}{{ debugName: {quoted_debug_name} }}] : /* istanbul ignore next */ [])"
+                );
+                self.edits
+                    .push(SpanEdit::replace(close_paren, close_paren, 20, text));
+            }
+        }
+        Some(())
+    }
+
+    fn visit_member_name(&mut self, name_node: P<Node>) -> Option<()> {
+        match name_node.kind() {
+            Kind::Identifier => {
+                let t = name_node.text();
+                self.record_i_token(t);
+                Some(())
+            }
+            Kind::StringLiteral | Kind::NumericLiteral | Kind::NoSubstitutionTemplateLiteral => {
+                self.record_i_token(name_node.text());
+                let name_end = tpos(name_node.end())?;
+                let start = skip_js_trivia(self.bytes, tpos(name_node.pos())?, name_end);
+                if name_node.kind() == Kind::NumericLiteral
+                    && self.src[start..name_end].contains('_')
+                {
+                    return None;
+                }
+                Some(())
+            }
+            Kind::ComputedPropertyName => {
+                self.visit_expr(name_node.as_computed_property_name().expression())
+            }
+            _ => None,
+        }
+    }
+
+    fn visit_function_like_parts(
+        &mut self,
+        node: P<Node>,
+        after_head: usize,
+        is_ctor: bool,
+        is_arrow: bool,
+    ) -> Option<()> {
+        let mut cursor = after_head;
+        let tps = node.type_parameters();
+        if !tps.is_empty() {
+            let (open_a, close_a) = find_angle_bracket_span(self.bytes, cursor, tps)?;
+            self.edits.push(SpanEdit::delete(open_a, close_a));
+            cursor = close_a;
+        }
+        let body = node.body()?;
+        let body_start = tpos(body.pos())?;
+        let params = node.parameters();
+        let open_paren_opt = {
+            let p = skip_js_trivia(self.bytes, cursor, body_start);
+            (p < body_start && self.bytes[p] == b'(').then_some(p)
+        };
+        if !is_arrow && open_paren_opt.is_none() {
+            return None;
+        }
+        let params_end = if params.is_empty() {
+            open_paren_opt.map_or(cursor, |op| op + 1)
+        } else {
+            self.visit_parameters(params, is_ctor, Some(cursor))?
+        };
+        if let Some(ret_ty) = node.type_node() {
+            let after_close_paren =
+                self.find_closing_paren_after_params(params_end, tpos(ret_ty.end())?)?;
+            let (cs, ce) = find_colon_type_span(self.bytes, after_close_paren, ret_ty)?;
+            self.edits.push(SpanEdit::delete(cs, ce));
+        }
+        if body.kind() == Kind::Block {
+            self.visit_block(body)
+        } else {
+            self.visit_expr(body)
+        }
+    }
+
+    fn visit_block(&mut self, block: P<Node>) -> Option<()> {
+        let mut ok = true;
+        block.for_each_child(&mut |stmt| {
+            if self.visit_stmt(stmt).is_none() {
+                ok = false;
+                return true;
+            }
+            false
+        });
+        ok.then_some(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn visit_stmt(&mut self, stmt: P<Node>) -> Option<()> {
+        let k = stmt.kind();
+        let s_end = tpos(stmt.end())?;
+        let s_tok = skip_js_trivia(self.bytes, tpos(stmt.pos())?, s_end);
+        match k {
+            Kind::InterfaceDeclaration | Kind::TypeAliasDeclaration => {
+                let (ds, de) = line_delete_bounds(self.bytes, s_tok, s_end);
+                self.edits.push(SpanEdit::delete(ds, de));
+                Some(())
+            }
+            Kind::EmptyStatement | Kind::DebuggerStatement => Some(()),
+            Kind::Block => self.visit_block(stmt),
+            Kind::VariableStatement => {
+                let mods = stmt.modifier_nodes();
+                if mods.iter().any(|&m| m.kind() == Kind::DeclareKeyword) {
+                    let (ds, de) = line_delete_bounds(self.bytes, s_tok, s_end);
+                    self.edits.push(SpanEdit::delete(ds, de));
+                    return Some(());
+                }
+                for &m in mods {
+                    if m.kind() != Kind::ExportKeyword {
+                        return None;
+                    }
+                }
+                let decl_list = stmt.as_variable_statement().declaration_list();
+                if decl_list.flags().intersects(tsrs_ast::NodeFlags::Using) {
+                    return None;
+                }
+                for &vd_node in decl_list.as_variable_declaration_list().declarations().nodes() {
+                    let vd = vd_node.as_variable_declaration();
+                    let v_name = vd.name();
+                    self.check_binding_name(v_name)?;
+                    let name_end = tpos(v_name.end())?;
+                    if let Some(ty) = vd.type_() {
+                        self.edits
+                            .push(SpanEdit::delete(name_end, tpos(ty.end())?));
+                    } else if let Some(excl) = vd.exclamation_token() {
+                        self.edits
+                            .push(SpanEdit::delete(name_end, tpos(excl.end())?));
+                    }
+                    if let Some(init) = vd.initializer() {
+                        if self.verified_signals.contains(&init)
+                            && (is_identifier(v_name) || tsrs_ast::is_private_identifier(v_name))
+                        {
+                            self.emit_signal_debug_name_edit(init, v_name.text())?;
+                        }
+                        self.visit_expr(init)?;
+                    }
+                }
+                Some(())
+            }
+            Kind::FunctionDeclaration => {
+                let mods = stmt.modifier_nodes();
+                if mods.iter().any(|&m| m.kind() == Kind::DeclareKeyword) || stmt.body().is_none() {
+                    let (ds, de) = line_delete_bounds(self.bytes, s_tok, s_end);
+                    self.edits.push(SpanEdit::delete(ds, de));
+                    return Some(());
+                }
+                for &m in mods {
+                    if !matches!(
+                        m.kind(),
+                        Kind::ExportKeyword | Kind::DefaultKeyword | Kind::AsyncKeyword
+                    ) {
+                        return None;
+                    }
+                }
+                let fd = stmt.as_function_declaration();
+                let after_head = if let Some(fn_name) = fd.name() {
+                    self.check_binding_name(fn_name)?;
+                    tpos(fn_name.end())?
+                } else {
+                    return None;
+                };
+                self.visit_function_like_parts(stmt, after_head, false, false)
+            }
+            Kind::ExpressionStatement => {
+                let expr = stmt.as_expression_statement().expression();
+                if tsrs_ast::is_binary_expression(expr) {
+                    let bin = expr.as_binary_expression();
+                    if bin.operator_token().kind() == Kind::EqualsToken
+                        && tsrs_ast::is_property_access_expression(bin.left())
+                        && is_identifier(bin.left().as_property_access_expression().name())
+                        && self.verified_signals.contains(&bin.right())
+                    {
+                        let prop_name = bin.left().as_property_access_expression().name().text();
+                        self.emit_signal_debug_name_edit(bin.right(), prop_name)?;
+                    }
+                }
+                self.visit_expr(expr)
+            }
+            Kind::ReturnStatement | Kind::ThrowStatement => {
+                if let Some(e) = stmt.expression() {
+                    self.visit_expr(e)?;
+                }
+                Some(())
+            }
+            Kind::IfStatement => {
+                let ifs = stmt.as_if_statement();
+                self.visit_expr(ifs.expression())?;
+                self.visit_stmt(ifs.then_statement())?;
+                if let Some(el) = ifs.else_statement() {
+                    self.visit_stmt(el)?;
+                }
+                Some(())
+            }
+            Kind::WhileStatement | Kind::DoStatement => {
+                let mut ok = true;
+                stmt.for_each_child(&mut |ch| {
+                    let res = if tsrs_ast::is_statement_but_not_declaration(ch)
+                        || ch.kind() == Kind::Block
+                    {
+                        self.visit_stmt(ch)
+                    } else {
+                        self.visit_expr(ch)
+                    };
+                    if res.is_none() {
+                        ok = false;
+                        return true;
+                    }
+                    false
+                });
+                ok.then_some(())
+            }
+            Kind::ForStatement | Kind::ForOfStatement | Kind::ForInStatement => {
+                let mut ok = true;
+                stmt.for_each_child(&mut |ch| {
+                    if ch.kind() == Kind::AwaitKeyword {
+                        return false;
+                    }
+                    let res = if ch.kind() == Kind::VariableDeclarationList {
+                        if ch.flags().intersects(tsrs_ast::NodeFlags::Using) {
+                            None
+                        } else {
+                            let mut list_ok = true;
+                            for &vd_node in ch.as_variable_declaration_list().declarations().nodes()
+                            {
+                                let vd = vd_node.as_variable_declaration();
+                                if self.check_binding_name(vd.name()).is_none() {
+                                    list_ok = false;
+                                    break;
+                                }
+                                let Some(ne) = tpos(vd.name().end()) else {
+                                    list_ok = false;
+                                    break;
+                                };
+                                if let Some(ty) = vd.type_() {
+                                    let Some(te) = tpos(ty.end()) else {
+                                        list_ok = false;
+                                        break;
+                                    };
+                                    self.edits.push(SpanEdit::delete(ne, te));
+                                } else if let Some(ex) = vd.exclamation_token() {
+                                    let Some(ee) = tpos(ex.end()) else {
+                                        list_ok = false;
+                                        break;
+                                    };
+                                    self.edits.push(SpanEdit::delete(ne, ee));
+                                }
+                                if let Some(init) = vd.initializer()
+                                    && self.visit_expr(init).is_none()
+                                {
+                                    list_ok = false;
+                                    break;
+                                }
+                            }
+                            list_ok.then_some(())
+                        }
+                    } else if tsrs_ast::is_statement_but_not_declaration(ch)
+                        || ch.kind() == Kind::Block
+                    {
+                        self.visit_stmt(ch)
+                    } else {
+                        self.visit_expr(ch)
+                    };
+                    if res.is_none() {
+                        ok = false;
+                        return true;
+                    }
+                    false
+                });
+                ok.then_some(())
+            }
+            Kind::SwitchStatement => {
+                let sw = stmt.as_switch_statement();
+                self.visit_expr(sw.expression())?;
+                let mut ok = true;
+                sw.case_block().for_each_child(&mut |clause| {
+                    clause.for_each_child(&mut |ch| {
+                        let res = if matches!(
+                            ch.kind(),
+                            Kind::InterfaceDeclaration
+                                | Kind::TypeAliasDeclaration
+                                | Kind::VariableStatement
+                                | Kind::FunctionDeclaration
+                                | Kind::Block
+                        ) || tsrs_ast::is_statement_but_not_declaration(ch)
+                        {
+                            self.visit_stmt(ch)
+                        } else {
+                            self.visit_expr(ch)
+                        };
+                        if res.is_none() {
+                            ok = false;
+                            return true;
+                        }
+                        false
+                    });
+                    !ok
+                });
+                ok.then_some(())
+            }
+            Kind::TryStatement => {
+                let tr = stmt.as_try_statement();
+                self.visit_block(tr.try_block())?;
+                if let Some(cc) = tr.catch_clause() {
+                    if let Some(vd_node) = cc.as_catch_clause().variable_declaration() {
+                        let vd = vd_node.as_variable_declaration();
+                        self.check_binding_name(vd.name())?;
+                        if let Some(ty) = vd.type_() {
+                            self.edits.push(SpanEdit::delete(
+                                tpos(vd.name().end())?,
+                                tpos(ty.end())?,
+                            ));
+                        }
+                    }
+                    self.visit_block(cc.as_catch_clause().block())?;
+                }
+                if let Some(fb) = tr.finally_block() {
+                    self.visit_block(fb)?;
+                }
+                Some(())
+            }
+            Kind::BreakStatement | Kind::ContinueStatement => {
+                if stmt.label().is_some() {
+                    return None;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn visit_expr(&mut self, expr: P<Node>) -> Option<()> {
+        match expr.kind() {
+            Kind::Identifier => {
+                let t: &'a str = unsafe { std::mem::transmute::<&str, &'a str>(expr.text()) };
+                self.check_not_const_enum(t)?;
+                self.record_i_token(t);
+                self.user_used_idents.insert(t);
+                Some(())
+            }
+            Kind::TrueKeyword
+            | Kind::FalseKeyword
+            | Kind::NullKeyword
+            | Kind::ThisKeyword
+            | Kind::SuperKeyword
+            | Kind::ImportKeyword => Some(()),
+            Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral => {
+                let t = expr.text();
+                self.check_not_const_enum(t)?;
+                self.record_i_token(t);
+                Some(())
+            }
+            Kind::NumericLiteral => {
+                let expr_end = tpos(expr.end())?;
+                let start = skip_js_trivia(self.bytes, tpos(expr.pos())?, expr_end);
+                if self.src[start..expr_end].contains('_') {
+                    return None;
+                }
+                Some(())
+            }
+            Kind::BigIntLiteral | Kind::RegularExpressionLiteral => Some(()),
+            Kind::TemplateExpression => {
+                let mut ok = true;
+                expr.for_each_child(&mut |ch| {
+                    if ch.kind() == Kind::TemplateHead {
+                        return false;
+                    }
+                    if ch.kind() == Kind::TemplateSpan {
+                        if self
+                            .visit_expr(ch.as_template_span().expression())
+                            .is_none()
+                        {
+                            ok = false;
+                            return true;
+                        }
+                        return false;
+                    }
+                    ok = false;
+                    true
+                });
+                ok.then_some(())
+            }
+            Kind::PropertyAccessExpression => {
+                let pa = expr.as_property_access_expression();
+                self.visit_expr(pa.expression())?;
+                let name = pa.name();
+                if tsrs_ast::is_private_identifier(name) {
+                    return None;
+                }
+                self.record_i_token(name.text());
+                Some(())
+            }
+            Kind::ElementAccessExpression => {
+                let ea = expr.as_element_access_expression();
+                self.visit_expr(ea.expression())?;
+                self.visit_expr(ea.argument_expression())
+            }
+            Kind::CallExpression => {
+                let call = expr.as_call_expression();
+                let callee = call.expression();
+                self.visit_expr(callee)?;
+                let mut after_callee = tpos(callee.end())?;
+                if let Some(qd) = call.question_dot_token() {
+                    after_callee = tpos(qd.end())?;
+                }
+                let targs = expr.type_arguments();
+                if !targs.is_empty() {
+                    let (oa, ca) = find_angle_bracket_span(self.bytes, after_callee, targs)?;
+                    self.edits.push(SpanEdit::delete(oa, ca));
+                }
+                for &arg in call.arguments().nodes() {
+                    self.visit_expr(arg)?;
+                }
+                Some(())
+            }
+            Kind::NewExpression => {
+                let ne = expr.as_new_expression();
+                let callee = ne.expression();
+                self.visit_expr(callee)?;
+                let targs = expr.type_arguments();
+                if !targs.is_empty() {
+                    let (oa, ca) =
+                        find_angle_bracket_span(self.bytes, tpos(callee.end())?, targs)?;
+                    self.edits.push(SpanEdit::delete(oa, ca));
+                }
+                if let Some(args) = ne.arguments() {
+                    for &arg in args.nodes() {
+                        self.visit_expr(arg)?;
+                    }
+                }
+                Some(())
+            }
+            Kind::TaggedTemplateExpression => {
+                let tte = expr.as_tagged_template_expression();
+                let tag = tte.tag();
+                self.visit_expr(tag)?;
+                let targs = expr.type_arguments();
+                if !targs.is_empty() {
+                    let (oa, ca) =
+                        find_angle_bracket_span(self.bytes, tpos(tag.end())?, targs)?;
+                    self.edits.push(SpanEdit::delete(oa, ca));
+                }
+                self.visit_expr(tte.template())
+            }
+            Kind::ParenthesizedExpression => {
+                self.visit_expr(expr.as_parenthesized_expression().expression())
+            }
+            Kind::ArrayLiteralExpression => {
+                for &el in expr.as_array_literal_expression().elements().nodes() {
+                    if el.kind() != Kind::OmittedExpression {
+                        self.visit_expr(el)?;
+                    }
+                }
+                Some(())
+            }
+            Kind::SpreadElement => self.visit_expr(expr.as_spread_element().expression()),
+            Kind::ObjectLiteralExpression => {
+                for &prop in expr.as_object_literal_expression().properties().nodes() {
+                    match prop.kind() {
+                        Kind::PropertyAssignment => {
+                            let pa = prop.as_property_assignment();
+                            self.visit_member_name(pa.name())?;
+                            self.visit_expr(pa.initializer())?;
+                        }
+                        Kind::ShorthandPropertyAssignment => {
+                            let spa = prop.as_shorthand_property_assignment();
+                            if spa.object_assignment_initializer().is_some() {
+                                return None;
+                            }
+                            self.visit_expr(spa.name())?;
+                        }
+                        Kind::SpreadAssignment => {
+                            self.visit_expr(prop.as_spread_assignment().expression())?;
+                        }
+                        Kind::MethodDeclaration => {
+                            if !prop.modifier_nodes().iter().all(|&m| m.kind() == Kind::AsyncKeyword)
+                            {
+                                return None;
+                            }
+                            let md = prop.as_method_declaration();
+                            if md.postfix_token().is_some() {
+                                return None;
+                            }
+                            self.visit_member_name(md.name())?;
+                            self.visit_function_like_parts(
+                                prop,
+                                tpos(md.name().end())?,
+                                false,
+                                false,
+                            )?;
+                        }
+                        Kind::GetAccessor | Kind::SetAccessor => {
+                            if !prop.modifier_nodes().is_empty() {
+                                return None;
+                            }
+                            let m_name = prop.name()?;
+                            self.visit_member_name(m_name)?;
+                            self.visit_function_like_parts(
+                                prop,
+                                tpos(m_name.end())?,
+                                false,
+                                false,
+                            )?;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
+            Kind::ArrowFunction => {
+                for &m in expr.modifier_nodes() {
+                    if m.kind() != Kind::AsyncKeyword {
+                        return None;
+                    }
+                }
+                let start_hint = match expr.modifier_nodes().last() {
+                    Some(&m) => tpos(m.end())?,
+                    None => skip_js_trivia(self.bytes, tpos(expr.pos())?, tpos(expr.end())?),
+                };
+                self.visit_function_like_parts(expr, start_hint, false, true)
+            }
+            Kind::FunctionExpression => {
+                for &m in expr.modifier_nodes() {
+                    if m.kind() != Kind::AsyncKeyword {
+                        return None;
+                    }
+                }
+                let fe = expr.as_function_expression();
+                if fe.asterisk_token().is_some() {
+                    return None;
+                }
+                let after_head = if let Some(fn_name) = fe.name() {
+                    self.check_binding_name(fn_name)?;
+                    tpos(fn_name.end())?
+                } else {
+                    let kw_pos = match expr.modifier_nodes().last() {
+                        Some(&m) => tpos(m.end())?,
+                        None => tpos(expr.pos())?,
+                    };
+                    let fn_kw = skip_js_trivia(self.bytes, kw_pos, tpos(expr.end())?);
+                    if !self.src[fn_kw..].starts_with("function") {
+                        return None;
+                    }
+                    fn_kw + "function".len()
+                };
+                self.visit_function_like_parts(expr, after_head, false, false)
+            }
+            Kind::BinaryExpression => {
+                let bin = expr.as_binary_expression();
+                self.visit_expr(bin.left())?;
+                self.visit_expr(bin.right())
+            }
+            Kind::PrefixUnaryExpression => {
+                self.visit_expr(expr.as_prefix_unary_expression().operand())
+            }
+            Kind::PostfixUnaryExpression => {
+                self.visit_expr(expr.as_postfix_unary_expression().operand())
+            }
+            Kind::ConditionalExpression => {
+                let ce = expr.as_conditional_expression();
+                self.visit_expr(ce.condition())?;
+                self.visit_expr(ce.when_true())?;
+                self.visit_expr(ce.when_false())
+            }
+            Kind::DeleteExpression
+            | Kind::TypeOfExpression
+            | Kind::VoidExpression
+            | Kind::AwaitExpression => self.visit_expr(expr.expression()?),
+            Kind::YieldExpression => {
+                if let Some(inner) = expr.expression() {
+                    self.visit_expr(inner)?;
+                }
+                Some(())
+            }
+            Kind::AsExpression | Kind::SatisfiesExpression | Kind::NonNullExpression => {
+                let inner = expr.expression()?;
+                self.visit_expr(inner)?;
+                self.edits
+                    .push(SpanEdit::delete(tpos(inner.end())?, tpos(expr.end())?));
+                Some(())
+            }
+            Kind::ExpressionWithTypeArguments => {
+                let inner = expr.expression()?;
+                self.visit_expr(inner)?;
+                if !expr.type_arguments().is_empty() {
+                    self.edits
+                        .push(SpanEdit::delete(tpos(inner.end())?, tpos(expr.end())?));
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn visit_top_level_class(&mut self, stmt: P<Node>) -> Option<Option<(&'a str, ScannedClassSpan)>> {
+        let s_end = tpos(stmt.end())?;
+        let s_tok = skip_js_trivia(self.bytes, tpos(stmt.pos())?, s_end);
+        let mods = stmt.modifier_nodes();
+        if mods.iter().any(|&m| m.kind() == Kind::DeclareKeyword) {
+            if self.prepared.class_compilation_map.contains_key(&stmt) {
+                return None;
+            }
+            let (ds, de) = line_delete_bounds(self.bytes, s_tok, s_end);
+            self.edits.push(SpanEdit::delete(ds, de));
+            return Some(None);
+        }
+
+        let to_remove = self
+            .prepared
+            .class_decorators_to_remove
+            .get(&stmt)
+            .map_or(&[][..], Vec::as_slice);
+        for &m in mods {
+            let mk = m.kind();
+            let me = tpos(m.end())?;
+            let ms = skip_js_trivia(self.bytes, tpos(m.pos())?, me);
+            match mk {
+                Kind::Decorator => {
+                    if !to_remove.contains(&m) {
+                        return None;
+                    }
+                    let (ds, de) = line_delete_bounds(self.bytes, ms, me);
+                    self.edits.push(SpanEdit::delete(ds, de));
+                }
+                Kind::AbstractKeyword => {
+                    self.edits
+                        .push(SpanEdit::delete(ms, skip_spaces_tabs(self.bytes, me)));
+                }
+                Kind::ExportKeyword | Kind::DefaultKeyword => {}
+                _ => return None,
+            }
+        }
+
+        let cd = stmt.as_class_declaration();
+        let cls_name_node = cd.name()?;
+        let cls_name: &'a str =
+            unsafe { std::mem::transmute::<&str, &'a str>(cls_name_node.text()) };
+        self.check_binding_name(cls_name_node)?;
+
+        let mut header_cursor = tpos(cls_name_node.end())?;
+        let tps = stmt.type_parameters();
+        if !tps.is_empty() {
+            let (oa, ca) = find_angle_bracket_span(self.bytes, header_cursor, tps)?;
+            self.edits.push(SpanEdit::delete(oa, ca));
+            header_cursor = ca;
+        }
+        if let Some(hcs) = cd.heritage_clauses() {
+            for &hc_node in hcs.nodes() {
+                let hc = hc_node.as_heritage_clause();
+                let hc_end = tpos(hc_node.end())?;
+                if hc.token() == Kind::ImplementsKeyword {
+                    let tok_s = skip_js_trivia(self.bytes, tpos(hc_node.pos())?, hc_end);
+                    let ws_before = if tok_s > header_cursor
+                        && self.bytes[header_cursor..tok_s]
+                            .iter()
+                            .all(|&b| b == b' ' || b == b'\t' || b == b'\n')
+                    {
+                        header_cursor
+                    } else {
+                        tok_s
+                    };
+                    self.edits.push(SpanEdit::delete(ws_before, hc_end));
+                } else if hc.token() == Kind::ExtendsKeyword {
+                    for &ewta in hc.types().nodes() {
+                        let base_expr = ewta.expression()?;
+                        self.visit_expr(base_expr)?;
+                        let targs = ewta.type_arguments();
+                        if !targs.is_empty() {
+                            let (oa, ca) = find_angle_bracket_span(
+                                self.bytes,
+                                tpos(base_expr.end())?,
+                                targs,
+                            )?;
+                            self.edits.push(SpanEdit::delete(oa, ca));
+                        }
+                    }
+                } else {
+                    return None;
+                }
+                header_cursor = hc_end;
+            }
+        }
+
+        if s_end == 0 || self.bytes[s_end - 1] != b'}' {
+            return None;
+        }
+        let close_brace = s_end - 1;
+        let open_brace = skip_js_trivia(self.bytes, header_cursor, close_brace);
+        if open_brace >= close_brace || self.bytes[open_brace] != b'{' {
+            return None;
+        }
+
+        for &member in stmt.members() {
+            let mk = member.kind();
+            let m_end = tpos(member.end())?;
+            let m_tok = skip_js_trivia(self.bytes, tpos(member.pos())?, m_end);
+            match mk {
+                Kind::SemicolonClassElement => {}
+                Kind::IndexSignature => {
+                    let (ds, de) = line_delete_bounds(self.bytes, m_tok, m_end);
+                    self.edits.push(SpanEdit::delete(ds, de));
+                }
+                Kind::PropertyDeclaration => {
+                    let m_mods = member.modifier_nodes();
+                    if m_mods
+                        .iter()
+                        .any(|&m| matches!(m.kind(), Kind::DeclareKeyword | Kind::AbstractKeyword))
+                    {
+                        let (ds, de) = line_delete_bounds(self.bytes, m_tok, m_end);
+                        self.edits.push(SpanEdit::delete(ds, de));
+                        continue;
+                    }
+                    let pd = member.as_property_declaration();
+                    let Some(init) = pd.initializer() else {
+                        // Let TypeScript's type eraser handle uninitialized properties (`useDefineForClassFields` edge cases).
+                        return None;
+                    };
+                    self.strip_member_or_param_modifiers(member, false)?;
+                    let m_name = pd.name();
+                    self.visit_member_name(m_name)?;
+                    let name_end = tpos(m_name.end())?;
+                    if let Some(ty) = pd.type_() {
+                        self.edits
+                            .push(SpanEdit::delete(name_end, tpos(ty.end())?));
+                    } else if let Some(post) = pd.postfix_token() {
+                        self.edits
+                            .push(SpanEdit::delete(name_end, tpos(post.end())?));
+                    }
+                    if self.verified_signals.contains(&init) && is_identifier(m_name) {
+                        self.emit_signal_debug_name_edit(init, m_name.text())?;
+                    }
+                    self.visit_expr(init)?;
+                }
+                Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => {
+                    if member.body().is_none()
+                        || member
+                            .modifier_nodes()
+                            .iter()
+                            .any(|&m| m.kind() == Kind::DeclareKeyword)
+                    {
+                        let (ds, de) = line_delete_bounds(self.bytes, m_tok, m_end);
+                        self.edits.push(SpanEdit::delete(ds, de));
+                        continue;
+                    }
+                    if mk == Kind::MethodDeclaration
+                        && member.as_method_declaration().asterisk_token().is_some()
+                    {
+                        return None;
+                    }
+                    self.strip_member_or_param_modifiers(member, false)?;
+                    let m_name = member.name()?;
+                    self.visit_member_name(m_name)?;
+                    let mut after_name = tpos(m_name.end())?;
+                    if mk == Kind::MethodDeclaration
+                        && let Some(post) = member.as_method_declaration().postfix_token()
+                    {
+                        let post_end = tpos(post.end())?;
+                        self.edits.push(SpanEdit::delete(after_name, post_end));
+                        after_name = post_end;
+                    }
+                    self.visit_function_like_parts(member, after_name, false, false)?;
+                }
+                Kind::Constructor => {
+                    if member.body().is_none() {
+                        let (ds, de) = line_delete_bounds(self.bytes, m_tok, m_end);
+                        self.edits.push(SpanEdit::delete(ds, de));
+                        continue;
+                    }
+                    self.strip_member_or_param_modifiers(member, false)?;
+                    let kw_from = match member.modifier_nodes().last() {
+                        Some(&m) => tpos(m.end())?,
+                        None => m_tok,
+                    };
+                    let ctor_kw = skip_js_trivia(self.bytes, kw_from, m_end);
+                    if !self.src[ctor_kw..].starts_with("constructor") {
+                        return None;
+                    }
+                    self.visit_function_like_parts(
+                        member,
+                        ctor_kw + "constructor".len(),
+                        true,
+                        false,
+                    )?;
+                }
+                _ => return None,
+            }
+        }
+
+        let after_line = after_stmt_line(self.bytes, s_end);
+        Some(Some((
+            cls_name,
+            ScannedClassSpan {
+                open_brace,
+                close_brace,
+                after_line,
+            },
+        )))
+    }
+}
+
+/// Zero-AST-clone ES2022+ ESM JavaScript emitter: walks `prepared.file` (`orig_sf`) **once**
+/// read-only, erasing TypeScript type annotations/modifiers/Angular decorators via exact byte
+/// spans, injecting `ngDevMode` signal `debugName` metadata, eliding unused/type-only/deferrable
+/// imports, and splicing Ivy `import * as i0`, `ConstantPool`, `static ɵfac/ɵcmp`, and
+/// `ɵsetClassMetadata` directly into a single output buffer without allocating `EmitContext`,
+/// `NodeFactory`, `TypeEraserTransformer`, or `tsrs_printer::Printer`!
+///
+/// Automatically returns `None` on any non-standard TypeScript construct so the caller falls back
+/// cleanly to `lower_user_sf_fast_es2022`.
+#[allow(clippy::too_many_lines)]
+pub fn try_emit_es2022_from_orig_sf_spans(
+    prepared: &PreparedIvyTransform,
+    ts_options: P<CompilerOptions>,
+    const_enum_names: &FxHashSet<&'static str>,
+) -> Option<String> {
+    use tsrs_core::{ModuleKind, ScriptTarget};
+
+    if prepared.is_closure_compiler_enabled
+        || ts_options.get_emit_script_target() < ScriptTarget::ES2022
+        || ts_options.use_define_for_class_fields.is_false()
+        || ts_options.emit_decorator_metadata.is_true()
+        || ts_options.verbatim_module_syntax.is_true()
+        || ts_options.remove_comments.is_true()
+        || ts_options.source_map.is_true()
+        || ts_options.inline_source_map.is_true()
+        || ts_options.inline_sources.is_true()
+        || !matches!(
+            ts_options.get_emit_module_kind(),
+            ModuleKind::ES2015 | ModuleKind::ES2020 | ModuleKind::ES2022 | ModuleKind::ES_NEXT
+        )
+    {
+        return None;
+    }
+
+    let orig_sf = prepared.file;
+    if tsrs_ast::is_in_js_file(Some(orig_sf.as_node())) {
+        return None;
+    }
+    let src = orig_sf.text();
+    if src.contains("@fileoverview")
+        || src.contains("@license")
+        || src.contains('\r')
+        || slice_has_non_bmp_or_replacement(src)
+    {
+        return None;
+    }
+
+    if prepared
+        .constant_pool
+        .statements
+        .iter()
+        .any(stmt_contains_unsupported_direct_js)
+    {
+        return None;
+    }
+    for results in prepared.class_compilation_map.values() {
+        for res in results {
+            if res
+                .initializer
+                .as_ref()
+                .is_some_and(expr_contains_unsupported_direct_js)
+                || res
+                    .statements
+                    .iter()
+                    .any(stmt_contains_unsupported_direct_js)
+            {
+                return None;
+            }
+        }
+    }
+
+    let bytes = src.as_bytes();
+    let empty_signals = FxHashSet::default();
+    let verified_signals = prepared
+        .verified_signal_calls
+        .as_ref()
+        .unwrap_or(&empty_signals);
+
+    // Pre-scan top-level `ImportDeclaration`s and check ESM eligibility.
+    let mut imported_names: FxHashSet<&str> = FxHashSet::default();
+    let mut import_decls: Vec<SpanImportDecl<'_>> = Vec::new();
+    let mut has_esm_syntax = false;
+    let mut seen_non_import = false;
+
+    for &stmt in orig_sf.statements().nodes() {
+        let sk = stmt.kind();
+        if matches!(
+            sk,
+            Kind::ExportDeclaration
+                | Kind::ExportAssignment
+                | Kind::ImportEqualsDeclaration
+                | Kind::ModuleDeclaration
+                | Kind::EnumDeclaration
+                | Kind::NamespaceExportDeclaration
+        ) {
+            return None;
+        }
+        if stmt
+            .modifier_nodes()
+            .iter()
+            .any(|&m| m.kind() == Kind::ExportKeyword)
+        {
+            has_esm_syntax = true;
+        }
+        if tsrs_ast::is_import_declaration(stmt) {
+            if seen_non_import {
+                // Non-leading import declaration -> let full AST pipeline handle ordering.
+                return None;
+            }
+            has_esm_syntax = true;
+            let id = stmt.as_import_declaration();
+            if id.attributes().is_some() || !stmt.modifier_nodes().is_empty() {
+                return None;
+            }
+            let mod_spec = id.module_specifier();
+            if !tsrs_ast::is_string_literal(mod_spec) {
+                return None;
+            }
+            let mod_end = tpos(mod_spec.end())?;
+            let mod_start = skip_js_trivia(bytes, tpos(mod_spec.pos())?, mod_end);
+            let module_raw = &src[mod_start..mod_end];
+            let s_end = tpos(stmt.end())?;
+            let s_tok = skip_js_trivia(bytes, tpos(stmt.pos())?, s_end);
+            let line_del = line_delete_bounds(bytes, s_tok, s_end);
+            let after_line = after_stmt_line(bytes, s_end);
+            let is_deferrable = prepared.deferrable_imports.contains(&stmt);
+
+            if let Some(clause) = id.import_clause() {
+                let ic = clause.as_import_clause();
+                let is_type_only_clause = ic.phase_modifier() == Kind::TypeKeyword;
+                let default_name = ic.name().map(|n| n.text());
+                if let Some(dn) = default_name
+                    && !is_deferrable
+                {
+                    imported_names.insert(dn);
+                }
+                let bindings = match ic.named_bindings() {
+                    None => SpanImportBindings::None,
+                    Some(nb) if tsrs_ast::is_namespace_import(nb) => {
+                        let ns_n = nb.as_namespace_import().name().text();
+                        if !is_deferrable {
+                            imported_names.insert(ns_n);
+                        }
+                        SpanImportBindings::Namespace(ns_n)
+                    }
+                    Some(nb) if tsrs_ast::is_named_imports(nb) => {
+                        let elems = nb.as_named_imports().elements().nodes();
+                        let mut specs = Vec::with_capacity(elems.len());
+                        for &el in elems {
+                            let sp = el.as_import_specifier();
+                            let orig_name = sp.property_name().unwrap_or_else(|| sp.name()).text();
+                            if !const_enum_names.is_empty() && const_enum_names.contains(orig_name)
+                            {
+                                return None;
+                            }
+                            let local_name = sp.name().text();
+                            if !is_deferrable {
+                                imported_names.insert(local_name);
+                            }
+                            let el_end = tpos(el.end())?;
+                            let sp_start = skip_js_trivia(bytes, tpos(el.pos())?, el_end);
+                            specs.push(SpanImportSpecifier {
+                                is_type_only: sp.is_type_only(),
+                                local_name,
+                                raw_slice: &src[sp_start..el_end],
+                            });
+                        }
+                        SpanImportBindings::Named(specs)
+                    }
+                    Some(_) => return None,
+                };
+                import_decls.push(SpanImportDecl {
+                    stmt,
+                    line_del,
+                    tok_start: s_tok,
+                    stmt_end: s_end,
+                    after_line,
+                    is_side_effect: false,
+                    is_type_only_clause,
+                    is_deferrable,
+                    default_name,
+                    bindings,
+                    module_raw,
+                });
+            } else {
+                import_decls.push(SpanImportDecl {
+                    stmt,
+                    line_del,
+                    tok_start: s_tok,
+                    stmt_end: s_end,
+                    after_line,
+                    is_side_effect: true,
+                    is_type_only_clause: false,
+                    is_deferrable,
+                    default_name: None,
+                    bindings: SpanImportBindings::None,
+                    module_raw,
+                });
+            }
+        } else {
+            seen_non_import = true;
+        }
+    }
+
+    if !has_esm_syntax {
+        return None;
+    }
+
+    let mut collector = SpanEraseCollector {
+        src,
+        bytes,
+        prepared,
+        verified_signals,
+        const_enum_names,
+        imported_names,
+        user_used_idents: FxHashSet::default(),
+        used_i_tokens: FxHashSet::default(),
+        edits: Vec::with_capacity(32),
+    };
+
+    for imp in &import_decls {
+        collector.record_i_token(imp.stmt.as_import_declaration().module_specifier().text());
+        if let Some(dn) = imp.default_name {
+            collector.record_i_token(dn);
+        }
+        match &imp.bindings {
+            SpanImportBindings::Namespace(ns) => collector.record_i_token(ns),
+            SpanImportBindings::Named(specs) => {
+                for s in specs {
+                    collector.record_i_token(s.local_name);
+                }
+            }
+            SpanImportBindings::None => {}
+        }
+    }
+
+    let mut compiled_classes_ordered: Vec<(
+        &str,
+        ScannedClassSpan,
+        &[super::api::CompileResult],
+    )> = Vec::with_capacity(prepared.class_compilation_map.len());
+    let mut seen_class_names: FxHashSet<&str> = FxHashSet::default();
+
+    for &stmt in orig_sf.statements().nodes() {
+        if tsrs_ast::is_import_declaration(stmt) {
+            continue;
+        }
+        if is_class_declaration(stmt) {
+            if let Some((cls_name, cls_span)) = collector.visit_top_level_class(stmt)? {
+                if !seen_class_names.insert(cls_name) {
+                    return None;
+                }
+                if let Some(results) = prepared.class_compilation_map.get(&stmt) {
+                    compiled_classes_ordered.push((cls_name, cls_span, results.as_slice()));
+                }
+            }
+        } else {
+            collector.visit_stmt(stmt)?;
+        }
+    }
+
+    if compiled_classes_ordered.len() != prepared.class_compilation_map.len() {
+        return None;
+    }
+
+    // Emit Ivy `OutputAst` in a SINGLE pass, checking `wrapped_ts_node_needs_lowering` inline!
+    let mut fast_imports = FastNamespaceImports::from_used_i_tokens(collector.used_i_tokens);
+    for mod_name in &prepared.extra_side_effect_imports {
+        fast_imports.add_side_effect(mod_name);
+    }
+    let mut emitter = DirectJsEmitter::new(
+        orig_sf,
+        ts_options,
+        None,
+        Some(const_enum_names),
+        fast_imports,
+    );
+
+    let mut rendered_classes: Vec<(ScannedClassSpan, String, String)> =
+        Vec::with_capacity(compiled_classes_ordered.len());
+    for (_, cls_span, results) in &compiled_classes_ordered {
+        let mut static_fields_js = String::with_capacity(results.len() * 512);
+        let mut after_stmts_js = String::new();
+        for field in *results {
+            let Some(initializer) = field.initializer.as_ref() else {
+                continue;
+            };
+            static_fields_js.push_str(INDENT_STEP);
+            static_fields_js.push_str("static ");
+            if is_unsafe_object_key(&field.name) {
+                write_double_quoted_js_string(&mut static_fields_js, &field.name);
+            } else {
+                static_fields_js.push_str(&field.name);
+            }
+            static_fields_js.push_str(" = ");
+            emitter.emit_expr(initializer, false, 1, &mut static_fields_js);
+            if emitter.bailed_needs_lowering {
+                return None;
+            }
+            static_fields_js.push_str(";\n");
+
+            for stmt in &field.statements {
+                emitter.emit_stmt(stmt, 0, &mut after_stmts_js);
+                if emitter.bailed_needs_lowering {
+                    return None;
+                }
+            }
+        }
+        rendered_classes.push((*cls_span, static_fields_js, after_stmts_js));
+    }
+
+    let mut const_pool_js = String::with_capacity(prepared.constant_pool.statements.len() * 128);
+    for stmt in &prepared.constant_pool.statements {
+        emitter.emit_stmt(stmt, 0, &mut const_pool_js);
+        if emitter.bailed_needs_lowering {
+            return None;
+        }
+    }
+
+    if !emitter.used_default_imports.is_empty() {
+        return None;
+    }
+
+    let is_ident_used = |name: &str| -> bool {
+        collector.user_used_idents.contains(name) || emitter.wrapped_ident_names.contains(name)
+    };
+
+    // Resolve `ImportDeclaration` elision / specifier pruning and determine `import_insert_offset`.
+    let mut import_insert_offset = if src.starts_with("#!") {
+        bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(src.len(), |idx| idx + 1)
+    } else {
+        0usize
+    };
+
+    let mut edits = collector.edits;
+    for imp in &import_decls {
+        let _ = imp.stmt;
+        if imp.is_deferrable || imp.is_type_only_clause {
+            edits.push(SpanEdit::delete(imp.line_del.0, imp.line_del.1));
+            continue;
+        }
+        if imp.is_side_effect {
+            import_insert_offset = imp.after_line;
+            continue;
+        }
+
+        let keep_default = imp.default_name.filter(|&dn| is_ident_used(dn));
+        match &imp.bindings {
+            SpanImportBindings::None => {
+                if keep_default.is_some() {
+                    import_insert_offset = imp.after_line;
+                } else {
+                    edits.push(SpanEdit::delete(imp.line_del.0, imp.line_del.1));
+                }
+            }
+            SpanImportBindings::Namespace(ns) => {
+                let keep_ns = is_ident_used(ns);
+                match (keep_default, keep_ns) {
+                    (None, false) => {
+                        edits.push(SpanEdit::delete(imp.line_del.0, imp.line_del.1));
+                    }
+                    (Some(_), true) | (None, true) if imp.default_name.is_none() => {
+                        import_insert_offset = imp.after_line;
+                    }
+                    (Some(_), true) => {
+                        import_insert_offset = imp.after_line;
+                    }
+                    (Some(dn), false) => {
+                        let rewritten = format!("import {dn} from {};", imp.module_raw);
+                        edits.push(SpanEdit::replace(
+                            imp.tok_start,
+                            imp.stmt_end,
+                            10,
+                            rewritten,
+                        ));
+                        import_insert_offset = imp.after_line;
+                    }
+                    (None, true) => {
+                        let rewritten = format!("import * as {ns} from {};", imp.module_raw);
+                        edits.push(SpanEdit::replace(
+                            imp.tok_start,
+                            imp.stmt_end,
+                            10,
+                            rewritten,
+                        ));
+                        import_insert_offset = imp.after_line;
+                    }
+                }
+            }
+            SpanImportBindings::Named(specs) => {
+                let kept_specs: Vec<&str> = specs
+                    .iter()
+                    .filter(|s| !s.is_type_only && is_ident_used(s.local_name))
+                    .map(|s| s.raw_slice)
+                    .collect();
+                let all_specs_unchanged = kept_specs.len() == specs.len()
+                    && keep_default.is_some() == imp.default_name.is_some();
+
+                if kept_specs.is_empty() && keep_default.is_none() {
+                    edits.push(SpanEdit::delete(imp.line_del.0, imp.line_del.1));
+                } else if all_specs_unchanged {
+                    import_insert_offset = imp.after_line;
+                } else {
+                    let mut rewritten = String::from("import ");
+                    if let Some(dn) = keep_default {
+                        rewritten.push_str(dn);
+                        if !kept_specs.is_empty() {
+                            rewritten.push_str(", ");
+                        }
+                    }
+                    if !kept_specs.is_empty() {
+                        rewritten.push_str("{ ");
+                        rewritten.push_str(&kept_specs.join(", "));
+                        rewritten.push_str(" }");
+                    }
+                    rewritten.push_str(" from ");
+                    rewritten.push_str(imp.module_raw);
+                    rewritten.push(';');
+                    edits.push(SpanEdit::replace(imp.tok_start, imp.stmt_end, 10, rewritten));
+                    import_insert_offset = imp.after_line;
+                }
+            }
+        }
+    }
+
+    let mut imports_and_pool_js = String::new();
+    if !emitter.imports.is_empty() {
+        emitter.imports.render_imports_block(&mut imports_and_pool_js);
+    }
+    imports_and_pool_js.push_str(&const_pool_js);
+    if !imports_and_pool_js.is_empty() {
+        if import_insert_offset > 0 && bytes[import_insert_offset - 1] != b'\n' {
+            imports_and_pool_js.insert(0, '\n');
+        }
+        edits.push(SpanEdit::replace(
+            import_insert_offset,
+            import_insert_offset,
+            5,
+            imports_and_pool_js,
+        ));
+    }
+
+    // Add Ivy `static ɵfac/ɵcmp` and trailing `ɵsetClassMetadata` edits for each compiled class.
+    for (span, static_js, after_js) in rendered_classes {
+        if !static_js.is_empty() {
+            let interior = &src[span.open_brace + 1..span.close_brace];
+            let has_interior_edits = edits
+                .iter()
+                .any(|e| e.start > span.open_brace && e.end <= span.close_brace);
+            if !has_interior_edits && interior.trim().is_empty() && !interior.contains('\n') {
+                let mut block_rep = String::with_capacity(static_js.len() + 2);
+                block_rep.push('\n');
+                block_rep.push_str(&static_js);
+                block_rep.push('}');
+                edits.push(SpanEdit::replace(
+                    span.open_brace + 1,
+                    span.close_brace + 1,
+                    900,
+                    block_rep,
+                ));
+            } else {
+                edits.push(SpanEdit::replace(
+                    span.close_brace,
+                    span.close_brace,
+                    900,
+                    static_js,
+                ));
+            }
+        }
+        if !after_js.is_empty() {
+            let needs_nl = span.after_line > 0 && bytes[span.after_line - 1] != b'\n';
+            let payload = if needs_nl {
+                format!("\n{after_js}")
+            } else {
+                after_js
+            };
+            edits.push(SpanEdit::replace(span.after_line, span.after_line, 5, payload));
+        }
+    }
+
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then(a.order.cmp(&b.order)).then(a.end.cmp(&b.end)));
+
+    // Verify strict disjointness of all spans; if any overlap ever occurred, bail out cleanly.
+    let mut prev_end = 0usize;
+    let mut extra_bytes = 0usize;
+    for e in &edits {
+        if e.start < prev_end || e.end < e.start || e.end > src.len() {
+            return None;
+        }
+        prev_end = e.end;
+        extra_bytes += e.replacement.len();
+    }
+
+    let mut out = String::with_capacity(src.len() + extra_bytes + 8);
+    let mut cursor = 0usize;
+    for e in edits {
+        if e.start > cursor {
+            out.push_str(&src[cursor..e.start]);
+        }
+        if e.order == 900 && e.start == e.end && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&e.replacement);
+        cursor = e.end;
+    }
+    if cursor < src.len() {
+        out.push_str(&src[cursor..]);
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    if slice_has_non_bmp_or_replacement(&out) {
+        out = escape_replacement_and_astral_chars_str(&out);
+    }
+
+    Some(out)
 }

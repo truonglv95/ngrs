@@ -2,8 +2,9 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/ml_parser/html_tags.ts`
 
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ml_parser::tags::{get_ns_prefix, TagContentType, TagDefinition};
 use crate::schema::{DomElementSchemaRegistry, ElementSchemaRegistry};
@@ -137,7 +138,17 @@ impl TagDefinition for HtmlTagDefinition {
     }
 
     fn is_closed_by_child(&self, name: &str) -> bool {
-        self.is_void || self.closed_by_children.contains(&name.to_ascii_lowercase())
+        if self.is_void {
+            return true;
+        }
+        if self.closed_by_children.is_empty() {
+            return false;
+        }
+        if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.closed_by_children.contains(name)
+        } else {
+            self.closed_by_children.contains(&name.to_ascii_lowercase())
+        }
     }
 
     fn get_content_type(&self, prefix: Option<&str>) -> TagContentType {
@@ -162,7 +173,7 @@ struct TagTable {
 static TAG_TABLE: OnceLock<TagTable> = OnceLock::new();
 
 fn build_tag_table() -> TagTable {
-    let mut defs = HashMap::new();
+    let mut defs = HashMap::default();
 
     // Void elements
     for tag in &[
@@ -409,14 +420,16 @@ fn build_tag_table() -> TagTable {
 pub fn get_html_tag_definition(tag_name: &str) -> &'static HtmlTagDefinition {
     let table = TAG_TABLE.get_or_init(build_tag_table);
 
-    // Try exact match first (for case-sensitive SVG tags like foreignObject)
+    // Try exact match first (for lowercase HTML tags and case-sensitive SVG tags like foreignObject)
     if let Some(def) = table.definitions.get(tag_name) {
         return def;
     }
-    // Then try case-insensitive
-    let lower = tag_name.to_ascii_lowercase();
-    if let Some(def) = table.definitions.get(&lower) {
-        return def;
+    // Only allocate a lowercase copy when `tag_name` actually contains uppercase ASCII letters.
+    if tag_name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = tag_name.to_ascii_lowercase();
+        if let Some(def) = table.definitions.get(&lower) {
+            return def;
+        }
     }
     &table.default
 }

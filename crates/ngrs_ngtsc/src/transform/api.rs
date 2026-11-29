@@ -642,13 +642,16 @@ pub trait DecoratorHandler {
     fn preresolve_components_parallel(&self, _items: &[(ClassDeclaration, &Self::Analysis)]) {}
 
     /// Optional parallel pre-resolution hook computing both component compilation scopes and
-    /// `SelectorMatcher` + `R3TargetBinder` bindings across worker threads.
-    fn preresolve_components_parallel_with_scope(
+    /// `SelectorMatcher` + `R3TargetBinder` bindings (plus optional TCB pre-bindings) across
+    /// worker threads.
+    fn preresolve_components_parallel_with_scope<'r>(
         &self,
         items: &[(ClassDeclaration, &Self::Analysis)],
         par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+        make_ref_emitter: Option<&'r (dyn Fn() -> crate::imports::ReferenceEmitter<'r> + Sync)>,
     ) {
-        let _ = par_scope_reader;
+        let _ = (par_scope_reader, par_tc_scope_reg, make_ref_emitter);
         self.preresolve_components_parallel(items);
     }
 
@@ -674,18 +677,57 @@ pub struct ParallelAnalysisContext<'a> {
     pub reflector: &'a crate::reflection::ParallelProgramReflectionHost,
     pub make_ref_emitter: &'a (dyn Fn() -> crate::imports::ReferenceEmitter<'a> + Sync),
     pub dep_tracker: Option<&'a (dyn crate::partial_evaluator::DependencyTracker + Sync)>,
+    pub par_resource_loader:
+        Option<&'a (dyn crate::annotations::component::ComponentResourceLoader + Sync)>,
     pub can_full_preanalyze: bool,
 }
 
-/// Pre-built factory, class-metadata, and input-transform fields allowing a worker thread to run
-/// `compile_component_from_metadata` and assemble final [`CompileResult`]s on the fly without
-/// retaining all `R3CompiledExpression`s in memory simultaneously.
-pub struct StreamingComponentShell {
-    pub fac: CompileResult,
-    pub class_metadata_stmt: Option<Statement>,
-    pub debug_info_stmt: Option<Statement>,
-    pub input_transform_fields: Vec<CompileResult>,
-    pub deferrable_imports: Option<FxHashSet<P<Node>>>,
+/// Pre-built or deferred factory, class-metadata, and input-transform fields allowing a worker
+/// thread to run `compile_component_from_metadata` and assemble final [`CompileResult`]s on the fly
+/// without retaining all `R3CompiledExpression` and `ɵsetClassMetadata` Output ASTs in memory
+/// simultaneously.
+pub enum StreamingComponentShell {
+    Eager {
+        fac: CompileResult,
+        class_metadata_stmt: Option<Statement>,
+        debug_info_stmt: Option<Statement>,
+        input_transform_fields: Vec<CompileResult>,
+        deferrable_imports: Option<FxHashSet<P<Node>>>,
+    },
+    Deferred {
+        class_metadata: Option<ngrs_compiler::render3::r3_class_metadata_compiler::R3ClassMetadata>,
+        class_debug_info: Option<ngrs_compiler::render3::R3ClassDebugInfo>,
+        input_transform_fields: Vec<CompileResult>,
+        deferrable_imports: Option<FxHashSet<P<Node>>>,
+    },
+}
+
+impl StreamingComponentShell {
+    #[inline]
+    pub fn deferrable_imports(&self) -> Option<&FxHashSet<P<Node>>> {
+        match self {
+            Self::Eager {
+                deferrable_imports, ..
+            }
+            | Self::Deferred {
+                deferrable_imports, ..
+            } => deferrable_imports.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub fn input_transform_fields(&self) -> &[CompileResult] {
+        match self {
+            Self::Eager {
+                input_transform_fields,
+                ..
+            }
+            | Self::Deferred {
+                input_transform_fields,
+                ..
+            } => input_transform_fields,
+        }
+    }
 }
 
 /// Thread-safe component compilation inputs extracted on the main thread for parallel 75-phase
@@ -824,10 +866,12 @@ pub trait DynDecoratorHandler {
         prior_resolution: &TraitData,
     ) -> bool;
     fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
-    fn preresolve_components_parallel_with_scope_erased(
+    fn preresolve_components_parallel_with_scope_erased<'r>(
         &self,
         items: &[(ClassDeclaration, TraitData)],
         par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+        make_ref_emitter: Option<&'r (dyn Fn() -> crate::imports::ReferenceEmitter<'r> + Sync)>,
     );
     fn prebind_typecheck_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]);
     fn prebind_typecheck_parallel_with_scope_erased(
@@ -1092,13 +1136,15 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
     }
 
     fn preresolve_components_parallel_erased(&self, items: &[(ClassDeclaration, TraitData)]) {
-        self.preresolve_components_parallel_with_scope_erased(items, None);
+        self.preresolve_components_parallel_with_scope_erased(items, None, None, None);
     }
 
-    fn preresolve_components_parallel_with_scope_erased(
+    fn preresolve_components_parallel_with_scope_erased<'r>(
         &self,
         items: &[(ClassDeclaration, TraitData)],
         par_scope_reader: Option<&(dyn crate::scope::ComponentScopeReader + Sync)>,
+        par_tc_scope_reg: Option<&(dyn crate::scope::TypeCheckScopeLookup + Sync)>,
+        make_ref_emitter: Option<&'r (dyn Fn() -> crate::imports::ReferenceEmitter<'r> + Sync)>,
     ) {
         if items.is_empty() {
             return;
@@ -1115,6 +1161,8 @@ impl<H: DecoratorHandler> DynDecoratorHandler for H {
                 self,
                 &typed_items,
                 par_scope_reader,
+                par_tc_scope_reg,
+                make_ref_emitter,
             );
         }
     }

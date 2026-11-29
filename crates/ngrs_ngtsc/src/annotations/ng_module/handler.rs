@@ -2011,11 +2011,47 @@ fn decorator_to_metadata(
     obj
 }
 
+fn node_contains_any_identifier(node: P<Node>, names: &IndexSet<String>) -> bool {
+    if is_identifier(node) {
+        return names.contains(node.text());
+    }
+    if matches!(
+        node.kind(),
+        Kind::StringLiteral
+            | Kind::NumericLiteral
+            | Kind::BigIntLiteral
+            | Kind::NoSubstitutionTemplateLiteral
+            | Kind::RegularExpressionLiteral
+            | Kind::TrueKeyword
+            | Kind::FalseKeyword
+            | Kind::NullKeyword
+    ) {
+        return false;
+    }
+    if let (Some(pos), Some(end)) = (node.pos().source_offset(), node.end().source_offset())
+        && let Some(sf) = get_source_file(node)
+        && let Some(slice) = sf.text().get(pos as usize..end as usize)
+    {
+        if !names.iter().any(|n| slice.contains(n.as_str())) {
+            return false;
+        }
+    }
+    let mut found = false;
+    node.for_each_child(&mut |child| {
+        if node_contains_any_identifier(child, names) {
+            found = true;
+            return true;
+        }
+        false
+    });
+    found
+}
+
 /// Recursively clones any `Identifier` descendant whose text is in `names` as a fresh synthetic
 /// `Identifier` node, stripping original AST symbol bindings so TypeScript's emitter / import
 /// elision does not retain stale references.
 pub fn remove_identifier_references(node: P<Node>, names: &IndexSet<String>) -> P<Node> {
-    if names.is_empty() {
+    if names.is_empty() || !node_contains_any_identifier(node, names) {
         return node;
     }
     let factory = NodeFactory::default();

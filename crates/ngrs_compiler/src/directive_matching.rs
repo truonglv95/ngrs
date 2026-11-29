@@ -222,7 +222,9 @@ impl CssSelector {
         prop_name: &str,
         is_attribute: bool,
     ) -> Vec<SecurityContext> {
-        let all_known_elements = registry.all_known_element_names();
+        if !registry.has_non_none_security_context(prop_name, is_attribute) {
+            return vec![SecurityContext::None];
+        }
         let mut element_names: Vec<String> = match self.element.as_deref() {
             Some(el) if !el.is_empty() && el != "*" => {
                 let mut names = vec![el.to_string()];
@@ -237,22 +239,24 @@ impl CssSelector {
                 }
                 names
             }
-            _ => all_known_elements,
+            _ => registry.all_known_element_names(),
         };
 
-        let not_element_names: HashSet<String> = self
-            .not_selectors
-            .iter()
-            .filter(|sel| sel.is_element_selector())
-            .filter_map(|sel| sel.element.as_deref().map(str::to_lowercase))
-            .collect();
+        if !self.not_selectors.is_empty() {
+            let not_element_names: HashSet<String> = self
+                .not_selectors
+                .iter()
+                .filter(|sel| sel.is_element_selector())
+                .filter_map(|sel| sel.element.as_deref().map(str::to_lowercase))
+                .collect();
 
-        if !not_element_names.is_empty() {
-            element_names.retain(|el_name| {
-                let lower = el_name.to_lowercase();
-                !not_element_names.contains(&lower)
-                    && !not_element_names.contains(split_ns_name(&lower).1)
-            });
+            if !not_element_names.is_empty() {
+                element_names.retain(|el_name| {
+                    let lower = el_name.to_lowercase();
+                    !not_element_names.contains(&lower)
+                        && !not_element_names.contains(split_ns_name(&lower).1)
+                });
+            }
         }
 
         let mut ctxs: Vec<SecurityContext> = element_names
@@ -277,6 +281,9 @@ pub fn calc_possible_security_contexts(
     prop_name: &str,
     is_attribute: bool,
 ) -> Vec<SecurityContext> {
+    if !registry.has_non_none_security_context(prop_name, is_attribute) {
+        return vec![SecurityContext::None];
+    }
     let (namespace_key, base_selector) = match selector {
         Some(sel) => {
             let (ns, base) = split_ns_name(sel);
@@ -296,9 +303,10 @@ pub fn calc_possible_security_contexts(
         }
     };
 
-    let all_known_elements = registry.all_known_element_names();
+    let mut all_known_elements_lazy: Option<Vec<String>> = None;
     let mut ctxs: Vec<SecurityContext> = match base_selector {
-        None => all_known_elements
+        None => registry
+            .all_known_element_names()
             .iter()
             .map(|e| name_to_context(e))
             .collect(),
@@ -320,22 +328,30 @@ pub fn calc_possible_security_contexts(
                             }
                             names
                         }
-                        _ => all_known_elements.clone(),
+                        _ => all_known_elements_lazy
+                            .get_or_insert_with(|| registry.all_known_element_names())
+                            .clone(),
                     };
 
-                    let not_element_names: HashSet<String> = sel
-                        .not_selectors
-                        .iter()
-                        .filter(|s| s.is_element_selector())
-                        .filter_map(|s| s.element.as_deref().map(str::to_lowercase))
-                        .collect();
-
-                    for el_name in element_names {
-                        let lower = el_name.to_lowercase();
-                        if !not_element_names.contains(&lower)
-                            && !not_element_names.contains(split_ns_name(&lower).1)
-                        {
+                    if sel.not_selectors.is_empty() {
+                        for el_name in element_names {
                             list.push(name_to_context(&el_name));
+                        }
+                    } else {
+                        let not_element_names: HashSet<String> = sel
+                            .not_selectors
+                            .iter()
+                            .filter(|s| s.is_element_selector())
+                            .filter_map(|s| s.element.as_deref().map(str::to_lowercase))
+                            .collect();
+
+                        for el_name in element_names {
+                            let lower = el_name.to_lowercase();
+                            if !not_element_names.contains(&lower)
+                                && !not_element_names.contains(split_ns_name(&lower).1)
+                            {
+                                list.push(name_to_context(&el_name));
+                            }
                         }
                     }
                 }

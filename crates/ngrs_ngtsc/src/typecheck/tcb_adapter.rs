@@ -23,8 +23,8 @@ use ngrs_compiler::render3::view::t2_api::{
 };
 use ngrs_compiler::typecheck::api::{
     BaseInputsCache as TcbBaseInputsCache, TcbComponentMetadata, TcbDirectiveMetadata,
-    TcbInputMapping, TcbPipeMetadata, TcbReferenceKey, TcbReferenceMetadata,
-    TcbTypeCheckBlockMetadata, TcbTypeParameter, TypeCheckId,
+    TcbDirectiveMetadataInner, TcbInputMapping, TcbPipeMetadata, TcbReferenceKey,
+    TcbReferenceMetadata, TcbTypeCheckBlockMetadata, TcbTypeParameter, TypeCheckId,
 };
 use ngrs_compiler::typecheck::ops::TcbGenericContextBehavior;
 use rustc_hash::FxHashMap;
@@ -373,7 +373,7 @@ impl AdapterCtx<'_, '_> {
         });
         let has_ng_field_directive = has_ng_field_directive_member(dir.r#ref.node.node);
 
-        let tcb_dir = TcbDirectiveMetadata {
+        let tcb_dir = TcbDirectiveMetadata::new(TcbDirectiveMetadataInner {
             r#ref: dir_tcb_ref,
             name: dir.name.clone(),
             selector: dir.selector.clone(),
@@ -401,7 +401,7 @@ impl AdapterCtx<'_, '_> {
             ng_content_selectors: dir.ng_content_selectors.clone(),
             animation_trigger_names: dir.animation_trigger_names.clone(),
             base_inputs_cache: TcbBaseInputsCache::new(),
-        };
+        });
 
         if dir.match_source == ngrs_compiler::render3::view::t2_api::MatchSource::Selector {
             self.dir_cache.insert(cache_key, tcb_dir.clone());
@@ -531,12 +531,17 @@ impl RecursiveVisitor for TargetPrepopulator<'_, '_, '_> {
     }
 }
 
-/// Pre-extracted thread-safe inputs allowing [`TargetPrepopulator`] (`walk_nodes`) to run on Rayon
-/// worker threads inside `ParallelShimJob::run` (and drop [`AdaptedBoundTarget`] immediately after
-/// `generate_type_check_block` instead of retaining all 500 [`BucketStore`]s simultaneously).
+/// Pre-extracted thread-safe inputs allowing [`TargetPrepopulator`] (`walk_nodes`) and optionally
+/// full [`prepare_deferred_tcb_block_metadata`] to run on Rayon worker threads inside
+/// `ParallelShimJob::run`.
 pub enum DeferredAdaptedTcbBundle {
     Ready(Box<AdaptedTcbBlockBundle>),
     Deferred(Box<PreparedTcbBlockBundle>),
+    Unprepared {
+        meta: TypeCheckBlockMetadata,
+        behavior: TcbGenericContextBehavior,
+        shim_dir: String,
+    },
 }
 
 pub struct PreparedTcbBlockBundle {
@@ -558,13 +563,47 @@ impl DeferredAdaptedTcbBundle {
         match self {
             Self::Ready(b) => &b.id,
             Self::Deferred(p) => &p.id,
+            Self::Unprepared { meta, .. } => &meta.id,
         }
     }
 
-    pub fn into_adapted(self) -> AdaptedTcbBlockBundle {
+    pub fn into_adapted_with_env(
+        self,
+        ref_: &Reference<ClassDeclaration>,
+        env: &mut Environment<'_>,
+        reflector: &dyn ReflectionHost,
+        shared_cache: &mut SharedTcbAdapterCache,
+    ) -> AdaptedTcbBlockBundle {
         match self {
             Self::Ready(b) => *b,
             Self::Deferred(p) => p.build_adapted(),
+            Self::Unprepared {
+                meta,
+                behavior,
+                shim_dir,
+            } => {
+                let shim_dir_id = shared_cache.intern_shim_dir(&shim_dir);
+                prepare_deferred_tcb_block_metadata(
+                    ref_,
+                    &meta,
+                    env,
+                    reflector,
+                    behavior,
+                    shim_dir_id,
+                    shared_cache,
+                )
+                .into_adapted_prepared()
+            }
+        }
+    }
+
+    pub fn into_adapted_prepared(self) -> AdaptedTcbBlockBundle {
+        match self {
+            Self::Ready(b) => *b,
+            Self::Deferred(p) => p.build_adapted(),
+            Self::Unprepared { .. } => {
+                panic!("Unprepared bundle requires into_adapted_with_env")
+            }
         }
     }
 }
@@ -723,18 +762,43 @@ impl PreparedTcbBlockBundle {
     }
 }
 
-/// Cross-component cache shared across a whole [`super::context::TypeCheckContextImpl`] pass so
-/// shared directives (`HighlightDirective`, `RouterOutlet`, etc.) and pipes (`UpperCasePipe`,
-/// `DecimalPipe`, etc.) imported from the same directory aren't re-emitted and re-adapted
-/// hundreds of times on the main thread.
+/// Sentinel directory ID used to share external module references (`@angular/core`, `@angular/common`,
+/// etc.) globally across all directories in a [`SharedTcbAdapterCache`].
+pub const EXTERNAL_SHIM_DIR_ID: u32 = u32::MAX;
+
+/// Cross-component cache shared across a [`super::context::TypeCheckContextImpl`] pass (or Rayon
+/// worker chunk) so shared directives (`HighlightDirective`, `RouterOutlet`, etc.) and pipes
+/// (`UpperCasePipe`, `DecimalPipe`, etc.) aren't re-emitted and re-adapted hundreds of times.
 #[derive(Default)]
 pub struct SharedTcbAdapterCache {
-    pub can_ref_cache: FxHashMap<(NodeId, String), bool>,
-    pub ref_cache: FxHashMap<(NodeId, String), TcbReferenceMetadata>,
-    pub dir_cache: FxHashMap<(NodeId, String), TcbDirectiveMetadata>,
+    pub shim_dir_ids: FxHashMap<String, u32>,
+    pub can_ref_cache: FxHashMap<(NodeId, u32), bool>,
+    pub ref_cache: FxHashMap<(NodeId, u32), TcbReferenceMetadata>,
+    pub dir_cache: FxHashMap<(NodeId, u32), TcbDirectiveMetadata>,
 }
 
-/// Fast main-thread preparation for parallel shim rendering: converts only the unique directives in
+impl SharedTcbAdapterCache {
+    #[inline]
+    pub fn intern_shim_dir(&mut self, shim_dir: &str) -> u32 {
+        if let Some(&id) = self.shim_dir_ids.get(shim_dir) {
+            return id;
+        }
+        let next = self.shim_dir_ids.len() as u32;
+        self.shim_dir_ids.insert(shim_dir.to_owned(), next);
+        next
+    }
+
+    #[inline]
+    pub fn key_for_ref(ref_: &Reference<ClassDeclaration>, shim_dir_id: u32) -> (NodeId, u32) {
+        if ref_.owned_by_module_guess().is_some() {
+            (ref_.node.id, EXTERNAL_SHIM_DIR_ID)
+        } else {
+            (ref_.node.id, shim_dir_id)
+        }
+    }
+}
+
+/// Fast preparation for parallel shim rendering: converts only the unique directives in
 /// `used_directives` and defers the full template [`TargetPrepopulator`] walk to Rayon workers
 /// whenever no host bindings or `hostDirectives` alias remappings are present.
 pub fn prepare_deferred_tcb_block_metadata(
@@ -743,7 +807,7 @@ pub fn prepare_deferred_tcb_block_metadata(
     env: &mut Environment<'_>,
     reflector: &dyn ReflectionHost,
     generic_context_behavior: TcbGenericContextBehavior,
-    shim_dir: &str,
+    shim_dir_id: u32,
     shared_cache: &mut SharedTcbAdapterCache,
 ) -> DeferredAdaptedTcbBundle {
     let orig_target = meta.bound_target.target();
@@ -763,7 +827,7 @@ pub fn prepare_deferred_tcb_block_metadata(
         )));
     }
 
-    let comp_ref_key = (ref_.node.id, shim_dir.to_owned());
+    let comp_ref_key = SharedTcbAdapterCache::key_for_ref(ref_, shim_dir_id);
     let component_tcb_ref = if let Some(cached) = shared_cache.ref_cache.get(&comp_ref_key) {
         cached.clone()
     } else {
@@ -793,7 +857,7 @@ pub fn prepare_deferred_tcb_block_metadata(
             && d.match_source == ngrs_compiler::render3::view::t2_api::MatchSource::Selector
             && d.inputs.iter().all(|i| i.transform.is_none());
         if shareable {
-            let key = (d.r#ref.node.id, shim_dir.to_owned());
+            let key = SharedTcbAdapterCache::key_for_ref(&d.r#ref, shim_dir_id);
             if let Some(cached) = shared.dir_cache.get(&key) {
                 return cached.clone();
             }
@@ -804,7 +868,7 @@ pub fn prepare_deferred_tcb_block_metadata(
             if ctx.env.emit_env.fatal_errors.is_empty() {
                 shared
                     .ref_cache
-                    .entry(key.clone())
+                    .entry(key)
                     .or_insert_with(|| converted.r#ref.clone());
                 shared.dir_cache.insert(key, converted.clone());
             }
@@ -838,7 +902,7 @@ pub fn prepare_deferred_tcb_block_metadata(
             if let Some(pipe) = pipe_map.get(&pipe_name)
                 && let Some(name) = &pipe.name
             {
-                let p_key = (pipe.r#ref.node.id, shim_dir.to_owned());
+                let p_key = SharedTcbAdapterCache::key_for_ref(&pipe.r#ref, shim_dir_id);
                 let pipe_ref = if let Some(cached) = shared_cache.ref_cache.get(&p_key) {
                     cached.clone()
                 } else {
@@ -1130,9 +1194,9 @@ fn extract_reference_metadata(
         ReferenceEmitResult::Emitted(EmittedReference { expression, .. }) => match expression {
             Expression::External(ext) => {
                 if let Some(ext_name) = ext.value.name {
-                    name = ext_name;
+                    name = ext_name.into_owned();
                 }
-                module_name = ext.value.module_name;
+                module_name = ext.value.module_name.map(std::borrow::Cow::into_owned);
                 is_local = false;
             }
             Expression::WrappedNode(wrapped) => {

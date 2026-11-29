@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::directive_matching::{CssSelector, SelectorMatcher, SelectorlessMatcher};
 use crate::expression_parser::ast::{
-    AST, BindingPipe, PropertyRead, RecursiveAstVisitor, SafePropertyRead, walk_ast,
+    AST, BindingPipe, PropertyRead, RecursiveAstVisitor, SafePropertyRead,
 };
 use crate::expression_parser::{Lexer, Parser};
 use crate::ml_parser::html_parser::HtmlParser;
@@ -239,7 +239,8 @@ struct ScopeId(usize);
 #[derive(Debug, Clone)]
 struct ScopeData {
     parent: Option<ScopeId>,
-    root_node: Option<ScopedNode>,
+    root_key: Option<TaggedSpanKey>,
+    deferred_block: Option<DeferredBlock>,
     named_entities: IndexMap<String, TemplateEntity>,
     element_like_in_scope: FxHashSet<TaggedSpanKey>,
     child_scopes: IndexMap<TaggedSpanKey, ScopeId>,
@@ -258,19 +259,29 @@ enum ScopeInput<'a> {
 }
 
 impl ScopeArena {
-    fn alloc(&mut self, parent: Option<ScopeId>, root_node: Option<ScopedNode>) -> ScopeId {
+    fn alloc(
+        &mut self,
+        parent: Option<ScopeId>,
+        root_key: Option<TaggedSpanKey>,
+        root_node: Option<&ScopedNode>,
+    ) -> ScopeId {
+        let deferred_block = match root_node {
+            Some(ScopedNode::DeferredBlock(d)) => Some(d.clone()),
+            _ => None,
+        };
         let is_deferred = if let Some(parent_id) = parent
             && self.scopes[parent_id.0].is_deferred
         {
             true
         } else {
-            matches!(root_node, Some(ScopedNode::DeferredBlock(_)))
+            deferred_block.is_some()
         };
 
         let id = ScopeId(self.scopes.len());
         self.scopes.push(ScopeData {
             parent,
-            root_node,
+            root_key,
+            deferred_block,
             named_entities: IndexMap::new(),
             element_like_in_scope: FxHashSet::default(),
             child_scopes: IndexMap::new(),
@@ -281,7 +292,7 @@ impl ScopeArena {
 
     fn apply(input: ScopeInput<'_>) -> (Self, ScopeId) {
         let mut arena = Self::default();
-        let root_id = arena.alloc(None, None);
+        let root_id = arena.alloc(None, None, None);
         {
             let mut builder = ScopeBuilder {
                 arena: &mut arena,
@@ -317,7 +328,7 @@ impl ScopeArena {
         let mut current = Some(scope_id);
         while let Some(id) = current {
             let data = &self.scopes[id.0];
-            if let Some(ScopedNode::DeferredBlock(block)) = &data.root_node {
+            if let Some(block) = &data.deferred_block {
                 blocks.push(block.clone());
             }
             current = data.parent;
@@ -438,14 +449,13 @@ impl ScopeBuilder<'_> {
 
     fn ingest_scoped_node(&mut self, node: ScopedNode) {
         let key = TaggedSpanKey::from_scoped(&node);
-        let child_id = self.arena.alloc(Some(self.current), Some(node));
-        let scoped_clone = self.arena.scopes[child_id.0].root_node.clone().unwrap();
+        let child_id = self.arena.alloc(Some(self.current), Some(key), Some(&node));
         {
             let mut child_builder = ScopeBuilder {
                 arena: self.arena,
                 current: child_id,
             };
-            child_builder.ingest(ScopeInput::Scoped(&scoped_clone));
+            child_builder.ingest(ScopeInput::Scoped(&node));
         }
         self.arena.scopes[self.current.0]
             .child_scopes
@@ -594,42 +604,27 @@ impl Visitor for ScopeBuilder<'_> {
 
 fn extract_scoped_node_entities(
     arena: &ScopeArena,
-    root_id: ScopeId,
+    _root_id: ScopeId,
     root_entities: &mut Vec<TemplateEntity>,
     scoped_entities: &mut FxHashMap<TaggedSpanKey, Vec<TemplateEntity>>,
 ) {
-    fn compute_for_scope(
-        arena: &ScopeArena,
-        id: ScopeId,
-        cache: &mut FxHashMap<ScopeId, IndexMap<String, TemplateEntity>>,
-    ) -> IndexMap<String, TemplateEntity> {
-        if let Some(existing) = cache.get(&id) {
-            return existing.clone();
-        }
-        let scope = &arena.scopes[id.0];
-        let mut entities = if let Some(parent_id) = scope.parent {
-            compute_for_scope(arena, parent_id, cache)
-        } else {
-            IndexMap::new()
+    let len = arena.scopes.len();
+    let mut computed: Vec<IndexMap<String, TemplateEntity>> = Vec::with_capacity(len);
+    for idx in 0..len {
+        let scope = &arena.scopes[idx];
+        let mut entities = match scope.parent {
+            Some(parent_id) => computed[parent_id.0].clone(),
+            None => IndexMap::new(),
         };
         for (k, v) in &scope.named_entities {
             entities.insert(k.clone(), v.clone());
         }
-        cache.insert(id, entities.clone());
-        entities
+        computed.push(entities);
     }
 
-    let mut cache: FxHashMap<ScopeId, IndexMap<String, TemplateEntity>> = FxHashMap::default();
-
-    let mut stack = vec![root_id];
-    while let Some(id) = stack.pop() {
-        for &child_id in arena.scopes[id.0].child_scopes.values() {
-            stack.push(child_id);
-        }
-        let map = compute_for_scope(arena, id, &mut cache);
+    for (idx, map) in computed.into_iter().enumerate() {
         let list: Vec<TemplateEntity> = map.into_values().collect();
-        if let Some(scoped_node) = &arena.scopes[id.0].root_node {
-            let key = TaggedSpanKey::from_scoped(scoped_node);
+        if let Some(key) = arena.scopes[idx].root_key {
             scoped_entities.insert(key, list);
         } else {
             *root_entities = list;
@@ -1279,7 +1274,8 @@ impl<'a> TemplateBinder<'a> {
                 }
                 ScopedNode::DeferredBlock(deferred) => {
                     assert!(
-                        self.arena.scopes[self.scope_id.0].root_node.as_ref() == Some(scoped),
+                        self.arena.scopes[self.scope_id.0].deferred_block.as_ref()
+                            == Some(deferred),
                         "Assertion error: resolved incorrect scope for deferred block"
                     );
                     self.defer_blocks.push((deferred.clone(), self.scope_id));
@@ -1356,32 +1352,7 @@ impl<'a> TemplateBinder<'a> {
     }
 
     fn ingest_scoped_node(&mut self, node: ScopedNode) {
-        let child_scope_id = self.arena.get_child_scope(self.scope_id, &node);
-        let scoped_copy = node.clone();
-        let mut child_binder = TemplateBinder {
-            arena: self.arena,
-            scope_id: child_scope_id,
-            root_node: Some(node),
-            level: self.level + 1,
-            expressions: self.expressions,
-            symbols: self.symbols,
-            nesting_level: self.nesting_level,
-            used_pipes: self.used_pipes,
-            eager_pipes: self.eager_pipes,
-            defer_blocks: self.defer_blocks,
-            pipes: self.pipes,
-        };
-        child_binder.ingest(ScopeInput::Scoped(&scoped_copy));
-    }
-
-    fn maybe_map(&mut self, ast_node: AST, receiver: &AST, name: &str) {
-        if !matches!(receiver, AST::ImplicitReceiver(_)) {
-            return;
-        }
-        if let Some(target) = self.arena.lookup(self.scope_id, name) {
-            self.expressions
-                .insert(ExprSpanKey::from_ast(&ast_node), ast_node, target.clone());
-        }
+        self.ingest_scoped_node_ref(node);
     }
 }
 
@@ -1586,30 +1557,68 @@ impl Visitor for TemplateBinder<'_> {
     }
 }
 
+impl TemplateBinder<'_> {
+    #[inline]
+    fn ingest_scoped_node_ref(&mut self, node: ScopedNode) {
+        let child_scope_id = self.arena.get_child_scope(self.scope_id, &node);
+        let mut child_binder = TemplateBinder {
+            arena: self.arena,
+            scope_id: child_scope_id,
+            root_node: Some(node),
+            level: self.level + 1,
+            expressions: self.expressions,
+            symbols: self.symbols,
+            nesting_level: self.nesting_level,
+            used_pipes: self.used_pipes,
+            eager_pipes: self.eager_pipes,
+            defer_blocks: self.defer_blocks,
+            pipes: self.pipes,
+        };
+        let root_copy = child_binder.root_node.clone().unwrap();
+        child_binder.ingest(ScopeInput::Scoped(&root_copy));
+    }
+}
+
 impl RecursiveAstVisitor for TemplateBinder<'_> {
     fn visit_pipe(&mut self, ast: &BindingPipe) {
-        self.used_pipes.insert(ast.name.clone());
-        if !self.arena.scopes[self.scope_id.0].is_deferred {
+        if !self.used_pipes.contains(&ast.name) {
+            self.used_pipes.insert(ast.name.clone());
+        }
+        let is_deferred = self.arena.scopes[self.scope_id.0].is_deferred;
+        if !is_deferred && !self.eager_pipes.contains(&ast.name) {
             self.eager_pipes.insert(ast.name.clone());
         }
-        let enclosing = self.arena.get_enclosing_defer_blocks(self.scope_id);
-        if !enclosing.is_empty() {
-            self.pipes
-                .insert(ExprSpanKey::from_pipe(ast), ast.clone(), enclosing);
+        if is_deferred {
+            let enclosing = self.arena.get_enclosing_defer_blocks(self.scope_id);
+            if !enclosing.is_empty() {
+                self.pipes
+                    .insert(ExprSpanKey::from_pipe(ast), ast.clone(), enclosing);
+            }
         }
-        walk_ast(self, &AST::BindingPipe(ast.clone()));
+        self.visit(&ast.exp);
+        self.visit_all(&ast.args);
     }
 
     fn visit_property_read(&mut self, ast: &PropertyRead) {
-        let full_ast = AST::PropertyRead(ast.clone());
-        self.maybe_map(full_ast.clone(), &ast.receiver, &ast.name);
-        walk_ast(self, &full_ast);
+        if matches!(*ast.receiver, AST::ImplicitReceiver(_))
+            && let Some(target) = self.arena.lookup(self.scope_id, &ast.name)
+        {
+            let full_ast = AST::PropertyRead(ast.clone());
+            self.expressions
+                .insert(ExprSpanKey::from_ast(&full_ast), full_ast, target.clone());
+        }
+        self.visit(&ast.receiver);
     }
 
     fn visit_safe_property_read(&mut self, ast: &SafePropertyRead) {
-        let full_ast = AST::SafePropertyRead(ast.clone());
-        self.maybe_map(full_ast.clone(), &ast.receiver, &ast.name);
-        walk_ast(self, &full_ast);
+        if matches!(*ast.receiver, AST::ImplicitReceiver(_))
+            && let Some(target) = self.arena.lookup(self.scope_id, &ast.name)
+        {
+            let full_ast = AST::SafePropertyRead(ast.clone());
+            self.expressions
+                .insert(ExprSpanKey::from_ast(&full_ast), full_ast, target.clone());
+        }
+        self.visit(&ast.receiver);
     }
 }
 

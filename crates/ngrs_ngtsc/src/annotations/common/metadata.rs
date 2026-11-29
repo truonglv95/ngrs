@@ -307,6 +307,20 @@ pub fn remove_identifier_references<S: BuildHasher + 'static>(
     if names.is_empty() {
         return node;
     }
+    if is_identifier(node) {
+        return if names.contains(node.text()) {
+            factory.new_identifier(node.text())
+        } else {
+            node
+        };
+    }
+    if let (Some(pos), Some(end)) = (node.pos().source_offset(), node.end().source_offset())
+        && let Some(sf) = tsrs_ast::get_source_file_of_node(node)
+        && let Some(slice) = sf.text().get(pos as usize..end as usize)
+        && !names.iter().any(|n| slice.contains(n.as_str()))
+    {
+        return node;
+    }
 
     let factory_cb = factory.clone();
     // SAFETY: `node_visitor` is dropped before returning from this function.

@@ -61,6 +61,30 @@ impl<'a> Environment<'a> {
         }
     }
 
+    /// Creates a new [`Environment`] with lazy empty `context_file` creation.
+    pub fn new_lazy_empty(
+        config: TypeCheckingConfig,
+        import_manager: ImportManager,
+        ref_emitter: &'a ReferenceEmitter<'a>,
+        canonical_file_name: String,
+    ) -> Self {
+        Self {
+            config,
+            emit_env: ReferenceEmitEnvironment::new_lazy_empty(
+                import_manager,
+                ref_emitter,
+                canonical_file_name,
+            ),
+            core_supports_signal_brand: true,
+            next_pipe_inst_id: 1,
+            next_type_ctor_id: 1,
+            type_ctors: IndexMap::new(),
+            type_ctor_statements: Vec::new(),
+            pipe_insts: IndexMap::new(),
+            pipe_inst_statements: Vec::new(),
+        }
+    }
+
     /// Configures whether `@angular/core` in the current program exports
     /// `ɵINPUT_SIGNAL_BRAND_WRITE_TYPE`.
     #[must_use]
@@ -72,7 +96,7 @@ impl<'a> Environment<'a> {
     /// Returns the target `context_file` for this environment.
     #[inline]
     pub fn context_file(&self) -> P<SourceFile> {
-        self.emit_env.context_file
+        self.emit_env.context_file()
     }
 
     /// Returns `true` if `ref_` can be referenced as a type in `self.context_file`.

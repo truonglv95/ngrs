@@ -1174,6 +1174,7 @@ fn should_evaluate_the_name_of_animations() {
                 .expect("expected directive metadata");
             let anim = meta
                 .animation_trigger_names
+                .as_ref()
                 .expect("expected animationTriggerNames");
             assert_eq!(
                 anim.static_trigger_names,
@@ -1243,6 +1244,7 @@ fn should_tell_if_the_animations_include_a_dynamic_value() {
                 .expect("expected directive metadata");
             let anim = meta
                 .animation_trigger_names
+                .as_ref()
                 .expect("expected animationTriggerNames");
             assert_eq!(anim.static_trigger_names, vec!["animationName".to_owned()]);
             assert!(anim.includes_dynamic_animations);
@@ -1303,6 +1305,7 @@ fn should_treat_complex_animations_expressions_as_dynamic() {
                 .expect("expected directive metadata");
             let anim = meta
                 .animation_trigger_names
+                .as_ref()
                 .expect("expected animationTriggerNames");
             assert!(anim.includes_dynamic_animations);
             assert!(anim.static_trigger_names.is_empty());

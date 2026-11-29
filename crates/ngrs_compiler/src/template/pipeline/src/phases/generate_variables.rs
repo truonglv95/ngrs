@@ -3,6 +3,7 @@
 //! Reference: `_submodules/angular/packages/compiler/src/template/pipeline/src/phases/generate_variables.ts`
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashSet;
 
 use crate::output::output_ast as o;
 
@@ -34,21 +35,20 @@ struct LetDeclaration {
     variable: ir::IdentifierVariable,
 }
 
-#[derive(Clone)]
-struct Scope {
+struct Scope<'a> {
     view: ir::XrefId,
     view_context_variable: ir::SemanticVariable,
-    context_variables: IndexMap<String, ir::SemanticVariable>,
+    context_var_entries: Vec<(ir::SemanticVariable, ContextVariableValue)>,
     boundary_variables: IndexMap<ir::XrefId, (ir::SemanticVariable, ir::SlotHandle)>,
     references: Vec<Reference>,
     let_declarations: Vec<LetDeclaration>,
-    parent: Option<Box<Scope>>,
+    parent: Option<&'a Scope<'a>>,
 }
 
-fn recursively_process_view(
+fn recursively_process_view<'a>(
     job: &mut ComponentCompilationJob<'_>,
     view_xref: ir::XrefId,
-    parent_scope: Option<&Scope>,
+    parent_scope: Option<&'a Scope<'a>>,
 ) {
     let scope = get_scope_for_view(job, view_xref, parent_scope);
 
@@ -108,7 +108,23 @@ fn recursively_process_view(
                     recursively_process_view(job, empty_xref, Some(&scope));
                 }
                 if has_track_by_ops {
-                    let var_ops = generate_variables_in_scope_for_view(job, view_xref, &scope, false);
+                    let (has_temp, used) = {
+                        let view = &job.views[&view_xref];
+                        if let ir::CreateOp::RepeaterCreate(rep) = &view.create[op_id]
+                            && let Some(track_ops) = &rep.track_by_ops
+                        {
+                            collect_used_lexical_names_in_update(job, &scope, track_ops)
+                        } else {
+                            (false, FxHashSet::default())
+                        }
+                    };
+                    let var_ops = generate_variables_in_scope_for_view(
+                        job,
+                        view_xref,
+                        &scope,
+                        false,
+                        (!has_temp).then_some(&used),
+                    );
                     if let ir::CreateOp::RepeaterCreate(rep) =
                         &mut job.views.get_mut(&view_xref).expect("view must exist").create[op_id]
                         && let Some(track_ops) = &mut rep.track_by_ops
@@ -118,7 +134,31 @@ fn recursively_process_view(
                 }
             }
             Action::Callback => {
-                let var_ops = generate_variables_in_scope_for_view(job, view_xref, &scope, true);
+                let (has_temp, used) = {
+                    let view = &job.views[&view_xref];
+                    match &view.create[op_id] {
+                        ir::CreateOp::Animation(op) => {
+                            collect_used_lexical_names_in_update(job, &scope, &op.handler_ops)
+                        }
+                        ir::CreateOp::AnimationListener(op) => {
+                            collect_used_lexical_names_in_update(job, &scope, &op.handler_ops)
+                        }
+                        ir::CreateOp::Listener(op) => {
+                            collect_used_lexical_names_in_update(job, &scope, &op.handler_ops)
+                        }
+                        ir::CreateOp::TwoWayListener(op) => {
+                            collect_used_lexical_names_in_update(job, &scope, &op.handler_ops)
+                        }
+                        _ => (false, FxHashSet::default()),
+                    }
+                };
+                let var_ops = generate_variables_in_scope_for_view(
+                    job,
+                    view_xref,
+                    &scope,
+                    true,
+                    (!has_temp).then_some(&used),
+                );
                 match &mut job.views.get_mut(&view_xref).expect("view must exist").create[op_id] {
                     ir::CreateOp::Animation(op) => {
                         op.handler_ops
@@ -142,25 +182,59 @@ fn recursively_process_view(
         }
     }
 
-    let create_vars = generate_variables_in_scope_for_view(job, view_xref, &scope, false);
-    job.views
-        .get_mut(&view_xref)
-        .expect("view must exist")
-        .create
-        .prepend(create_vars.into_iter().map(ir::CreateOp::Variable));
+    let (create_has_exprs, create_has_temp, create_used) =
+        collect_used_lexical_names_in_create(job, &scope, view_xref);
+    if create_has_exprs {
+        let create_vars = generate_variables_in_scope_for_view(
+            job,
+            view_xref,
+            &scope,
+            false,
+            (!create_has_temp).then_some(&create_used),
+        );
+        if !create_vars.is_empty() {
+            job.views
+                .get_mut(&view_xref)
+                .expect("view must exist")
+                .create
+                .prepend(create_vars.into_iter().map(ir::CreateOp::Variable));
+        }
+    }
 
-    let update_vars = generate_variables_in_scope_for_view(job, view_xref, &scope, false);
-    job.views
-        .get_mut(&view_xref)
-        .expect("view must exist")
-        .update
-        .prepend(update_vars.into_iter().map(ir::UpdateOp::Variable));
+    let (update_has_temp, update_used) = {
+        let view = &job.views[&view_xref];
+        collect_used_lexical_names_in_update(job, &scope, &view.update)
+    };
+    let update_vars = generate_variables_in_scope_for_view(
+        job,
+        view_xref,
+        &scope,
+        false,
+        (!update_has_temp).then_some(&update_used),
+    );
+    if !update_vars.is_empty() {
+        job.views
+            .get_mut(&view_xref)
+            .expect("view must exist")
+            .update
+            .prepend(update_vars.into_iter().map(ir::UpdateOp::Variable));
+    }
 
     let functions_len = job.views[&view_xref].functions.len();
     let mut inline_fn_var_sets: Vec<Vec<ir::VariableOp>> = Vec::with_capacity(functions_len);
     for fn_idx in 0..functions_len {
         let fn_scope = get_scope_for_view(job, view_xref, parent_scope);
-        let fn_vars = generate_variables_in_scope_for_view(job, view_xref, &fn_scope, true);
+        let (fn_has_temp, fn_used) = {
+            let view = &job.views[&view_xref];
+            collect_used_lexical_names_in_update(job, &fn_scope, &view.functions[fn_idx].ops)
+        };
+        let fn_vars = generate_variables_in_scope_for_view(
+            job,
+            view_xref,
+            &fn_scope,
+            true,
+            (!fn_has_temp).then_some(&fn_used),
+        );
         inline_fn_var_sets.push(fn_vars.clone());
         job.views
             .get_mut(&view_xref)
@@ -175,16 +249,15 @@ fn recursively_process_view(
     if !inline_fn_var_sets.is_empty() {
         let view = job.views.get_mut(&view_xref).expect("view must exist");
         let mut arrow_idx = 0usize;
-        let mut sync_arrow = |expr: o::Expression, _flags: ir::VisitorContextFlag| {
-            if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression(&expr) {
+        let mut sync_arrow = |mut expr: o::Expression, _flags: ir::VisitorContextFlag| {
+            if let Some(ir::IrExpression::ArrowFunction(arrow)) = ir::as_ir_expression_mut(&mut expr)
+            {
                 let cur_idx = arrow_idx;
                 arrow_idx += 1;
                 if let Some(vars) = inline_fn_var_sets.get(cur_idx) {
-                    let mut updated = arrow.clone();
-                    updated
+                    arrow
                         .ops
                         .prepend(vars.iter().cloned().map(ir::UpdateOp::Variable));
-                    return updated.into_expr();
                 }
             }
             expr
@@ -214,19 +287,19 @@ fn recursively_process_view(
     }
 }
 
-fn get_scope_for_view(
+fn get_scope_for_view<'a>(
     job: &mut ComponentCompilationJob<'_>,
     view_xref: ir::XrefId,
-    parent: Option<&Scope>,
-) -> Scope {
+    parent: Option<&'a Scope<'a>>,
+) -> Scope<'a> {
     let view = job.views.get_mut(&view_xref).expect("view must exist");
 
-    let mut context_variables = IndexMap::new();
-    for identifier in view.context_variables.keys() {
-        context_variables.insert(
-            identifier.clone(),
+    let mut context_var_entries = Vec::with_capacity(view.context_variables.len());
+    for (identifier, val) in &view.context_variables {
+        context_var_entries.push((
             ir::SemanticVariable::Identifier(ir::IdentifierVariable::new(identifier.clone(), false)),
-        );
+            val.clone(),
+        ));
     }
 
     let mut references = Vec::new();
@@ -290,11 +363,11 @@ fn get_scope_for_view(
     Scope {
         view: view_xref,
         view_context_variable: ir::SemanticVariable::Context(ir::ContextVariable::new(view_xref)),
-        context_variables,
+        context_var_entries,
         boundary_variables,
         references,
         let_declarations,
-        parent: parent.map(|p| Box::new(p.clone())),
+        parent,
     }
 }
 
@@ -321,11 +394,149 @@ fn collect_local_refs(
     }
 }
 
+fn collect_alias_lexical_names(
+    job: &ComponentCompilationJob<'_>,
+    scope: &Scope<'_>,
+    has_temp: &mut bool,
+    used: &mut FxHashSet<String>,
+) {
+    let mut cur = Some(scope);
+    while let Some(s) = cur {
+        for alias in &job.views[&s.view].aliases {
+            ir::visit_expressions_in_expression(
+                &alias.expression,
+                &mut |expr, flags| {
+                    let Some(ir_expr) = ir::as_ir_expression(expr) else {
+                        return;
+                    };
+                    if matches!(
+                        ir_expr,
+                        ir::IrExpression::AssignTemporary(_) | ir::IrExpression::ReadTemporary(_)
+                    ) {
+                        *has_temp = true;
+                    }
+                    if !flags.contains(ir::VisitorContextFlag::InArrowFunctionOperation)
+                        && let ir::IrExpression::LexicalRead(lex) = ir_expr
+                    {
+                        used.insert(lex.name.clone());
+                    }
+                },
+                ir::VisitorContextFlag::None,
+            );
+        }
+        cur = s.parent;
+    }
+}
+
+fn collect_used_lexical_names_in_update(
+    job: &ComponentCompilationJob<'_>,
+    scope: &Scope<'_>,
+    ops: &ir::OpList<ir::UpdateOp>,
+) -> (bool, FxHashSet<String>) {
+    let mut has_temp = false;
+    let mut used = FxHashSet::default();
+    for op in ops {
+        ir::visit_expressions_in_update_op(op, |expr, flags| {
+            let Some(ir_expr) = ir::as_ir_expression(expr) else {
+                return;
+            };
+            if matches!(
+                ir_expr,
+                ir::IrExpression::AssignTemporary(_) | ir::IrExpression::ReadTemporary(_)
+            ) {
+                has_temp = true;
+            }
+            if !flags.contains(ir::VisitorContextFlag::InArrowFunctionOperation)
+                && let ir::IrExpression::LexicalRead(lex) = ir_expr
+            {
+                used.insert(lex.name.clone());
+            }
+        });
+    }
+    if !used.is_empty() {
+        collect_alias_lexical_names(job, scope, &mut has_temp, &mut used);
+    }
+    (has_temp, used)
+}
+
+fn collect_used_lexical_names_in_create(
+    job: &ComponentCompilationJob<'_>,
+    scope: &Scope<'_>,
+    view_xref: ir::XrefId,
+) -> (bool, bool, FxHashSet<String>) {
+    let view = &job.views[&view_xref];
+    let mut has_exprs = false;
+    let mut has_temp = false;
+    let mut used = FxHashSet::default();
+    for op in &view.create {
+        if matches!(
+            op,
+            ir::CreateOp::Listener(_)
+                | ir::CreateOp::TwoWayListener(_)
+                | ir::CreateOp::Animation(_)
+                | ir::CreateOp::AnimationListener(_)
+        ) {
+            continue;
+        }
+        if let ir::CreateOp::RepeaterCreate(rep) = op
+            && rep.track_by_ops.is_some()
+        {
+            if let Some(track_fn) = &rep.track_by_fn {
+                has_exprs = true;
+                ir::visit_expressions_in_expression(
+                    track_fn,
+                    &mut |expr, flags| {
+                        let Some(ir_expr) = ir::as_ir_expression(expr) else {
+                            return;
+                        };
+                        if matches!(
+                            ir_expr,
+                            ir::IrExpression::AssignTemporary(_)
+                                | ir::IrExpression::ReadTemporary(_)
+                        ) {
+                            has_temp = true;
+                        }
+                        if !flags.contains(ir::VisitorContextFlag::InArrowFunctionOperation)
+                            && let ir::IrExpression::LexicalRead(lex) = ir_expr
+                        {
+                            used.insert(lex.name.clone());
+                        }
+                    },
+                    ir::VisitorContextFlag::None,
+                );
+            }
+            continue;
+        }
+        ir::visit_expressions_in_create_op(op, |expr, flags| {
+            has_exprs = true;
+            let Some(ir_expr) = ir::as_ir_expression(expr) else {
+                return;
+            };
+            if matches!(
+                ir_expr,
+                ir::IrExpression::AssignTemporary(_) | ir::IrExpression::ReadTemporary(_)
+            ) {
+                has_temp = true;
+            }
+            if !flags.contains(ir::VisitorContextFlag::InArrowFunctionOperation)
+                && let ir::IrExpression::LexicalRead(lex) = ir_expr
+            {
+                used.insert(lex.name.clone());
+            }
+        });
+    }
+    if !used.is_empty() {
+        collect_alias_lexical_names(job, scope, &mut has_temp, &mut used);
+    }
+    (has_exprs, has_temp, used)
+}
+
 fn generate_variables_in_scope_for_view(
     job: &mut ComponentCompilationJob<'_>,
     view_xref: ir::XrefId,
-    scope: &Scope,
+    scope: &Scope<'_>,
     is_callback: bool,
+    used_names: Option<&FxHashSet<String>>,
 ) -> Vec<ir::VariableOp> {
     let mut new_ops = Vec::new();
 
@@ -339,37 +550,40 @@ fn generate_variables_in_scope_for_view(
         ));
     }
 
-    let scope_context_vars: Vec<(String, ContextVariableValue)> = job.views[&scope.view]
-        .context_variables
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    for (name, value) in scope_context_vars {
+    for (sem_var, value) in &scope.context_var_entries {
+        if let Some(used) = used_names
+            && let ir::SemanticVariable::Identifier(ident) = sem_var
+            && !used.contains(&ident.identifier)
+        {
+            continue;
+        }
         let context = ir::ContextExpr::new(scope.view).into_expr();
         let variable_expr = match value {
-            ContextVariableValue::Property(ref prop) if prop == ir::CTX_REF => context,
+            ContextVariableValue::Property(prop) if prop == ir::CTX_REF => context,
             ContextVariableValue::Index(idx) => {
-                o::Expression::ReadKey(o::ReadKeyExpr::new(context, o::literal(idx), None, None))
+                o::Expression::ReadKey(o::ReadKeyExpr::new(context, o::literal(*idx), None, None))
             }
             ContextVariableValue::Property(prop) => {
-                o::Expression::ReadProp(o::ReadPropExpr::new(context, prop, None, None))
+                o::Expression::ReadProp(o::ReadPropExpr::new(context, prop.clone(), None, None))
             }
         };
         let var_xref = job.allocate_xref_id();
         new_ops.push(ir::create_variable_op(
             var_xref,
-            scope
-                .context_variables
-                .get(&name)
-                .expect("context variable must exist in scope")
-                .clone(),
+            sem_var.clone(),
             variable_expr,
             ir::VariableFlags::None,
         ));
     }
 
-    let aliases = job.views[&scope.view].aliases.clone();
-    for alias in aliases {
+    let aliases_len = job.views[&scope.view].aliases.len();
+    for idx in 0..aliases_len {
+        if let Some(used) = used_names
+            && !used.contains(&job.views[&scope.view].aliases[idx].identifier)
+        {
+            continue;
+        }
+        let alias = job.views[&scope.view].aliases[idx].clone();
         let expr = alias.expression.clone();
         let var_xref = job.allocate_xref_id();
         new_ops.push(ir::create_variable_op(
@@ -391,6 +605,11 @@ fn generate_variables_in_scope_for_view(
     }
 
     for ref_item in &scope.references {
+        if let Some(used) = used_names
+            && !used.contains(&ref_item.name)
+        {
+            continue;
+        }
         let var_xref = job.allocate_xref_id();
         new_ops.push(ir::create_variable_op(
             var_xref,
@@ -407,6 +626,11 @@ fn generate_variables_in_scope_for_view(
 
     if scope.view != view_xref || is_callback {
         for decl in &scope.let_declarations {
+            if let Some(used) = used_names
+                && !used.contains(&decl.variable.identifier)
+            {
+                continue;
+            }
             let var_xref = job.allocate_xref_id();
             new_ops.push(ir::create_variable_op(
                 var_xref,
@@ -418,9 +642,9 @@ fn generate_variables_in_scope_for_view(
         }
     }
 
-    if let Some(parent) = &scope.parent {
+    if let Some(parent) = scope.parent {
         new_ops.extend(generate_variables_in_scope_for_view(
-            job, view_xref, parent, false,
+            job, view_xref, parent, false, used_names,
         ));
     }
 

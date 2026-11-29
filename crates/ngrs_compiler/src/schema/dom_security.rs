@@ -178,6 +178,28 @@ pub fn element_name(tag_name: &str) -> &str {
     }
 }
 
+/// Fast zero-allocation check returning `true` if `prop_name` appears anywhere in [`security_schema`].
+#[inline]
+pub fn prop_has_any_security_context(prop_name: &str) -> bool {
+    let trimmed = prop_name.trim_start_matches(':');
+    let security_schema = security_schema();
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return security_schema.contains_key(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower_str) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return security_schema.contains_key(lower_str);
+        }
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    security_schema.contains_key(normalized.as_str())
+}
+
 /// Checks the [`SecurityContext`] for a given tag and property.
 ///
 /// - `tag_name`: The tag name (e.g. `"div"`, or `"a"`)
@@ -189,19 +211,49 @@ pub fn check_security_context(
     namespace: Option<&str>,
 ) -> SecurityContext {
     let security_schema = security_schema();
-    let normalized_prop_name = prop_name.trim_start_matches(':').to_ascii_lowercase();
-    let Some(attr_schema) = security_schema.get(normalized_prop_name.as_str()) else {
+    let trimmed_prop = prop_name.trim_start_matches(':');
+    let mut prop_buf = [0u8; 64];
+    let prop_owned: String;
+    let prop_lower: &str = if !trimmed_prop.bytes().any(|b| b.is_ascii_uppercase()) {
+        trimmed_prop
+    } else if trimmed_prop.len() <= prop_buf.len() {
+        for (dst, src) in prop_buf[..trimmed_prop.len()]
+            .iter_mut()
+            .zip(trimmed_prop.bytes())
+        {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&prop_buf[..trimmed_prop.len()]).unwrap_or(trimmed_prop)
+    } else {
+        prop_owned = trimmed_prop.to_ascii_lowercase();
+        prop_owned.as_str()
+    };
+
+    let Some(attr_schema) = security_schema.get(prop_lower) else {
         return SecurityContext::None;
     };
 
-    let tag_lower = tag_name.to_ascii_lowercase();
+    let mut tag_buf = [0u8; 64];
+    let tag_owned: String;
+    let tag_lower: &str = if !tag_name.bytes().any(|b| b.is_ascii_uppercase()) {
+        tag_name
+    } else if tag_name.len() <= tag_buf.len() {
+        for (dst, src) in tag_buf[..tag_name.len()].iter_mut().zip(tag_name.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&tag_buf[..tag_name.len()]).unwrap_or(tag_name)
+    } else {
+        tag_owned = tag_name.to_ascii_lowercase();
+        tag_owned.as_str()
+    };
+
     let mut context: Option<SecurityContext> = None;
 
     if let Some(ns) = namespace.filter(|ns| !ns.is_empty())
         && let Some(ns_schema) = attr_schema.get(ns)
     {
         context = ns_schema
-            .get(tag_lower.as_str())
+            .get(tag_lower)
             .or_else(|| ns_schema.get(MATCH_ALL_ELEMENTS))
             .copied();
     }
@@ -210,7 +262,7 @@ pub fn check_security_context(
         && let Some(default_schema) = attr_schema.get(NO_NAMESPACE)
     {
         context = default_schema
-            .get(tag_lower.as_str())
+            .get(tag_lower)
             .or_else(|| default_schema.get(MATCH_ALL_ELEMENTS))
             .copied();
     }
@@ -221,7 +273,7 @@ pub fn check_security_context(
         && namespace.is_none_or(str::is_empty)
         && let Some(svg_schema) = attr_schema.get(SVG_NAMESPACE)
     {
-        context = svg_schema.get(tag_lower.as_str()).copied();
+        context = svg_schema.get(tag_lower).copied();
     }
 
     context.unwrap_or(SecurityContext::None)
@@ -236,6 +288,7 @@ pub fn security_context(
     check_security_context(tag_name, prop_name, namespace)
 }
 
+#[allow(dead_code)]
 fn trusted_types_sinks() -> &'static FxHashSet<&'static str> {
     TRUSTED_TYPES_SINKS_CACHE.get_or_init(|| {
         [
@@ -260,11 +313,16 @@ fn trusted_types_sinks() -> &'static FxHashSet<&'static str> {
 /// Trusted Type is required for values passed to the sink:
 /// - `SecurityContext::Html` corresponds to `TrustedHTML`
 /// - `SecurityContext::ResourceUrl` corresponds to `TrustedScriptURL`
+#[inline]
 pub fn is_trusted_types_sink(tag_name: &str, prop_name: &str) -> bool {
-    let sinks = trusted_types_sinks();
-    let tag_lower = tag_name.to_ascii_lowercase();
-    let prop_lower = prop_name.to_ascii_lowercase();
-
-    sinks.contains(format!("{tag_lower}|{prop_lower}").as_str())
-        || sinks.contains(format!("*|{prop_lower}").as_str())
+    match prop_name.len() {
+        3 if prop_name.eq_ignore_ascii_case("src") => {
+            tag_name.eq_ignore_ascii_case("iframe") || tag_name.eq_ignore_ascii_case("embed")
+        }
+        4 if prop_name.eq_ignore_ascii_case("data") => tag_name.eq_ignore_ascii_case("object"),
+        6 if prop_name.eq_ignore_ascii_case("srcdoc") => tag_name.eq_ignore_ascii_case("iframe"),
+        8 if prop_name.eq_ignore_ascii_case("codebase") => tag_name.eq_ignore_ascii_case("object"),
+        9 => prop_name.eq_ignore_ascii_case("innerhtml") || prop_name.eq_ignore_ascii_case("outerhtml"),
+        _ => false,
+    }
 }
