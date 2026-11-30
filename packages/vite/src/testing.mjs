@@ -6,8 +6,7 @@ import { angular } from './index.mjs';
 
 export const VIRTUAL_INIT_COMPILER_FILE = '__ngrs_init_compiler__.mjs';
 export const VIRTUAL_INIT_TESTBED_FILE = '__ngrs_init_testbed__.mjs';
-const RESOLVED_INIT_COMPILER_ID = '\0ngrs:vitest-init-compiler.mjs';
-const RESOLVED_INIT_TESTBED_ID = '\0ngrs:vitest-init-testbed.mjs';
+export const VIRTUAL_MOCK_PATCH_FILE = '__ngrs_vitest_mock_patch__.mjs';
 
 function toPosixPath(p) {
   return p.replace(/\\/g, '/');
@@ -23,6 +22,52 @@ function tryResolveFromDirs(specifier, dirs) {
     }
   }
   return null;
+}
+
+export function detectDefaultTestEnvironment(searchDirs) {
+  if (tryResolveFromDirs('happy-dom', searchDirs)) {
+    return 'happy-dom';
+  }
+  if (tryResolveFromDirs('jsdom', searchDirs)) {
+    return 'jsdom';
+  }
+  return 'happy-dom';
+}
+
+function createVitestMockPatchCode() {
+  return `\
+import { vi } from 'vitest';
+
+const ANGULAR_VITEST_MOCK_PATCH = Symbol.for('@angular/cli/vitest-mock-patch');
+if (!globalThis[ANGULAR_VITEST_MOCK_PATCH]) {
+  globalThis[ANGULAR_VITEST_MOCK_PATCH] = true;
+
+  const error = new Error(
+    'The "vi.mock" and related methods are not supported for relative imports with the Angular unit-test system. ' +
+      'Please use Angular TestBed for mocking dependencies.',
+  );
+
+  const { mock, doMock, importMock, unmock, doUnmock } = vi;
+
+  function patch(original) {
+    if (typeof original !== 'function') {
+      return original;
+    }
+    return (targetPath, ...args) => {
+      if (typeof targetPath === 'string' && /^[./]/.test(targetPath)) {
+        throw error;
+      }
+      return original(targetPath, ...args);
+    };
+  }
+
+  vi.mock = patch(mock);
+  vi.doMock = patch(doMock);
+  vi.importMock = patch(importMock);
+  vi.unmock = patch(unmock);
+  vi.doUnmock = patch(doUnmock);
+}
+`;
 }
 
 function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
@@ -104,6 +149,15 @@ import { ɵgetDOM } from '@angular/common';
 import { afterEach, beforeEach } from 'vitest';
 ${providersStmt}
 
+const ANGULAR_TESTBED_SETUP = Symbol.for('@angular/cli/testbed-setup');
+if (globalThis[ANGULAR_TESTBED_SETUP]) {
+  try {
+    getTestBed().resetTestingModule();
+  } catch {
+    // Ignore if TestBed is not yet active
+  }
+}
+
 beforeEach(getCleanupHook(false));
 afterEach(getCleanupHook(true));
 
@@ -131,7 +185,6 @@ class DynamicDOMTestComponentRenderer extends TestComponentRenderer {
   }
 }
 
-const ANGULAR_TESTBED_SETUP = Symbol.for('@angular/cli/testbed-setup');
 if (!globalThis[ANGULAR_TESTBED_SETUP]) {
   globalThis[ANGULAR_TESTBED_SETUP] = true;
 
@@ -189,11 +242,18 @@ export function angularTesting(options = {}) {
   const resolvedTsconfig = ensureSpecTsconfig(projectRoot, workspaceRoot, options.tsconfig);
 
   const initCompilerCode = createInitCompilerCode(rawPolyfills, searchDirs);
+  const mockPatchCode = createVitestMockPatchCode();
   const initTestBedCode = createInitTestBedCode({
     providersFile: resolvedProvidersFile,
     teardown: options.teardown ?? true,
     hasLocalize,
   });
+
+  // Use non-`\0` POSIX paths anchored at `projectRoot` so Vitest's `evaluatedModules.getModuleById(filepath)`
+  // invalidates and re-evaluates setup files before EVERY spec file when `isolate: false` is active!
+  const resolvedInitCompilerId = toPosixPath(path.resolve(projectRoot, VIRTUAL_INIT_COMPILER_FILE));
+  const resolvedMockPatchId = toPosixPath(path.resolve(projectRoot, VIRTUAL_MOCK_PATCH_FILE));
+  const resolvedInitTestBedId = toPosixPath(path.resolve(projectRoot, VIRTUAL_INIT_TESTBED_FILE));
 
   /** @type {any} */
   let activeCompiler = null;
@@ -218,10 +278,11 @@ export function angularTesting(options = {}) {
 
       const mergedSetup =
         options.initTestBed === false
-          ? [...extraSetup, ...userSetupList]
+          ? [resolvedMockPatchId, ...extraSetup, ...userSetupList]
           : [
-              VIRTUAL_INIT_COMPILER_FILE,
-              VIRTUAL_INIT_TESTBED_FILE,
+              resolvedInitCompilerId,
+              resolvedMockPatchId,
+              resolvedInitTestBedId,
               ...extraSetup,
               ...userSetupList,
             ];
@@ -242,7 +303,10 @@ export function angularTesting(options = {}) {
         test: {
           globals: existingTest.globals ?? true,
           isolate: existingTest.isolate ?? options.isolate ?? false,
-          environment: existingTest.environment ?? options.environment ?? 'happy-dom',
+          environment:
+            existingTest.environment ??
+            options.environment ??
+            detectDefaultTestEnvironment(searchDirs),
           fsModuleCache: existingTest.fsModuleCache ?? true,
           fsModuleCachePath:
             existingTest.fsModuleCachePath ??
@@ -294,22 +358,50 @@ export function angularTesting(options = {}) {
     resolveId(id) {
       const clean = toPosixPath(id.split('?')[0]);
       if (
+        clean === resolvedInitCompilerId ||
         clean === VIRTUAL_INIT_COMPILER_FILE ||
         clean.endsWith(`/${VIRTUAL_INIT_COMPILER_FILE}`)
       ) {
-        return RESOLVED_INIT_COMPILER_ID;
+        return resolvedInitCompilerId;
       }
-      if (clean === VIRTUAL_INIT_TESTBED_FILE || clean.endsWith(`/${VIRTUAL_INIT_TESTBED_FILE}`)) {
-        return RESOLVED_INIT_TESTBED_ID;
+      if (
+        clean === resolvedMockPatchId ||
+        clean === VIRTUAL_MOCK_PATCH_FILE ||
+        clean.endsWith(`/${VIRTUAL_MOCK_PATCH_FILE}`)
+      ) {
+        return resolvedMockPatchId;
+      }
+      if (
+        clean === resolvedInitTestBedId ||
+        clean === VIRTUAL_INIT_TESTBED_FILE ||
+        clean.endsWith(`/${VIRTUAL_INIT_TESTBED_FILE}`)
+      ) {
+        return resolvedInitTestBedId;
       }
       return null;
     },
 
     load(id) {
-      if (id === RESOLVED_INIT_COMPILER_ID) {
+      const clean = toPosixPath(id.split('?')[0]);
+      if (
+        clean === resolvedInitCompilerId ||
+        clean === VIRTUAL_INIT_COMPILER_FILE ||
+        clean.endsWith(`/${VIRTUAL_INIT_COMPILER_FILE}`)
+      ) {
         return initCompilerCode;
       }
-      if (id === RESOLVED_INIT_TESTBED_ID) {
+      if (
+        clean === resolvedMockPatchId ||
+        clean === VIRTUAL_MOCK_PATCH_FILE ||
+        clean.endsWith(`/${VIRTUAL_MOCK_PATCH_FILE}`)
+      ) {
+        return mockPatchCode;
+      }
+      if (
+        clean === resolvedInitTestBedId ||
+        clean === VIRTUAL_INIT_TESTBED_FILE ||
+        clean.endsWith(`/${VIRTUAL_INIT_TESTBED_FILE}`)
+      ) {
         return initTestBedCode;
       }
       return null;

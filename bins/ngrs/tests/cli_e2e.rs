@@ -807,15 +807,16 @@ export class BannerComponent {
     let linked_svc = proj.read_file("dist-linked/theme.service.js");
     assert!(linked_svc.contains("ɵɵdefineInjectable") && !linked_svc.contains("ɵɵngDeclareInjectable"));
 
+    assert!(proj.join("dist-partial/banner.component.js.map").is_file());
     assert!(proj.join("dist-linked/banner.component.d.ts").is_file());
     assert!(proj.join("dist-linked/banner.component.js.map").is_file());
     let banner_map = proj.read_file("dist-linked/banner.component.js.map");
     assert!(
         banner_map.contains("\"version\":3")
             && banner_map.contains("\"file\":\"banner.component.js\"")
-            && banner_map.contains("\"sources\":[\"banner.component.js\"]")
+            && banner_map.contains("\"sources\":[\"../src/banner.component.ts\"]")
             && !banner_map.contains("\"mappings\":\"\""),
-        "expected valid Source Map v3 in banner.component.js.map:\n{banner_map}"
+        "expected valid flattened Source Map v3 in banner.component.js.map:\n{banner_map}"
     );
 
     // Step 3: Link a single partial `.js` file directly to `-o single-linked.js`

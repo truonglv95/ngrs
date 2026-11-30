@@ -101,13 +101,22 @@ if (fs.existsSync(rootLockPath)) {
     for (const wsKey of ['', 'napi', 'packages/build', 'packages/nx', 'packages/vite']) {
       const entry = lock.packages[wsKey];
       if (!entry || typeof entry !== 'object') continue;
+      const wsPkgPath = wsKey
+        ? path.join(REPO_ROOT, wsKey, 'package.json')
+        : path.join(REPO_ROOT, 'package.json');
+      const wsPkg = JSON.parse(fs.readFileSync(wsPkgPath, 'utf8'));
       entry.version = newVersion;
-      for (const depSec of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
-        if (!entry[depSec] || typeof entry[depSec] !== 'object') continue;
-        for (const depName of Object.keys(entry[depSec])) {
-          if (depName.startsWith('@ngrs/')) {
-            entry[depSec][depName] = newVersion;
-          }
+      for (const field of [
+        'dependencies',
+        'devDependencies',
+        'optionalDependencies',
+        'peerDependencies',
+        'peerDependenciesMeta',
+      ]) {
+        if (wsPkg[field] !== undefined) {
+          entry[field] = structuredClone(wsPkg[field]);
+        } else {
+          delete entry[field];
         }
       }
     }

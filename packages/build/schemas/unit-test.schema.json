@@ -23,9 +23,7 @@
     },
     "environment": {
       "type": "string",
-      "enum": ["happy-dom", "node"],
-      "default": "happy-dom",
-      "description": "Vitest execution environment (defaults to 'happy-dom')."
+      "description": "Vitest execution environment (auto-detects 'happy-dom' or 'jsdom' when omitted; also supports 'node' or custom environments)."
     },
     "polyfills": {
       "type": "array",

@@ -2387,7 +2387,11 @@ pub fn try_emit_fast_es2022_ivy_js_direct(
     emit_ctx: P<EmitContext>,
     elide_imports_fn: impl FnOnce(P<SourceFile>, P<EmitContext>, &FxHashSet<String>) -> P<SourceFile>,
 ) -> Option<String> {
-    if prepared.file.text().contains("@fileoverview") || prepared.file.text().contains("@license") {
+    if ts_options.source_map.is_true()
+        || ts_options.inline_source_map.is_true()
+        || prepared.file.text().contains("@fileoverview")
+        || prepared.file.text().contains("@license")
+    {
         return None;
     }
     if prepared

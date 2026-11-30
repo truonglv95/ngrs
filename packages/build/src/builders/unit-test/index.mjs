@@ -75,18 +75,17 @@ async function discoverSpecFiles(searchRoot, workspaceRoot, includePatterns, exc
   return results.sort();
 }
 
-function findExternalVitestConfig(dirs) {
-  const candidates = [
-    'vitest.config.ts',
-    'vitest.config.mts',
-    'vitest.config.mjs',
-    'vitest.config.js',
-  ];
-  for (const dir of dirs) {
-    for (const file of candidates) {
-      const full = path.join(dir, file);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        return full;
+export function findExternalVitestConfig(dirs) {
+  const exts = ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'];
+  // Match `@angular/build` (`configuration.js`): search `vitest-base.config.*` across all candidate
+  // directories FIRST, then fall back to `vitest.config.*`.
+  for (const prefix of ['vitest-base.config', 'vitest.config']) {
+    for (const dir of dirs) {
+      for (const ext of exts) {
+        const full = path.join(dir, `${prefix}.${ext}`);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return full;
+        }
       }
     }
   }
@@ -233,17 +232,37 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     return;
   }
 
-  const targetEnv = options.environment || 'happy-dom';
-  if (
-    targetEnv === 'happy-dom' &&
-    !options.browsers?.length &&
-    !resolveFromDirs('happy-dom', searchDirs)
-  ) {
-    logger.error(
-      `The 'happy-dom' package was not found in "${workspaceRoot}". Please install 'happy-dom' (e.g. 'npm i -D happy-dom' or 'ng add @ngrs/build') to run unit tests.`,
-    );
-    yield { success: false, error: `Missing 'happy-dom' dependency.` };
-    return;
+  const explicitEnv =
+    typeof options.environment === 'string' && options.environment.trim().length > 0
+      ? options.environment.trim()
+      : undefined;
+  const hasHappyDom = Boolean(resolveFromDirs('happy-dom', searchDirs));
+  const hasJsdom = Boolean(resolveFromDirs('jsdom', searchDirs));
+  const detectedDomEnv = hasHappyDom ? 'happy-dom' : hasJsdom ? 'jsdom' : undefined;
+  const targetEnv = explicitEnv ?? detectedDomEnv;
+
+  if (!options.browsers?.length) {
+    if (explicitEnv === 'happy-dom' && !hasHappyDom) {
+      logger.error(
+        `The 'happy-dom' package was not found in "${workspaceRoot}". Please install 'happy-dom' (e.g. 'npm i -D happy-dom') or switch to 'jsdom'.`,
+      );
+      yield { success: false, error: `Missing 'happy-dom' dependency.` };
+      return;
+    }
+    if (explicitEnv === 'jsdom' && !hasJsdom) {
+      logger.error(
+        `The 'jsdom' package was not found in "${workspaceRoot}". Please install 'jsdom' (e.g. 'npm i -D jsdom') or 'happy-dom'.`,
+      );
+      yield { success: false, error: `Missing 'jsdom' dependency.` };
+      return;
+    }
+    if (!explicitEnv && !detectedDomEnv) {
+      logger.error(
+        `Neither 'happy-dom' nor 'jsdom' was found in "${workspaceRoot}". Please install 'happy-dom' or 'jsdom' to run DOM unit tests.`,
+      );
+      yield { success: false, error: `Missing DOM test environment ('happy-dom' or 'jsdom').` };
+      return;
+    }
   }
 
   // Resolve tsconfig (`options.tsConfig` -> `<projectRoot>/tsconfig.spec.json` -> `baseBuildOpts.tsConfig`)
@@ -315,7 +334,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     inlineStyleLanguage: baseBuildOpts.inlineStyleLanguage ?? 'css',
     stylePreprocessorOptions: baseBuildOpts.stylePreprocessorOptions,
     fileReplacements,
-    environment: targetEnv,
+    environment: explicitEnv ?? (externalConfigPath ? undefined : targetEnv),
     isolate: options.isolate,
     teardown: !options.debug,
     include: relativeDiscovered,
@@ -330,6 +349,21 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
   const normalizedReporters = normalizeNonEmptyReporters(options.reporters);
   const normalizedCoverageReporters = normalizeNonEmptyReporters(options.coverageReporters);
 
+  let defaultCoverageExcludes = ['**/*.spec.ts', '**/*.test.ts'];
+  if (options.coverage && options.coverageExclude?.length) {
+    try {
+      const vitestConfigEntry = resolveFromDirs('vitest/config', searchDirs);
+      const vitestConfigMod = vitestConfigEntry
+        ? await import(pathToFileURL(vitestConfigEntry).href)
+        : await import('vitest/config');
+      if (Array.isArray(vitestConfigMod?.coverageConfigDefaults?.exclude)) {
+        defaultCoverageExcludes = vitestConfigMod.coverageConfigDefaults.exclude;
+      }
+    } catch {
+      // Keep standard spec/test coverage exclusions fallback
+    }
+  }
+
   const cliOptions = {
     config: externalConfigPath,
     root: projectRoot,
@@ -343,9 +377,16 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       ? {
           coverage: {
             enabled: true,
+            excludeAfterRemap: true,
+            reportOnFailure: true,
+            reportsDirectory: toPosixPath(path.join('coverage', projectName || 'app')),
             ...(normalizedCoverageReporters ? { reporter: normalizedCoverageReporters } : {}),
             ...(options.coverageInclude?.length ? { include: options.coverageInclude } : {}),
-            ...(options.coverageExclude?.length ? { exclude: options.coverageExclude } : {}),
+            ...(options.coverageExclude?.length
+              ? {
+                  exclude: [...new Set([...options.coverageExclude, ...defaultCoverageExcludes])],
+                }
+              : {}),
             ...(options.coverageThresholds && Object.keys(options.coverageThresholds).length > 0
               ? { thresholds: options.coverageThresholds }
               : {}),

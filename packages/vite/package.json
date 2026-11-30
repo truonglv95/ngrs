@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/vite",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Native Rust Angular compiler & Ivy linker plugins for Vite, powered by @ngrs/compiler",
   "type": "module",
   "main": "./src/index.cjs",
@@ -23,14 +23,18 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/compiler": "0.3.6"
+    "@ngrs/compiler": "0.3.7"
   },
   "peerDependencies": {
     "happy-dom": ">=15.0.0 || ^20.0.0",
-    "vite": ">=6.0.0 || ^8.0.0"
+    "jsdom": ">=22.0.0",
+    "vite": ">=6.0.0 || ^7.0.0 || ^8.0.0"
   },
   "peerDependenciesMeta": {
     "happy-dom": {
+      "optional": true
+    },
+    "jsdom": {
       "optional": true
     }
   },

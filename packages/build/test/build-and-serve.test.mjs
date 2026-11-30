@@ -607,14 +607,21 @@ test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) c
   const mainFile = files.find((f) => /^main-[A-Za-z0-9_-]+\.js$/.test(f));
   const polyfillsFile = files.find((f) => /^polyfills-[A-Za-z0-9_-]+\.js$/.test(f));
   const stylesFile = files.find((f) => /^styles-[A-Za-z0-9_-]+\.css$/.test(f));
-  const darkThemeFile = files.find((f) => /^dark-theme-[A-Za-z0-9_-]+\.css$/.test(f));
+  const darkThemeFile = files.find((f) => f === 'dark-theme.css');
   const scriptsFile = files.find((f) => /^scripts-[A-Za-z0-9_-]+\.js$/.test(f));
 
   assert.ok(mainFile, `Expected hashed main-*.js in [${files.join(', ')}]`);
   assert.ok(polyfillsFile, `Expected hashed polyfills-*.js in [${files.join(', ')}]`);
   assert.ok(stylesFile, `Expected hashed styles-*.css in [${files.join(', ')}]`);
-  assert.ok(darkThemeFile, `Expected hashed dark-theme-*.css in [${files.join(', ')}]`);
+  assert.ok(
+    darkThemeFile,
+    `Expected unhashed dark-theme.css for inject: false in [${files.join(', ')}]`,
+  );
   assert.ok(scriptsFile, `Expected hashed scripts-*.js in [${files.join(', ')}]`);
+  assert.ok(
+    fs.existsSync(path.join(dir, 'dist', 'modern-app', '3rdpartylicenses.txt')),
+    'Expected 3rdpartylicenses.txt in output base directory',
+  );
 
   const prodMainJs = await readFile(path.join(browserDir, mainFile), 'utf8');
   assert.match(prodMainJs, /production-env-token/);
@@ -1109,10 +1116,28 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
   rule(tree, { logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) } });
 
   const updatedPkg = JSON.parse(virtualFiles.get('/package.json').toString('utf8'));
-  assert.equal('jsdom' in (updatedPkg.devDependencies || {}), false, 'jsdom must be removed');
-  assert.equal('@types/jsdom' in (updatedPkg.devDependencies || {}), false);
-  assert.equal(updatedPkg.devDependencies['happy-dom'], '^20.0.0');
-  assert.match(updatedPkg.devDependencies['@ngrs/build'], /^\^\d+\.\d+\.\d+/);
+  assert.equal(updatedPkg.devDependencies.jsdom, '^28.0.0', 'existing jsdom must be preserved');
+  assert.equal(updatedPkg.devDependencies['@types/jsdom'], '^21.0.0', '@types/jsdom must be preserved');
+  assert.equal(
+    'happy-dom' in (updatedPkg.devDependencies || {}),
+    false,
+    'happy-dom must not be forced when jsdom is already installed',
+  );
+  assert.match(
+    updatedPkg.devDependencies['@ngrs/build'],
+    /^\d+\.\d+\.\d+$/,
+    '@ngrs/build 0.x version must be pinned without caret',
+  );
+
+  // Also verify that when neither jsdom nor happy-dom is present, happy-dom IS added
+  const ngAddMod = await import('../schematics/ng-add/index.cjs');
+  const migratePackageJsonForHappyDom =
+    ngAddMod.migratePackageJsonForHappyDom ?? ngAddMod.default?.migratePackageJsonForHappyDom;
+  const barePkgRes = migratePackageJsonForHappyDom(
+    JSON.stringify({ name: 'bare-ws', devDependencies: { vitest: '^4.0.8' } }, null, 2),
+  );
+  const barePkg = JSON.parse(barePkgRes.updatedText);
+  assert.equal(barePkg.devDependencies['happy-dom'], '^20.0.0');
 
   const afterSingleProject = virtualFiles.get('/angular.json').toString('utf8');
   assert.match(afterSingleProject, /\/\/ Top-level workspace comment preserved/);
@@ -1266,14 +1291,19 @@ export async function startVitest(mode, cliFilters, cliOptions, viteServerOverri
     false,
     'Empty `reporters: []` must NOT be forwarded to Vitest (which silences all console output!)',
   );
-  assert.deepEqual(captured.cliOptions.coverage, { enabled: true });
+  assert.deepEqual(captured.cliOptions.coverage, {
+    enabled: true,
+    excludeAfterRemap: true,
+    reportOnFailure: true,
+    reportsDirectory: 'coverage/test-app',
+  });
 
   // Verify `polyfills: []` fell back to `buildTarget` `polyfills: ['zone.js']` + auto `zone.js/testing`!
   const setupPlugin = captured.viteServerOverrides.plugins.find(
     (p) => p && p.name === 'ngrs:vitest-setup',
   );
   assert.ok(setupPlugin);
-  const initCompilerCode = setupPlugin.load('\0ngrs:vitest-init-compiler.mjs');
+  const initCompilerCode = setupPlugin.load('__ngrs_init_compiler__.mjs');
   assert.match(initCompilerCode, /zone\.js/);
   assert.match(initCompilerCode, /zone\.js\/testing/);
 });
@@ -1622,4 +1652,201 @@ export class AppComponent {
     }
   }
   assert.equal(step, 6);
+});
+
+test('Production build & unit-test regression suite: JSDoc-typed .mjs linking, CSS @import + media/ url() bundling, inject:false names, modulepreload, 3rdpartylicenses.txt, vitest-base.config.ts, and optional happy-dom/jsdom peers (Issues #1, #4, #6, #7, #9, #12)', async (t) => {
+  const { findExternalVitestConfig } = await import('../src/builders/unit-test/index.mjs');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-prod-regressions-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await createAngularWorkspaceFixture(dir);
+
+  // 1. Issue #1: Create `keycloak-angular`-style partial library with JSDoc `@return`, `@template`, `@param`
+  const kcDir = path.join(dir, 'node_modules', 'keycloak-angular');
+  await mkdir(path.join(kcDir, 'fesm2022'), { recursive: true });
+  await writeFile(
+    path.join(kcDir, 'package.json'),
+    JSON.stringify({
+      name: 'keycloak-angular',
+      version: '21.0.0',
+      license: 'MIT',
+      type: 'module',
+      fesm2022: './fesm2022/keycloak-angular.mjs',
+      module: './fesm2022/keycloak-angular.mjs',
+      typings: './index.d.ts',
+      exports: {
+        '.': {
+          types: './index.d.ts',
+          default: './fesm2022/keycloak-angular.mjs',
+        },
+      },
+    }),
+  );
+  await writeFile(path.join(kcDir, 'LICENSE'), 'MIT License - Copyright Keycloak Contributors\n');
+  await writeFile(
+    path.join(kcDir, 'index.d.ts'),
+    `import * as i0 from '@angular/core';
+export declare const typeEventArgs: <T>(args: T) => T;
+export declare function _makeNull<T>(value: T): T;
+export declare class KeycloakActivityService {
+  get lastActivityTime(): number;
+}
+export declare class DropdownLoaderDirective<T, R> {
+  static ɵfac: i0.ɵɵFactoryDeclaration<DropdownLoaderDirective<any, any>, never>;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<DropdownLoaderDirective<any, any>, '[kcDropdown]', never, {}, {}, never, never, true, never>;
+}
+`,
+  );
+  await writeFile(
+    path.join(kcDir, 'fesm2022', 'keycloak-angular.mjs'),
+    `import * as i0 from '@angular/core';
+/**
+ * @template T
+ * @param {T} args
+ */
+export const typeEventArgs = (args) => args;
+
+/**
+ * @template T
+ * @param {T} value
+ * @return {T}
+ */
+export function _makeNull(value) { return value; }
+
+export class KeycloakActivityService {
+  /** @return {number} */
+  get lastActivityTime() { return 12345; }
+}
+
+/** @template T, R */
+export class DropdownLoaderDirective {
+  static { this.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: DropdownLoaderDirective, deps: [], target: i0.ɵɵFactoryTarget.Directive }); }
+  static { this.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.0.0", type: DropdownLoaderDirective, isStandalone: true, selector: "[kcDropdown]", ngImport: i0 }); }
+}
+`,
+  );
+
+  // 2. Issue #4 & #9: Create CSS theme library in `node_modules` with `@import` + relative `url('./fonts/theme.woff2')`
+  const themePkgDir = path.join(dir, 'node_modules', 'fake-primeng-theme');
+  await mkdir(path.join(themePkgDir, 'fonts'), { recursive: true });
+  await writeFile(
+    path.join(themePkgDir, 'package.json'),
+    JSON.stringify({ name: 'fake-primeng-theme', version: '1.2.0', license: 'Apache-2.0' }),
+  );
+  await writeFile(path.join(themePkgDir, 'LICENSE.txt'), 'Apache License 2.0 - Theme\n');
+  await writeFile(path.join(themePkgDir, 'fonts', 'theme.woff2'), 'FAKE_WOFF2_BINARY_PAYLOAD');
+  await writeFile(
+    path.join(themePkgDir, 'lara-light.css'),
+    `@font-face { font-family: 'Lara'; src: url('./fonts/theme.woff2') format('woff2'); }\n.p-lara-light { color: #0253c6; display: flex; }\n`,
+  );
+
+  await mkdir(path.join(dir, 'src', 'themes'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'src', 'themes', 'theme-lara-light.css'),
+    `@import '../../node_modules/fake-primeng-theme/lara-light.css';\n.theme-override { font-weight: 600; }\n`,
+  );
+
+  // 3. Issue #9: Add a shared runtime module imported by BOTH `main.ts` and a lazy dynamic chunk so Rolldown
+  // splits a static initial `chunk-*.js` -> `<link rel="modulepreload">` in `index.html`!
+  await writeFile(
+    path.join(dir, 'src', 'app', 'shared-util.ts'),
+    `import { KeycloakActivityService, typeEventArgs, _makeNull } from 'keycloak-angular';\nexport function getSharedBanner() {\n  const svc = new KeycloakActivityService();\n  return typeEventArgs('shared-' + svc.lastActivityTime + '-' + _makeNull('ok'));\n}\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'app', 'lazy-feature.ts'),
+    `import { getSharedBanner } from './shared-util';\nexport const LAZY_TEXT = getSharedBanner() + '-lazy';\n`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'main.ts'),
+    `import { AppComponent } from './app/app.component';\nimport { DropdownLoaderDirective } from 'keycloak-angular';\nimport { getSharedBanner } from './app/shared-util';\nconsole.log(AppComponent, DropdownLoaderDirective, getSharedBanner());\nif ((globalThis as any).__LOAD_LAZY__) { import('./app/lazy-feature').then(console.log); }\n`,
+  );
+
+  // Add `theme-lara-light.css` with `inject: false` into `angular.json`
+  const angularJsonPath = path.join(dir, 'angular.json');
+  const angularJson = JSON.parse(await readFile(angularJsonPath, 'utf8'));
+  await writeFile(
+    path.join(dir, 'src', 'polyfill-init.ts'),
+    `import { getSharedBanner } from './app/shared-util';\n(globalThis as any).__POLY_BANNER__ = getSharedBanner();\n`,
+  );
+  angularJson.projects['modern-app'].architect.build.options.styles.push({
+    input: 'src/themes/theme-lara-light.css',
+    bundleName: 'theme-lara-light',
+    inject: false,
+  });
+  angularJson.projects['modern-app'].architect.build.options.polyfills = [
+    'zone.js',
+    'src/polyfill-init.ts',
+  ];
+  const existingFiles = angularJson.projects['modern-app'].architect.build.options.tsConfig;
+  const appTsconfigPath = path.join(dir, existingFiles);
+  const appTsconfig = JSON.parse(await readFile(appTsconfigPath, 'utf8'));
+  if (Array.isArray(appTsconfig.files) && !appTsconfig.files.includes('src/polyfill-init.ts')) {
+    appTsconfig.files.push('src/polyfill-init.ts');
+    await writeFile(appTsconfigPath, JSON.stringify(appTsconfig, null, 2));
+  }
+  await writeFile(angularJsonPath, JSON.stringify(angularJson, null, 2));
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const results = [];
+  for await (const out of buildApplication(
+    { configuration: 'production', baseHref: '/subpath/' },
+    {
+      workspaceRoot: dir,
+      target: { project: 'modern-app', target: 'build', configuration: 'production' },
+      logger: silentLogger,
+    },
+  )) {
+    results.push(out);
+  }
+  assert.equal(results.length, 1);
+  assert.equal(results[0].success, true, 'Production build with JSDoc-typed .mjs and CSS @import must succeed');
+
+  const browserDir = path.join(dir, 'dist', 'modern-app', 'browser');
+  const outFiles = fs.readdirSync(browserDir);
+
+  // Verify `theme-lara-light.css` is unhashed (`inject: false`), has `@import` bundled, and rewrote `url(...)` to `./media/theme-*.woff2`
+  assert.ok(outFiles.includes('theme-lara-light.css'), `Expected unhashed theme-lara-light.css in [${outFiles.join(', ')}]`);
+  const themeCss = await readFile(path.join(browserDir, 'theme-lara-light.css'), 'utf8');
+  assert.doesNotMatch(themeCss, /@import\b/, 'Expected CSS @import to be bundled');
+  assert.match(themeCss, /\.p-lara-light/);
+  assert.match(themeCss, /\.theme-override/);
+  assert.match(themeCss, /\.\/media\/theme-[A-Za-z0-9_-]+\.woff2/);
+
+  const mediaFiles = fs.readdirSync(path.join(browserDir, 'media'));
+  assert.ok(
+    mediaFiles.some((f) => /^theme-[A-Za-z0-9_-]+\.woff2$/.test(f)),
+    `Expected hashed media asset in browser/media: [${mediaFiles.join(', ')}]`,
+  );
+
+  // Verify `<link rel="modulepreload" ...>` for shared initial chunk in `index.html`
+  const indexHtml = await readFile(path.join(browserDir, 'index.html'), 'utf8');
+  assert.match(indexHtml, /<link rel="modulepreload" href="chunk-[A-Za-z0-9_-]+\.js"/);
+  assert.ok(!indexHtml.includes('theme-lara-light.css'), 'inject:false theme must not be in index.html');
+
+  // Verify `3rdpartylicenses.txt` contains both JS (`keycloak-angular`) and CSS (`fake-primeng-theme`) package licenses
+  const licensesTxt = await readFile(path.join(dir, 'dist', 'modern-app', '3rdpartylicenses.txt'), 'utf8');
+  assert.match(licensesTxt, /Package: keycloak-angular/);
+  assert.match(licensesTxt, /MIT License - Copyright Keycloak Contributors/);
+  assert.match(licensesTxt, /Package: fake-primeng-theme/);
+  assert.match(licensesTxt, /Apache License 2\.0 - Theme/);
+
+  // 4. Issue #6: Verify `findExternalVitestConfig` prioritizes `vitest-base.config.*` over `vitest.config.*`
+  const cfgDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-vitest-base-cfg-'));
+  t.after(() => rm(cfgDir, { recursive: true, force: true }));
+  await writeFile(path.join(cfgDir, 'vitest.config.ts'), 'export default {};\n');
+  await writeFile(path.join(cfgDir, 'vitest-base.config.ts'), 'export default {};\n');
+  assert.equal(findExternalVitestConfig([cfgDir]), path.join(cfgDir, 'vitest-base.config.ts'));
+
+  // 5. Issue #7: Verify schema allows `jsdom` and `@ngrs/build/package.json` keeps `happy-dom` out of `dependencies`
+  const unitSchema = JSON.parse(
+    await readFile(new URL('../schemas/unit-test.schema.json', import.meta.url), 'utf8'),
+  );
+  assert.equal(unitSchema.properties.environment.enum, undefined);
+  assert.equal(unitSchema.properties.environment.default, undefined);
+  const buildPkg = JSON.parse(
+    await readFile(new URL('../package.json', import.meta.url), 'utf8'),
+  );
+  assert.equal('happy-dom' in (buildPkg.dependencies || {}), false);
+  assert.equal(buildPkg.peerDependenciesMeta['happy-dom'].optional, true);
+  assert.equal(buildPkg.peerDependenciesMeta.jsdom.optional, true);
 });

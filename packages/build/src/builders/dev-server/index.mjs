@@ -3,10 +3,14 @@ import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { angular, formatEsbuildDiagnostics, isRolldownVite } from '@ngrs/vite';
+import { angular, formatEsbuildDiagnostics } from '@ngrs/vite';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { lookup as lookupMimeType } from 'mrmime';
+import * as viteNamespace from 'vite';
 import { createLogger as createViteLogger, createServer } from 'vite';
+
+const isRolldownVite =
+  'rolldownVersion' in viteNamespace && Boolean(viteNamespace.rolldownVersion);
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { transformIndexHtmlContent } from '../../index-html.mjs';
 import { loadProxyConfiguration } from '../../proxy.mjs';
@@ -1182,6 +1186,7 @@ export async function startDevServer(
             inlineStyleLanguage: appOptions.inlineStyleLanguage,
             stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
             jit: !appOptions.aot,
+            useRolldown: isRolldownVite,
             suppressViteDiagnosticsLog: true,
             devServerControlsReload: true,
             onCompilerReady(compiler) {

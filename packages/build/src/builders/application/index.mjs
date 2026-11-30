@@ -229,7 +229,7 @@ function createVirtualEntryPlugin(appOptions) {
     polyfillImports.map((imp) => `import ${JSON.stringify(imp)};`).join('\n') +
     '\n';
   const entryCode =
-    (polyfillImports.length > 0 ? `import ${JSON.stringify(VIRTUAL_POLYFILLS_ID)};\n` : jitImport) +
+    (polyfillImports.length === 0 ? jitImport : '') +
     `import ${JSON.stringify(toPosixPath(appOptions.browserEntry))};\n`;
 
   return {
@@ -256,8 +256,179 @@ function createVirtualEntryPlugin(appOptions) {
   };
 }
 
-export async function compileGlobalStyleBundle(bundle, appOptions, onStyleDiagnostics) {
+function resolveCssImportSpecifier(specifier, originatingFile, appOptions) {
+  const cleaned = specifier.replace(/^~/, '');
+  const origDir = originatingFile ? path.dirname(originatingFile) : appOptions.projectRoot;
+  const tryWithCssExt = (candidate) => {
+    for (const p of [candidate, `${candidate}.css`]) {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        return p;
+      }
+    }
+    return null;
+  };
+
+  if (specifier.startsWith('.') || path.isAbsolute(specifier)) {
+    const direct = tryWithCssExt(path.resolve(origDir, specifier));
+    if (direct) return direct;
+  }
+
+  const searchDirs = [
+    origDir,
+    ...(appOptions.stylePreprocessorOptions?.includePaths || []),
+    appOptions.projectSourceRoot,
+    appOptions.projectRoot,
+    appOptions.workspaceRoot,
+    process.cwd(),
+  ].filter(Boolean);
+
+  for (const dir of searchDirs) {
+    const localHit = tryWithCssExt(path.resolve(dir, cleaned));
+    if (localHit) return localHit;
+  }
+
+  for (const dir of [origDir, appOptions.projectRoot, appOptions.workspaceRoot, process.cwd()].filter(
+    Boolean,
+  )) {
+    try {
+      const req = createRequire(path.join(dir, 'package.json'));
+      return req.resolve(cleaned);
+    } catch {
+      try {
+        const req = createRequire(path.join(dir, 'package.json'));
+        return req.resolve(`${cleaned}.css`);
+      } catch {
+        // Try next directory
+      }
+    }
+  }
+  return path.resolve(origDir, cleaned);
+}
+
+function rebaseRelativeCssUrls(cssText, fromDir, toDir) {
+  if (fromDir === toDir) {
+    return cssText;
+  }
+  return cssText.replace(
+    /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi,
+    (full, dq, sq, bare) => {
+      const rawUrl = (dq ?? sq ?? bare ?? '').trim();
+      if (
+        !rawUrl ||
+        /^(?:data:|https?:|\/\/|#|blob:|chrome:)/i.test(rawUrl) ||
+        rawUrl.startsWith('/')
+      ) {
+        return full;
+      }
+      const qIdx = rawUrl.search(/[?#]/);
+      const cleanRel = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+      const suffix = qIdx === -1 ? '' : rawUrl.slice(qIdx);
+      const absAsset = path.resolve(fromDir, cleanRel);
+      let rebased = toPosixPath(path.relative(toDir, absAsset));
+      if (!rebased.startsWith('.')) {
+        rebased = `./${rebased}`;
+      }
+      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
+      return `url(${quote}${rebased}${suffix}${quote})`;
+    },
+  );
+}
+
+async function inlineCssImportsFallback(absFile, appOptions, rootEntryDir, loadedFiles, visited) {
+  const realOrAbs = path.resolve(absFile);
+  if (visited.has(realOrAbs) || !fs.existsSync(realOrAbs)) {
+    return '';
+  }
+  visited.add(realOrAbs);
+  loadedFiles?.add(realOrAbs);
+
+  const rawCss = await readFile(realOrAbs, 'utf8');
+  const currentDir = path.dirname(realOrAbs);
+  const externalImports = [];
+  const importRe =
+    /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)|"([^"]+)"|'([^']+)')([^;\n]*);?/gi;
+
+  const chunks = [];
+  let lastIndex = 0;
+  let match;
+  while ((match = importRe.exec(rawCss)) !== null) {
+    chunks.push(rebaseRelativeCssUrls(rawCss.slice(lastIndex, match.index), currentDir, rootEntryDir));
+    lastIndex = importRe.lastIndex;
+    const spec = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? '').trim();
+    const mediaTail = (match[6] ?? '').trim();
+    if (!spec || /^(?:https?:|\/\/|data:)/i.test(spec)) {
+      externalImports.push(match[0]);
+      continue;
+    }
+    const resolvedImp = resolveCssImportSpecifier(spec, realOrAbs, appOptions);
+    if (fs.existsSync(resolvedImp) && fs.statSync(resolvedImp).isFile()) {
+      const inlined = await inlineCssImportsFallback(
+        resolvedImp,
+        appOptions,
+        rootEntryDir,
+        loadedFiles,
+        visited,
+      );
+      chunks.push(mediaTail ? `@media ${mediaTail} {\n${inlined}\n}` : inlined);
+    } else {
+      externalImports.push(match[0]);
+    }
+  }
+  chunks.push(rebaseRelativeCssUrls(rawCss.slice(lastIndex), currentDir, rootEntryDir));
+  const prefix = externalImports.length > 0 ? `${externalImports.join('\n')}\n` : '';
+  return prefix + chunks.join('\n');
+}
+
+async function bundlePlainCssFile(absFile, appOptions, loadedFiles) {
+  loadedFiles?.add(absFile);
+  const rawPreview = await readFile(absFile, 'utf8');
+  if (!/@import\b/i.test(rawPreview)) {
+    return rawPreview;
+  }
+
+  const lcss = loadLightningCss();
+  if (lcss && typeof lcss.bundleAsync === 'function') {
+    try {
+      const bundled = await lcss.bundleAsync({
+        filename: absFile,
+        minify: Boolean(appOptions.optimization.styles.minify),
+        resolver: {
+          read(filePath) {
+            loadedFiles?.add(filePath);
+            return fs.readFileSync(filePath, 'utf8');
+          },
+          resolve(specifier, originatingFile) {
+            if (/^(?:https?:|\/\/|data:)/i.test(specifier)) {
+              return specifier;
+            }
+            return resolveCssImportSpecifier(specifier, originatingFile, appOptions);
+          },
+        },
+      });
+      return Buffer.from(bundled.code).toString('utf8');
+    } catch {
+      // Fall back to pure-JS recursive `@import` bundler if non-standard CSS syntax trips lightningcss
+    }
+  }
+
+  return inlineCssImportsFallback(
+    absFile,
+    appOptions,
+    path.dirname(absFile),
+    loadedFiles,
+    new Set(),
+  );
+}
+
+export async function compileGlobalStyleBundle(
+  bundle,
+  appOptions,
+  onStyleDiagnostics,
+  styleContext = null,
+) {
   const parts = [];
+  const loadedFiles = styleContext?.loadedFiles ?? null;
+  const entryDirs = styleContext?.entryDirs ?? null;
   for (const rawFile of bundle.files) {
     const absFile = resolvePolyfillImportSpecifier(
       rawFile,
@@ -267,6 +438,8 @@ export async function compileGlobalStyleBundle(bundle, appOptions, onStyleDiagno
     if (!fs.existsSync(absFile)) {
       throw new Error(`Global stylesheet "${rawFile}" could not be found at "${absFile}".`);
     }
+    entryDirs?.push(path.dirname(absFile));
+    loadedFiles?.add(absFile);
     const lower = absFile.toLowerCase();
     if (lower.endsWith('.scss') || lower.endsWith('.sass')) {
       const sassCustomOpts = appOptions.stylePreprocessorOptions.sass;
@@ -297,6 +470,11 @@ export async function compileGlobalStyleBundle(bundle, appOptions, onStyleDiagno
               Boolean(appOptions.optimization.styles.minify),
             );
             compiledCss = nativeRes.css;
+            if (loadedFiles && Array.isArray(nativeRes.loadedFiles)) {
+              for (const lf of nativeRes.loadedFiles) {
+                loadedFiles.add(lf);
+              }
+            }
             if (Array.isArray(nativeRes.warnings) && nativeRes.warnings.length > 0) {
               const silenced = Array.isArray(sassCustomOpts?.silenceDeprecations)
                 ? new Set(sassCustomOpts.silenceDeprecations.map(String))
@@ -403,11 +581,60 @@ export async function compileGlobalStyleBundle(bundle, appOptions, onStyleDiagno
         if (jsSassWarnings.length > 0) {
           onStyleDiagnostics?.(jsSassWarnings);
         }
+        if (loadedFiles && Array.isArray(compiled.loadedUrls)) {
+          for (const u of compiled.loadedUrls) {
+            if (u && u.protocol === 'file:') {
+              try {
+                loadedFiles.add(fileURLToPath(u));
+              } catch {
+                // Ignore non-file URL
+              }
+            }
+          }
+        }
         compiledCss = compiled.css;
+      }
+      // If compiled SCSS still contains plain CSS `@import`s (e.g. `@import "pkg.css"`), inline local ones
+      if (/@import\b/i.test(compiledCss)) {
+        const tmpInlined = await (async () => {
+          const importRe =
+            /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)|"([^"]+)"|'([^']+)')([^;\n]*);?/gi;
+          let lastIdx = 0;
+          let m;
+          const segs = [];
+          const extImps = [];
+          const baseDir = path.dirname(absFile);
+          while ((m = importRe.exec(compiledCss)) !== null) {
+            segs.push(compiledCss.slice(lastIdx, m.index));
+            lastIdx = importRe.lastIndex;
+            const spec = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+            const mediaTail = (m[6] ?? '').trim();
+            if (!spec || /^(?:https?:|\/\/|data:)/i.test(spec)) {
+              extImps.push(m[0]);
+              continue;
+            }
+            const resolvedImp = resolveCssImportSpecifier(spec, absFile, appOptions);
+            if (fs.existsSync(resolvedImp) && fs.statSync(resolvedImp).isFile()) {
+              const inlined = await inlineCssImportsFallback(
+                resolvedImp,
+                appOptions,
+                baseDir,
+                loadedFiles,
+                new Set(),
+              );
+              segs.push(mediaTail ? `@media ${mediaTail} {\n${inlined}\n}` : inlined);
+            } else {
+              extImps.push(m[0]);
+            }
+          }
+          segs.push(compiledCss.slice(lastIdx));
+          return (extImps.length > 0 ? `${extImps.join('\n')}\n` : '') + segs.join('\n');
+        })();
+        compiledCss = tmpInlined;
       }
       parts.push(compiledCss);
     } else {
-      parts.push(await readFile(absFile, 'utf8'));
+      parts.push(await bundlePlainCssFile(absFile, appOptions, loadedFiles));
     }
   }
 
@@ -480,6 +707,240 @@ async function compileGlobalScriptBundle(bundle, appOptions) {
     }
   }
   return js;
+}
+
+const MODULE_PRELOAD_MAX = 10;
+const LICENSE_FILES = ['LICENSE', 'LICENSE.txt', 'LICENSE.md'];
+const CUSTOM_LICENSE_PREFIX = 'see license in ';
+const LICENSE_SEPARATOR = `${'-'.repeat(80)}\n`;
+
+function collectInitialModulePreloads(emittedOutputs) {
+  const chunkByFileName = new Map();
+  const depthByFileName = new Map();
+  const queue = [];
+
+  for (const item of emittedOutputs) {
+    if (item.type === 'chunk') {
+      chunkByFileName.set(item.fileName, item);
+      if (item.isEntry) {
+        depthByFileName.set(item.fileName, 0);
+        queue.push(item.fileName);
+      }
+    }
+  }
+
+  for (let i = 0; i < queue.length; i++) {
+    const fileName = queue[i];
+    const parentDepth = depthByFileName.get(fileName) ?? 0;
+    const chunk = chunkByFileName.get(fileName);
+    if (!chunk) continue;
+    for (const staticImp of chunk.imports || []) {
+      if (!depthByFileName.has(staticImp) && chunkByFileName.has(staticImp)) {
+        depthByFileName.set(staticImp, parentDepth + 1);
+        queue.push(staticImp);
+      }
+    }
+  }
+
+  const candidates = [];
+  for (const [fileName, depth] of depthByFileName.entries()) {
+    const chunk = chunkByFileName.get(fileName);
+    if (!chunk || chunk.isEntry || depth < 1) {
+      continue;
+    }
+    candidates.push({ fileName, depth });
+  }
+  candidates.sort((a, b) => a.depth - b.depth);
+  return candidates.slice(0, MODULE_PRELOAD_MAX).map((c) => c.fileName);
+}
+
+async function rewriteAndCollectCssMediaAssets({
+  css,
+  targetCssFileName,
+  candidateDirs,
+  appOptions,
+  mediaSubdir,
+  hashMedia,
+  emittedMediaMap,
+}) {
+  if (!css || !css.includes('url(')) {
+    return css;
+  }
+  const searchDirs = [
+    ...candidateDirs,
+    ...(appOptions.stylePreprocessorOptions?.includePaths || []),
+    appOptions.projectSourceRoot,
+    appOptions.projectRoot,
+    appOptions.workspaceRoot,
+  ].filter(Boolean);
+
+  const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+  const matches = [...css.matchAll(urlRe)];
+  if (matches.length === 0) {
+    return css;
+  }
+
+  let out = '';
+  let lastIndex = 0;
+  const cssDirPosix = path.posix.dirname(toPosixPath(targetCssFileName));
+
+  for (const match of matches) {
+    const start = match.index ?? 0;
+    out += css.slice(lastIndex, start);
+    lastIndex = start + match[0].length;
+
+    const dq = match[1];
+    const sq = match[2];
+    const bare = match[3];
+    const rawUrl = (dq ?? sq ?? bare ?? '').trim();
+    if (
+      !rawUrl ||
+      /^(?:data:|https?:|\/\/|#|blob:|chrome:)/i.test(rawUrl) ||
+      rawUrl.startsWith('/')
+    ) {
+      out += match[0];
+      continue;
+    }
+
+    const qIdx = rawUrl.search(/[?#]/);
+    const cleanRel = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+    const suffix = qIdx === -1 ? '' : rawUrl.slice(qIdx);
+
+    let resolvedSource = null;
+    for (const baseDir of searchDirs) {
+      const cand = path.resolve(baseDir, cleanRel);
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        resolvedSource = cand;
+        break;
+      }
+    }
+
+    if (!resolvedSource) {
+      out += match[0];
+      continue;
+    }
+
+    let mediaRecord = emittedMediaMap.get(resolvedSource);
+    if (!mediaRecord) {
+      const buf = await readFile(resolvedSource);
+      const ext = path.extname(resolvedSource);
+      const stem = path.basename(resolvedSource, ext);
+      const destBase = hashMedia
+        ? `${stem}-${shortContentHash(buf)}${ext}`
+        : `${stem}${ext}`;
+      const destRelPosix = toPosixPath(
+        mediaSubdir ? path.posix.join(toPosixPath(mediaSubdir), destBase) : destBase,
+      );
+      mediaRecord = {
+        source: resolvedSource,
+        destRelPosix,
+        bytes: buf,
+        size: buf.byteLength,
+      };
+      emittedMediaMap.set(resolvedSource, mediaRecord);
+    }
+
+    let relHref = path.posix.relative(cssDirPosix, mediaRecord.destRelPosix);
+    if (!relHref.startsWith('.')) {
+      relHref = `./${relHref}`;
+    }
+    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
+    out += `url(${quote}${relHref}${suffix}${quote})`;
+  }
+
+  out += css.slice(lastIndex);
+  return out;
+}
+
+async function extractThirdPartyLicenses(inputPaths, workspaceRoot) {
+  let content = `\n${LICENSE_SEPARATOR}`;
+  const seenPaths = new Set();
+  const seenPackages = new Set();
+
+  for (const rawInputPath of inputPaths) {
+    if (!rawInputPath || typeof rawInputPath !== 'string' || rawInputPath.startsWith('\0')) {
+      continue;
+    }
+    const cleanPath = stripQueryAndHash(rawInputPath);
+    if (seenPaths.has(cleanPath)) {
+      continue;
+    }
+    seenPaths.add(cleanPath);
+    if (!cleanPath.includes('node_modules')) {
+      continue;
+    }
+
+    let baseDirectory = path.isAbsolute(cleanPath)
+      ? cleanPath
+      : path.join(workspaceRoot, cleanPath);
+    let nameOrScope;
+    let nameOrFile;
+    let found = false;
+    while (baseDirectory !== path.dirname(baseDirectory)) {
+      const segment = path.basename(baseDirectory);
+      if (segment === 'node_modules') {
+        found = true;
+        break;
+      }
+      nameOrFile = nameOrScope;
+      nameOrScope = segment;
+      baseDirectory = path.dirname(baseDirectory);
+    }
+    if (!found || !nameOrScope) {
+      continue;
+    }
+
+    const packageName = nameOrScope.startsWith('@')
+      ? `${nameOrScope}/${nameOrFile}`
+      : nameOrScope;
+    const packageDirectory = path.join(baseDirectory, packageName);
+    const packageJsonPath = path.join(packageDirectory, 'package.json');
+    let packageJson;
+    try {
+      packageJson = JSON.parse(await readFile(packageJsonPath, 'utf8'));
+    } catch {
+      continue;
+    }
+
+    const packageId = `${packageName}@${packageJson.version}`;
+    if (seenPackages.has(packageId)) {
+      continue;
+    }
+    seenPackages.add(packageId);
+
+    let licenseText = '';
+    if (
+      typeof packageJson.license === 'string' &&
+      packageJson.license.toLowerCase().startsWith(CUSTOM_LICENSE_PREFIX)
+    ) {
+      const customFile = path.normalize(
+        packageJson.license.slice(CUSTOM_LICENSE_PREFIX.length).trim(),
+      );
+      if (!customFile.startsWith('..') && !path.isAbsolute(customFile)) {
+        try {
+          licenseText = await readFile(path.join(packageDirectory, customFile), 'utf8');
+        } catch {
+          // Ignore missing custom license file
+        }
+      }
+    } else {
+      for (const candidate of LICENSE_FILES) {
+        try {
+          licenseText = await readFile(path.join(packageDirectory, candidate), 'utf8');
+          break;
+        } catch {
+          // Try next candidate
+        }
+      }
+    }
+
+    content += `Package: ${packageJson.name}\n`;
+    content += `License: ${JSON.stringify(packageJson.license, null, 2)}\n`;
+    content += `\n${licenseText}\n`;
+    content += LICENSE_SEPARATOR;
+  }
+
+  return content;
 }
 
 function classifyBundlerOutputs(emittedOutputs) {
@@ -576,6 +1037,11 @@ const DIRECT_STATIC_ASSET_MODULE_TYPES = {
   '.eot': 'asset',
 };
 
+function isBundlingOptimizationDisabledByEnv() {
+  const raw = process.env.NGRS_OPTIMIZE_FOR_BUNDLING;
+  return raw === '0' || raw === 'false';
+}
+
 async function executeDirectRolldownBrowserBuild({
   rolldownMod,
   appOptions,
@@ -595,7 +1061,9 @@ async function executeDirectRolldownBrowserBuild({
 }) {
   const enableSourceMap = Boolean(appOptions.sourceMap.scripts);
   const linkerJitMode = !appOptions.aot;
-  const optimizeForBundling = Boolean(appOptions.optimization.scripts && !linkerJitMode);
+  const optimizeForBundling = Boolean(
+    appOptions.optimization.scripts && !linkerJitMode && !isBundlingOptimizationDisabledByEnv(),
+  );
   const includePaths = programOpts.styleIncludePaths || [];
 
   const opened = await (
@@ -679,7 +1147,7 @@ async function executeDirectRolldownBrowserBuild({
   const polyfillCode =
     jitImport + polyfillImports.map((imp) => `import ${JSON.stringify(imp)};`).join('\n') + '\n';
   const entryCode =
-    (polyfillImports.length > 0 ? `import ${JSON.stringify(VIRTUAL_POLYFILLS_ID)};\n` : jitImport) +
+    (polyfillImports.length === 0 ? jitImport : '') +
     `import ${JSON.stringify(toPosixPath(appOptions.browserEntry))};\n`;
 
   const aliasRecord = {};
@@ -1044,9 +1512,18 @@ export async function executeApplicationBuild(
           : Promise.resolve(null);
         directRolldownPromise.catch(() => {});
 
+        const styleContexts = appOptions.globalStyles.map(() => ({
+          loadedFiles: new Set(),
+          entryDirs: [],
+        }));
         const prebuildGlobalStylesPromise = Promise.all(
-          appOptions.globalStyles.map((styleBundle) =>
-            compileGlobalStyleBundle(styleBundle, appOptions, recordDiagnostics),
+          appOptions.globalStyles.map((styleBundle, idx) =>
+            compileGlobalStyleBundle(
+              styleBundle,
+              appOptions,
+              recordDiagnostics,
+              styleContexts[idx],
+            ),
           ),
         );
         const prebuildGlobalScriptsPromise = Promise.all(
@@ -1172,6 +1649,12 @@ export async function executeApplicationBuild(
                 inlineStyleLanguage: appOptions.inlineStyleLanguage,
                 stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
                 jit: !appOptions.aot,
+                useRolldown: isRolldownVite,
+                optimizeForBundling: Boolean(
+                  appOptions.optimization.scripts &&
+                    appOptions.aot !== false &&
+                    !isBundlingOptimizationDisabledByEnv(),
+                ),
                 suppressViteDiagnosticsLog: true,
                 _skipBuildTransform: !appOptions.watch,
                 _prewarmedCompilerPromise: prewarmedCompilerPromise,
@@ -1275,15 +1758,35 @@ export async function executeApplicationBuild(
             prebuildAssetsPromise,
           ]);
 
-        // Emit global styles
+        // Emit global styles (only hash injected `initial: true` style bundles; keep `inject: false`
+        // entry names unhashed so runtime lazy theme loaders can reference `<bundleName>.css`!)
         const injectedStylesForHtml = [];
+        const emittedCssMediaMap = new Map();
         for (let i = 0; i < appOptions.globalStyles.length; i++) {
           const styleBundle = appOptions.globalStyles[i];
-          const css = compiledGlobalStyles[i];
-          const fileName = hashBundles
+          let css = compiledGlobalStyles[i];
+          const shouldHashStyle = hashBundles && styleBundle.initial;
+          const provisionalName = shouldHashStyle
+            ? `${styleBundle.name}-00000000.css`
+            : `${styleBundle.name}.css`;
+          const loadedDirs = [...(styleContexts[i]?.loadedFiles || [])].map((f) =>
+            path.dirname(f),
+          );
+          css = await rewriteAndCollectCssMediaAssets({
+            css,
+            targetCssFileName: provisionalName,
+            candidateDirs: [...(styleContexts[i]?.entryDirs || []), ...loadedDirs],
+            appOptions,
+            mediaSubdir: outputOptions.media,
+            hashMedia,
+            emittedMediaMap: emittedCssMediaMap,
+          });
+          const fileName = shouldHashStyle
             ? `${styleBundle.name}-${shortContentHash(css)}.css`
             : `${styleBundle.name}.css`;
-          await writeFile(path.join(browserOutDir, fileName), css, 'utf8');
+          const outStylePath = path.join(browserOutDir, fileName);
+          await mkdir(path.dirname(outStylePath), { recursive: true });
+          await writeFile(outStylePath, css, 'utf8');
           const size = Buffer.byteLength(css, 'utf8');
           budgetChunks.push({
             files: [fileName],
@@ -1303,15 +1806,25 @@ export async function executeApplicationBuild(
           }
         }
 
-        // Emit global scripts
+        for (const mediaRec of emittedCssMediaMap.values()) {
+          const destAbs = path.join(browserOutDir, mediaRec.destRelPosix);
+          await mkdir(path.dirname(destAbs), { recursive: true });
+          await writeFile(destAbs, mediaRec.bytes);
+          budgetAssets.push({ name: mediaRec.destRelPosix, size: mediaRec.size });
+        }
+
+        // Emit global scripts (only hash `initial: true` script bundles; keep `inject: false` unhashed)
         const injectedScriptsForHtml = [];
         for (let i = 0; i < appOptions.globalScripts.length; i++) {
           const scriptBundle = appOptions.globalScripts[i];
           const js = compiledGlobalScripts[i];
-          const fileName = hashBundles
+          const shouldHashScript = hashBundles && scriptBundle.initial;
+          const fileName = shouldHashScript
             ? `${scriptBundle.name}-${shortContentHash(js)}.js`
             : `${scriptBundle.name}.js`;
-          await writeFile(path.join(browserOutDir, fileName), js, 'utf8');
+          const outScriptPath = path.join(browserOutDir, fileName);
+          await mkdir(path.dirname(outScriptPath), { recursive: true });
+          await writeFile(outScriptPath, js, 'utf8');
           const size = Buffer.byteLength(js, 'utf8');
           budgetChunks.push({
             files: [fileName],
@@ -1345,6 +1858,31 @@ export async function executeApplicationBuild(
           }),
         );
 
+        // Extract `3rdpartylicenses.txt` when `extractLicenses` is enabled (default in production)
+        if (appOptions.extractLicenses) {
+          const licenseInputs = [];
+          for (const item of emittedOutputs) {
+            if (item.type === 'chunk') {
+              if (Array.isArray(item.moduleIds)) {
+                licenseInputs.push(...item.moduleIds);
+              } else if (item.modules && typeof item.modules === 'object') {
+                licenseInputs.push(...Object.keys(item.modules));
+              }
+            }
+          }
+          for (const ctx of styleContexts) {
+            for (const lf of ctx.loadedFiles) {
+              licenseInputs.push(lf);
+            }
+          }
+          const licensesText = await extractThirdPartyLicenses(
+            licenseInputs,
+            appOptions.workspaceRoot,
+          );
+          await mkdir(outputOptions.base, { recursive: true });
+          await writeFile(path.join(outputOptions.base, '3rdpartylicenses.txt'), licensesText, 'utf8');
+        }
+
         // Transform and write index.html
         if (appOptions.indexHtmlOptions && fs.existsSync(appOptions.indexHtmlOptions.input)) {
           const rawHtml = await readFile(appOptions.indexHtmlOptions.input, 'utf8');
@@ -1364,12 +1902,19 @@ export async function executeApplicationBuild(
             });
           }
 
+          const modulePreloads =
+            appOptions.indexHtmlOptions.preloadInitial !== false &&
+            appOptions.externalDependencies.length === 0
+              ? collectInitialModulePreloads(emittedOutputs)
+              : [];
+
           let finalHtml = transformIndexHtmlContent({
             html: rawHtml,
             baseHref: appOptions.baseHref,
             deployUrl: appOptions.deployUrl,
             crossOrigin: appOptions.crossOrigin,
             sri: appOptions.subresourceIntegrity,
+            modulePreloads,
             styles: injectedStylesForHtml,
             scripts: htmlScripts,
           });
@@ -1421,6 +1966,12 @@ export async function executeApplicationBuild(
                 inlineStyleLanguage: appOptions.inlineStyleLanguage,
                 stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
                 jit: !appOptions.aot,
+                useRolldown: srvIsRolldown,
+                optimizeForBundling: Boolean(
+                  appOptions.optimization.scripts &&
+                    appOptions.aot !== false &&
+                    !isBundlingOptimizationDisabledByEnv(),
+                ),
                 suppressViteDiagnosticsLog: true,
                 onDiagnostics: recordDiagnostics,
               }),

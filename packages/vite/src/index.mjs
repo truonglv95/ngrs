@@ -11,6 +11,7 @@ const napi = require('@ngrs/compiler');
 
 const {
   NgrsProgram,
+  transformAngularFiles,
   needsLinking,
   linkFile,
   linkFileAsync,
@@ -131,11 +132,125 @@ function resolveDefaultTsconfig(rootDir, explicitTsconfig, isTestMode = false) {
   return path.resolve(rootDir, 'tsconfig.json');
 }
 
-function stripJsoncSimple(text) {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/^\s*\/\/.*$/gm, '')
-    .replace(/,(\s*[}\]])/g, '$1');
+// String-aware JSONC stripper for `tsconfig*.json` that preserves `/*`, `//`, and `,` inside
+// `"..."` string literals while stripping line comments, block comments, and trailing commas.
+export function stripJsoncForTsconfig(text) {
+  const len = text.length;
+  let out = '';
+  let i = 0;
+  let inString = false;
+
+  while (i < len) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < len) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && i + 1 < len) {
+      const next = text[i + 1];
+      if (next === '/') {
+        i += 2;
+        while (i < len && text[i] !== '\n') {
+          i += 1;
+        }
+        continue;
+      }
+      if (next === '*') {
+        i += 2;
+        while (i < len) {
+          if (text[i] === '*' && i + 1 < len && text[i + 1] === '/') {
+            i += 2;
+            break;
+          }
+          if (text[i] === '\n') {
+            out += '\n';
+          }
+          i += 1;
+        }
+        continue;
+      }
+    }
+
+    if (ch === ',') {
+      let look = i + 1;
+      while (look < len) {
+        const ws = text[look];
+        if (ws === ' ' || ws === '\t' || ws === '\r' || ws === '\n') {
+          look += 1;
+          continue;
+        }
+        if (ws === '/' && look + 1 < len && text[look + 1] === '/') {
+          look += 2;
+          while (look < len && text[look] !== '\n') {
+            look += 1;
+          }
+          continue;
+        }
+        if (ws === '/' && look + 1 < len && text[look + 1] === '*') {
+          look += 2;
+          while (look < len && !(text[look] === '*' && look + 1 < len && text[look + 1] === '/')) {
+            look += 1;
+          }
+          if (look < len) {
+            look += 2;
+          }
+          continue;
+        }
+        break;
+      }
+      if (look < len && (text[look] === '}' || text[look] === ']')) {
+        i += 1;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function resolveExtendedTsconfigPath(fromConfigFile, extendsSpec) {
+  if (!extendsSpec || typeof extendsSpec !== 'string') {
+    return null;
+  }
+  const configDir = path.dirname(fromConfigFile);
+  if (extendsSpec.startsWith('.') || path.isAbsolute(extendsSpec)) {
+    const base = path.resolve(configDir, extendsSpec);
+    for (const candidate of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+  try {
+    const req = createRequire(fromConfigFile);
+    return req.resolve(extendsSpec);
+  } catch {
+    const fallback = extendsSpec.endsWith('.json')
+      ? path.resolve(configDir, extendsSpec)
+      : path.resolve(configDir, `${extendsSpec}.json`);
+    return fs.existsSync(fallback) ? fallback : null;
+  }
 }
 
 const IGNORED_BASEURL_DIRS = new Set([
@@ -156,8 +271,11 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
 
   let parsed;
   try {
-    parsed = JSON.parse(stripJsoncSimple(fs.readFileSync(absFile, 'utf8')));
-  } catch {
+    const rawText = fs.readFileSync(absFile, 'utf8').replace(/^\uFEFF/, '');
+    parsed = JSON.parse(stripJsoncForTsconfig(rawText));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[ngrs] Warning: Failed to parse tsconfig "${absFile}": ${msg}`);
     return [];
   }
 
@@ -167,10 +285,10 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
     const extList = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
     for (const ext of extList) {
       if (typeof ext !== 'string') continue;
-      const extCand = ext.endsWith('.json')
-        ? path.resolve(configDir, ext)
-        : path.resolve(configDir, `${ext}.json`);
-      inherited = [...inherited, ...loadTsconfigPathMappings(extCand, visited)];
+      const extCand = resolveExtendedTsconfigPath(absFile, ext);
+      if (extCand) {
+        inherited = [...inherited, ...loadTsconfigPathMappings(extCand, visited)];
+      }
     }
   }
 
@@ -291,26 +409,109 @@ function resolveViaTsconfigPaths(source, mappings) {
   return null;
 }
 
-function loadEmittedModuleFromCompiler(compilerInstance, cleanId, wantSourceMap) {
-  if (typeof compilerInstance.getEmittedModule === 'function') {
-    const mod = compilerInstance.getEmittedModule(cleanId);
-    if (!mod) {
-      return null;
-    }
-    if (!wantSourceMap || !mod.map) {
-      return { code: mod.code, map: null };
-    }
-    try {
-      return { code: mod.code, map: JSON.parse(mod.map) };
-    } catch {
-      return { code: mod.code, map: null };
-    }
-  }
-  const emittedJs = compilerInstance.getEmittedJs(cleanId);
-  if (emittedJs === null || emittedJs === undefined) {
+function compileUnimportedTsForCoverage(cleanId, wantSourceMap, includePaths = []) {
+  if (typeof transformAngularFiles !== 'function' || !fs.existsSync(cleanId)) {
     return null;
   }
-  return wantSourceMap ? extractInlineSourceMap(emittedJs) : { code: emittedJs, map: null };
+  let rawTs;
+  try {
+    rawTs = fs.readFileSync(cleanId, 'utf8');
+  } catch {
+    return null;
+  }
+  const dir = path.dirname(cleanId);
+  const additionalFiles = [];
+  const relUrlRe = /(?:templateUrl|styleUrl)\s*:\s*['"](\.[^'"]+)['"]/g;
+  let m;
+  while ((m = relUrlRe.exec(rawTs)) !== null) {
+    const absRes = path.resolve(dir, m[1]);
+    if (fs.existsSync(absRes) && fs.statSync(absRes).isFile()) {
+      try {
+        let content = fs.readFileSync(absRes, 'utf8');
+        if (SASS_FILE_RE.test(absRes) && typeof compileSassWithDeps === 'function') {
+          content = compileSassWithDeps(absRes, includePaths, false).css;
+        }
+        additionalFiles.push({ path: toPosixPath(absRes), content });
+      } catch {
+        // Ignore unreadable sibling resource in coverage fallback
+      }
+    }
+  }
+  const styleUrlsRe = /styleUrls\s*:\s*\[([^\]]*)\]/g;
+  while ((m = styleUrlsRe.exec(rawTs)) !== null) {
+    const itemRe = /['"](\.[^'"]+)['"]/g;
+    let item;
+    while ((item = itemRe.exec(m[1])) !== null) {
+      const absRes = path.resolve(dir, item[1]);
+      if (fs.existsSync(absRes) && fs.statSync(absRes).isFile()) {
+        try {
+          let content = fs.readFileSync(absRes, 'utf8');
+          if (SASS_FILE_RE.test(absRes) && typeof compileSassWithDeps === 'function') {
+            content = compileSassWithDeps(absRes, includePaths, false).css;
+          }
+          additionalFiles.push({ path: toPosixPath(absRes), content });
+        } catch {
+          // Ignore unreadable sibling resource in coverage fallback
+        }
+      }
+    }
+  }
+  try {
+    const res = transformAngularFiles(
+      [{ path: toPosixPath(cleanId), content: rawTs }],
+      {
+        compilationMode: 'experimental-local',
+        sourceMap: Boolean(wantSourceMap),
+        strictTemplates: false,
+        additionalFiles: additionalFiles.length > 0 ? additionalFiles : undefined,
+      },
+    );
+    if (!res?.files?.length) {
+      return null;
+    }
+    const emittedJs = res.files[0].js;
+    return wantSourceMap ? extractInlineSourceMap(emittedJs) : { code: emittedJs, map: null };
+  } catch {
+    return null;
+  }
+}
+
+function loadEmittedModuleFromCompiler(
+  compilerInstance,
+  cleanId,
+  wantSourceMap,
+  fallbackCache = null,
+  includePaths = [],
+) {
+  if (typeof compilerInstance.getEmittedModule === 'function') {
+    const mod = compilerInstance.getEmittedModule(cleanId);
+    if (mod) {
+      if (!wantSourceMap || !mod.map) {
+        return { code: mod.code, map: null };
+      }
+      try {
+        return { code: mod.code, map: JSON.parse(mod.map) };
+      } catch {
+        return { code: mod.code, map: null };
+      }
+    }
+  } else {
+    const emittedJs = compilerInstance.getEmittedJs(cleanId);
+    if (emittedJs !== null && emittedJs !== undefined) {
+      return wantSourceMap ? extractInlineSourceMap(emittedJs) : { code: emittedJs, map: null };
+    }
+  }
+
+  if (fallbackCache) {
+    if (fallbackCache.has(cleanId)) {
+      return fallbackCache.get(cleanId);
+    }
+    const compiled = compileUnimportedTsForCoverage(cleanId, wantSourceMap, includePaths);
+    fallbackCache.set(cleanId, compiled);
+    return compiled;
+  }
+
+  return null;
 }
 
 /** @type {Map<string, { code: string, sourceMap: string | null }>} */
@@ -1118,8 +1319,11 @@ export function angularCompilerPlugin(options = {}) {
   let compiler = null;
   let enableHmr = true;
   let enableSourceMap = true;
+  let activeIsRolldown = options.useRolldown ?? isRolldownVite;
   let includePaths = [];
   let normalizedReplacements = [];
+  /** @type {Map<string, { code: string, map: object | null } | null>} */
+  const coverageFallbackCache = new Map();
   let tsconfigPathMappings = [];
   /** @type {Set<string>} */
   let tsconfigExactPatterns = new Set();
@@ -1598,6 +1802,13 @@ export function angularCompilerPlugin(options = {}) {
     enforce: 'pre',
 
     config(userConfig, env) {
+      if (
+        options.useRolldown === undefined &&
+        this?.meta &&
+        ('rolldownVersion' in this.meta || 'rollupVersion' in this.meta || 'viteVersion' in this.meta)
+      ) {
+        activeIsRolldown = Boolean(this.meta.rolldownVersion);
+      }
       const rootDir = path.resolve(
         options.workspaceRoot || userConfig.root || process.cwd(),
       );
@@ -1757,7 +1968,15 @@ export function angularCompilerPlugin(options = {}) {
     },
 
     async buildStart() {
+      if (
+        options.useRolldown === undefined &&
+        this?.meta &&
+        ('rolldownVersion' in this.meta || 'rollupVersion' in this.meta || 'viteVersion' in this.meta)
+      ) {
+        activeIsRolldown = Boolean(this.meta.rolldownVersion);
+      }
       activeHmrUpdates.clear();
+      coverageFallbackCache.clear();
       partialToComponentStyles.clear();
       componentStyleToPartials.clear();
       compiledComponentStyleCss.clear();
@@ -2045,21 +2264,34 @@ export function angularCompilerPlugin(options = {}) {
         ) {
           return null;
         }
+        const testFallback = isTestEnvironment() ? coverageFallbackCache : null;
         if (compiler) {
-          const out = loadEmittedModuleFromCompiler(compiler, cleanId, enableSourceMap);
+          const out = loadEmittedModuleFromCompiler(
+            compiler,
+            cleanId,
+            enableSourceMap,
+            testFallback,
+            includePaths,
+          );
           if (!out) {
             return null;
           }
           servedViaLoad.add(cleanId);
-          return isRolldownVite ? { ...out, moduleType: 'js' } : out;
+          return activeIsRolldown ? { ...out, moduleType: 'js' } : out;
         }
         return compilerReadyPromise.then((readyCompiler) => {
-          const out = loadEmittedModuleFromCompiler(readyCompiler, cleanId, enableSourceMap);
+          const out = loadEmittedModuleFromCompiler(
+            readyCompiler,
+            cleanId,
+            enableSourceMap,
+            testFallback,
+            includePaths,
+          );
           if (!out) {
             return null;
           }
           servedViaLoad.add(cleanId);
-          return isRolldownVite ? { ...out, moduleType: 'js' } : out;
+          return activeIsRolldown ? { ...out, moduleType: 'js' } : out;
         });
       },
     },
@@ -2104,7 +2336,13 @@ export function angularCompilerPlugin(options = {}) {
                 await syncOnDiskChangesForTs(cleanId, null);
               }
 
-              const modOut = loadEmittedModuleFromCompiler(activeCompiler, cleanId, enableSourceMap);
+              const modOut = loadEmittedModuleFromCompiler(
+                activeCompiler,
+                cleanId,
+                enableSourceMap,
+                isTestEnvironment() ? coverageFallbackCache : null,
+                includePaths,
+              );
               if (!modOut) {
                 return null;
               }
@@ -2126,7 +2364,7 @@ export function angularCompilerPlugin(options = {}) {
                 }
               }
 
-              return isRolldownVite ? { ...modOut, moduleType: 'js' } : modOut;
+              return activeIsRolldown ? { ...modOut, moduleType: 'js' } : modOut;
             },
           },
         }),
@@ -2579,7 +2817,11 @@ export function angularLinkerPlugin(options = {}) {
       const prebundleSourceMap =
         options.sourceMap ??
         (env.command === 'serve' ? false : Boolean(userConfig.build?.sourcemap));
-      const useRolldown = options.useRolldown ?? isRolldownVite;
+      const hasPluginMeta =
+        Boolean(this?.meta) &&
+        ('rolldownVersion' in this.meta || 'rollupVersion' in this.meta || 'viteVersion' in this.meta);
+      const runtimeRolldown = hasPluginMeta ? Boolean(this.meta.rolldownVersion) : isRolldownVite;
+      const useRolldown = options.useRolldown ?? runtimeRolldown;
 
       if (useRolldown) {
         const rolldownLinker = createRolldownLinkerPlugin({

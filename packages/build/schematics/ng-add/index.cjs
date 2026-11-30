@@ -8,7 +8,9 @@ const ownPkg = require('../../package.json');
 const WORKSPACE_CANDIDATES = ['/angular.json', '/workspace.json'];
 const PACKAGE_JSON_CANDIDATES = ['/package.json', 'package.json'];
 const HAPPY_DOM_VERSION = '^20.0.0';
-const NGRS_BUILD_VERSION = `^${ownPkg.version}`;
+const NGRS_BUILD_VERSION = String(ownPkg.version).startsWith('0.')
+  ? ownPkg.version
+  : `^${ownPkg.version}`;
 
 const BUILDER_MIGRATIONS = Object.freeze({
   '@angular/build:application': '@ngrs/build:application',
@@ -112,13 +114,13 @@ function migrateWorkspaceJsoncText(rawText, options = {}) {
 }
 
 /**
- * Updates `package.json` to ensure `@ngrs/build` and `happy-dom` are declared in `devDependencies`
- * (even when `ng add` skipped `npm install` due to a parent `node_modules` match) and removes
- * legacy `"jsdom"` / `"@types/jsdom"`.
+ * Updates `package.json` to ensure `@ngrs/build` is declared in `devDependencies` (exact version
+ * while `0.x`) and adds `happy-dom` ONLY when neither `happy-dom` nor `jsdom` is already present,
+ * preserving any existing `jsdom` / `@types/jsdom` dependencies untouched.
  *
  * @param {string} rawPkgText
  * @param {{ ensureNgrsBuild?: boolean }} [options]
- * @returns {{ updatedText: string, changed: boolean, addedNgrsBuild: boolean, addedHappyDom: boolean, removedJsdom: boolean }}
+ * @returns {{ updatedText: string, changed: boolean, addedNgrsBuild: boolean, addedHappyDom: boolean, removedJsdom: boolean, keptJsdom: boolean }}
  */
 function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
   const parseErrors = [];
@@ -130,27 +132,13 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
       addedNgrsBuild: false,
       addedHappyDom: false,
       removedJsdom: false,
+      keptJsdom: false,
     };
   }
 
   let updatedText = rawPkgText;
-  let removedJsdom = false;
   let addedNgrsBuild = false;
   let addedHappyDom = false;
-
-  for (const section of ['devDependencies', 'dependencies']) {
-    if (pkg[section] && typeof pkg[section] === 'object') {
-      for (const legacyPkg of ['jsdom', '@types/jsdom']) {
-        if (legacyPkg in pkg[section]) {
-          const edits = modify(updatedText, [section, legacyPkg], undefined, {
-            formattingOptions: { tabSize: 2, insertSpaces: true },
-          });
-          updatedText = applyEdits(updatedText, edits);
-          removedJsdom = true;
-        }
-      }
-    }
-  }
 
   const ensureNgrsBuild = options.ensureNgrsBuild !== false;
   const hasNgrsBuild =
@@ -168,8 +156,11 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
   const hasHappyDom =
     (pkg.devDependencies && 'happy-dom' in pkg.devDependencies) ||
     (pkg.dependencies && 'happy-dom' in pkg.dependencies);
+  const hasJsdom =
+    (pkg.devDependencies && 'jsdom' in pkg.devDependencies) ||
+    (pkg.dependencies && 'jsdom' in pkg.dependencies);
 
-  if (!hasHappyDom) {
+  if (!hasHappyDom && !hasJsdom) {
     const edits = modify(updatedText, ['devDependencies', 'happy-dom'], HAPPY_DOM_VERSION, {
       formattingOptions: { tabSize: 2, insertSpaces: true },
     });
@@ -182,7 +173,8 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
     changed: updatedText !== rawPkgText,
     addedNgrsBuild,
     addedHappyDom,
-    removedJsdom,
+    removedJsdom: false,
+    keptJsdom: Boolean(hasJsdom && !hasHappyDom),
   };
 }
 
@@ -249,6 +241,11 @@ function ngAdd(options = {}) {
       const pkgBuf = tree.read(pkgPath);
       if (pkgBuf) {
         const pkgRes = migratePackageJsonForHappyDom(pkgBuf.toString('utf8'));
+        if (pkgRes.keptJsdom) {
+          context?.logger?.info?.(
+            'Detected existing jsdom in package.json; keeping jsdom (supported by @ngrs/build:unit-test).',
+          );
+        }
         if (pkgRes.changed) {
           tree.overwrite(pkgPath, pkgRes.updatedText);
           if (pkgRes.removedJsdom) {

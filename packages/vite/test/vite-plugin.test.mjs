@@ -684,3 +684,154 @@ test('Dev server handles @use with explicit .css/.scss extensions, tsconfig base
   assert.match(stylesMod?.code || '', /\.flex-row\s*\{/);
   assert.match(stylesMod?.code || '', /primeicons\.woff2/);
 });
+
+test('stripJsoncForTsconfig & tsconfig paths preserve /* inside JSON strings alongside **/* globs (Issue #2)', async (t) => {
+  const { stripJsoncForTsconfig } = await import('../src/index.mjs');
+  const dir = await createTempAngularFixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(path.join(dir, 'src', 'assets'), { recursive: true });
+  await writeFile(path.join(dir, 'src', 'assets', 'brand.ts'), `export const BRAND = 'ngrs';\n`);
+
+  const trickyTsconfig = `{
+  // Line comment with http://example.com/* inside comment
+  /* Block comment before compilerOptions */
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true,
+    "paths": {
+      "@assets/*": ["./src/assets/*"],
+    },
+  },
+  "files": ["src/main.ts"],
+  "exclude": ["**/*+(.module|.spec).ts"],
+}
+`;
+  const parsed = JSON.parse(stripJsoncForTsconfig(trickyTsconfig));
+  assert.deepEqual(parsed.compilerOptions.paths['@assets/*'], ['./src/assets/*']);
+  assert.deepEqual(parsed.exclude, ['**/*+(.module|.spec).ts']);
+
+  await writeFile(path.join(dir, 'tsconfig.app.json'), trickyTsconfig, 'utf8');
+  await writeFile(
+    path.join(dir, 'src', 'main.ts'),
+    `import { BRAND } from '@assets/brand';\nimport { AppComponent } from './app/app.component';\nconsole.log(BRAND, AppComponent);\n`,
+    'utf8',
+  );
+
+  const server = await createServer({
+    configFile: false,
+    root: dir,
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true, include: [] },
+    plugins: angular({
+      tsconfig: 'tsconfig.app.json',
+      workspaceRoot: dir,
+      stylePreprocessorOptions: { includePaths: ['src/styles'] },
+    }),
+    server: { port: 0, watch: null },
+  });
+  await server.listen();
+  t.after(() => server.close());
+
+  const resolved = await server.pluginContainer.resolveId('@assets/brand');
+  assert.ok(resolved?.id?.endsWith('/src/assets/brand.ts'), `Expected @assets/brand to resolve, got: ${JSON.stringify(resolved)}`);
+});
+
+test('angularTesting uses non-\\0 setup paths for isolate:false invalidation, patches relative vi.mock, detects jsdom, and compiles unimported coverage files (Issues #5, #7, #8, #11, #12)', async (t) => {
+  const {
+    angularTesting,
+    detectDefaultTestEnvironment,
+    VIRTUAL_INIT_COMPILER_FILE,
+    VIRTUAL_INIT_TESTBED_FILE,
+    VIRTUAL_MOCK_PATCH_FILE,
+  } = await import('../src/testing.mjs');
+  const { angularLinkerPlugin } = await import('../src/index.mjs');
+
+  const dir = await createTempAngularFixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Verify jsdom auto-detection when happy-dom is absent in isolated dir
+  const jsdomOnlyDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-jsdom-detect-'));
+  t.after(() => rm(jsdomOnlyDir, { recursive: true, force: true }));
+  await writeFile(path.join(jsdomOnlyDir, 'package.json'), JSON.stringify({ name: 'jsdom-only' }));
+  await mkdir(path.join(jsdomOnlyDir, 'node_modules', 'jsdom'), { recursive: true });
+  await writeFile(
+    path.join(jsdomOnlyDir, 'node_modules', 'jsdom', 'package.json'),
+    JSON.stringify({ name: 'jsdom', version: '26.0.0', main: 'index.js' }),
+  );
+  await writeFile(path.join(jsdomOnlyDir, 'node_modules', 'jsdom', 'index.js'), 'module.exports = {};\n');
+  assert.equal(detectDefaultTestEnvironment([jsdomOnlyDir]), 'jsdom');
+
+  // 2. Verify non-\0 setup file IDs match resolveId() 1:1 so Vitest invalidates setup modules on every spec file
+  const plugins = angularTesting({ workspaceRoot: dir, projectRoot: '.' });
+  const setupPlugin = plugins.find((p) => p.name === 'ngrs:vitest-setup');
+  assert.ok(setupPlugin);
+  const cfg = setupPlugin.config({});
+  const setupFiles = cfg.test.setupFiles;
+  assert.equal(setupFiles.length, 3);
+  for (const sf of setupFiles) {
+    assert.equal(sf.startsWith('\0'), false, `Setup file "${sf}" must NOT start with \\0`);
+    assert.equal(
+      setupPlugin.resolveId(sf),
+      sf,
+      `resolveId("${sf}") must equal setupFiles entry 1:1 for Vitest module invalidation`,
+    );
+    assert.equal(typeof setupPlugin.load(sf), 'string');
+  }
+
+  const testBedInitCode = setupPlugin.load(
+    setupFiles.find((s) => s.endsWith(VIRTUAL_INIT_TESTBED_FILE)),
+  );
+  assert.match(testBedInitCode, /getTestBed\(\)\.resetTestingModule\(\)/);
+  const mockPatchCode = setupPlugin.load(
+    setupFiles.find((s) => s.endsWith(VIRTUAL_MOCK_PATCH_FILE)),
+  );
+  assert.match(mockPatchCode, /@angular\/cli\/vitest-mock-patch/);
+  assert.ok(setupFiles.some((s) => s.endsWith(VIRTUAL_INIT_COMPILER_FILE)));
+
+  // 3. Verify unimported `.ts` component compiles on-demand with real AST VLQ source maps in test mode
+  await writeFile(
+    path.join(dir, 'tsconfig.spec.json'),
+    JSON.stringify({
+      extends: './tsconfig.app.json',
+      files: ['src/main.spec.ts'],
+    }),
+  );
+  await writeFile(path.join(dir, 'src', 'main.spec.ts'), `export const SPEC_OK = 1;\n`);
+  const unimportedTs = path.join(dir, 'src', 'app', 'unimported.widget.ts');
+  await writeFile(path.join(dir, 'src', 'app', 'unimported.widget.html'), `<p>unimported</p>\n`);
+  await writeFile(
+    unimportedTs,
+    `export interface UnimportedCfg {\n  a: string;\n  b: number;\n  c: boolean;\n}\nimport { Component } from '@angular/core';\n@Component({ selector: 'app-unimported', standalone: true, templateUrl: './unimported.widget.html' })\nexport class UnimportedWidget {\n  value = 42;\n}\n`,
+  );
+
+  const compilerPlugin = plugins.find((p) => p.name === 'ngrs:angular-compiler');
+  compilerPlugin.configResolved({
+    command: 'serve',
+    mode: 'test',
+    root: dir,
+    test: {},
+    plugins: [],
+  });
+  await compilerPlugin.buildStart.call({ meta: { rolldownVersion: '1.0.0' } });
+  const fallbackLoaded = await compilerPlugin.transform.handler.call(
+    { addWatchFile() {} },
+    '',
+    unimportedTs,
+  );
+  assert.ok(fallbackLoaded?.code, 'Expected unimported .ts file to compile on-demand in test mode');
+  assert.match(fallbackLoaded.code, /ɵɵdefineComponent/);
+  assert.ok(fallbackLoaded.map?.mappings, 'Expected AST VLQ source map for coverage remapping');
+
+  // 4. Verify dynamic Rolldown detection via `this.meta` on Vite 7 vs Vite 8 plugin contexts
+  const linker = angularLinkerPlugin();
+  const vite7Cfg = linker.config.call({ meta: { rollupVersion: '4.0.0' } }, {}, { command: 'serve' });
+  assert.ok(vite7Cfg.optimizeDeps?.esbuildOptions?.plugins?.length === 1, 'Vite 7 context must use esbuildOptions');
+  assert.equal(vite7Cfg.optimizeDeps?.rolldownOptions, undefined);
+
+  const vite8Cfg = linker.config.call({ meta: { rolldownVersion: '1.0.0' } }, {}, { command: 'serve' });
+  assert.ok(vite8Cfg.optimizeDeps?.rolldownOptions?.plugins?.length === 1, 'Vite 8 context must use rolldownOptions');
+  assert.equal(vite8Cfg.optimizeDeps?.esbuildOptions, undefined);
+});

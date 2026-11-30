@@ -498,9 +498,10 @@ fn link_file_internal(
     if linked_count == 0 && hooks.post_passes.is_empty() {
         if options.optimize_for_bundling {
             let is_safe_angular_pkg = source_url.as_str().contains("/node_modules/@angular/");
+            let erased_sf = erase_types_for_linker_emit(sf, emit_context);
             let (optimized_sf, pure_annotated_stmts) =
-                optimize_linked_sf_for_bundling(sf, emit_context, is_safe_angular_pkg);
-            if optimized_sf != sf {
+                optimize_linked_sf_for_bundling(erased_sf, emit_context, is_safe_angular_pkg);
+            if optimized_sf != erased_sf {
                 if !source_mapping_enabled
                     && !has_any_hooks
                     && let Some(spliced_opt_js) = emit_spliced_bundling_statements(
@@ -599,6 +600,8 @@ fn link_file_internal(
     for pass in &mut hooks.post_passes {
         final_sf = pass(final_sf, emit_context);
     }
+
+    final_sf = erase_types_for_linker_emit(final_sf, emit_context);
 
     if options.optimize_for_bundling {
         let is_safe_angular_pkg = source_url.as_str().contains("/node_modules/@angular/");
@@ -1886,6 +1889,45 @@ fn optimize_linked_sf_for_bundling(
     (updated, pure_annotated_stmts)
 }
 
+/// Strips TypeScript syntax and JSDoc-rehydrated type annotations (`@return`, `@template`,
+/// `@param`, `@type`, `@satisfies`, `@implements`, `@typedef`, etc. attached onto JS AST nodes by
+/// `tsrs_parser`'s JSDoc reparser) before `tsrs_printer` emits linked JavaScript.
+fn erase_types_for_linker_emit(sf: P<SourceFile>, emit_context: P<EmitContext>) -> P<SourceFile> {
+    if !sf
+        .as_node()
+        .subtree_facts()
+        .intersects(tsrs_ast::SubtreeFacts::ContainsTypeScript)
+    {
+        return sf;
+    }
+
+    let ts_options = P::new(tsrs_core::CompilerOptions {
+        target: ScriptTarget::ES2022,
+        ..tsrs_core::CompilerOptions::default()
+    });
+    let reference_resolver = tsrs_transformers::ReferenceResolverRef::Plain(
+        tsrs_binder::new_reference_resolver(
+            ts_options,
+            tsrs_binder::ReferenceResolverHooks::<()>::default(),
+        ),
+    );
+    let tx_opts = tsrs_transformers::TransformOptions {
+        context: emit_context,
+        compiler_options: ts_options,
+        resolver: reference_resolver,
+        emit_resolver: None,
+        get_emit_module_format_of_file: Rc::new(|_| tsrs_core::ModuleKind::ES_NEXT),
+        content_mapper_extension_rewrites: Vec::new(),
+        use_case_sensitive_file_names: true,
+    };
+    if let Some(type_eraser) = tsrs_transformers::tstransforms::new_type_eraser_transformer(&tx_opts)
+    {
+        type_eraser.transform_source_file(sf)
+    } else {
+        sf
+    }
+}
+
 fn emit_spliced_bundling_statements(
     final_sf: P<SourceFile>,
     original_sf: P<SourceFile>,
@@ -1896,6 +1938,9 @@ fn emit_spliced_bundling_statements(
     let mut orig_spans: FxHashMap<P<Node>, (usize, usize)> =
         FxHashMap::with_capacity_and_hasher(original_sf.statements().nodes().len(), Default::default());
     for &orig_stmt in original_sf.statements().nodes() {
+        if orig_stmt.flags().intersects(tsrs_ast::NodeFlags::Reparsed) {
+            continue;
+        }
         if let (Some(start), Some(end)) = (
             node_start(orig_stmt, Some(original_sf)),
             orig_stmt.end().source_offset(),
@@ -1917,6 +1962,11 @@ fn emit_spliced_bundling_statements(
     let mut out = String::with_capacity(code.len() + 2048);
 
     for &stmt in final_sf.statements().nodes() {
+        if stmt.kind() == Kind::NotEmittedStatement
+            || stmt.flags().intersects(tsrs_ast::NodeFlags::Reparsed)
+        {
+            continue;
+        }
         if !pure_annotated_stmts.contains(&stmt)
             && let Some(&(start, end)) = orig_spans.get(&stmt)
             && let Some(slice) = code.get(start..end)
@@ -2638,4 +2688,104 @@ fn escape_replacement_and_astral_chars_with_map(
     });
 
     (out, adjusted_map)
+}
+
+#[cfg(test)]
+mod jsdoc_type_erasure_tests {
+    use super::*;
+
+    fn assert_valid_plain_js(code: &str, mode_label: &str) {
+        assert!(
+            !code.contains(": number")
+                && !code.contains("<T,")
+                && !code.contains("<T>")
+                && !code.contains("<T, R>")
+                && !code.contains("value: T")
+                && !code.contains("): T")
+                && !code.contains("\ntype "),
+            "linked JS ({mode_label}) must not contain JSDoc-rehydrated TypeScript syntax:\n{code}"
+        );
+        let parse_opts = SourceFileParseOptions {
+            file_name: "/out/linked.mjs".to_owned(),
+            path: tsrs_core::tspath::Path::new("/out/linked.mjs"),
+            ..SourceFileParseOptions::default()
+        };
+        let parsed = parse_source_file(parse_opts, code, ScriptKind::JS);
+        assert!(
+            parsed.diagnostics().is_empty(),
+            "linked JS ({mode_label}) failed plain JS parse with diagnostics: {:#?}\nCode:\n{code}",
+            parsed.diagnostics()
+        );
+    }
+
+    #[test]
+    fn linker_never_emits_jsdoc_rehydrated_typescript_syntax_in_any_mode() {
+        let mjs_src = r#"import * as i0 from '@angular/core';
+
+/** @typedef {{ id: string }} EntryMeta */
+
+/**
+ * @template T
+ * @param {T} args
+ */
+const typeEventArgs = (args) => args;
+
+/**
+ * @template T
+ * @param {T} value
+ * @return {T}
+ */
+export function _makeNull(value) {
+    return value;
+}
+
+class ActivityService {
+    /**
+     * @return {number}
+     */
+    get lastActivityTime() {
+        return 42;
+    }
+}
+
+/**
+ * @template T, R
+ */
+export class DropdownLoaderDirective {
+    static { this.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, type: DropdownLoaderDirective, deps: [], target: i0.ɵɵFactoryTarget.Directive }); }
+    static { this.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "19.0.0", type: DropdownLoaderDirective, isStandalone: true, selector: "[dropdownLoader]", ngImport: i0 }); }
+}
+
+export class TableGridComponent {
+    static { this.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, type: TableGridComponent, deps: [], target: i0.ɵɵFactoryTarget.Component }); }
+    static { this.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "19.0.0", type: TableGridComponent, isStandalone: true, selector: "lib-table-grid", ngImport: i0, template: "<div>grid</div>", isInline: false }); }
+}
+
+export { ActivityService, typeEventArgs };
+"#;
+
+        for (opt_bundling, source_mapping) in [
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ] {
+            let mut opts = LinkerPluginOptions::default();
+            opts.optimize_for_bundling = opt_bundling;
+            opts.source_mapping = Some(source_mapping);
+            let res = link_file_to_json(
+                "/node_modules/private-ui-lib/fesm2022/private-ui-lib.mjs",
+                mjs_src,
+                &opts,
+            )
+            .expect("link_file_to_json should succeed");
+            assert!(res.has_linked_declarations);
+            assert!(res.code.contains("ɵɵdefineDirective"));
+            assert!(res.code.contains("ɵɵdefineComponent"));
+            assert_valid_plain_js(
+                &res.code,
+                &format!("optimizeForBundling={opt_bundling}, sourceMapping={source_mapping}"),
+            );
+        }
+    }
 }

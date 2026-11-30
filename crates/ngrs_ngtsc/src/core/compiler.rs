@@ -3121,6 +3121,7 @@ impl NgCompiler {
                         orig_sf: P<SourceFile>,
                         js_out_path: String,
                         js_text: Option<String>,
+                        map_text: Option<String>,
                         already_written: bool,
                     },
                     NeedsChecker(PendingJsEmit),
@@ -3331,6 +3332,7 @@ impl NgCompiler {
                                                     orig_sf,
                                                     js_out_path,
                                                     js_text: retain_files.then_some(js_text),
+                                                    map_text: None,
                                                     already_written: true,
                                                 });
                                             }
@@ -3338,6 +3340,7 @@ impl NgCompiler {
                                                 orig_sf,
                                                 js_out_path,
                                                 js_text: Some(js_text),
+                                                map_text: None,
                                                 already_written: false,
                                             });
                                         }
@@ -3401,6 +3404,7 @@ impl NgCompiler {
                                                         orig_sf,
                                                         js_out_path,
                                                         js_text: retain_files.then_some(js_text),
+                                                        map_text: None,
                                                         already_written: true,
                                                     });
                                                 }
@@ -3408,6 +3412,7 @@ impl NgCompiler {
                                                     orig_sf,
                                                     js_out_path,
                                                     js_text: Some(js_text),
+                                                    map_text: None,
                                                     already_written: false,
                                                 });
                                             }
@@ -3435,7 +3440,9 @@ impl NgCompiler {
 
                                             let empty_comments =
                                                 crate::translator::typescript_ast_factory::RecordedSyntheticComments::default();
-                                            let js_text = print_lowered_js_with_comments(
+                                            let (js_text, map_text) = print_lowered_js_with_comments(
+                                                orig_sf,
+                                                &js_out_path,
                                                 js_sf,
                                                 js_sf,
                                                 ts_options,
@@ -3450,10 +3457,19 @@ impl NgCompiler {
                                                     let _ = ad.prepare_output_dirs(&[&js_out_path]);
                                                     let _ = ad.write_file_prepared(&js_out_path, &js_text);
                                                 }
+                                                if ts_options.source_map.is_true()
+                                                    && let Some(ref m) = map_text
+                                                {
+                                                    let _ = ad.write_file_prepared(
+                                                        &format!("{js_out_path}.map"),
+                                                        m,
+                                                    );
+                                                }
                                                 return Some(FusedJsSlot::Printed {
                                                     orig_sf,
                                                     js_out_path,
                                                     js_text: retain_files.then_some(js_text),
+                                                    map_text: retain_files.then_some(map_text).flatten(),
                                                     already_written: true,
                                                 });
                                             }
@@ -3461,6 +3477,7 @@ impl NgCompiler {
                                                 orig_sf,
                                                 js_out_path,
                                                 js_text: Some(js_text),
+                                                map_text,
                                                 already_written: false,
                                             });
                                         }
@@ -3511,7 +3528,9 @@ impl NgCompiler {
                                         emit_ctx,
                                         plan,
                                     );
-                                    let js_text = print_lowered_js_with_comments(
+                                    let (js_text, map_text) = print_lowered_js_with_comments(
+                                        orig_sf,
+                                        &js_out_path,
                                         transformed,
                                         js_sf,
                                         ts_options,
@@ -3526,10 +3545,19 @@ impl NgCompiler {
                                             let _ = ad.prepare_output_dirs(&[&js_out_path]);
                                             let _ = ad.write_file_prepared(&js_out_path, &js_text);
                                         }
+                                        if ts_options.source_map.is_true()
+                                            && let Some(ref m) = map_text
+                                        {
+                                            let _ = ad.write_file_prepared(
+                                                &format!("{js_out_path}.map"),
+                                                m,
+                                            );
+                                        }
                                         Some(FusedJsSlot::Printed {
                                             orig_sf,
                                             js_out_path,
                                             js_text: retain_files.then_some(js_text),
+                                            map_text: retain_files.then_some(map_text).flatten(),
                                             already_written: true,
                                         })
                                     } else {
@@ -3537,6 +3565,7 @@ impl NgCompiler {
                                             orig_sf,
                                             js_out_path,
                                             js_text: Some(js_text),
+                                            map_text,
                                             already_written: false,
                                         })
                                     }
@@ -3695,6 +3724,7 @@ impl NgCompiler {
                                 orig_sf: emit_chunk[0],
                                 js_out_path: String::new(),
                                 js_text: None,
+                                map_text: None,
                                 already_written: true,
                             },
                         ) else {
@@ -3752,7 +3782,13 @@ impl NgCompiler {
                         });
                     }
 
-                    let printed_checker_items: Vec<(usize, P<SourceFile>, String, String)> =
+                    let printed_checker_items: Vec<(
+                        usize,
+                        P<SourceFile>,
+                        String,
+                        String,
+                        Option<String>,
+                    )> =
                         crate::worker_pool().install(|| {
                             checker_items
                                 .into_iter()
@@ -3763,7 +3799,9 @@ impl NgCompiler {
                                     tsrs_ast::use_id_blocks();
                                     let js_sf =
                                         slot.into_inner().unwrap().unwrap_or(p.transformed_sf);
-                                    let js_text = print_lowered_js_with_comments(
+                                    let (js_text, map_text) = print_lowered_js_with_comments(
+                                        p.orig_sf,
+                                        &p.js_out_path,
                                         p.transformed_sf,
                                         js_sf,
                                         ts_options,
@@ -3773,18 +3811,25 @@ impl NgCompiler {
                                         &p.raw_overrides,
                                         p.recorded_comments.as_ref(),
                                     );
-                                    (orig_idx, p.orig_sf, p.js_out_path, js_text)
+                                    (orig_idx, p.orig_sf, p.js_out_path, js_text, map_text)
                                 })
                                 .collect()
                         });
 
-                    for (orig_idx, orig_sf, js_out_path, js_text) in printed_checker_items {
+                    for (orig_idx, orig_sf, js_out_path, js_text, map_text) in printed_checker_items
+                    {
                         if let Some(ad) = fused_adapter_ref {
                             let _ = ad.write_file_prepared(&js_out_path, &js_text);
+                            if ts_options.source_map.is_true()
+                                && let Some(ref m) = map_text
+                            {
+                                let _ = ad.write_file_prepared(&format!("{js_out_path}.map"), m);
+                            }
                             slots[orig_idx] = FusedJsSlot::Printed {
                                 orig_sf,
                                 js_out_path,
                                 js_text: retain_files.then_some(js_text),
+                                map_text: retain_files.then_some(map_text).flatten(),
                                 already_written: true,
                             };
                         } else {
@@ -3792,6 +3837,7 @@ impl NgCompiler {
                                 orig_sf,
                                 js_out_path,
                                 js_text: Some(js_text),
+                                map_text,
                                 already_written: false,
                             };
                         }
@@ -3803,15 +3849,24 @@ impl NgCompiler {
                         orig_sf,
                         js_out_path,
                         js_text,
+                        map_text,
                         already_written,
                     } = slot
                     {
-                        if !already_written
-                            && let Some(ref text) = js_text
-                        {
-                            let _ = self.adapter.write_file(&js_out_path, text);
+                        if !already_written {
+                            if let Some(ref text) = js_text {
+                                let _ = self.adapter.write_file(&js_out_path, text);
+                            }
+                            if ts_options.source_map.is_true()
+                                && let Some(ref m) = map_text
+                            {
+                                let _ = self.adapter.write_file(&format!("{js_out_path}.map"), m);
+                            }
                         }
                         if !self.one_shot_mode {
+                            if let Some(m) = map_text {
+                                emitted_files.insert(format!("{js_out_path}.map"), m);
+                            }
                             if let Some(text) = js_text {
                                 emitted_files.insert(js_out_path, text);
                             }
@@ -4089,7 +4144,12 @@ impl NgCompiler {
                             .collect()
                     };
 
-                    let js_writes: Vec<(P<SourceFile>, String, Option<String>)> =
+                    let js_writes: Vec<(
+                        P<SourceFile>,
+                        String,
+                        Option<String>,
+                        Option<String>,
+                    )> =
                         crate::worker_pool().install(|| {
                             work_items
                                 .into_par_iter()
@@ -4106,7 +4166,9 @@ impl NgCompiler {
                                         (None, Some(sf)) => sf,
                                         (None, None) => p.transformed_sf,
                                     };
-                                    let js_text = print_lowered_js_with_comments(
+                                    let (js_text, map_text) = print_lowered_js_with_comments(
+                                        p.orig_sf,
+                                        &p.js_out_path,
                                         p.transformed_sf,
                                         js_sf,
                                         ts_options,
@@ -4118,25 +4180,42 @@ impl NgCompiler {
                                     );
                                     if let Some(ad) = adapter_ref {
                                         let _ = ad.write_file_prepared(&p.js_out_path, &js_text);
+                                        if ts_options.source_map.is_true()
+                                            && let Some(ref m) = map_text
+                                        {
+                                            let _ = ad.write_file_prepared(
+                                                &format!("{}.map", p.js_out_path),
+                                                m,
+                                            );
+                                        }
                                         let kept = retain_files.then_some(js_text);
-                                        (p.orig_sf, p.js_out_path, kept)
+                                        let kept_map = retain_files.then_some(map_text).flatten();
+                                        (p.orig_sf, p.js_out_path, kept, kept_map)
                                     } else {
-                                        (p.orig_sf, p.js_out_path, Some(js_text))
+                                        (p.orig_sf, p.js_out_path, Some(js_text), map_text)
                                     }
                                 })
                                 .collect()
                         });
 
                     if !can_write_in_worker {
-                        for (_, out_path, js_text_opt) in &js_writes {
+                        for (_, out_path, js_text_opt, map_text_opt) in &js_writes {
                             if let Some(js_text) = js_text_opt {
                                 let _ = self.adapter.write_file(out_path, js_text);
+                            }
+                            if ts_options.source_map.is_true()
+                                && let Some(m) = map_text_opt
+                            {
+                                let _ = self.adapter.write_file(&format!("{out_path}.map"), m);
                             }
                         }
                     }
 
                     if !self.one_shot_mode {
-                        for (orig_sf, out_path, js_text_opt) in js_writes {
+                        for (orig_sf, out_path, js_text_opt, map_text_opt) in js_writes {
+                            if let Some(m) = map_text_opt {
+                                emitted_files.insert(format!("{out_path}.map"), m);
+                            }
                             if let Some(js_text) = js_text_opt {
                                 emitted_files.insert(out_path, js_text);
                             }
@@ -4145,7 +4224,7 @@ impl NgCompiler {
                     }
                 } else {
                     for p in pending_js_emits {
-                        let js_text = if let Some(plan) = can_lower_sf_syntactically(
+                        let (js_text, map_text) = if let Some(plan) = can_lower_sf_syntactically(
                             p.transformed_sf,
                             &ts_options,
                             const_enum_names,
@@ -4158,6 +4237,8 @@ impl NgCompiler {
                                 plan,
                             );
                             print_lowered_js_with_comments(
+                                p.orig_sf,
+                                &p.js_out_path,
                                 p.transformed_sf,
                                 js_sf,
                                 ts_options,
@@ -4177,6 +4258,8 @@ impl NgCompiler {
                                 .unwrap_or(self.program);
                             emit_js_with_program_and_comments(
                                 active_prog,
+                                p.orig_sf,
+                                &p.js_out_path,
                                 p.transformed_sf,
                                 ts_options,
                                 p.emit_ctx,
@@ -4187,7 +4270,17 @@ impl NgCompiler {
                             )
                         };
                         let _ = self.adapter.write_file(&p.js_out_path, &js_text);
+                        if ts_options.source_map.is_true()
+                            && let Some(ref m) = map_text
+                        {
+                            let _ = self
+                                .adapter
+                                .write_file(&format!("{}.map", p.js_out_path), m);
+                        }
                         if !self.one_shot_mode {
+                            if let Some(m) = map_text {
+                                emitted_files.insert(format!("{}.map", p.js_out_path), m);
+                            }
                             emitted_files.insert(p.js_out_path, js_text);
                             self.incremental.record_successful_emit(p.orig_sf);
                         }
@@ -6059,9 +6152,12 @@ fn lower_transformed_sf_with_checker(
 }
 
 /// Restores synthetic `/*@__PURE__*/`, `/** @pureOrBreakMyCode */`, and `/** @nocollapse */`
-/// comments on `js_sf` and prints final JavaScript text (thread-safe across worker threads).
+/// comments on `js_sf` and prints final JavaScript text (plus an optional AST-accurate VLQ
+/// Source Map v3 JSON string when `sourceMap` or `inlineSourceMap` is enabled).
 #[allow(clippy::too_many_arguments)]
 fn print_lowered_js_with_comments(
+    orig_sf: P<SourceFile>,
+    js_out_path: &str,
     transformed_sf: P<SourceFile>,
     js_sf: P<SourceFile>,
     ts_options: P<CompilerOptions>,
@@ -6072,7 +6168,7 @@ fn print_lowered_js_with_comments(
     recorded_comments: Option<
         &crate::translator::typescript_ast_factory::RecordedSyntheticComments,
     >,
-) -> String {
+) -> (String, Option<String>) {
     use tsrs_ast::{Kind, Node};
     use tsrs_printer::{PrintHandlers, PrinterOptions, new_printer};
 
@@ -6286,8 +6382,50 @@ fn print_lowered_js_with_comments(
         );
     }
 
+    let want_source_map =
+        ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
     let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_ctx));
-    let mut printed = printer.emit_source_file(js_sf);
+    let (mut printed, map_json) = if want_source_map {
+        let out_dir = std::path::Path::new(js_out_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let file_basename = std::path::Path::new(js_out_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(js_out_path);
+        let mut sm_gen = tsrs_sourcemap::new_generator(
+            file_basename,
+            "",
+            out_dir,
+            tsrs_core::tspath::ComparePathsOptions {
+                use_case_sensitive_file_names: true,
+                current_directory: out_dir.to_owned(),
+            },
+        );
+        let src_idx = sm_gen.add_source(orig_sf.file_name());
+        let _ = sm_gen.set_source_content(src_idx, orig_sf.text());
+        let mut writer = tsrs_printer::new_text_writer("\n", 0);
+        printer.write(
+            js_sf.as_node(),
+            Some(js_sf),
+            &mut *writer,
+            Some(&mut sm_gen),
+        );
+        let tsrs_raw = sm_gen.raw_source_map();
+        let raw_map = crate::sourcemaps::RawSourceMap {
+            version: tsrs_raw.version,
+            file: (!tsrs_raw.file.is_empty()).then_some(tsrs_raw.file),
+            source_root: None,
+            sources: vec![orig_sf.file_name().to_owned()],
+            names: tsrs_raw.names,
+            sources_content: Some(vec![Some(orig_sf.text().to_owned())]),
+            mappings: tsrs_raw.mappings,
+        };
+        (writer.string(), Some(raw_map.to_json()))
+    } else {
+        (printer.emit_source_file(js_sf), None)
+    };
     if !raw_overrides.is_empty() {
         printed = crate::translator::typescript_ast_factory::apply_raw_template_overrides_list(
             printed,
@@ -6308,7 +6446,7 @@ fn print_lowered_js_with_comments(
     if ts_options.target == tsrs_core::ScriptTarget::ES5 {
         printed = downlevel_es5_compat(printed);
     }
-    printed
+    (printed, map_json)
 }
 
 /// Emits JavaScript from an Ivy-transformed `SourceFile` backed by `program`'s `EmitResolver`
@@ -6318,6 +6456,8 @@ fn print_lowered_js_with_comments(
 #[allow(clippy::too_many_arguments)]
 fn emit_js_with_program_and_comments(
     program: &'static Program,
+    orig_sf: P<SourceFile>,
+    js_out_path: &str,
     transformed_sf: P<SourceFile>,
     ts_options: P<CompilerOptions>,
     emit_ctx: P<tsrs_printer::EmitContext>,
@@ -6327,7 +6467,7 @@ fn emit_js_with_program_and_comments(
     recorded_comments: Option<
         &crate::translator::typescript_ast_factory::RecordedSyntheticComments,
     >,
-) -> String {
+) -> (String, Option<String>) {
     let js_sf = {
         let mut checker_handle = program.get_type_checker(&Context::default());
         lower_transformed_sf_with_checker(
@@ -6339,6 +6479,8 @@ fn emit_js_with_program_and_comments(
         )
     };
     print_lowered_js_with_comments(
+        orig_sf,
+        js_out_path,
         transformed_sf,
         js_sf,
         ts_options,

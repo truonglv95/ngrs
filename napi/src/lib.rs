@@ -3788,12 +3788,13 @@ impl NgrsProgram {
                     reemitted_sf_names.insert(sf_name.to_owned());
                     let map_json_arc: Option<Arc<str>> =
                         if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
-                            Some(Arc::from(build_source_map_json(
-                                raw_js,
-                                &js_out_path,
-                                sf_name,
-                                sf.text(),
-                            )))
+                            let map_json = emit_result
+                                .get(&format!("{js_out_path}.map"))
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    build_source_map_json(raw_js, &js_out_path, sf_name, sf.text())
+                                });
+                            Some(Arc::from(map_json))
                         } else {
                             None
                         };
@@ -3879,12 +3880,13 @@ impl NgrsProgram {
                 reemitted_sf_names.insert(sf_name.to_owned());
                 let map_json_arc: Option<Arc<str>> =
                     if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
-                        Some(Arc::from(build_source_map_json(
-                            raw_js,
-                            &js_out_path,
-                            sf_name,
-                            sf.text(),
-                        )))
+                        let map_json = emit_result
+                            .get(&format!("{js_out_path}.map"))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                build_source_map_json(raw_js, &js_out_path, sf_name, sf.text())
+                            });
+                        Some(Arc::from(map_json))
                     } else {
                         None
                     };
@@ -4040,12 +4042,13 @@ impl NgrsProgram {
 
             let map_json_arc: Option<Arc<str>> =
                 if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
-                    Some(Arc::from(build_source_map_json(
-                        raw_js,
-                        &js_out_path,
-                        sf_name,
-                        sf.text(),
-                    )))
+                    let map_json = emit_result
+                        .get(&format!("{js_out_path}.map"))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            build_source_map_json(raw_js, &js_out_path, sf_name, sf.text())
+                        });
+                    Some(Arc::from(map_json))
                 } else {
                     None
                 };
@@ -5272,9 +5275,17 @@ fn collect_emitted_files(emit_result: &NgEmitResult) -> Vec<EmittedFile> {
             consumed_dts.insert(dts_path);
             text.to_owned()
         });
+        let map_path = format!("{js_path}.map");
+        let js = if let Some(map_json) = emit_result.get(&map_path)
+            && !js_code.contains("sourceMappingURL=")
+        {
+            attach_inline_source_map_json(js_code, map_json)
+        } else {
+            js_code.to_owned()
+        };
         out.push(EmittedFile {
             path: js_path.to_owned(),
-            js: js_code.to_owned(),
+            js,
             dts,
         });
     }
@@ -7443,5 +7454,81 @@ export class AppComponent {
         assert_eq!(sass_warns[0].message, "Deprecation");
         assert_eq!(sass_warns[0].line, Some(3));
         assert_eq!(sass_warns[0].character, Some(14));
+    }
+
+    #[test]
+    fn ngrs_program_emits_ast_accurate_source_maps_after_typescript_erasure() {
+        let proj = TempProjectGuard::new("ngrs_ast_sourcemap");
+        let tsconfig = proj.write(
+            "tsconfig.json",
+            r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true,
+    "sourceMap": true
+  },
+  "files": ["src/sample.spec.ts"]
+}"#,
+        );
+        proj.write("node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS);
+        // Put 25 lines of erased TypeScript interfaces at the top so generated JS line != TS line!
+        let mut spec_src = String::new();
+        spec_src.push_str("export interface DummyConfig {\n");
+        for i in 0..22 {
+            spec_src.push_str(&format!("  field{i}: string;\n"));
+        }
+        spec_src.push_str("}\n");
+        // Line 25 (0-indexed 24) is blank, line 26 (0-indexed 25) has `export function runSpecCheck()`
+        spec_src.push('\n');
+        spec_src.push_str("export function runSpecCheck(input: DummyConfig): number {\n");
+        spec_src.push_str("  const failingAssertionLine = input.field0.length + 1;\n");
+        spec_src.push_str("  return failingAssertionLine;\n");
+        spec_src.push_str("}\n");
+        let spec_path = proj.write("src/sample.spec.ts", &spec_src);
+
+        let prog = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                source_map: Some(true),
+                ..NgrsProgramOptions::default()
+            }),
+            false,
+        )
+        .expect("NgrsProgram::open_internal succeeded");
+
+        let emitted = prog
+            .get_emitted_module(spec_path.as_str().to_owned())
+            .expect("expected emitted module for sample.spec.ts");
+        let map_json = emitted
+            .map
+            .as_deref()
+            .expect("expected VLQ source map JSON");
+        let raw_map = RawSourceMap::from_json(map_json).expect("valid Source Map v3 JSON");
+        let decoded = raw_map.decode_mappings().expect("valid VLQ mappings");
+
+        let gen_lines: Vec<&str> = emitted.code.lines().collect();
+        let gen_line_idx = gen_lines
+            .iter()
+            .position(|l| l.contains("failingAssertionLine ="))
+            .expect("expected failingAssertionLine in emitted JS");
+        // Because 24 lines of `interface DummyConfig` were erased, `gen_line_idx` is ~1 while TS line is 26 (0-indexed)!
+        assert!(
+            gen_line_idx < 5,
+            "expected interface erasure to place statement near top of JS, got line {gen_line_idx}:\n{}",
+            emitted.code
+        );
+        let expected_orig_line = spec_src
+            .lines()
+            .position(|l| l.contains("failingAssertionLine ="))
+            .unwrap();
+        let segs_on_line = &decoded[gen_line_idx];
+        assert!(
+            segs_on_line
+                .iter()
+                .any(|seg| seg.source_line == Some(expected_orig_line)),
+            "expected generated line {gen_line_idx} to map to TS line {expected_orig_line}, got segments: {segs_on_line:?}"
+        );
     }
 }

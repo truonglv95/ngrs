@@ -54,9 +54,9 @@ function insertBeforeClosingTag(html, tagName, snippet) {
 }
 
 /**
- * Augments `index.html` with `<base href="...">`, global stylesheet `<link>` tags, global
- * `<script defer>` tags, polyfill `<script type="module">`, and the main/entry `<script type="module">`
- * tag (matching `@angular/build` `augmentIndexHtml` conventions).
+ * Augments `index.html` with `<base href="...">`, `<link rel="modulepreload">` hints, global
+ * stylesheet `<link>` tags, global `<script defer>` tags, polyfill `<script type="module">`, and
+ * the main/entry `<script type="module">` tag (matching `@angular/build` `augmentIndexHtml` conventions).
  *
  * @param {object} params
  * @param {string} params.html
@@ -64,6 +64,7 @@ function insertBeforeClosingTag(html, tagName, snippet) {
  * @param {string} [params.deployUrl]
  * @param {'none' | 'anonymous' | 'use-credentials'} [params.crossOrigin]
  * @param {boolean} [params.sri]
+ * @param {string[]} [params.modulePreloads]
  * @param {Array<{ href: string, content?: string }>} [params.styles]
  * @param {Array<{ src: string, isModule?: boolean, defer?: boolean, content?: string }>} [params.scripts]
  * @returns {string}
@@ -74,6 +75,7 @@ export function transformIndexHtmlContent({
   deployUrl,
   crossOrigin = 'none',
   sri = false,
+  modulePreloads = [],
   styles = [],
   scripts = [],
 }) {
@@ -85,6 +87,14 @@ export function transformIndexHtmlContent({
   let output = injectOrUpdateBaseHref(html, baseHref);
 
   const linkTags = [];
+  for (const preloadHref of modulePreloads) {
+    const resolvedPreload = applyDeployUrl(preloadHref, deployUrl);
+    const attrs = [`rel="modulepreload"`, `href="${escapeAttr(resolvedPreload)}"`];
+    if (effectiveCrossOrigin !== 'none') {
+      attrs.push(`crossorigin="${escapeAttr(effectiveCrossOrigin)}"`);
+    }
+    linkTags.push(`<link ${attrs.join(' ')}>`);
+  }
   for (const style of styles) {
     const resolvedHref = applyDeployUrl(style.href, deployUrl);
     const attrs = [`rel="stylesheet"`, `href="${escapeAttr(resolvedHref)}"`];

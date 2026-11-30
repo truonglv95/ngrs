@@ -55,7 +55,6 @@ pub struct MetadataDtsModuleScopeResolver<'a, R> {
     dts_meta_reader: R,
     aliasing_host: Option<Box<dyn AliasingHost + 'a>>,
     cache: Arc<RwLock<FxHashMap<ClassDeclaration, Option<ExportScope>>>>,
-    resolving: RwLock<FxHashSet<ClassDeclaration>>,
 }
 
 /// Thread-safe (`Send + Sync`) `.d.ts` `NgModule` scope resolver sharing its `ExportScope` cache
@@ -63,11 +62,14 @@ pub struct MetadataDtsModuleScopeResolver<'a, R> {
 pub struct ParallelMetadataDtsModuleScopeResolver<R> {
     dts_meta_reader: R,
     cache: Arc<RwLock<FxHashMap<ClassDeclaration, Option<ExportScope>>>>,
-    resolving: RwLock<FxHashSet<ClassDeclaration>>,
 }
 
-impl<R: MetadataReader> DtsModuleScopeResolver for ParallelMetadataDtsModuleScopeResolver<R> {
-    fn resolve(&self, ref_: &Reference<ClassDeclaration>) -> Option<ExportScope> {
+impl<R: MetadataReader> ParallelMetadataDtsModuleScopeResolver<R> {
+    fn resolve_inner(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+        resolving: &mut FxHashSet<ClassDeclaration>,
+    ) -> (Option<ExportScope>, bool) {
         let clazz = &ref_.node;
         let is_dts = is_from_dts_file(clazz.node) || is_dts_path(&clazz.source_file_path);
         assert!(
@@ -78,20 +80,24 @@ impl<R: MetadataReader> DtsModuleScopeResolver for ParallelMetadataDtsModuleScop
         );
 
         if let Some(cached) = self.cache.read().unwrap().get(clazz) {
-            return cached.clone();
+            return (cached.clone(), false);
         }
 
-        if !self.resolving.write().unwrap().insert(clazz.clone()) {
-            return None;
+        // Per-thread recursion guard: only detects genuine circular `.d.ts` NgModule re-export
+        // cycles on the current thread's call stack, never colliding with sibling Rayon threads
+        // concurrently resolving shared transitive modules (e.g. `ɵInternalFormsSharedModule`).
+        if !resolving.insert(clazz.clone()) {
+            return (None, true);
         }
 
         let Some(meta) = self.dts_meta_reader.get_ng_module_metadata(ref_) else {
-            self.resolving.write().unwrap().remove(clazz);
+            resolving.remove(clazz);
             self.cache.write().unwrap().insert(clazz.clone(), None);
-            return None;
+            return (None, false);
         };
 
         let mut dependencies = Vec::new();
+        let mut hit_cycle = false;
         for export_ref in &meta.exports {
             if let Some(directive) = self.dts_meta_reader.get_directive_metadata(export_ref) {
                 dependencies.push(ScopeDependency::Directive(directive));
@@ -101,12 +107,16 @@ impl<R: MetadataReader> DtsModuleScopeResolver for ParallelMetadataDtsModuleScop
                 dependencies.push(ScopeDependency::Pipe(pipe));
                 continue;
             }
-            if let Some(export_scope) = self.resolve(export_ref) {
+            let (sub_scope, sub_cycle) = self.resolve_inner(export_ref, resolving);
+            if sub_cycle {
+                hit_cycle = true;
+            }
+            if let Some(export_scope) = sub_scope {
                 dependencies.extend(export_scope.exported.dependencies);
             }
         }
 
-        self.resolving.write().unwrap().remove(clazz);
+        resolving.remove(clazz);
 
         let export_scope = ExportScope {
             exported: ScopeData {
@@ -114,11 +124,20 @@ impl<R: MetadataReader> DtsModuleScopeResolver for ParallelMetadataDtsModuleScop
                 is_poisoned: meta.is_poisoned,
             },
         };
-        self.cache
-            .write()
-            .unwrap()
-            .insert(clazz.clone(), Some(export_scope.clone()));
-        Some(export_scope)
+        if !hit_cycle {
+            self.cache
+                .write()
+                .unwrap()
+                .insert(clazz.clone(), Some(export_scope.clone()));
+        }
+        (Some(export_scope), hit_cycle)
+    }
+}
+
+impl<R: MetadataReader> DtsModuleScopeResolver for ParallelMetadataDtsModuleScopeResolver<R> {
+    fn resolve(&self, ref_: &Reference<ClassDeclaration>) -> Option<ExportScope> {
+        let mut resolving = FxHashSet::default();
+        self.resolve_inner(ref_, &mut resolving).0
     }
 }
 
@@ -141,7 +160,6 @@ impl<R> MetadataDtsModuleScopeResolver<'_, R> {
         Some(ParallelMetadataDtsModuleScopeResolver {
             dts_meta_reader,
             cache: Arc::clone(&self.cache),
-            resolving: RwLock::new(FxHashSet::default()),
         })
     }
 }
@@ -153,7 +171,6 @@ impl<'a, R: MetadataReader> MetadataDtsModuleScopeResolver<'a, R> {
             dts_meta_reader,
             aliasing_host,
             cache: Arc::new(RwLock::new(FxHashMap::default())),
-            resolving: RwLock::new(FxHashSet::default()),
         }
     }
 
@@ -179,10 +196,12 @@ impl<'a, R: MetadataReader> MetadataDtsModuleScopeResolver<'a, R> {
         let aliased_ref = ref_.clone_with_alias(alias);
         dep.with_ref(aliased_ref)
     }
-}
 
-impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolver<'_, R> {
-    fn resolve(&self, ref_: &Reference<ClassDeclaration>) -> Option<ExportScope> {
+    fn resolve_inner(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+        resolving: &mut FxHashSet<ClassDeclaration>,
+    ) -> (Option<ExportScope>, bool) {
         let clazz = &ref_.node;
         let is_dts = is_from_dts_file(clazz.node) || is_dts_path(&clazz.source_file_path);
         assert!(
@@ -193,18 +212,18 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
         );
 
         if let Some(cached) = self.cache.read().unwrap().get(clazz) {
-            return cached.clone();
+            return (cached.clone(), false);
         }
 
-        if !self.resolving.write().unwrap().insert(clazz.clone()) {
-            return None;
+        if !resolving.insert(clazz.clone()) {
+            return (None, true);
         }
 
         let source_file = get_source_file(clazz.node);
         let Some(meta) = self.dts_meta_reader.get_ng_module_metadata(ref_) else {
-            self.resolving.write().unwrap().remove(clazz);
+            resolving.remove(clazz);
             self.cache.write().unwrap().insert(clazz.clone(), None);
-            return None;
+            return (None, false);
         };
 
         let mut declarations = FxHashSet::default();
@@ -213,6 +232,7 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
         }
 
         let mut dependencies = Vec::new();
+        let mut hit_cycle = false;
 
         for export_ref in &meta.exports {
             if let Some(directive) = self.dts_meta_reader.get_directive_metadata(export_ref) {
@@ -235,7 +255,11 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
                 continue;
             }
 
-            if let Some(export_scope) = self.resolve(export_ref) {
+            let (sub_scope, sub_cycle) = self.resolve_inner(export_ref, resolving);
+            if sub_cycle {
+                hit_cycle = true;
+            }
+            if let Some(export_scope) = sub_scope {
                 if self.aliasing_host.is_none() {
                     dependencies.extend(export_scope.exported.dependencies);
                 } else {
@@ -246,7 +270,7 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
             }
         }
 
-        self.resolving.write().unwrap().remove(clazz);
+        resolving.remove(clazz);
 
         let export_scope = ExportScope {
             exported: ScopeData {
@@ -254,10 +278,19 @@ impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolve
                 is_poisoned: meta.is_poisoned,
             },
         };
-        self.cache
-            .write()
-            .unwrap()
-            .insert(clazz.clone(), Some(export_scope.clone()));
-        Some(export_scope)
+        if !hit_cycle {
+            self.cache
+                .write()
+                .unwrap()
+                .insert(clazz.clone(), Some(export_scope.clone()));
+        }
+        (Some(export_scope), hit_cycle)
+    }
+}
+
+impl<R: MetadataReader> DtsModuleScopeResolver for MetadataDtsModuleScopeResolver<'_, R> {
+    fn resolve(&self, ref_: &Reference<ClassDeclaration>) -> Option<ExportScope> {
+        let mut resolving = FxHashSet::default();
+        self.resolve_inner(ref_, &mut resolving).0
     }
 }
