@@ -116,6 +116,13 @@ export declare class NgrsProgram {
 }
 
 /**
+ * Bundles one or more global `.scss`, `.sass`, or `.css` stylesheets (resolving `@use`, `@forward`,
+ * and recursive plain-CSS `@import`s, rebasing relative `url(...)` assets, and optionally minifying)
+ * 100% natively in Rust.
+ */
+export declare function bundleGlobalStyle(files: Array<string>, options: GlobalStyleBundleOptions): SassResult
+
+/**
  * Compiles an Angular TypeScript project from disk given a path to `tsconfig.json` (or its
  * containing directory) using [`OsFileSystem`] and [`perform_compilation`].
  */
@@ -195,11 +202,36 @@ export interface FileReplacement {
   with: string
 }
 
+export interface GlobalStyleBundleOptions {
+  workspaceRoot: string
+  projectRoot?: string
+  projectSourceRoot?: string
+  includePaths?: Array<string>
+  minify?: boolean
+  removeSpecialComments?: boolean
+}
+
 /** Output of [`extract_i18n_from_template`]. */
 export interface I18nResult {
   bundleContent: string
   messageCount: number
   diagnostics: Array<NgrsDiagnostic>
+}
+
+/**
+ * Extracts and inlines critical above-the-fold CSS (`:root`, matching elements, `@font-face`,
+ * `@keyframes`, `@media`) into `html` and converts local `<link rel="stylesheet">` tags into
+ * non-blocking `media="print"` links with `<noscript>` fallbacks and `ngCspNonce` / `ngCspMedia`
+ * CSP support, 100% natively in Rust without `beasties` or `postcss`.
+ */
+export declare function inlineCriticalCss(html: string, options: InlineCriticalCssOptions): string
+
+export interface InlineCriticalCssOptions {
+  outputPath: string
+  deployUrl?: string
+  minify?: boolean
+  autoCsp?: boolean
+  stylesheets?: Record<string, string>
 }
 
 /** Options controlling Angular Ivy partial-declaration linking via [`link_file`]. */

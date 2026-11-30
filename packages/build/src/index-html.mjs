@@ -1,4 +1,8 @@
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+
+const localRequire = createRequire(import.meta.url);
+const { inlineCriticalCss: nativeInlineCriticalCss } = localRequire('@ngrs/compiler');
 
 function escapeAttr(value) {
   return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
@@ -133,4 +137,32 @@ export function transformIndexHtmlContent({
   }
 
   return output;
+}
+
+/**
+ * Inlines critical above-the-fold CSS (`:root`, matching DOM selectors, `@font-face`, `@keyframes`,
+ * `@media`) into `index.html` and converts local stylesheet `<link>` tags into non-blocking
+ * `media="print"` async links with `<noscript>` fallbacks and `ngCspNonce` / `ngCspMedia` CSP
+ * support, powered 100% by the native Rust engine in `@ngrs/compiler` (zero JS dependencies).
+ *
+ * @param {string} html
+ * @param {{ outputPath: string, deployUrl?: string, minify?: boolean, autoCsp?: boolean, stylesheets?: Record<string, string> }} options
+ * @returns {Promise<{ content: string, warnings: string[], errors: string[] }>}
+ */
+export async function inlineCriticalCssInHtml(html, options) {
+  if (typeof nativeInlineCriticalCss !== 'function') {
+    return { content: html, warnings: [], errors: [] };
+  }
+  const content = nativeInlineCriticalCss(html, {
+    outputPath: options.outputPath,
+    deployUrl: options.deployUrl,
+    minify: Boolean(options.minify),
+    autoCsp: Boolean(options.autoCsp),
+    stylesheets: options.stylesheets,
+  });
+  return {
+    content,
+    warnings: [],
+    errors: [],
+  };
 }

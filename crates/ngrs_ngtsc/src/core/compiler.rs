@@ -3100,6 +3100,9 @@ impl NgCompiler {
             };
             log_phase("  04a_emit_precompile_parallel", &mut emit_t);
 
+            let suppress_ivy_ts_maps =
+                self.options.compilation_mode != crate::transform::CompilationMode::Partial;
+
             // Step 1B: Run `ivy_source_file_transformer` on every non-skipped emittable project `.ts` file!
             #[allow(clippy::items_after_statements)]
             struct PendingJsEmit {
@@ -3109,6 +3112,8 @@ impl NgCompiler {
                 raw_overrides: Vec<(String, String)>,
                 recorded_comments:
                     Option<crate::translator::typescript_ast_factory::RecordedSyntheticComments>,
+                external_sources:
+                    crate::translator::typescript_ast_factory::RecordedExternalSources,
                 js_out_path: String,
             }
 
@@ -3435,6 +3440,8 @@ impl NgCompiler {
 
                                             let raw_overrides =
                                                 crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                                            let ext_sources =
+                                                crate::translator::typescript_ast_factory::take_recorded_external_sources();
                                             let _ = crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
                                             crate::transform::transform::clear_tracked_synthetic_comments();
 
@@ -3451,6 +3458,8 @@ impl NgCompiler {
                                                 legacy_i18n,
                                                 &raw_overrides,
                                                 Some(&empty_comments),
+                                                suppress_ivy_ts_maps,
+                                                Some(&ext_sources),
                                             );
                                             if let Some(ad) = fused_adapter_ref {
                                                 if ad.write_file_prepared(&js_out_path, &js_text).is_err() {
@@ -3512,6 +3521,8 @@ impl NgCompiler {
 
                                 let raw_overrides =
                                     crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                                let ext_sources =
+                                    crate::translator::typescript_ast_factory::take_recorded_external_sources();
                                 let drained_comments =
                                     crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
                                 crate::transform::transform::clear_tracked_synthetic_comments();
@@ -3539,6 +3550,8 @@ impl NgCompiler {
                                         legacy_i18n,
                                         &raw_overrides,
                                         Some(&drained_comments),
+                                        suppress_ivy_ts_maps,
+                                        Some(&ext_sources),
                                     );
                                     if let Some(ad) = fused_adapter_ref {
                                         if ad.write_file_prepared(&js_out_path, &js_text).is_err() {
@@ -3576,6 +3589,7 @@ impl NgCompiler {
                                         emit_ctx,
                                         raw_overrides,
                                         recorded_comments: Some(drained_comments),
+                                        external_sources: ext_sources,
                                         js_out_path,
                                     }))
                                 }
@@ -3810,6 +3824,8 @@ impl NgCompiler {
                                         legacy_i18n,
                                         &p.raw_overrides,
                                         p.recorded_comments.as_ref(),
+                                        suppress_ivy_ts_maps,
+                                        Some(&p.external_sources),
                                     );
                                     (orig_idx, p.orig_sf, p.js_out_path, js_text, map_text)
                                 })
@@ -3991,6 +4007,8 @@ impl NgCompiler {
 
                 let raw_overrides =
                     crate::translator::typescript_ast_factory::take_raw_template_overrides();
+                let ext_sources =
+                    crate::translator::typescript_ast_factory::take_recorded_external_sources();
                 let drained_comments =
                     crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
                 let recorded_comments = (!has_custom_ts_transformers).then_some(drained_comments);
@@ -4003,6 +4021,7 @@ impl NgCompiler {
                         emit_ctx,
                         raw_overrides,
                         recorded_comments,
+                        external_sources: ext_sources,
                         js_out_path,
                     });
                 }
@@ -4177,6 +4196,8 @@ impl NgCompiler {
                                         legacy_i18n,
                                         &p.raw_overrides,
                                         p.recorded_comments.as_ref(),
+                                        suppress_ivy_ts_maps,
+                                        Some(&p.external_sources),
                                     );
                                     if let Some(ad) = adapter_ref {
                                         let _ = ad.write_file_prepared(&p.js_out_path, &js_text);
@@ -4247,6 +4268,8 @@ impl NgCompiler {
                                 legacy_i18n,
                                 &p.raw_overrides,
                                 p.recorded_comments.as_ref(),
+                                suppress_ivy_ts_maps,
+                                Some(&p.external_sources),
                             )
                         } else {
                             let active_prog = warm_tc_prog_opt
@@ -4267,6 +4290,8 @@ impl NgCompiler {
                                 legacy_i18n,
                                 &p.raw_overrides,
                                 p.recorded_comments.as_ref(),
+                                suppress_ivy_ts_maps,
+                                Some(&p.external_sources),
                             )
                         };
                         let _ = self.adapter.write_file(&p.js_out_path, &js_text);
@@ -6168,6 +6193,10 @@ fn print_lowered_js_with_comments(
     recorded_comments: Option<
         &crate::translator::typescript_ast_factory::RecordedSyntheticComments,
     >,
+    suppress_synthetic_ivy_ts_maps: bool,
+    external_sources: Option<
+        &crate::translator::typescript_ast_factory::RecordedExternalSources,
+    >,
 ) -> (String, Option<String>) {
     use tsrs_ast::{Kind, Node};
     use tsrs_printer::{PrintHandlers, PrinterOptions, new_printer};
@@ -6384,8 +6413,15 @@ fn print_lowered_js_with_comments(
 
     let want_source_map =
         ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
-    let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_ctx));
     let (mut printed, map_json) = if want_source_map {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use tsrs_printer::SourceMapSource;
+        use tsrs_sourcemap::Source as _;
+
+        let sm_scratch = tsrs_core::arena::Region::new_scratch(4 << 10);
+        let _sm_guard = sm_scratch.enter_scratch();
+
         let out_dir = std::path::Path::new(js_out_path)
             .parent()
             .and_then(|p| p.to_str())
@@ -6405,7 +6441,164 @@ fn print_lowered_js_with_comments(
         );
         let src_idx = sm_gen.add_source(orig_sf.file_name());
         let _ = sm_gen.set_source_content(src_idx, orig_sf.text());
+
+        let mut arena_ext_by_url: FxHashMap<
+            String,
+            P<crate::translator::ExternalSourceMapSource>,
+        > = FxHashMap::default();
+        let mut node_ext_map: FxHashMap<
+            P<Node>,
+            P<crate::translator::ExternalSourceMapSource>,
+        > = FxHashMap::default();
+        if let Some(ext_map) = external_sources {
+            for (&node, arc_src) in ext_map {
+                if arc_src.file_name() == orig_sf.file_name() {
+                    continue;
+                }
+                let p_src = *arena_ext_by_url
+                    .entry(arc_src.file_name().to_owned())
+                    .or_insert_with(|| {
+                        let ext_idx = sm_gen.add_source(arc_src.file_name());
+                        let _ = sm_gen.set_source_content(ext_idx, arc_src.text());
+                        P::new((**arc_src).clone())
+                    });
+                node_ext_map.insert(node, p_src);
+            }
+        }
+
+        let mut synthetic_top_stmts: FxHashSet<P<Node>> = FxHashSet::default();
+        let mut stripped_decorator_spans: Vec<(u32, u32)> = Vec::new();
+        if suppress_synthetic_ivy_ts_maps {
+            for &stmt in js_sf.statements().nodes() {
+                if tsrs_ast::is_class_declaration(stmt) {
+                    emit_ctx.add_emit_flags(
+                        stmt,
+                        tsrs_printer::EmitFlags::NoTrailingSourceMap
+                            | tsrs_printer::EmitFlags::NoTokenTrailingSourceMaps,
+                    );
+                }
+                if matches!(stmt.kind(), Kind::VariableStatement | Kind::ExpressionStatement) {
+                    let most_orig = emit_ctx.most_original(Some(stmt)).unwrap_or(stmt);
+                    if stmt.pos() < 0.into() && most_orig.pos() < 0.into() {
+                        synthetic_top_stmts.insert(stmt);
+                    }
+                }
+            }
+            let orig_bytes = orig_sf.text().as_bytes();
+            for &orig_stmt in orig_sf.statements().nodes() {
+                if !tsrs_ast::is_class_declaration(orig_stmt) {
+                    continue;
+                }
+                let mods = orig_stmt.modifier_nodes();
+                let Some(max_dec_end) = mods
+                    .iter()
+                    .filter(|&&m| tsrs_ast::is_decorator(m))
+                    .filter_map(|m| m.end().source_offset())
+                    .max()
+                else {
+                    continue;
+                };
+                let Some(cls_start) = orig_stmt.pos().source_offset() else {
+                    continue;
+                };
+                let cls_end = orig_stmt.end().source_offset().unwrap_or(max_dec_end);
+                let mut after_dec = max_dec_end as usize;
+                let limit = (cls_end as usize).min(orig_bytes.len());
+                while after_dec < limit && orig_bytes[after_dec].is_ascii_whitespace() {
+                    after_dec += 1;
+                }
+                if let Ok(after_u32) = u32::try_from(after_dec)
+                    && after_u32 > cls_start
+                {
+                    stripped_decorator_spans.push((cls_start, after_u32));
+                }
+            }
+        }
+
+        let orig_text = orig_sf.text();
+        let orig_text_len = orig_text.len();
+        let orig_line_starts = tsrs_core::compute_ecma_line_starts(orig_text);
+        let orig_code_lines = compute_ts_code_lines(orig_text, orig_line_starts.len());
+
+        let active_ext_stack: Rc<
+            RefCell<Vec<Option<P<crate::translator::ExternalSourceMapSource>>>>,
+        > = Rc::new(RefCell::new(Vec::new()));
+        let ivy_suppress_stack: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let ivy_suppress_depth: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+
+        let ext_before = Rc::clone(&active_ext_stack);
+        let ext_after = Rc::clone(&active_ext_stack);
+        let ext_mapper = Rc::clone(&active_ext_stack);
+        let sup_before = Rc::clone(&ivy_suppress_stack);
+        let sup_after = Rc::clone(&ivy_suppress_stack);
+        let depth_before = Rc::clone(&ivy_suppress_depth);
+        let depth_after = Rc::clone(&ivy_suppress_depth);
+        let depth_mapper = Rc::clone(&ivy_suppress_depth);
+
+        let handlers = PrintHandlers {
+            on_before_emit_node: Some(Box::new(move |opt_node| {
+                let ext_hit = opt_node.and_then(|mut cur| {
+                    if node_ext_map.is_empty() {
+                        return None;
+                    }
+                    loop {
+                        if let Some(&src) = node_ext_map.get(&cur) {
+                            return Some(src);
+                        }
+                        match emit_ctx.original(cur) {
+                            Some(orig) if orig != cur => cur = orig,
+                            _ => return None,
+                        }
+                    }
+                });
+                ext_before.borrow_mut().push(ext_hit);
+
+                let is_suppressed = suppress_synthetic_ivy_ts_maps
+                    && opt_node.is_some_and(|n| {
+                        synthetic_top_stmts.contains(&n) || is_synthetic_ivy_def_node(n)
+                    });
+                sup_before.borrow_mut().push(is_suppressed);
+                if is_suppressed {
+                    depth_before.set(depth_before.get() + 1);
+                }
+            })),
+            on_after_emit_node: Some(Box::new(move |_| {
+                let _ = ext_after.borrow_mut().pop();
+                if sup_after.borrow_mut().pop() == Some(true) {
+                    depth_after.set(depth_after.get().saturating_sub(1));
+                }
+            })),
+            map_source_position: Some(Box::new(move |default_source: SourceMapSource, mut pos: u32| {
+                if let Some(ext_src) = ext_mapper.borrow().iter().rev().find_map(|e| *e) {
+                    let dyn_src: SourceMapSource = ext_src.get();
+                    return Some((dyn_src, pos));
+                }
+                if depth_mapper.get() > 0 {
+                    return None;
+                }
+                if (pos as usize) >= orig_text_len {
+                    return None;
+                }
+                for &(dec_start, after_dec) in &stripped_decorator_spans {
+                    if pos >= dec_start && pos < after_dec {
+                        pos = after_dec;
+                        break;
+                    }
+                }
+                if (pos as usize) >= orig_text_len {
+                    return None;
+                }
+                let (line, _) = tsrs_core::position_to_line_and_byte_offset(pos, &orig_line_starts);
+                if !orig_code_lines.get(line as usize).copied().unwrap_or(false) {
+                    return None;
+                }
+                Some((default_source, pos))
+            })),
+            ..PrintHandlers::default()
+        };
+
         let mut writer = tsrs_printer::new_text_writer("\n", 0);
+        let mut printer = new_printer(printer_opts, handlers, Some(emit_ctx));
         printer.write(
             js_sf.as_node(),
             Some(js_sf),
@@ -6417,13 +6610,14 @@ fn print_lowered_js_with_comments(
             version: tsrs_raw.version,
             file: (!tsrs_raw.file.is_empty()).then_some(tsrs_raw.file),
             source_root: None,
-            sources: vec![orig_sf.file_name().to_owned()],
+            sources: tsrs_raw.sources,
             names: tsrs_raw.names,
-            sources_content: Some(vec![Some(orig_sf.text().to_owned())]),
+            sources_content: tsrs_raw.sources_content,
             mappings: tsrs_raw.mappings,
         };
         (writer.string(), Some(raw_map.to_json()))
     } else {
+        let mut printer = new_printer(printer_opts, PrintHandlers::default(), Some(emit_ctx));
         (printer.emit_source_file(js_sf), None)
     };
     if !raw_overrides.is_empty() {
@@ -6467,6 +6661,10 @@ fn emit_js_with_program_and_comments(
     recorded_comments: Option<
         &crate::translator::typescript_ast_factory::RecordedSyntheticComments,
     >,
+    suppress_synthetic_ivy_ts_maps: bool,
+    external_sources: Option<
+        &crate::translator::typescript_ast_factory::RecordedExternalSources,
+    >,
 ) -> (String, Option<String>) {
     let js_sf = {
         let mut checker_handle = program.get_type_checker(&Context::default());
@@ -6489,7 +6687,149 @@ fn emit_js_with_program_and_comments(
         enable_i18n_legacy_message_id_format,
         raw_overrides,
         recorded_comments,
+        suppress_synthetic_ivy_ts_maps,
+        external_sources,
     )
+}
+
+fn is_synthetic_ivy_def_node(node: P<tsrs_ast::Node>) -> bool {
+    use tsrs_ast::Kind;
+    match node.kind() {
+        Kind::PropertyDeclaration => {
+            let name = node.as_property_declaration().name();
+            if matches!(name.kind(), Kind::Identifier | Kind::StringLiteral) {
+                let text = name.text();
+                return text.starts_with('ɵ')
+                    || text.starts_with("ngAcceptInputType_")
+                    || text == "ngSkipHydration";
+            }
+            false
+        }
+        Kind::BinaryExpression => {
+            let bin = node.as_binary_expression();
+            if bin.operator_token().kind() == Kind::EqualsToken
+                && bin.left().kind() == Kind::PropertyAccessExpression
+            {
+                let prop_name = bin.left().as_property_access_expression().name();
+                if prop_name.kind() == Kind::Identifier {
+                    let text = prop_name.text();
+                    return text.starts_with('ɵ') || text.starts_with("ngAcceptInputType_");
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Computes a boolean mask indexed by 0-based ECMA line number where `true` means the line
+/// contains at least one non-whitespace token outside `//` and `/* ... */` comments.
+fn compute_ts_code_lines(text: &str, line_count: usize) -> Vec<bool> {
+    let mut code_lines = vec![false; line_count.max(1)];
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 0usize;
+    let mut in_block_comment = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            if b == b'\r' {
+                line += 1;
+                if i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b' ' | b'\t' | b'\x0B' | b'\x0C' => {
+                i += 1;
+            }
+            b'\r' => {
+                line += 1;
+                if i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\r' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                in_block_comment = true;
+                i += 2;
+            }
+            b'\'' | b'"' | b'`' => {
+                let quote = b;
+                if line < code_lines.len() {
+                    code_lines[line] = true;
+                }
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'\r' {
+                        line += 1;
+                        if i + 1 < len && bytes[i + 1] == b'\n' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        if quote == b'`' && line < code_lines.len() {
+                            code_lines[line] = true;
+                        }
+                        continue;
+                    }
+                    if c == b'\n' {
+                        line += 1;
+                        i += 1;
+                        if quote == b'`' && line < code_lines.len() {
+                            code_lines[line] = true;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                    if c == quote {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                if line < code_lines.len() {
+                    code_lines[line] = true;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    code_lines
 }
 
 /// Strips spurious `\u{241F}<legacyId>` suffixes from `$localize` metadata blocks when

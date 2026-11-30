@@ -24,11 +24,49 @@ function tryResolveFromDirs(specifier, dirs) {
   return null;
 }
 
+function readDeclaredDomEnvFromPackageJson(dirs) {
+  for (const dir of dirs) {
+    try {
+      const pkgPath = path.join(dir, 'package.json');
+      if (!fs.existsSync(pkgPath)) {
+        continue;
+      }
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const hasHappy = Boolean(
+        (pkg?.devDependencies && 'happy-dom' in pkg.devDependencies) ||
+          (pkg?.dependencies && 'happy-dom' in pkg.dependencies),
+      );
+      const hasJsdom = Boolean(
+        (pkg?.devDependencies && 'jsdom' in pkg.devDependencies) ||
+          (pkg?.dependencies && 'jsdom' in pkg.dependencies),
+      );
+      if (hasJsdom && !hasHappy) {
+        return 'jsdom';
+      }
+      if (hasHappy && !hasJsdom) {
+        return 'happy-dom';
+      }
+    } catch {
+      // Ignore unreadable or malformed package.json
+    }
+  }
+  return null;
+}
+
 export function detectDefaultTestEnvironment(searchDirs) {
-  if (tryResolveFromDirs('happy-dom', searchDirs)) {
+  const hasHappy = Boolean(tryResolveFromDirs('happy-dom', searchDirs));
+  const hasJsdom = Boolean(tryResolveFromDirs('jsdom', searchDirs));
+  const declared = readDeclaredDomEnvFromPackageJson(searchDirs);
+  if (declared === 'jsdom' && hasJsdom) {
+    return 'jsdom';
+  }
+  if (declared === 'happy-dom' && hasHappy) {
     return 'happy-dom';
   }
-  if (tryResolveFromDirs('jsdom', searchDirs)) {
+  if (hasHappy) {
+    return 'happy-dom';
+  }
+  if (hasJsdom) {
     return 'jsdom';
   }
   return 'happy-dom';

@@ -476,6 +476,20 @@ function compileUnimportedTsForCoverage(cleanId, wantSourceMap, includePaths = [
   }
 }
 
+function normalizeCompilerSourceMapSources(map, cleanId) {
+  if (!map || typeof map !== 'object' || !Array.isArray(map.sources)) {
+    return map;
+  }
+  const baseDir = path.dirname(cleanId);
+  map.sources = map.sources.map((src) => {
+    if (!src || typeof src !== 'string') {
+      return src;
+    }
+    return path.isAbsolute(src) ? toPosixPath(src) : toPosixPath(path.resolve(baseDir, src));
+  });
+  return map;
+}
+
 function loadEmittedModuleFromCompiler(
   compilerInstance,
   cleanId,
@@ -490,7 +504,10 @@ function loadEmittedModuleFromCompiler(
         return { code: mod.code, map: null };
       }
       try {
-        return { code: mod.code, map: JSON.parse(mod.map) };
+        return {
+          code: mod.code,
+          map: normalizeCompilerSourceMapSources(JSON.parse(mod.map), cleanId),
+        };
       } catch {
         return { code: mod.code, map: null };
       }
@@ -498,7 +515,14 @@ function loadEmittedModuleFromCompiler(
   } else {
     const emittedJs = compilerInstance.getEmittedJs(cleanId);
     if (emittedJs !== null && emittedJs !== undefined) {
-      return wantSourceMap ? extractInlineSourceMap(emittedJs) : { code: emittedJs, map: null };
+      if (!wantSourceMap) {
+        return { code: emittedJs, map: null };
+      }
+      const extracted = extractInlineSourceMap(emittedJs);
+      return {
+        code: extracted.code,
+        map: normalizeCompilerSourceMapSources(extracted.map, cleanId),
+      };
     }
   }
 
@@ -507,6 +531,9 @@ function loadEmittedModuleFromCompiler(
       return fallbackCache.get(cleanId);
     }
     const compiled = compileUnimportedTsForCoverage(cleanId, wantSourceMap, includePaths);
+    if (compiled?.map) {
+      normalizeCompilerSourceMapSources(compiled.map, cleanId);
+    }
     fallbackCache.set(cleanId, compiled);
     return compiled;
   }
@@ -2879,7 +2906,7 @@ export function angularLinkerPlugin(options = {}) {
     transform: {
       filter: {
         id: /\.[cm]?js(?:$|\?)/,
-        ...(isRolldownVite
+        ...((options.useRolldown ?? isRolldownVite)
           ? {
               code: /(?:ngDeclare|setClassMetadata|setClassDebugInfo|static\s+ɵ|InjectionToken|\\u0275)/,
             }

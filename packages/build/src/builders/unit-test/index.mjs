@@ -238,8 +238,40 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       : undefined;
   const hasHappyDom = Boolean(resolveFromDirs('happy-dom', searchDirs));
   const hasJsdom = Boolean(resolveFromDirs('jsdom', searchDirs));
-  const detectedDomEnv = hasHappyDom ? 'happy-dom' : hasJsdom ? 'jsdom' : undefined;
+  let declaredPkgDomEnv = undefined;
+  for (const dir of searchDirs) {
+    try {
+      const pkgPath = path.join(dir, 'package.json');
+      if (!fs.existsSync(pkgPath)) continue;
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const pkgHasHappy = Boolean(
+        (pkg?.devDependencies && 'happy-dom' in pkg.devDependencies) ||
+          (pkg?.dependencies && 'happy-dom' in pkg.dependencies),
+      );
+      const pkgHasJsdom = Boolean(
+        (pkg?.devDependencies && 'jsdom' in pkg.devDependencies) ||
+          (pkg?.dependencies && 'jsdom' in pkg.dependencies),
+      );
+      if (pkgHasJsdom && !pkgHasHappy && hasJsdom) {
+        declaredPkgDomEnv = 'jsdom';
+        break;
+      }
+      if (pkgHasHappy && !pkgHasJsdom && hasHappyDom) {
+        declaredPkgDomEnv = 'happy-dom';
+        break;
+      }
+    } catch {
+      // Ignore unreadable package.json
+    }
+  }
+  const detectedDomEnv =
+    declaredPkgDomEnv ?? (hasHappyDom ? 'happy-dom' : hasJsdom ? 'jsdom' : undefined);
   const targetEnv = explicitEnv ?? detectedDomEnv;
+  const envSource = explicitEnv
+    ? 'explicit'
+    : declaredPkgDomEnv
+      ? 'from package.json'
+      : 'auto-detected';
 
   if (!options.browsers?.length) {
     if (explicitEnv === 'happy-dom' && !hasHappyDom) {
@@ -262,6 +294,9 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       );
       yield { success: false, error: `Missing DOM test environment ('happy-dom' or 'jsdom').` };
       return;
+    }
+    if (targetEnv) {
+      logger.info(`[ngrs] test environment: ${targetEnv} (${envSource})`);
     }
   }
 

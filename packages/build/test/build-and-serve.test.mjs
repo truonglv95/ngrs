@@ -1847,6 +1847,308 @@ export class DropdownLoaderDirective {
     await readFile(new URL('../package.json', import.meta.url), 'utf8'),
   );
   assert.equal('happy-dom' in (buildPkg.dependencies || {}), false);
+  assert.equal('vite' in (buildPkg.dependencies || {}), false);
+  assert.equal(buildPkg.peerDependencies.vite, '^8.0.0');
   assert.equal(buildPkg.peerDependenciesMeta['happy-dom'].optional, true);
   assert.equal(buildPkg.peerDependenciesMeta.jsdom.optional, true);
+});
+
+test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Rust critical CSS + @use _global.scss inlining, ng add ^0.x pinning + vite@^8, and package.json jsdom preference', async (t) => {
+  const inspector = await import('node:inspector/promises');
+  const { pathToFileURL } = await import('node:url');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { NgrsProgram } = req('../../../napi/index.js');
+  const { detectDefaultTestEnvironment } = await import('../../vite/src/testing.mjs');
+  const ngAddMod = await import('../schematics/ng-add/index.cjs');
+  const migratePackageJsonForHappyDom =
+    ngAddMod.migratePackageJsonForHappyDom ?? ngAddMod.default?.migratePackageJsonForHappyDom;
+
+  // 1. `ng add` rewrites pre-existing `"^0.3.7"` (saved by Angular CLI `packageManager.add`) to exact version AND adds `vite: "^8.3.8"`
+  const preInstalledRes = migratePackageJsonForHappyDom(
+    JSON.stringify(
+      {
+        name: 'cli-ng-add-app',
+        devDependencies: {
+          '@ngrs/build': '^0.3.7',
+          jsdom: '^25.0.0',
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  assert.equal(preInstalledRes.changed, true);
+  assert.equal(preInstalledRes.pinnedNgrsBuild, true);
+  assert.equal(preInstalledRes.addedVite, true);
+  assert.equal(preInstalledRes.keptJsdom, true);
+  const preInstalledPkg = JSON.parse(preInstalledRes.updatedText);
+  assert.doesNotMatch(preInstalledPkg.devDependencies['@ngrs/build'], /^[~^]/);
+  assert.equal(preInstalledPkg.devDependencies.vite, '^8.3.8');
+  assert.equal('happy-dom' in preInstalledPkg.devDependencies, false);
+
+  // 2. DOM environment prefers `jsdom` declared in project's `package.json` even when leftover `happy-dom` exists in `node_modules`
+  const domPrefDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-dom-pref-'));
+  t.after(() => rm(domPrefDir, { recursive: true, force: true }));
+  await mkdir(path.join(domPrefDir, 'node_modules', 'happy-dom'), { recursive: true });
+  await mkdir(path.join(domPrefDir, 'node_modules', 'jsdom'), { recursive: true });
+  await writeFile(
+    path.join(domPrefDir, 'node_modules', 'happy-dom', 'package.json'),
+    JSON.stringify({ name: 'happy-dom', main: 'index.js' }),
+  );
+  await writeFile(path.join(domPrefDir, 'node_modules', 'happy-dom', 'index.js'), 'module.exports = {};\n');
+  await writeFile(
+    path.join(domPrefDir, 'node_modules', 'jsdom', 'package.json'),
+    JSON.stringify({ name: 'jsdom', main: 'index.js' }),
+  );
+  await writeFile(path.join(domPrefDir, 'node_modules', 'jsdom', 'index.js'), 'module.exports = {};\n');
+  await writeFile(
+    path.join(domPrefDir, 'package.json'),
+    JSON.stringify({ name: 'app-with-jsdom', devDependencies: { jsdom: '^25.0.0' } }),
+  );
+  assert.equal(
+    detectDefaultTestEnvironment([domPrefDir]),
+    'jsdom',
+    'Expected declared jsdom in package.json to win over leftover happy-dom in node_modules',
+  );
+
+  // 3. Production `index.html` critical-CSS inlining (native Rust `inlineCriticalCss` + `bundleGlobalStyle`) + `style.scss` `@use 'global'` (`_global.scss`) + nested `@import`
+  const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-critical-css-'));
+  t.after(() => rm(appDir, { recursive: true, force: true }));
+  await createAngularWorkspaceFixture(appDir);
+  await writeFile(
+    path.join(appDir, 'src', 'tokens.css'),
+    `:root { --surface-bg: #f0f9fc; --brand-primary: #0055aa; }\n`,
+  );
+  await writeFile(
+    path.join(appDir, 'src', '_global.scss'),
+    `@import './tokens.css';\nhtml, body { margin: 0; background-color: var(--surface-bg); color: var(--brand-primary); }\n.non-critical-modal { position: fixed; z-index: 9999; }\n`,
+  );
+  await writeFile(
+    path.join(appDir, 'src', 'styles.scss'),
+    `@use 'global';\napp-root { display: block; min-height: 100vh; }\n`,
+  );
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const buildOuts = [];
+  for await (const out of buildApplication(
+    { configuration: 'production' },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'build', configuration: 'production' },
+      logger: silentLogger,
+    },
+  )) {
+    buildOuts.push(out);
+  }
+  assert.equal(buildOuts[0]?.success, true);
+  const prodBrowserDir = path.join(appDir, 'dist', 'modern-app', 'browser');
+  const prodHtml = await readFile(path.join(prodBrowserDir, 'index.html'), 'utf8');
+  assert.match(prodHtml, /<style>.*--surface-bg:#f0f9fc.*<\/style>/s, 'Expected critical CSS from _global.scss + tokens.css inlined into index.html');
+  assert.match(prodHtml, /<style>.*app-root\{[^}]*display:block.*<\/style>/s, 'Expected app-root critical rule inlined into index.html');
+  assert.doesNotMatch(prodHtml, /\.non-critical-modal/, 'Non-critical modal selector must stay external, not inlined');
+  assert.match(prodHtml, /media="print"/, 'Expected async print-media stylesheet preload from native critical CSS inliner');
+  assert.match(prodHtml, /<noscript><link rel="stylesheet" href="styles-[A-Za-z0-9_-]+\.css"[^>]*><\/noscript>/);
+
+  // 4. V8 Precise Coverage parity test against `@angular/compiler-cli` on a component with external template, output/click listener, comments, and constructor
+  const ngModPath = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname),
+    '../../../benchmarks/node_modules/@angular/compiler-cli/bundles/index.js',
+  );
+  if (fs.existsSync(ngModPath)) {
+    const ng = await import(pathToFileURL(ngModPath).href);
+    const covDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-v8-cov-parity-'));
+    t.after(() => rm(covDir, { recursive: true, force: true }));
+
+    const benchNodeModules = path.resolve(path.dirname(ngModPath), '../../..');
+    fs.symlinkSync(
+      benchNodeModules,
+      path.join(covDir, 'node_modules'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    await writeFile(
+      path.join(covDir, 'counter.component.html'),
+      `<div class="box"><button (click)="increment()">Inc</button><button (click)="reset()">Reset</button></div>\n`,
+    );
+    const cmpTs = [
+      `// Header license comment`,
+      `import { Component, EventEmitter, Output } from '@angular/core';`,
+      ``,
+      `@Component({`,
+      `  selector: 'app-counter',`,
+      `  standalone: true,`,
+      `  templateUrl: './counter.component.html',`,
+      `})`,
+      `export class CounterComponent {`,
+      `  @Output() readonly changed = new EventEmitter<number>();`,
+      `  value = 0;`,
+      `  constructor() {`,
+      `    this.value = 1;`,
+      `  }`,
+      `  // Method comment`,
+      `  increment() {`,
+      `    this.value += 1;`,
+      `    this.changed.emit(this.value);`,
+      `  }`,
+      `  reset() {`,
+      `    this.value = 0;`,
+      `  }`,
+      `}`,
+      ``,
+    ].join('\n');
+    const tsFile = path.join(covDir, 'counter.component.ts');
+    const tsconfigFile = path.join(covDir, 'tsconfig.json');
+    await writeFile(tsFile, cmpTs);
+    await writeFile(
+      tsconfigFile,
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'ES2022',
+            moduleResolution: 'bundler',
+            experimentalDecorators: true,
+            useDefineForClassFields: false,
+            sourceMap: true,
+            outDir: './out-ng',
+          },
+          files: ['counter.component.ts'],
+        },
+        null,
+        2,
+      ),
+    );
+
+    const parsed = ng.readConfiguration(tsconfigFile);
+    const host = ng.createCompilerHost({ options: parsed.options });
+    const ngProg = new ng.NgtscProgram(parsed.rootNames, parsed.options, host);
+    ngProg.emit();
+    const ngJsPath = path.join(covDir, 'out-ng', 'counter.component.js');
+    const ngMap = JSON.parse(await readFile(`${ngJsPath}.map`, 'utf8'));
+
+    const ngrsProg = NgrsProgram.open(tsconfigFile, { sourceMap: true });
+    const ngrsEmit = ngrsProg.getEmittedModule(tsFile);
+    const ngrsJsPath = path.join(covDir, 'out-ngrs-counter.mjs');
+    await writeFile(ngrsJsPath, ngrsEmit.code);
+    const ngrsMap = JSON.parse(ngrsEmit.map);
+
+    function decodeTsMappedLinesAndFns(jsCode, rawMap) {
+      const CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+      const tsSrcIdx = rawMap.sources.findIndex((s) => s.endsWith('counter.component.ts'));
+      let srcIdx = 0;
+      let srcLine = 0;
+      let srcCol = 0;
+      const genLineToTsLines = new Map();
+      rawMap.mappings.split(';').forEach((lineStr, genLine0) => {
+        if (!lineStr) return;
+        let genCol = 0;
+        for (const seg of lineStr.split(',')) {
+          let i = 0;
+          const vals = [];
+          while (i < seg.length) {
+            let shift = 0;
+            let val = 0;
+            let cont = true;
+            while (cont) {
+              const d = CHARS.indexOf(seg[i++]);
+              cont = (d & 32) !== 0;
+              val += (d & 31) << shift;
+              shift += 5;
+            }
+            vals.push(val & 1 ? -(val >> 1) : val >> 1);
+          }
+          genCol += vals[0];
+          if (vals.length >= 4) {
+            srcIdx += vals[1];
+            srcLine += vals[2];
+            srcCol += vals[3];
+            if (srcIdx === tsSrcIdx) {
+              if (!genLineToTsLines.has(genLine0)) genLineToTsLines.set(genLine0, new Set());
+              genLineToTsLines.get(genLine0).add(srcLine + 1);
+            }
+          }
+        }
+      });
+      return genLineToTsLines;
+    }
+
+    const session = new inspector.Session();
+    session.connect();
+    await session.post('Profiler.enable');
+    await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+
+    const ngrsLoaded = await import(pathToFileURL(fs.realpathSync(ngrsJsPath)).href);
+    const ngrsInst = new ngrsLoaded.CounterComponent();
+    ngrsInst.increment();
+
+    const { result: v8Scripts } = await session.post('Profiler.takePreciseCoverage');
+    await session.post('Profiler.stopPreciseCoverage');
+    session.disconnect();
+
+    const ngrsV8 = v8Scripts.find((s) => s.url.endsWith('/out-ngrs-counter.mjs'));
+    assert.ok(ngrsV8, 'Expected V8 coverage script entry for ngrs module');
+    const ngrsGenMap = decodeTsMappedLinesAndFns(ngrsEmit.code, ngrsMap);
+    const lineStarts = [0];
+    for (let i = 0; i < ngrsEmit.code.length; i++) {
+      if (ngrsEmit.code.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    }
+    const byteToGenLine = (offset) => {
+      let lo = 0;
+      let hi = lineStarts.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (lineStarts[mid] <= offset) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      return Math.max(0, hi);
+    };
+
+    // Every V8 function whose start maps into `counter.component.ts` MUST be a real user function (never `*_listener`, `*_Factory`, `*_Template`, or `ɵsetClassMetadata`)!
+    const tsMappedFunctions = [];
+    for (const fnCov of ngrsV8.functions) {
+      if (!fnCov.functionName) continue;
+      const startGenLine = byteToGenLine(fnCov.ranges[0].startOffset);
+      if (ngrsGenMap.has(startGenLine)) {
+        tsMappedFunctions.push({ name: fnCov.functionName, count: fnCov.ranges[0].count });
+      }
+    }
+    assert.equal(
+      tsMappedFunctions.some((f) => /_Template|_Factory|_listener|ɵ/.test(f.name)),
+      false,
+      `Compiler-generated functions must not map to .ts: ${JSON.stringify(tsMappedFunctions)}`,
+    );
+    assert.deepEqual(
+      tsMappedFunctions.map((f) => ({ name: f.name, covered: f.count > 0 })),
+      [
+        { name: 'CounterComponent', covered: true },
+        { name: 'increment', covered: true },
+        { name: 'reset', covered: false },
+      ],
+      `Expected exact user functions [CounterComponent, increment, reset] in .ts coverage, got: ${JSON.stringify(tsMappedFunctions)}`,
+    );
+
+    // Every `.ts` line mapped in `ngrsMap` must be an executable code line (never decorator/comment/blank/EOF)
+    const allTsLines = new Set();
+    for (const set of ngrsGenMap.values()) {
+      for (const ln of set) allTsLines.add(ln);
+    }
+    for (const forbiddenLine of [1, 3, 4, 5, 6, 7, 8, 15, 24]) {
+      assert.equal(
+        allTsLines.has(forbiddenLine),
+        false,
+        `Decorator/comment/blank/EOF line ${forbiddenLine} must not appear in .ts coverage lines: [${[...allTsLines].join(', ')}]`,
+      );
+    }
+
+    const ngGenMap = decodeTsMappedLinesAndFns(await readFile(ngJsPath, 'utf8'), ngMap);
+    const ngUserBodyLines = [...new Set([...ngGenMap.values()].flatMap((s) => [...s]))]
+      .filter((ln) => ln >= 9 && ln <= 23 && ln !== 15)
+      .sort((a, b) => a - b);
+    const ngrsUserBodyLines = [...allTsLines].filter((ln) => ln >= 9 && ln <= 23).sort((a, b) => a - b);
+    assert.deepEqual(
+      ngrsUserBodyLines,
+      ngUserBodyLines,
+      'Class body executable source-map lines must match @angular/compiler-cli 1:1',
+    );
+  }
 });

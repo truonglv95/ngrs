@@ -8,7 +8,9 @@ const ownPkg = require('../../package.json');
 const WORKSPACE_CANDIDATES = ['/angular.json', '/workspace.json'];
 const PACKAGE_JSON_CANDIDATES = ['/package.json', 'package.json'];
 const HAPPY_DOM_VERSION = '^20.0.0';
-const NGRS_BUILD_VERSION = String(ownPkg.version).startsWith('0.')
+const VITE_VERSION = '^8.3.8';
+const IS_ZERO_MAJOR = String(ownPkg.version).startsWith('0.');
+const NGRS_BUILD_VERSION = IS_ZERO_MAJOR
   ? ownPkg.version
   : `^${ownPkg.version}`;
 
@@ -113,14 +115,29 @@ function migrateWorkspaceJsoncText(rawText, options = {}) {
   };
 }
 
+function isViteEightCompatibleRange(spec) {
+  if (typeof spec !== 'string') {
+    return false;
+  }
+  const trimmed = spec.trim();
+  return (
+    /^(?:[~^]|>=?\s*)?8(?:\.|$|\s)/.test(trimmed) ||
+    trimmed === 'latest' ||
+    trimmed === '*' ||
+    trimmed.startsWith('workspace:') ||
+    trimmed.startsWith('catalog:')
+  );
+}
+
 /**
  * Updates `package.json` to ensure `@ngrs/build` is declared in `devDependencies` (exact version
- * while `0.x`) and adds `happy-dom` ONLY when neither `happy-dom` nor `jsdom` is already present,
- * preserving any existing `jsdom` / `@types/jsdom` dependencies untouched.
+ * while `0.x`, rewriting any `^0.x.y` / `~0.x.y` range written by `ng add` pre-install), ensures
+ * `vite` (`^8.3.8`) is declared so the workspace shares a single top-level Vite 8 copy, and adds
+ * `happy-dom` ONLY when neither `happy-dom` nor `jsdom` is already present.
  *
  * @param {string} rawPkgText
- * @param {{ ensureNgrsBuild?: boolean }} [options]
- * @returns {{ updatedText: string, changed: boolean, addedNgrsBuild: boolean, addedHappyDom: boolean, removedJsdom: boolean, keptJsdom: boolean }}
+ * @param {{ ensureNgrsBuild?: boolean, ensureVite?: boolean }} [options]
+ * @returns {{ updatedText: string, changed: boolean, addedNgrsBuild: boolean, pinnedNgrsBuild: boolean, addedVite: boolean, addedHappyDom: boolean, removedJsdom: boolean, keptJsdom: boolean }}
  */
 function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
   const parseErrors = [];
@@ -130,6 +147,8 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
       updatedText: rawPkgText,
       changed: false,
       addedNgrsBuild: false,
+      pinnedNgrsBuild: false,
+      addedVite: false,
       addedHappyDom: false,
       removedJsdom: false,
       keptJsdom: false,
@@ -138,12 +157,14 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
 
   let updatedText = rawPkgText;
   let addedNgrsBuild = false;
+  let pinnedNgrsBuild = false;
+  let addedVite = false;
   let addedHappyDom = false;
 
   const ensureNgrsBuild = options.ensureNgrsBuild !== false;
-  const hasNgrsBuild =
-    (pkg.devDependencies && '@ngrs/build' in pkg.devDependencies) ||
-    (pkg.dependencies && '@ngrs/build' in pkg.dependencies);
+  const inDevDeps = Boolean(pkg.devDependencies && '@ngrs/build' in pkg.devDependencies);
+  const inDeps = Boolean(pkg.dependencies && '@ngrs/build' in pkg.dependencies);
+  const hasNgrsBuild = inDevDeps || inDeps;
 
   if (ensureNgrsBuild && !hasNgrsBuild) {
     const edits = modify(updatedText, ['devDependencies', '@ngrs/build'], NGRS_BUILD_VERSION, {
@@ -151,6 +172,34 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
     });
     updatedText = applyEdits(updatedText, edits);
     addedNgrsBuild = true;
+  } else if (ensureNgrsBuild && IS_ZERO_MAJOR && hasNgrsBuild) {
+    const section = inDevDeps ? 'devDependencies' : 'dependencies';
+    const existingRange = String(pkg[section]['@ngrs/build'] || '').trim();
+    if (/^[~^]0\.\d+\.\d+/.test(existingRange)) {
+      const stripped = existingRange.slice(1);
+      const exactVer = stripped === ownPkg.version ? NGRS_BUILD_VERSION : stripped;
+      const edits = modify(updatedText, [section, '@ngrs/build'], exactVer, {
+        formattingOptions: { tabSize: 2, insertSpaces: true },
+      });
+      updatedText = applyEdits(updatedText, edits);
+      pinnedNgrsBuild = true;
+    }
+  }
+
+  const ensureVite = options.ensureVite !== false;
+  if (ensureVite) {
+    const existingVite =
+      (pkg.devDependencies && pkg.devDependencies.vite) ||
+      (pkg.dependencies && pkg.dependencies.vite);
+    if (!existingVite || !isViteEightCompatibleRange(existingVite)) {
+      const targetViteSection =
+        pkg.dependencies && 'vite' in pkg.dependencies ? 'dependencies' : 'devDependencies';
+      const edits = modify(updatedText, [targetViteSection, 'vite'], VITE_VERSION, {
+        formattingOptions: { tabSize: 2, insertSpaces: true },
+      });
+      updatedText = applyEdits(updatedText, edits);
+      addedVite = true;
+    }
   }
 
   const hasHappyDom =
@@ -172,6 +221,8 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
     updatedText,
     changed: updatedText !== rawPkgText,
     addedNgrsBuild,
+    pinnedNgrsBuild,
+    addedVite,
     addedHappyDom,
     removedJsdom: false,
     keptJsdom: Boolean(hasJsdom && !hasHappyDom),
@@ -253,11 +304,16 @@ function ngAdd(options = {}) {
           }
           if (pkgRes.addedNgrsBuild) {
             context?.logger?.info?.(`Added @ngrs/build (${NGRS_BUILD_VERSION}) to devDependencies`);
+          } else if (pkgRes.pinnedNgrsBuild) {
+            context?.logger?.info?.(`Pinned @ngrs/build to exact 0.x version (${NGRS_BUILD_VERSION})`);
+          }
+          if (pkgRes.addedVite) {
+            context?.logger?.info?.(`Added vite (${VITE_VERSION}) to devDependencies`);
           }
           if (pkgRes.addedHappyDom) {
             context?.logger?.info?.(`Added happy-dom (${HAPPY_DOM_VERSION}) to devDependencies`);
           }
-          if (pkgRes.addedNgrsBuild || pkgRes.addedHappyDom) {
+          if (pkgRes.addedNgrsBuild || pkgRes.addedVite || pkgRes.addedHappyDom) {
             trySchedulePackageInstallTask(context);
           }
         }
@@ -273,6 +329,7 @@ module.exports.default = ngAdd;
 module.exports.ngAdd = ngAdd;
 module.exports.BUILDER_MIGRATIONS = BUILDER_MIGRATIONS;
 module.exports.HAPPY_DOM_VERSION = HAPPY_DOM_VERSION;
+module.exports.VITE_VERSION = VITE_VERSION;
 module.exports.NGRS_BUILD_VERSION = NGRS_BUILD_VERSION;
 module.exports.migrateWorkspaceJsoncText = migrateWorkspaceJsoncText;
 module.exports.migratePackageJsonForHappyDom = migratePackageJsonForHappyDom;

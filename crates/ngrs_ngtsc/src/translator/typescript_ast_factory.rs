@@ -28,11 +28,14 @@ use crate::imports::{OwningModule, Reference};
 use crate::reflection::ClassDeclaration;
 
 pub(crate) type RecordedSyntheticComments = FxHashMap<P<Node>, Vec<(Kind, String, bool)>>;
+pub(crate) type RecordedExternalSources = FxHashMap<P<Node>, Arc<ExternalSourceMapSource>>;
 
 thread_local! {
     static DEFAULT_EMIT_CONTEXT: RefCell<Option<P<EmitContext>>> = const { RefCell::new(None) };
     static RAW_TEMPLATE_OVERRIDES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static RECORDED_SYNTHETIC_COMMENTS: RefCell<RecordedSyntheticComments> =
+        RefCell::new(FxHashMap::default());
+    static RECORDED_EXTERNAL_SOURCES: RefCell<RecordedExternalSources> =
         RefCell::new(FxHashMap::default());
 }
 
@@ -60,9 +63,15 @@ pub(crate) fn take_recorded_synthetic_comments() -> RecordedSyntheticComments {
     RECORDED_SYNTHETIC_COMMENTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
-/// Clears any pending recorded synthetic leading comments on the current thread.
+/// Clears any pending recorded synthetic leading comments (and external source ranges) on the current thread.
 pub(crate) fn clear_recorded_synthetic_comments() {
     RECORDED_SYNTHETIC_COMMENTS.with(|slot| slot.borrow_mut().clear());
+    RECORDED_EXTERNAL_SOURCES.with(|slot| slot.borrow_mut().clear());
+}
+
+/// Drains and returns all external source-map files recorded on the current thread during AST translation.
+pub(crate) fn take_recorded_external_sources() -> RecordedExternalSources {
+    RECORDED_EXTERNAL_SOURCES.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
 /// Drains and returns any pending raw template-literal text overrides recorded on the current
@@ -612,6 +621,12 @@ impl TypeScriptAstFactory {
                 ))
             })
             .clone();
+        if !range.url.is_empty() {
+            let ext_clone = Arc::clone(&source);
+            RECORDED_EXTERNAL_SOURCES.with(|slot| {
+                slot.borrow_mut().insert(node, ext_clone);
+            });
+        }
         self.attached_source_map_ranges.insert(
             node,
             AttachedSourceMapRange {

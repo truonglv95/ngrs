@@ -9,6 +9,9 @@
 //! - Stateful incremental `tsconfig.json` project compilation (`NgrsProgram`)
 //! - Template i18n message extraction (`extract_i18n_from_template` in `xlf`, `xlf2`, and `xmb`)
 //! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
+//! - Native global stylesheet bundling (`bundle_global_style`) & Critical CSS HTML inlining (`inline_critical_css`)
+
+mod styles_pipeline;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2246,6 +2249,64 @@ pub fn compile_sass_string(
         .load_paths(resolved_load_paths.as_slice());
     grass_compiler::from_string(source, &opts)
         .map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+#[napi(object)]
+pub struct GlobalStyleBundleOptions {
+    pub workspace_root: String,
+    pub project_root: Option<String>,
+    pub project_source_root: Option<String>,
+    pub include_paths: Option<Vec<String>>,
+    pub minify: Option<bool>,
+    pub remove_special_comments: Option<bool>,
+}
+
+/// Bundles one or more global `.scss`, `.sass`, or `.css` stylesheets (resolving `@use`, `@forward`,
+/// and recursive plain-CSS `@import`s, rebasing relative `url(...)` assets, and optionally minifying)
+/// 100% natively in Rust.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn bundle_global_style(
+    files: Vec<String>,
+    options: GlobalStyleBundleOptions,
+) -> napi::Result<SassResult> {
+    let input = styles_pipeline::GlobalStyleBundleInput {
+        files,
+        workspace_root: options.workspace_root,
+        project_root: options.project_root,
+        project_source_root: options.project_source_root,
+        include_paths: options.include_paths.unwrap_or_default(),
+        minify: options.minify.unwrap_or(false),
+        remove_special_comments: options.remove_special_comments.unwrap_or(true),
+    };
+    styles_pipeline::bundle_global_style_native(&input).map_err(napi::Error::from_reason)
+}
+
+#[napi(object)]
+pub struct InlineCriticalCssOptions {
+    pub output_path: String,
+    pub deploy_url: Option<String>,
+    pub minify: Option<bool>,
+    pub auto_csp: Option<bool>,
+    pub stylesheets: Option<HashMap<String, String>>,
+}
+
+/// Extracts and inlines critical above-the-fold CSS (`:root`, matching elements, `@font-face`,
+/// `@keyframes`, `@media`) into `html` and converts local `<link rel="stylesheet">` tags into
+/// non-blocking `media="print"` links with `<noscript>` fallbacks and `ngCspNonce` / `ngCspMedia`
+/// CSP support, 100% natively in Rust without `beasties` or `postcss`.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn inline_critical_css(html: String, options: InlineCriticalCssOptions) -> String {
+    let input = styles_pipeline::CriticalCssInlineInput {
+        html,
+        output_path: options.output_path,
+        deploy_url: options.deploy_url,
+        minify: options.minify.unwrap_or(true),
+        auto_csp: options.auto_csp.unwrap_or(false),
+        stylesheets: options.stylesheets.unwrap_or_default(),
+    };
+    styles_pipeline::inline_critical_css_native(&input)
 }
 
 struct SendNgCompiler(Option<NgCompiler>);
@@ -7530,5 +7591,128 @@ export class AppComponent {
                 .any(|seg| seg.source_line == Some(expected_orig_line)),
             "expected generated line {gen_line_idx} to map to TS line {expected_orig_line}, got segments: {segs_on_line:?}"
         );
+    }
+
+    #[test]
+    fn ngrs_program_separates_external_template_sourcemap_and_excludes_decorator_and_comment_lines() {
+        let proj = TempProjectGuard::new("ngrs_coverage_sourcemap_parity");
+        let tsconfig = proj.write(
+            "tsconfig.json",
+            r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true,
+    "useDefineForClassFields": false,
+    "sourceMap": true
+  },
+  "files": ["src/layout.component.ts"]
+}"#,
+        );
+        proj.write("node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS);
+
+        let mut html_src = String::from(
+            "<div class=\"wrap\">\n  <button (click)=\"onAction()\">One</button>\n  <button (click)=\"onOther()\">Two</button>\n",
+        );
+        for i in 0..35 {
+            html_src.push_str(&format!(
+                "  <p class=\"row-{i}\">Long template line {i} exceeding TypeScript file length</p>\n"
+            ));
+        }
+        html_src.push_str("</div>\n");
+        proj.write("src/layout.component.html", &html_src);
+
+        let ts_src = [
+            "// 1: header comment",
+            "import { Component } from '@angular/core';",
+            "",
+            "@Component({",
+            "  selector: 'app-layout',",
+            "  standalone: true,",
+            "  templateUrl: './layout.component.html',",
+            "})",
+            "export class LayoutComponent {",
+            "  count = 0;",
+            "  // 11: comment inside class body",
+            "  onAction() {",
+            "    this.count += 1;",
+            "  }",
+            "  /* 15: block comment */",
+            "  onOther() {",
+            "    return this.count;",
+            "  }",
+            "}",
+            "",
+        ]
+        .join("\n");
+        let ts_path = proj.write("src/layout.component.ts", &ts_src);
+
+        let prog = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                source_map: Some(true),
+                support_test_bed: Some(true),
+                support_jit_mode: Some(true),
+                ..NgrsProgramOptions::default()
+            }),
+            false,
+        )
+        .expect("NgrsProgram::open_internal succeeded");
+
+        let emitted = prog
+            .get_emitted_module(ts_path.as_str().to_owned())
+            .expect("expected emitted module for layout.component.ts");
+        let map_json = emitted.map.as_deref().expect("expected source map JSON");
+        let raw_map = RawSourceMap::from_json(map_json).expect("valid Source Map v3 JSON");
+        assert_eq!(
+            raw_map.sources,
+            vec![
+                "layout.component.ts".to_owned(),
+                "layout.component.html".to_owned()
+            ],
+            "expected both .ts and external .html in sources"
+        );
+
+        let decoded = raw_map.decode_mappings().expect("valid VLQ mappings");
+        let gen_lines: Vec<&str> = emitted.code.lines().collect();
+
+        // Template listener functions MUST map to source_idx == 1 (`layout.component.html`), never 0 (`layout.component.ts`)
+        let listener_lines: Vec<usize> = gen_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| l.contains("_listener(").then_some(idx))
+            .collect();
+        assert_eq!(listener_lines.len(), 2, "expected 2 template click listeners");
+        for l_idx in listener_lines {
+            assert!(
+                decoded[l_idx].iter().all(|seg| seg.source_index != Some(0)),
+                "template listener line {l_idx} must not map to .ts: {:?}",
+                decoded[l_idx]
+            );
+            assert!(
+                decoded[l_idx].iter().any(|seg| seg.source_index == Some(1)),
+                "template listener line {l_idx} must map to .html: {:?}",
+                decoded[l_idx]
+            );
+        }
+
+        // Collect all 1-based `.ts` lines referenced by `source_index == Some(0)`
+        let mut ts_lines_1based: Vec<usize> = decoded
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|seg| seg.source_index == Some(0))
+            .filter_map(|seg| seg.source_line.map(|l| l + 1))
+            .collect();
+        ts_lines_1based.sort_unstable();
+        ts_lines_1based.dedup();
+
+        // Decorator lines 4..=8, comment/blank lines 1, 3, 11, 15, and post-EOF line 20 must have ZERO mappings!
+        for forbidden in [1usize, 3, 4, 5, 6, 7, 8, 11, 15, 20] {
+            assert!(
+                !ts_lines_1based.contains(&forbidden),
+                "forbidden non-code/decorator .ts line {forbidden} received source-map segment! mapped lines: {ts_lines_1based:?}"
+            );
+        }
     }
 }

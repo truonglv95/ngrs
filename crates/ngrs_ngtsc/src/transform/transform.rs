@@ -15,9 +15,9 @@ use tsrs_ast::{
     Kind, Node, NodeFactory, SourceFile, TokenFlags, is_constructor_declaration, is_decorator,
     is_import_declaration,
 };
-use tsrs_core::{CompilerOptions, ModuleKind, P, ScriptTarget};
+use tsrs_core::{CompilerOptions, ModuleKind, P, ScriptTarget, TextRange};
 use tsrs_printer::{
-    EmitContext, PrintHandlers, PrinterOptions, SynthesizedComment, new_printer,
+    EmitContext, EmitFlags, PrintHandlers, PrinterOptions, SynthesizedComment, new_printer,
 };
 use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
 
@@ -282,12 +282,14 @@ impl Visitor for IvyTransformationVisitor<'_, '_, '_> {
                     emit_context: Some(self.emit_context),
                     ..TranslatorOptions::default()
                 };
-                after_statements.push(translate_statement(
+                let stmt_node = translate_statement(
                     source_file,
                     stmt,
                     &mut *self.import_manager,
                     stmt_opts,
-                ));
+                );
+                mark_synthetic_ivy_statement_no_sourcemap(stmt_node, self.emit_context);
+                after_statements.push(stmt_node);
             }
 
             members.push(property);
@@ -320,6 +322,13 @@ impl Visitor for IvyTransformationVisitor<'_, '_, '_> {
             cd.type_parameters(),
             cd.heritage_clauses(),
             factory.new_node_list(stripped_members),
+        );
+        adjust_stripped_class_source_map_range(
+            Some(source_file),
+            node,
+            updated_class,
+            &to_remove,
+            self.emit_context,
         );
 
         VisitListEntryResult::with_after(updated_class, after_statements)
@@ -956,12 +965,14 @@ impl Visitor for PreparedIvyTransformationVisitor<'_> {
                     emit_context: Some(self.emit_context),
                     ..TranslatorOptions::default()
                 };
-                after_statements.push(translate_statement(
+                let stmt_node = translate_statement(
                     source_file,
                     stmt,
                     &mut *self.import_manager,
                     stmt_opts,
-                ));
+                );
+                mark_synthetic_ivy_statement_no_sourcemap(stmt_node, self.emit_context);
+                after_statements.push(stmt_node);
             }
 
             members.push(property);
@@ -998,6 +1009,13 @@ impl Visitor for PreparedIvyTransformationVisitor<'_> {
             cd.type_parameters(),
             cd.heritage_clauses(),
             factory.new_node_list(stripped_members),
+        );
+        adjust_stripped_class_source_map_range(
+            Some(source_file),
+            original,
+            updated_class,
+            to_remove,
+            self.emit_context,
         );
 
         VisitListEntryResult::with_after(updated_class, after_statements)
@@ -1441,6 +1459,13 @@ impl Visitor for StripOnlyVisitor<'_> {
             cd.heritage_clauses(),
             factory.new_node_list(stripped_members),
         );
+        adjust_stripped_class_source_map_range(
+            get_source_file(original).or_else(|| get_source_file(node)),
+            original,
+            updated_class,
+            to_remove,
+            self.emit_context,
+        );
         VisitListEntryResult::unchanged(updated_class)
     }
 
@@ -1575,12 +1600,14 @@ impl Visitor for PostLowerIvySpliceVisitor<'_> {
                     emit_context: Some(self.emit_context),
                     ..TranslatorOptions::default()
                 };
-                after_statements.push(translate_statement(
+                let stmt_node = translate_statement(
                     self.orig_file,
                     stmt,
                     &mut *self.import_manager,
                     stmt_opts,
-                ));
+                );
+                mark_synthetic_ivy_statement_no_sourcemap(stmt_node, self.emit_context);
+                after_statements.push(stmt_node);
             }
             members.push(property);
         }
@@ -1594,7 +1621,57 @@ impl Visitor for PostLowerIvySpliceVisitor<'_> {
             cd.heritage_clauses(),
             factory.new_node_list(members),
         );
+        self.emit_context
+            .add_emit_flags(updated_class, EmitFlags::NoTokenTrailingSourceMaps);
         VisitListEntryResult::with_after(updated_class, after_statements)
+    }
+}
+
+#[inline]
+fn mark_synthetic_ivy_statement_no_sourcemap(stmt_node: P<Node>, emit_ctx: P<EmitContext>) {
+    emit_ctx.add_emit_flags(
+        stmt_node,
+        EmitFlags::NoSourceMap | EmitFlags::NoNestedSourceMaps | EmitFlags::NoTokenSourceMaps,
+    );
+}
+
+fn adjust_stripped_class_source_map_range(
+    orig_file: Option<P<SourceFile>>,
+    orig_class: P<Node>,
+    updated_class: P<Node>,
+    removed_decorators: &[P<Node>],
+    emit_ctx: P<EmitContext>,
+) {
+    emit_ctx.add_emit_flags(updated_class, EmitFlags::NoTokenTrailingSourceMaps);
+    if removed_decorators.is_empty() {
+        return;
+    }
+    let (Some(cls_start), Some(cls_end)) = (
+        orig_class.pos().source_offset(),
+        orig_class.end().source_offset(),
+    ) else {
+        return;
+    };
+    let max_dec_end = removed_decorators
+        .iter()
+        .filter_map(|d| d.end().source_offset())
+        .max()
+        .unwrap_or(cls_start);
+    if max_dec_end <= cls_start || max_dec_end >= cls_end {
+        return;
+    }
+    let mut new_start = max_dec_end as usize;
+    if let Some(sf) = orig_file {
+        let bytes = sf.text().as_bytes();
+        let limit = (cls_end as usize).min(bytes.len());
+        while new_start < limit && bytes[new_start].is_ascii_whitespace() {
+            new_start += 1;
+        }
+    }
+    if let Ok(start_u32) = u32::try_from(new_start)
+        && start_u32 < cls_end
+    {
+        emit_ctx.set_source_map_range(updated_class, TextRange::new(start_u32, cls_end));
     }
 }
 

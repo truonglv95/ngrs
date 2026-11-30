@@ -119,25 +119,16 @@ async function main() {
       'ngrs-build': 'bin/ngrs-build.mjs',
     });
 
-    // Link third-party runtime dependencies (`vite`, `rolldown`, `@rolldown`, `lightningcss*`, `jsonc-parser`, `picomatch`, `mrmime`, `happy-dom`, `sass`)
+    // Link third-party runtime dependencies (`vite`, `rolldown`, `beasties`, `lightningcss*`, `jsonc-parser`, `picomatch`, `mrmime`, `happy-dom`, etc.)
     // from root node_modules so the cleanroom verification runs 100% offline & fast!
     const rootNmEntries = fs.readdirSync(path.join(REPO_ROOT, 'node_modules'));
-    const lightningPkgs = rootNmEntries.filter((name) => name.startsWith('lightningcss'));
-    for (const extPkg of [
-      'vite',
-      'rolldown',
-      '@rolldown',
-      ...lightningPkgs,
-      'detect-libc',
-      'jsonc-parser',
-      'picomatch',
-      'mrmime',
-      'happy-dom',
-      'sass',
-    ]) {
-      const srcDep = path.join(REPO_ROOT, 'node_modules', extPkg);
-      if (fs.existsSync(srcDep)) {
-        const destDep = path.join(nmRoot, extPkg);
+    for (const entryName of rootNmEntries) {
+      if (entryName.startsWith('.') || entryName === '@ngrs' || entryName === '@angular') {
+        continue;
+      }
+      const srcDep = path.join(REPO_ROOT, 'node_modules', entryName);
+      const destDep = path.join(nmRoot, entryName);
+      if (fs.existsSync(srcDep) && !fs.existsSync(destDep)) {
         await mkdir(path.dirname(destDep), { recursive: true });
         await symlink(srcDep, destDep, IS_WIN ? 'junction' : 'dir');
       }

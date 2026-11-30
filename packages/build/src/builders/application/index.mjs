@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { formatEsbuildDiagnostics } from '@ngrs/vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
-import { transformIndexHtmlContent } from '../../index-html.mjs';
+import { inlineCriticalCssInHtml, transformIndexHtmlContent } from '../../index-html.mjs';
 import {
   calculateEstimatedTransferSizes,
   formatBuildMessage,
@@ -36,6 +36,7 @@ const {
   compileSass: nativeCompileSass,
   compileSassString: nativeCompileSassString,
   compileSassWithDeps,
+  bundleGlobalStyle: nativeBundleGlobalStyle,
   version: getCompilerVersion,
 } = localRequire('@ngrs/compiler');
 
@@ -426,9 +427,101 @@ export async function compileGlobalStyleBundle(
   onStyleDiagnostics,
   styleContext = null,
 ) {
-  const parts = [];
+  const sassCustomOpts = appOptions.stylePreprocessorOptions?.sass;
+  const hasJsSassCallbacks = Boolean(
+    sassCustomOpts &&
+      (sassCustomOpts.functions !== undefined || sassCustomOpts.importers !== undefined),
+  );
   const loadedFiles = styleContext?.loadedFiles ?? null;
+  const localLoadedFiles = loadedFiles ?? new Set();
   const entryDirs = styleContext?.entryDirs ?? null;
+
+  // Fast 100% Native Rust global stylesheet bundler (`@use`, `@forward`, recursive `.css` `@import`,
+  // relative `url(...)` rebasing, and compression) when no custom JS Sass callbacks are registered!
+  if (!hasJsSassCallbacks && typeof nativeBundleGlobalStyle === 'function') {
+    for (const rawFile of bundle.files) {
+      const absFile = resolvePolyfillImportSpecifier(
+        rawFile,
+        appOptions.workspaceRoot,
+        appOptions.projectRoot,
+      );
+      if (!fs.existsSync(absFile)) {
+        throw new Error(`Global stylesheet "${rawFile}" could not be found at "${absFile}".`);
+      }
+      entryDirs?.push(path.dirname(absFile));
+      localLoadedFiles.add(absFile);
+    }
+    try {
+      const nativeRes = nativeBundleGlobalStyle(bundle.files, {
+        workspaceRoot: appOptions.workspaceRoot,
+        projectRoot: appOptions.projectRoot,
+        projectSourceRoot: appOptions.projectSourceRoot,
+        includePaths: appOptions.stylePreprocessorOptions?.includePaths || [],
+        minify: Boolean(appOptions.optimization?.styles?.minify),
+        removeSpecialComments: Boolean(
+          appOptions.optimization?.styles?.removeSpecialComments ?? true,
+        ),
+      });
+      if (Array.isArray(nativeRes.loadedFiles)) {
+        for (const lf of nativeRes.loadedFiles) {
+          localLoadedFiles.add(lf);
+        }
+      }
+      if (Array.isArray(nativeRes.warnings) && nativeRes.warnings.length > 0) {
+        const silenced = Array.isArray(sassCustomOpts?.silenceDeprecations)
+          ? new Set(sassCustomOpts.silenceDeprecations.map(String))
+          : null;
+        const filteredWarnings = silenced
+          ? nativeRes.warnings.filter((w) => {
+              const noteText =
+                w.relatedInformation?.[0]?.message ||
+                w.related_information?.[0]?.message ||
+                '';
+              if (
+                (silenced.has('global-builtin') || silenced.has('import')) &&
+                noteText.includes('Global built-in functions are deprecated')
+              ) {
+                return false;
+              }
+              if (
+                silenced.has('color-functions') &&
+                noteText.includes('https://sass-lang.com/d/color-functions')
+              ) {
+                return false;
+              }
+              return true;
+            })
+          : nativeRes.warnings;
+        if (filteredWarnings.length > 0) {
+          onStyleDiagnostics?.(filteredWarnings);
+        }
+      }
+      let finalCss = nativeRes.css;
+      if (appOptions.optimization?.styles?.minify && finalCss.trim().length > 0) {
+        try {
+          const lcss = loadLightningCss();
+          if (lcss && typeof lcss.transform === 'function') {
+            const out = lcss.transform({
+              filename: `${bundle.name}.css`,
+              code: Buffer.from(finalCss, 'utf8'),
+              minify: true,
+            });
+            finalCss = Buffer.from(out.code).toString('utf8');
+          }
+        } catch {
+          // Keep native Rust minified CSS
+        }
+      }
+      return finalCss;
+    } catch (nativeBundleErr) {
+      const sass = await loadDartSassFallback(appOptions.workspaceRoot);
+      if (!sass) {
+        throw nativeBundleErr;
+      }
+    }
+  }
+
+  const parts = [];
   for (const rawFile of bundle.files) {
     const absFile = resolvePolyfillImportSpecifier(
       rawFile,
@@ -439,14 +532,16 @@ export async function compileGlobalStyleBundle(
       throw new Error(`Global stylesheet "${rawFile}" could not be found at "${absFile}".`);
     }
     entryDirs?.push(path.dirname(absFile));
-    loadedFiles?.add(absFile);
+    localLoadedFiles.add(absFile);
     const lower = absFile.toLowerCase();
     if (lower.endsWith('.scss') || lower.endsWith('.sass')) {
       const sassCustomOpts = appOptions.stylePreprocessorOptions.sass;
       const sassLoadPaths = [
         ...new Set(
           [
+            path.dirname(absFile),
             ...(appOptions.stylePreprocessorOptions.includePaths || []),
+            appOptions.projectSourceRoot,
             appOptions.projectRoot ? path.join(appOptions.projectRoot, 'src') : null,
             appOptions.projectRoot,
             appOptions.workspaceRoot,
@@ -470,9 +565,9 @@ export async function compileGlobalStyleBundle(
               Boolean(appOptions.optimization.styles.minify),
             );
             compiledCss = nativeRes.css;
-            if (loadedFiles && Array.isArray(nativeRes.loadedFiles)) {
+            if (Array.isArray(nativeRes.loadedFiles)) {
               for (const lf of nativeRes.loadedFiles) {
-                loadedFiles.add(lf);
+                localLoadedFiles.add(lf);
               }
             }
             if (Array.isArray(nativeRes.warnings) && nativeRes.warnings.length > 0) {
@@ -581,11 +676,11 @@ export async function compileGlobalStyleBundle(
         if (jsSassWarnings.length > 0) {
           onStyleDiagnostics?.(jsSassWarnings);
         }
-        if (loadedFiles && Array.isArray(compiled.loadedUrls)) {
+        if (Array.isArray(compiled.loadedUrls)) {
           for (const u of compiled.loadedUrls) {
             if (u && u.protocol === 'file:') {
               try {
-                loadedFiles.add(fileURLToPath(u));
+                localLoadedFiles.add(fileURLToPath(u));
               } catch {
                 // Ignore non-file URL
               }
@@ -594,7 +689,7 @@ export async function compileGlobalStyleBundle(
         }
         compiledCss = compiled.css;
       }
-      // If compiled SCSS still contains plain CSS `@import`s (e.g. `@import "pkg.css"`), inline local ones
+      // If compiled SCSS still contains plain CSS `@import`s (e.g. `@import "pkg.css"` or nested `@use 'global'` -> `@import "./tokens.css"`), inline local ones
       if (/@import\b/i.test(compiledCss)) {
         const tmpInlined = await (async () => {
           const importRe =
@@ -604,6 +699,7 @@ export async function compileGlobalStyleBundle(
           const segs = [];
           const extImps = [];
           const baseDir = path.dirname(absFile);
+          const originCandidates = [absFile, ...localLoadedFiles];
           while ((m = importRe.exec(compiledCss)) !== null) {
             segs.push(compiledCss.slice(lastIdx, m.index));
             lastIdx = importRe.lastIndex;
@@ -613,13 +709,20 @@ export async function compileGlobalStyleBundle(
               extImps.push(m[0]);
               continue;
             }
-            const resolvedImp = resolveCssImportSpecifier(spec, absFile, appOptions);
-            if (fs.existsSync(resolvedImp) && fs.statSync(resolvedImp).isFile()) {
+            let resolvedImp = '';
+            for (const originFile of originCandidates) {
+              const cand = resolveCssImportSpecifier(spec, originFile, appOptions);
+              if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                resolvedImp = cand;
+                break;
+              }
+            }
+            if (resolvedImp) {
               const inlined = await inlineCssImportsFallback(
                 resolvedImp,
                 appOptions,
                 baseDir,
-                loadedFiles,
+                localLoadedFiles,
                 new Set(),
               );
               segs.push(mediaTail ? `@media ${mediaTail} {\n${inlined}\n}` : inlined);
@@ -634,7 +737,7 @@ export async function compileGlobalStyleBundle(
       }
       parts.push(compiledCss);
     } else {
-      parts.push(await bundlePlainCssFile(absFile, appOptions, loadedFiles));
+      parts.push(await bundlePlainCssFile(absFile, appOptions, localLoadedFiles));
     }
   }
 
@@ -1758,9 +1861,21 @@ export async function executeApplicationBuild(
             prebuildAssetsPromise,
           ]);
 
+        // Copy static assets FIRST so compiled `styles` / `scripts` bundles (including `inject: false`
+        // entries inside `assets/...`) are never overwritten by raw source files, and so `@font-face`
+        // assets exist in `browserOutDir` before native critical-CSS inlining runs!
+        await Promise.all(
+          resolvedAssetFiles.map(async (asset) => {
+            const destAbs = path.join(browserOutDir, asset.destination);
+            await mkdir(path.dirname(destAbs), { recursive: true });
+            await copyFile(asset.source, destAbs);
+          }),
+        );
+
         // Emit global styles (only hash injected `initial: true` style bundles; keep `inject: false`
         // entry names unhashed so runtime lazy theme loaders can reference `<bundleName>.css`!)
         const injectedStylesForHtml = [];
+        const emittedStylesByAbsPath = new Map();
         const emittedCssMediaMap = new Map();
         for (let i = 0; i < appOptions.globalStyles.length; i++) {
           const styleBundle = appOptions.globalStyles[i];
@@ -1787,6 +1902,7 @@ export async function executeApplicationBuild(
           const outStylePath = path.join(browserOutDir, fileName);
           await mkdir(path.dirname(outStylePath), { recursive: true });
           await writeFile(outStylePath, css, 'utf8');
+          emittedStylesByAbsPath.set(path.resolve(outStylePath), css);
           const size = Buffer.byteLength(css, 'utf8');
           budgetChunks.push({
             files: [fileName],
@@ -1849,15 +1965,6 @@ export async function executeApplicationBuild(
           }
         }
 
-        // Copy static assets
-        await Promise.all(
-          resolvedAssetFiles.map(async (asset) => {
-            const destAbs = path.join(browserOutDir, asset.destination);
-            await mkdir(path.dirname(destAbs), { recursive: true });
-            await copyFile(asset.source, destAbs);
-          }),
-        );
-
         // Extract `3rdpartylicenses.txt` when `extractLicenses` is enabled (default in production)
         if (appOptions.extractLicenses) {
           const licenseInputs = [];
@@ -1918,6 +2025,34 @@ export async function executeApplicationBuild(
             styles: injectedStylesForHtml,
             scripts: htmlScripts,
           });
+
+          if (
+            Boolean(appOptions.optimization?.styles?.inlineCritical) &&
+            injectedStylesForHtml.length > 0
+          ) {
+            try {
+              const stylesheets = {};
+              for (const s of injectedStylesForHtml) {
+                if (s?.href && typeof s.content === 'string') {
+                  stylesheets[s.href] = s.content;
+                }
+              }
+              const inlined = await inlineCriticalCssInHtml(finalHtml, {
+                outputPath: browserOutDir,
+                deployUrl: appOptions.deployUrl,
+                minify: Boolean(appOptions.optimization?.styles?.minify),
+                stylesheets,
+              });
+              finalHtml = inlined.content;
+              for (const warnMsg of inlined.warnings) {
+                logger.warn(warnMsg);
+              }
+            } catch (critErr) {
+              logger.warn(
+                `Critical CSS inlining skipped due to error: ${critErr instanceof Error ? critErr.message : String(critErr)}`,
+              );
+            }
+          }
 
           if (typeof extensions?.indexHtmlTransformer === 'function') {
             finalHtml = await extensions.indexHtmlTransformer(finalHtml);
