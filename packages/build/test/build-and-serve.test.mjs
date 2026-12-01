@@ -2243,3 +2243,110 @@ test('Dev-server & buildApplication serve global styles at /styles.css (zero /@f
   assert.match(prodHtml, /<style>.*--asset-accent:#0a58ca.*<\/style>/s);
   assert.match(prodHtml, /<style>.*background-color:#(?:123|112233).*<\/style>/s);
 });
+
+test('Component styles, [style.--*] bindings, and linked Partial-Ivy libraries preserve CSS custom properties without %NS% on Angular <= 21', async (t) => {
+  const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-css-vars-no-ns-'));
+  t.after(() => rm(appDir, { recursive: true, force: true }));
+
+  await createAngularWorkspaceFixture(appDir);
+
+  // Create a Partial-Ivy library in node_modules mirroring `.tcb-website-header-profile`
+  const libDir = path.join(appDir, 'node_modules', '@tcb', 'header-profile');
+  await mkdir(libDir, { recursive: true });
+  await writeFile(
+    path.join(libDir, 'package.json'),
+    JSON.stringify({
+      name: '@tcb/header-profile',
+      version: '1.0.0',
+      type: 'module',
+      module: './index.mjs',
+      exports: { '.': { types: './index.d.ts', default: './index.mjs' } },
+    }),
+  );
+  await writeFile(
+    path.join(libDir, 'index.d.ts'),
+    `import * as i0 from '@angular/core';
+export declare class TcbHeaderProfileComponent {
+  accent: string;
+  static ɵfac: i0.ɵɵFactoryDeclaration<TcbHeaderProfileComponent, never>;
+  static ɵcmp: i0.ɵɵComponentDeclaration<TcbHeaderProfileComponent, "tcb-website-header-profile", never, {}, {}, never, never, true, never>;
+}
+`,
+  );
+  await writeFile(
+    path.join(libDir, 'index.mjs'),
+    `import * as i0 from '@angular/core';
+export class TcbHeaderProfileComponent {
+  constructor() { this.accent = '#1a1a1a'; }
+}
+TcbHeaderProfileComponent.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "19.2.0", ngImport: i0, type: TcbHeaderProfileComponent, deps: [], target: i0.ɵɵFactoryTarget.Component });
+TcbHeaderProfileComponent.ɵcmp = i0.ɵɵngDeclareComponent({
+  minVersion: "14.0.0",
+  version: "19.2.0",
+  type: TcbHeaderProfileComponent,
+  isStandalone: true,
+  selector: "tcb-website-header-profile",
+  host: { properties: { "style.--tcb-host-radius": "'8px'" } },
+  ngImport: i0,
+  template: '<div class="tcb-website-header-profile" [style.--tcb-accent]="accent">Profile</div>',
+  isInline: true,
+  styles: [".tcb-website-header-profile{gap:var(--comp-website-header-size-gap-horizontal-1, 8px);color:var(--comp-website-header-color-icon-primary)}"]
+});
+`,
+  );
+
+  // App component also uses CSS custom properties in styles, template `[style.--*]`, and `host`
+  await writeFile(
+    path.join(appDir, 'src', 'app', 'app.component.ts'),
+    `import { Component } from '@angular/core';
+import { TcbHeaderProfileComponent } from '@tcb/header-profile';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [TcbHeaderProfileComponent],
+  host: { '[style.--app-shell-gap]': 'shellGap' },
+  template: '<div class="shell" [style.--app-accent]="accent"><tcb-website-header-profile /></div>',
+  styles: ['.shell { padding: 0 var(--comp-shell-padding-x, 12px); background: var(--alias-color-bg-neutral, #fff); }'],
+})
+export class AppComponent {
+  shellGap = '16px';
+  accent = '#0055ff';
+}
+`,
+  );
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const buildOuts = [];
+  for await (const out of buildApplication(
+    { configuration: 'production' },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'build', configuration: 'production' },
+      logger: silentLogger,
+    },
+  )) {
+    buildOuts.push(out);
+  }
+  assert.equal(buildOuts[0]?.success, true);
+
+  const outBrowserDir = path.join(appDir, 'dist', 'modern-app', 'browser');
+  const jsFiles = (await readdir(outBrowserDir)).filter((f) => f.endsWith('.js'));
+  assert.ok(jsFiles.length > 0, 'Expected emitted JS bundles');
+  const combinedJs = (
+    await Promise.all(jsFiles.map((f) => readFile(path.join(outBrowserDir, f), 'utf8')))
+  ).join('\n');
+
+  assert.doesNotMatch(
+    combinedJs,
+    /%NS%/,
+    'Emitted JS bundles must not contain %NS% CSS variable placeholders on Angular <= 21',
+  );
+  assert.match(combinedJs, /--comp-website-header-size-gap-horizontal-1/);
+  assert.match(combinedJs, /--comp-website-header-color-icon-primary/);
+  assert.match(combinedJs, /--tcb-accent/);
+  assert.match(combinedJs, /--tcb-host-radius/);
+  assert.match(combinedJs, /--comp-shell-padding-x/);
+  assert.match(combinedJs, /--app-accent/);
+  assert.match(combinedJs, /--app-shell-gap/);
+});

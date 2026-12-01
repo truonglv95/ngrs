@@ -528,6 +528,13 @@ pub fn read_configuration_with_cache_and_overrides(
     if ng_options.angular_core_version.is_none() {
         ng_options.angular_core_version = detect_angular_core_version(&base_path, fs.as_ref());
     }
+    if ng_options.enable_css_var_namespacing.is_none() {
+        ng_options.enable_css_var_namespacing = Some(detect_css_var_namespacing_support(
+            &base_path,
+            fs.as_ref(),
+            ng_options.angular_core_version.as_deref(),
+        ));
+    }
     ng_options.skip_metadata_emit = flags_meta.skip_metadata_emit;
     ng_options.skip_template_codegen = flags_meta.skip_template_codegen;
     ng_options.ts_options = P::new(ts_options.clone());
@@ -641,6 +648,95 @@ pub(crate) fn detect_angular_core_version(
         cur = AbsoluteFsPath::new_unchecked(parent_str);
     }
     None
+}
+
+/// Detects whether the workspace's installed `@angular/platform-browser` runtime supports Angular
+/// 22+ `%NS%` CSS custom property namespacing (`provideCssVarNamespacing` / `CSS_VAR_NAMESPACE`).
+///
+/// Returns `false` on all Angular `<= 21` runtimes (and when `@angular/platform-browser` is absent
+/// or older than Angular 22.4), preventing `%NS%` from leaking into rendered component `<style>`
+/// tags or `renderer.setStyle('--%NS%...')` calls.
+pub(crate) fn detect_css_var_namespacing_support(
+    start_dir: &AbsoluteFsPath,
+    fs: &dyn crate::file_system::ReadonlyFileSystem,
+    angular_core_version: Option<&str>,
+) -> bool {
+    use crate::core::feature_detection::core_version_supports_feature;
+
+    if let Some(core_ver) = angular_core_version
+        && !core_ver.starts_with("0.0.0")
+        && !core_version_supports_feature(core_ver, ">= 22.0.0-0")
+    {
+        return false;
+    }
+
+    let mut cur = start_dir.clone();
+    loop {
+        let pb_pkg_path =
+            fs.resolve(&[cur.as_str(), "node_modules/@angular/platform-browser/package.json"]);
+        if let Ok(raw) = fs.read_file(&pb_pkg_path) {
+            let ver_opt = serde_json::from_str::<JsonValue>(&raw)
+                .ok()
+                .and_then(|v| v.get("version").and_then(JsonValue::as_str).map(str::to_owned));
+            if let Some(ver) = ver_opt.as_deref() {
+                let trimmed = ver.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("0.0.0")
+                    && !core_version_supports_feature(trimmed, ">= 22.0.0-0")
+                {
+                    return false;
+                }
+                for rel in [
+                    "node_modules/@angular/platform-browser/types/platform-browser.d.ts",
+                    "node_modules/@angular/platform-browser/index.d.ts",
+                    "node_modules/@angular/platform-browser/fesm2022/platform-browser.mjs",
+                ] {
+                    let candidate = fs.resolve(&[cur.as_str(), rel]);
+                    if let Ok(contents) = fs.read_file(&candidate) {
+                        return contents.contains("provideCssVarNamespacing")
+                            || contents.contains("CSS_VAR_NAMESPACE");
+                    }
+                }
+                return !trimmed.is_empty()
+                    && !trimmed.starts_with("0.0.0")
+                    && core_version_supports_feature(trimmed, ">= 22.4.0-0");
+            }
+            return false;
+        }
+
+        let core_pkg_path = fs.resolve(&[cur.as_str(), "node_modules/@angular/core/package.json"]);
+        if let Ok(raw) = fs.read_file(&core_pkg_path) {
+            let ver_opt = serde_json::from_str::<JsonValue>(&raw)
+                .ok()
+                .and_then(|v| v.get("version").and_then(JsonValue::as_str).map(str::to_owned));
+            return ver_opt.as_deref().is_some_and(|ver| {
+                let trimmed = ver.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("0.0.0")
+                    && core_version_supports_feature(trimmed, ">= 22.4.0-0")
+            });
+        }
+
+        let parent_str = fs.dirname_str(cur.as_str());
+        if parent_str.is_empty() || parent_str == cur.as_str() {
+            break;
+        }
+        cur = AbsoluteFsPath::new_unchecked(parent_str);
+    }
+    false
+}
+
+/// Resolves `%NS%` CSS variable namespacing support for a file path being linked by the Ivy Linker.
+pub(crate) fn detect_css_var_namespacing_for_path(
+    file_path: &AbsoluteFsPath,
+    fs: &dyn crate::file_system::ReadonlyFileSystem,
+) -> bool {
+    let dir_str = fs.dirname_str(file_path.as_str());
+    if dir_str.is_empty() {
+        return false;
+    }
+    let start_dir = AbsoluteFsPath::new_unchecked(dir_str);
+    detect_css_var_namespacing_support(&start_dir, fs, None)
 }
 
 /// Recursively merges `"angularCompilerOptions"` (or `"bazelOptions.angularCompilerOptions"`)
@@ -1046,6 +1142,11 @@ fn apply_angular_compiler_options_json(
             "legacyOptionalChaining" => {
                 if let Some(b) = value.as_bool() {
                     opts.legacy_optional_chaining = b;
+                }
+            }
+            "enableCssVarNamespacing" => {
+                if let Some(b) = value.as_bool() {
+                    opts.enable_css_var_namespacing = Some(b);
                 }
             }
             "enableTemplateSourceLocations" => {
@@ -1523,6 +1624,9 @@ fn overlay_existing_ng_options(target: &mut NgCompilerOptions, existing: &NgComp
     }
     if existing.legacy_optional_chaining != defaults.legacy_optional_chaining {
         target.legacy_optional_chaining = existing.legacy_optional_chaining;
+    }
+    if existing.enable_css_var_namespacing.is_some() {
+        target.enable_css_var_namespacing = existing.enable_css_var_namespacing;
     }
     if existing.enable_template_source_locations != defaults.enable_template_source_locations {
         target.enable_template_source_locations = existing.enable_template_source_locations;

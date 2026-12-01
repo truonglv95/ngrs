@@ -126,6 +126,7 @@ pub struct TemplateOptions {
     pub styles: Option<Vec<String>>,
     pub is_standalone: Option<bool>,
     pub compilation_mode: Option<String>,
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 /// Output of [`compile_template`].
@@ -145,6 +146,7 @@ pub struct TransformOptions {
     pub source_map: Option<bool>,
     pub strict_templates: Option<bool>,
     pub additional_files: Option<Vec<VirtualFile>>,
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 /// Virtual file entry (`path` + UTF-8 `content`) for in-memory compilation.
@@ -198,6 +200,7 @@ pub struct LinkerOptions {
     pub linker_jit_mode: Option<bool>,
     pub unknown_declaration_version_handling: Option<String>,
     pub optimize_for_bundling: Option<bool>,
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 /// Output of [`compile_sass_with_deps`].
@@ -248,6 +251,7 @@ pub struct NgrsProgramOptions {
     pub disable_native_external_sass: Option<bool>,
     pub emit_on_error: Option<bool>,
     pub silence_sass_deprecations: Option<Vec<String>>,
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -296,6 +300,7 @@ pub fn compile_template(
     let encapsulation = parse_view_encapsulation(opts.encapsulation.as_deref());
     let is_standalone = opts.is_standalone.unwrap_or(true);
     let mode = parse_compilation_mode(opts.compilation_mode.as_deref());
+    let enable_css_ns = opts.enable_css_var_namespacing.unwrap_or(false);
     let template_url = format!("{component_name}.html");
 
     let parsed = parse_template(
@@ -303,6 +308,7 @@ pub fn compile_template(
         &template_url,
         ParseTemplateOptions {
             preserve_whitespaces: opts.preserve_whitespaces,
+            enable_css_var_namespacing: Some(enable_css_ns),
             ..ParseTemplateOptions::default()
         },
     );
@@ -324,10 +330,14 @@ pub fn compile_template(
     let mut raw_styles = opts.styles.unwrap_or_default();
     raw_styles.extend(parsed.styles.iter().cloned());
 
-    let namespaced_styles: Vec<String> = raw_styles
-        .iter()
-        .map(|s| namespace_css_variables(s))
-        .collect();
+    let namespaced_styles: Vec<String> = if enable_css_ns {
+        raw_styles
+            .iter()
+            .map(|s| namespace_css_variables(s))
+            .collect()
+    } else {
+        raw_styles.clone()
+    };
     let output_styles = if encapsulation == ViewEncapsulation::Emulated {
         compile_styles(
             &namespaced_styles,
@@ -374,6 +384,7 @@ pub fn compile_template(
         is_standalone,
         host_directives: None,
         legacy_optional_chaining: false,
+        enable_css_var_namespacing: enable_css_ns,
     };
 
     let (defer_meta, decl_emit_mode) = if mode == CompilationMode::Local {
@@ -430,7 +441,7 @@ pub fn compile_template(
         compile_declare_component_from_metadata(&meta, &parsed, &tpl_info)
     } else {
         let mut constant_pool = ConstantPool::default();
-        let mut binding_parser = make_binding_parser();
+        let mut binding_parser = make_binding_parser().with_css_var_namespacing(enable_css_ns);
         let res = compile_component_from_metadata(&meta, &mut constant_pool, &mut binding_parser);
         for err in &binding_parser.errors {
             diagnostics.push(napi_diagnostic_from_parse_error(
@@ -518,6 +529,7 @@ pub fn transform_angular_files(
     ng_options.compilation_mode = mode;
     ng_options.strict_templates = opts.strict_templates.unwrap_or(true);
     ng_options.strict_injection_parameters = ng_options.strict_templates;
+    ng_options.enable_css_var_namespacing = opts.enable_css_var_namespacing;
 
     let mock_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystemPosix::new(true));
     set_file_system(Arc::clone(&mock_fs));
@@ -873,6 +885,7 @@ pub fn link_file(
     plugin_opts.linker_jit_mode = opts.linker_jit_mode;
     plugin_opts.unknown_declaration_version_handling = version_handling;
     plugin_opts.optimize_for_bundling = opts.optimize_for_bundling.unwrap_or(false);
+    plugin_opts.enable_css_var_namespacing = opts.enable_css_var_namespacing;
 
     let link_outcome = ngrs_ngtsc::linker::link_file_to_json(&path, &source, &plugin_opts);
     let recorded_logs = logger.logs();
@@ -4740,6 +4753,9 @@ fn load_project_configuration(
     if let Some(sjm) = project_options.support_jit_mode {
         config.ng_options.support_jit_mode = sjm;
     }
+    if let Some(enable_ns) = project_options.enable_css_var_namespacing {
+        config.ng_options.enable_css_var_namespacing = Some(enable_ns);
+    }
     if let Some(sm) = project_options.source_map {
         config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
     }
@@ -5617,6 +5633,7 @@ mod tests {
                 styles: Some(vec![":host { display: inline-block; } .cta { color: red; }".to_owned()]),
                 is_standalone: Some(true),
                 compilation_mode: Some("full".to_owned()),
+                ..TemplateOptions::default()
             }),
         );
 
@@ -5646,6 +5663,7 @@ mod tests {
                 styles: Some(vec![".badge { padding: 4px; }".to_owned()]),
                 is_standalone: Some(false),
                 compilation_mode: Some("partial".to_owned()),
+                ..TemplateOptions::default()
             }),
         );
         assert!(partial_res.diagnostics.is_empty());
@@ -5733,6 +5751,7 @@ mod tests {
                         content: "h1 { color: teal; }".to_owned(),
                     },
                 ]),
+                ..TransformOptions::default()
             }),
         );
 
@@ -5774,6 +5793,7 @@ mod tests {
                 source_map: None,
                 strict_templates: Some(true),
                 additional_files: None,
+                ..TransformOptions::default()
             }),
         );
 
@@ -5816,6 +5836,7 @@ mod tests {
                 source_map: Some(true),
                 strict_templates: Some(false),
                 additional_files: None,
+                ..TransformOptions::default()
             }),
         );
 
@@ -5870,6 +5891,7 @@ mod tests {
                 source_map: None,
                 strict_templates: Some(true),
                 additional_files: None,
+                ..TransformOptions::default()
             }),
         );
 
@@ -6251,6 +6273,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 source_map: Some(false),
                 strict_templates: Some(true),
                 additional_files: None,
+                ..TransformOptions::default()
             }),
         );
         assert_eq!(partial_build.exit_code, 0);

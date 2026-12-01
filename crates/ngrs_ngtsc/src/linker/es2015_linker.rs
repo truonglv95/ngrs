@@ -88,6 +88,10 @@ pub struct LinkerPluginOptions {
     /// Angular `ɵ*` classes in `/*@__PURE__*/ (() => { class X { ... } return X; })()` so bundlers
     /// (Rolldown / Rollup / esbuild) tree-shake unused framework classes cleanly.
     pub optimize_for_bundling: bool,
+    /// Optional explicit override for Angular 22+ `%NS%` CSS variable namespacing. When `None`,
+    /// auto-detected from the workspace's installed `@angular/platform-browser` version (`false` on
+    /// Angular `<= 21`).
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 impl Default for LinkerPluginOptions {
@@ -110,6 +114,7 @@ impl LinkerPluginOptions {
             annotate_for_closure_compiler: false,
             ensure_core_import: false,
             optimize_for_bundling: false,
+            enable_css_var_namespacing: None,
         }
     }
 
@@ -127,6 +132,7 @@ impl LinkerPluginOptions {
             annotate_for_closure_compiler: false,
             ensure_core_import: false,
             optimize_for_bundling: false,
+            enable_css_var_namespacing: options.enable_css_var_namespacing,
         }
     }
 
@@ -175,6 +181,12 @@ impl LinkerPluginOptions {
         self
     }
 
+    #[must_use]
+    pub const fn with_css_var_namespacing(mut self, enable: bool) -> Self {
+        self.enable_css_var_namespacing = Some(enable);
+        self
+    }
+
     /// Extracts [`PartialLinkerOptions`] from this plugin configuration.
     #[inline]
     pub const fn partial_linker_options(&self) -> PartialLinkerOptions {
@@ -182,6 +194,7 @@ impl LinkerPluginOptions {
             source_mapping: self.source_mapping,
             linker_jit_mode: self.linker_jit_mode,
             unknown_declaration_version_handling: self.unknown_declaration_version_handling,
+            enable_css_var_namespacing: self.enable_css_var_namespacing,
         }
     }
 }
@@ -438,12 +451,22 @@ fn link_file_internal(
     )));
     let ast_host = Rc::new(TypeScriptAstHost::with_source_text(code));
 
+    let mut partial_opts = options.partial_linker_options();
+    if partial_opts.enable_css_var_namespacing.is_none() {
+        partial_opts.enable_css_var_namespacing = Some(
+            crate::perform_compile::detect_css_var_namespacing_for_path(
+                &source_url,
+                &*options.file_system,
+            ),
+        );
+    }
+
     let linker_env = LinkerEnvironment::create(
         Arc::clone(&options.file_system),
         Arc::clone(&options.logger),
         ast_host,
         Rc::clone(&ast_factory),
-        options.partial_linker_options(),
+        partial_opts,
     )
     .with_context_file(sf);
 

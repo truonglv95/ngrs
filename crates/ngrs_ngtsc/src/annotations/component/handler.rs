@@ -154,6 +154,7 @@ pub struct ComponentHandlerOptions {
     pub type_check_host_bindings: bool,
     pub emit_declaration_only: bool,
     pub legacy_optional_chaining: bool,
+    pub enable_css_var_namespacing: bool,
     pub enable_template_source_locations: bool,
 }
 
@@ -184,6 +185,7 @@ impl Default for ComponentHandlerOptions {
             type_check_host_bindings: true,
             emit_declaration_only: false,
             legacy_optional_chaining: false,
+            enable_css_var_namespacing: false,
             enable_template_source_locations: false,
         }
     }
@@ -198,6 +200,7 @@ impl ComponentHandlerOptions {
             enable_block_syntax: self.enable_block_syntax,
             enable_let_syntax: self.enable_let_syntax,
             preserve_significant_whitespace: Some(self.i18n_preserve_significant_whitespace),
+            enable_css_var_namespacing: self.enable_css_var_namespacing,
         }
     }
 }
@@ -659,6 +662,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
             implicit_standalone_value: self.options.implicit_standalone_value,
             emit_declaration_only: self.options.emit_declaration_only,
             legacy_optional_chaining: self.options.legacy_optional_chaining,
+            enable_css_var_namespacing: self.options.enable_css_var_namespacing,
         };
         let directive_outcome = extract_directive_metadata(
             node,
@@ -5228,6 +5232,7 @@ fn analyze_component_parallel_worker<H: ReflectionHost + ?Sized>(
         implicit_standalone_value: options.implicit_standalone_value,
         emit_declaration_only: options.emit_declaration_only,
         legacy_optional_chaining: options.legacy_optional_chaining,
+        enable_css_var_namespacing: options.enable_css_var_namespacing,
     };
     let directive_outcome = extract_directive_metadata(
         node,

@@ -690,6 +690,7 @@ pub struct ExtractTemplateOptions {
     pub enable_block_syntax: bool,
     pub enable_let_syntax: bool,
     pub preserve_significant_whitespace: Option<bool>,
+    pub enable_css_var_namespacing: bool,
 }
 
 impl Default for ExtractTemplateOptions {
@@ -701,6 +702,7 @@ impl Default for ExtractTemplateOptions {
             enable_block_syntax: true,
             enable_let_syntax: true,
             preserve_significant_whitespace: Some(true),
+            enable_css_var_namespacing: false,
         }
     }
 }
@@ -1037,6 +1039,7 @@ pub fn parse_extracted_template(
         collect_comment_nodes: None,
         enable_block_syntax: Some(options.enable_block_syntax),
         enable_let_syntax: Some(options.enable_let_syntax),
+        enable_css_var_namespacing: Some(options.enable_css_var_namespacing),
     };
     let mut parsed = parse_template(source_str, url, primary_options);
     let nodes_arc: Arc<[t::Node]> = Arc::from(std::mem::take(&mut parsed.nodes));
@@ -1074,6 +1077,7 @@ pub fn parse_extracted_template(
             collect_comment_nodes: None,
             enable_block_syntax: Some(options.enable_block_syntax),
             enable_let_syntax: Some(options.enable_let_syntax),
+            enable_css_var_namespacing: Some(options.enable_css_var_namespacing),
         };
         Arc::from(parse_template(source_str, url, diag_options).nodes)
     };

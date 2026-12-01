@@ -628,6 +628,8 @@ pub fn run_compliance_case(mode: ComplianceSuiteMode, test: &ComplianceTestCase)
     );
 
     let mut ng_opts = parsed_cfg.ng_options.clone();
+    // Upstream compliance goldens in `_submodules/angular` target Angular 22.4 (`%NS%` enabled).
+    ng_opts.enable_css_var_namespacing = Some(true);
     let mut ts_opts = (*ng_opts.ts_options).clone();
     ts_opts.no_lib = Tristate::True;
     ts_opts.single_threaded = Tristate::True;
@@ -905,6 +907,7 @@ fn link_partials(fs: &Arc<dyn FileSystem>, test: &ComplianceTestCase) -> Vec<Str
         Arc::clone(&logger),
     )
     .with_source_mapping(source_mapping)
+    .with_css_var_namespacing(true)
     .with_cwd(built_directory.as_str());
     if let Some(jit) = linker_jit_mode {
         plugin_opts = plugin_opts.with_linker_jit_mode(jit);

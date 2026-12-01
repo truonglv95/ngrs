@@ -112,6 +112,7 @@ pub struct DirectiveHandlerOptions {
     pub type_check_host_bindings: bool,
     pub emit_declaration_only: bool,
     pub legacy_optional_chaining: bool,
+    pub enable_css_var_namespacing: bool,
 }
 
 impl Default for DirectiveHandlerOptions {
@@ -128,6 +129,7 @@ impl Default for DirectiveHandlerOptions {
             type_check_host_bindings: true,
             emit_declaration_only: false,
             legacy_optional_chaining: false,
+            enable_css_var_namespacing: false,
         }
     }
 }
@@ -283,6 +285,7 @@ impl<'a> DirectiveDecoratorHandler<'a> {
             implicit_standalone_value: self.options.implicit_standalone_value,
             emit_declaration_only: self.options.emit_declaration_only,
             legacy_optional_chaining: self.options.legacy_optional_chaining,
+            enable_css_var_namespacing: self.options.enable_css_var_namespacing,
         };
 
         let extracted = match extract_directive_metadata(

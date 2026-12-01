@@ -95,14 +95,16 @@ pub fn create_linker_map(
     let latest_version_range =
         get_range("<=", CURRENT_COMPILER_VERSION).expect("valid compiler version");
 
+    let enable_css_var_namespacing = environment.options.enable_css_var_namespacing;
+
     linkers.insert(
         NG_DECLARE_DIRECTIVE.to_owned(),
         vec![LinkerRange::new(
             latest_version_range.clone(),
-            Rc::new(PartialDirectiveLinkerVersion1::new(
-                source_url.clone(),
-                code.to_owned(),
-            )),
+            Rc::new(
+                PartialDirectiveLinkerVersion1::new(source_url.clone(), code.to_owned())
+                    .with_css_var_namespacing(enable_css_var_namespacing),
+            ),
         )],
     );
     linkers.insert(
@@ -123,15 +125,18 @@ pub fn create_linker_map(
         NG_DECLARE_COMPONENT.to_owned(),
         vec![LinkerRange::new(
             latest_version_range.clone(),
-            Rc::new(PartialComponentLinkerVersion1::new(
-                create_get_source_file(
+            Rc::new(
+                PartialComponentLinkerVersion1::new(
+                    create_get_source_file(
+                        source_url.clone(),
+                        code.to_owned(),
+                        environment.source_file_loader.clone(),
+                    ),
                     source_url.clone(),
                     code.to_owned(),
-                    environment.source_file_loader.clone(),
-                ),
-                source_url.clone(),
-                code.to_owned(),
-            )),
+                )
+                .with_css_var_namespacing(enable_css_var_namespacing),
+            ),
         )],
     );
     linkers.insert(

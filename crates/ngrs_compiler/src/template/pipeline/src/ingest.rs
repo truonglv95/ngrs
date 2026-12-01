@@ -99,6 +99,7 @@ pub struct HostBindingInput {
     pub attributes: IndexMap<String, o::Expression>,
     pub events: Option<Vec<e::ParsedEvent>>,
     pub legacy_optional_chaining: bool,
+    pub enable_css_var_namespacing: bool,
 }
 
 /// Processes a host binding AST and converts it into a [`HostBindingCompilationJob`] in the IR.
@@ -114,6 +115,7 @@ pub fn ingest_host_binding<'a>(
         TemplateCompilationMode::DomOnly,
         input.legacy_optional_chaining,
     );
+    job.enable_css_var_namespacing = input.enable_css_var_namespacing;
     job.features = TemplateJobFeatures::none();
 
     for mut property in input.properties.unwrap_or_default() {

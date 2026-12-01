@@ -486,4 +486,141 @@ mod tests {
         let inc_emit2 = inc_compiler2.emit();
         assert_eq!(inc_emit2.len(), 0);
     }
+
+    #[test]
+    fn css_var_namespacing_is_disabled_on_angular_21_and_linker_and_enabled_on_angular_22_4() {
+        use crate::file_system::PathManipulation;
+        use crate::linker::{LinkerPluginOptions, link_file};
+        use crate::logging::MockLogger;
+
+        let fs = Arc::new(MockFileSystemPosix::new(true));
+        fs.ensure_dir(&fs.resolve(&["/node_modules/@angular/core"]))
+            .unwrap();
+        fs.write_file(
+            &fs.resolve(&["/node_modules/@angular/core/index.d.ts"]),
+            DEFAULT_ANGULAR_CORE_DTS.as_bytes(),
+            false,
+        )
+        .unwrap();
+        fs.write_file(
+            &fs.resolve(&["/node_modules/@angular/core/package.json"]),
+            br#"{"name":"@angular/core","version":"21.2.0"}"#,
+            false,
+        )
+        .unwrap();
+        fs.ensure_dir(&fs.resolve(&["/node_modules/@angular/platform-browser"]))
+            .unwrap();
+        fs.write_file(
+            &fs.resolve(&["/node_modules/@angular/platform-browser/package.json"]),
+            br#"{"name":"@angular/platform-browser","version":"21.2.0"}"#,
+            false,
+        )
+        .unwrap();
+        fs.ensure_dir(&fs.resolve(&["/src"])).unwrap();
+        fs.write_file(
+            &fs.resolve(&["/src/header.component.ts"]),
+            br#"
+            import { Component } from '@angular/core';
+
+            @Component({
+                selector: 'tcb-website-header-profile',
+                standalone: true,
+                host: { '[style.--host-gap]': 'gap' },
+                template: `<div class="tcb-website-header-profile" [style.--item-color]="color"></div>`,
+                styles: [`.tcb-website-header-profile { gap: var(--comp-website-header-size-gap-horizontal-1, 8px); color: var(--comp-website-header-color-icon-primary); }`],
+            })
+            export class TcbWebsiteHeaderProfileComponent {
+                gap = '8px';
+                color = '#1a1a1a';
+            }
+            "#,
+            false,
+        )
+        .unwrap();
+
+        // 1. Angular 21 AOT compilation -> zero `%NS%`
+        let mut opts_21 = NgCompilerOptions::with_ts_options(test_ts_options(false));
+        opts_21.angular_core_version = Some("21.2.0".to_owned());
+        let fs_ro: Arc<dyn FileSystem> = fs.clone();
+        let host_21 = NgCompilerHost::wrap(
+            Arc::clone(&fs_ro),
+            vec!["/src/header.component.ts".to_owned()],
+            &opts_21,
+        );
+        let mut compiler_21 = NgCompiler::from_host(&host_21, opts_21);
+        assert!(compiler_21.get_diagnostics().is_empty());
+        let js_21 = compiler_21
+            .emit()
+            .get("/src/header.component.js")
+            .unwrap()
+            .to_owned();
+        assert!(!js_21.contains("%NS%"), "Angular 21 must not emit %NS%:\n{js_21}");
+        assert!(js_21.contains("var(--comp-website-header-size-gap-horizontal-1, 8px)"));
+        assert!(js_21.contains("\"--item-color\"") || js_21.contains("'--item-color'"));
+        assert!(js_21.contains("\"--host-gap\"") || js_21.contains("'--host-gap'"));
+
+        // 2. Partial-Ivy compilation + Ivy Linker against Angular 21 workspace -> zero `%NS%`
+        let mut partial_opts = NgCompilerOptions::with_ts_options(test_ts_options(false));
+        partial_opts.compilation_mode = CompilationMode::Partial;
+        partial_opts.angular_core_version = Some("21.2.0".to_owned());
+        let host_partial = NgCompilerHost::wrap(
+            Arc::clone(&fs_ro),
+            vec!["/src/header.component.ts".to_owned()],
+            &partial_opts,
+        );
+        let mut compiler_partial = NgCompiler::from_host(&host_partial, partial_opts);
+        let partial_js = compiler_partial
+            .emit()
+            .get("/src/header.component.js")
+            .unwrap()
+            .to_owned();
+        assert!(partial_js.contains("ɵɵngDeclareComponent"));
+
+        let logger = Arc::new(MockLogger::new());
+        let linker_opts_auto = LinkerPluginOptions::new(fs.clone(), logger.clone());
+        let linked_21 = link_file(
+            "/node_modules/@tcb/ui/fesm2022/ui.mjs",
+            &partial_js,
+            &linker_opts_auto,
+        )
+        .expect("linker should succeed");
+        assert!(linked_21.has_linked_declarations);
+        assert!(
+            !linked_21.code.contains("%NS%"),
+            "Linked Partial-Ivy library in Angular 21 workspace must not contain %NS%:\n{}",
+            linked_21.code
+        );
+        assert!(
+            linked_21
+                .code
+                .contains("var(--comp-website-header-size-gap-horizontal-1, 8px)")
+        );
+
+        // 3. Upgrade workspace `@angular/platform-browser` to 22.4.0 with `provideCssVarNamespacing` -> auto-enables `%NS%`!
+        fs.write_file(
+            &fs.resolve(&["/node_modules/@angular/platform-browser/package.json"]),
+            br#"{"name":"@angular/platform-browser","version":"22.4.0"}"#,
+            false,
+        )
+        .unwrap();
+        fs.write_file(
+            &fs.resolve(&["/node_modules/@angular/platform-browser/index.d.ts"]),
+            b"export declare function provideCssVarNamespacing(ns?: string): unknown;\n",
+            false,
+        )
+        .unwrap();
+        let linked_22 = link_file(
+            "/node_modules/@tcb/ui/fesm2022/ui.mjs",
+            &partial_js,
+            &linker_opts_auto,
+        )
+        .expect("linker should succeed on Angular 22.4");
+        assert!(
+            linked_22
+                .code
+                .contains("var(--%NS%comp-website-header-size-gap-horizontal-1, 8px)"),
+            "Angular 22.4 workspace with provideCssVarNamespacing should emit %NS%:\n{}",
+            linked_22.code
+        );
+    }
 }

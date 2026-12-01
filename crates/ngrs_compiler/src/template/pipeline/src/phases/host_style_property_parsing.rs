@@ -16,6 +16,7 @@ const BANG_IMPORTANT: &str = "!important";
 /// Parses host style and class property bindings (`style.foo`, `style.foo.px`, `class.bar`, etc.)
 /// into their normalized [`ir::BindingKind`] and unit components.
 pub fn parse_host_style_properties(job: &mut (impl CompilationJob + ?Sized)) {
+    let enable_css_var_namespacing = job.enable_css_var_namespacing();
     job.root_unit_mut().update_mut().for_each_mut(|op| {
         let ir::UpdateOp::Binding(binding) = op else {
             return;
@@ -32,8 +33,10 @@ pub fn parse_host_style_properties(job: &mut (impl CompilationJob + ?Sized)) {
             binding.binding_kind = ir::BindingKind::StyleProperty;
             let normalized = if !is_css_custom_property(after_style) {
                 hyphenate(after_style)
-            } else {
+            } else if enable_css_var_namespacing {
                 namespace_css_variable(after_style)
+            } else {
+                after_style.to_string()
             };
             let (property, suffix) = parse_property(&normalized);
             binding.name = property;

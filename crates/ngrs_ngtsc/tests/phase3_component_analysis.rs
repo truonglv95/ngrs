@@ -934,6 +934,7 @@ fn end_to_end_component_ts_analysis_scope_resolution_and_ivy_codegen() {
                 is_standalone: true,
                 host_directives: None,
                 legacy_optional_chaining: false,
+                enable_css_var_namespacing: false,
             },
             template: R3ComponentTemplateMetadata {
                 nodes: parsed_app_tpl.nodes.into(),

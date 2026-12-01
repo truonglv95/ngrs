@@ -470,6 +470,7 @@ fn compiler_facade_compile_and_compile_declaration_methods_all_emit_1_to_1() {
             outputs: None,
         }]),
         legacy_optional_chaining: false,
+        enable_css_var_namespacing: false,
     };
     let mut pool = ConstantPool::default();
     let mut bp = make_binding_parser();

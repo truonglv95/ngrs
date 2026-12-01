@@ -825,6 +825,7 @@ pub fn extract_component_directive_metadata<H: ReflectionHost + ?Sized>(
         is_standalone,
         host_directives: r3_host_directives,
         legacy_optional_chaining,
+        enable_css_var_namespacing: false,
     };
 
     Ok(ExtractedDirectiveOutcome::Analyzed(Box::new(

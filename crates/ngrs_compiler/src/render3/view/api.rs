@@ -64,6 +64,7 @@ pub struct R3DirectiveMetadata {
     pub is_standalone: bool,
     pub host_directives: Option<Vec<R3HostDirectiveMetadata>>,
     pub legacy_optional_chaining: bool,
+    pub enable_css_var_namespacing: bool,
 }
 
 /// Defines how dynamic imports for deferred dependencies should be emitted in generated output.

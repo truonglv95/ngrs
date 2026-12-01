@@ -51,6 +51,7 @@ fn base_directive(name: &str, selector: &str) -> R3DirectiveMetadata {
         is_standalone: true,
         host_directives: None,
         legacy_optional_chaining: false,
+        enable_css_var_namespacing: false,
     }
 }
 

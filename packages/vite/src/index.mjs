@@ -24,6 +24,79 @@ const {
 const COMPILER_CACHE_VERSION =
   typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.2.0';
 
+/** @type {Map<string, boolean>} */
+const cssVarNamespacingSupportCache = new Map();
+
+/**
+ * Detects whether the workspace's installed `@angular/platform-browser` runtime supports Angular
+ * 22+ `%NS%` CSS custom property namespacing (`provideCssVarNamespacing` / `CSS_VAR_NAMESPACE`).
+ * Returns `false` on all Angular `<= 21` projects.
+ *
+ * @param {string} startDir
+ * @returns {boolean}
+ */
+function detectWorkspaceCssVarNamespacing(startDir) {
+  const root = path.resolve(startDir || process.cwd());
+  const cached = cssVarNamespacingSupportCache.get(root);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let cur = root;
+  let supported = false;
+  while (true) {
+    const pbPkgPath = path.join(cur, 'node_modules', '@angular', 'platform-browser', 'package.json');
+    if (fs.existsSync(pbPkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pbPkgPath, 'utf8'));
+        const ver = String(pkg?.version || '').trim();
+        const majorMatch = /^(\d+)\./.exec(ver);
+        const major = majorMatch ? Number(majorMatch[1]) : 0;
+        if (ver && !ver.startsWith('0.0.0') && major < 22) {
+          supported = false;
+          break;
+        }
+        for (const rel of [
+          'types/platform-browser.d.ts',
+          'index.d.ts',
+          'fesm2022/platform-browser.mjs',
+        ]) {
+          const candidate = path.join(cur, 'node_modules', '@angular', 'platform-browser', rel);
+          if (fs.existsSync(candidate)) {
+            const text = fs.readFileSync(candidate, 'utf8');
+            supported =
+              text.includes('provideCssVarNamespacing') || text.includes('CSS_VAR_NAMESPACE');
+            break;
+          }
+        }
+      } catch {
+        supported = false;
+      }
+      break;
+    }
+    const corePkgPath = path.join(cur, 'node_modules', '@angular', 'core', 'package.json');
+    if (fs.existsSync(corePkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(corePkgPath, 'utf8'));
+        const ver = String(pkg?.version || '').trim();
+        const m = /^(\d+)\.(\d+)/.exec(ver);
+        const major = m ? Number(m[1]) : 0;
+        const minor = m ? Number(m[2]) : 0;
+        supported = !ver.startsWith('0.0.0') && (major > 22 || (major === 22 && minor >= 4));
+      } catch {
+        supported = false;
+      }
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+  cssVarNamespacingSupportCache.set(root, supported);
+  return supported;
+}
+
 /**
  * Coalesces concurrent `transform()` calls arriving within the same JS microtask tick into a single
  * multi-core Rayon `linkFilesAsync` batch so all CPU cores link `@angular/*` bundles in parallel
@@ -37,7 +110,7 @@ function enqueueLinkFileRayon(filePath, source, opts) {
       ? linkFileAsync(filePath, source, opts)
       : Promise.resolve(linkFile(filePath, source, opts));
   }
-  const optsKey = `${opts?.sourceMapping ? 1 : 0}:${opts?.linkerJitMode ? 1 : 0}:${opts?.unknownDeclarationVersionHandling ?? ''}:${opts?.optimizeForBundling ? 1 : 0}`;
+  const optsKey = `${opts?.sourceMapping ? 1 : 0}:${opts?.linkerJitMode ? 1 : 0}:${opts?.unknownDeclarationVersionHandling ?? ''}:${opts?.optimizeForBundling ? 1 : 0}:${opts?.enableCssVarNamespacing === undefined ? '' : opts.enableCssVarNamespacing ? 1 : 0}`;
   let batch = pendingLinkerBatches.get(optsKey);
   if (!batch) {
     batch = { opts, items: [] };
@@ -549,8 +622,8 @@ const fastSha1Hex =
     ? (prefix, source) => crypto.hash('sha1', prefix + source, 'hex')
     : (prefix, source) => crypto.createHash('sha1').update(prefix).update(source).digest('hex');
 
-function computeLinkerCacheKey(source, { sourceMapping, linkerJitMode, unknownDeclarationVersionHandling, optimizeForBundling }) {
-  const prefix = `${COMPILER_CACHE_VERSION}|${sourceMapping ? 1 : 0}|${linkerJitMode ? 1 : 0}|${unknownDeclarationVersionHandling || 'error'}|${optimizeForBundling ? 1 : 0}|`;
+function computeLinkerCacheKey(source, { sourceMapping, linkerJitMode, unknownDeclarationVersionHandling, optimizeForBundling, enableCssVarNamespacing }) {
+  const prefix = `${COMPILER_CACHE_VERSION}|${sourceMapping ? 1 : 0}|${linkerJitMode ? 1 : 0}|${unknownDeclarationVersionHandling || 'error'}|${optimizeForBundling ? 1 : 0}|${enableCssVarNamespacing ? 1 : 0}|`;
   return fastSha1Hex(prefix, source);
 }
 
@@ -1239,9 +1312,11 @@ export function createRolldownLinkerPlugin(options = {}) {
   const linkerJitMode = options.linkerJitMode ?? false;
   const unknownDeclarationVersionHandling =
     options.unknownDeclarationVersionHandling ?? 'ignore';
+  const enableCssVarNamespacing = options.enableCssVarNamespacing;
 
   return {
     name: 'ngrs:rolldown-ivy-linker',
+    version: `${COMPILER_CACHE_VERSION}:${enableCssVarNamespacing ? 1 : 0}`,
     transform(code, id) {
       if (!id || id.startsWith('\0')) {
         return null;
@@ -1258,6 +1333,7 @@ export function createRolldownLinkerPlugin(options = {}) {
         sourceMapping,
         linkerJitMode,
         unknownDeclarationVersionHandling,
+        ...(enableCssVarNamespacing !== undefined ? { enableCssVarNamespacing } : {}),
       });
       if (!linked.linked) {
         return null;
@@ -1290,9 +1366,11 @@ export function createEsbuildLinkerPlugin(options = {}) {
   const linkerJitMode = options.linkerJitMode ?? false;
   const unknownDeclarationVersionHandling =
     options.unknownDeclarationVersionHandling ?? 'ignore';
+  const enableCssVarNamespacing = options.enableCssVarNamespacing;
 
   return {
     name: 'ngrs-esbuild-ivy-linker',
+    version: `${COMPILER_CACHE_VERSION}:${enableCssVarNamespacing ? 1 : 0}`,
     setup(build) {
       build.onLoad({ filter: /\.[cm]?js$/ }, async (args) => {
         const normalizedPath = toPosixPath(args.path);
@@ -1312,6 +1390,7 @@ export function createEsbuildLinkerPlugin(options = {}) {
           sourceMapping,
           linkerJitMode,
           unknownDeclarationVersionHandling,
+          ...(enableCssVarNamespacing !== undefined ? { enableCssVarNamespacing } : {}),
         });
         if (!linked.linked) {
           return undefined;
@@ -2058,6 +2137,9 @@ export function angularCompilerPlugin(options = {}) {
         disableNativeExternalSass: hasCustomJsSass,
         emitOnError: !oneShotExec,
         ...(silenceSassDeprecations ? { silenceSassDeprecations } : {}),
+        ...(options.enableCssVarNamespacing !== undefined
+          ? { enableCssVarNamespacing: options.enableCssVarNamespacing }
+          : {}),
         ...(isTestMode
           ? {
               supportTestBed: options.supportTestBed ?? true,
@@ -2830,6 +2912,7 @@ export function angularLinkerPlugin(options = {}) {
   let sourceMapping = true;
   let linkerCacheDir = '';
   let linkerCacheDirExists = false;
+  let enableCssVarNamespacing = options.enableCssVarNamespacing ?? false;
   /** @type {Array<{ key: string, entry: { code: string, sourceMap: string | null }, sourceMapping: boolean }>} */
   let pendingLinkerCacheWrites = [];
   const linkerJitMode = options.jit ?? false;
@@ -2841,6 +2924,9 @@ export function angularLinkerPlugin(options = {}) {
     enforce: 'pre',
 
     config(userConfig, env) {
+      const configRoot = path.resolve(options.workspaceRoot || userConfig.root || process.cwd());
+      const resolvedPrebundleNs =
+        options.enableCssVarNamespacing ?? detectWorkspaceCssVarNamespacing(configRoot);
       const prebundleSourceMap =
         options.sourceMap ??
         (env.command === 'serve' ? false : Boolean(userConfig.build?.sourcemap));
@@ -2855,6 +2941,7 @@ export function angularLinkerPlugin(options = {}) {
           sourceMapping: prebundleSourceMap,
           linkerJitMode,
           unknownDeclarationVersionHandling: 'ignore',
+          enableCssVarNamespacing: resolvedPrebundleNs,
         });
         const existingPlugins = userConfig.optimizeDeps?.rolldownOptions?.plugins;
         const normalizedExisting = Array.isArray(existingPlugins)
@@ -2875,6 +2962,7 @@ export function angularLinkerPlugin(options = {}) {
         sourceMapping: prebundleSourceMap,
         linkerJitMode,
         unknownDeclarationVersionHandling: 'ignore',
+        enableCssVarNamespacing: resolvedPrebundleNs,
       });
       const existingPlugins = userConfig.optimizeDeps?.esbuildOptions?.plugins || [];
       return {
@@ -2892,6 +2980,8 @@ export function angularLinkerPlugin(options = {}) {
         options.sourceMap ??
         (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
       const rootDir = path.resolve(options.workspaceRoot || config.root || process.cwd());
+      enableCssVarNamespacing =
+        options.enableCssVarNamespacing ?? detectWorkspaceCssVarNamespacing(rootDir);
       linkerCacheDir =
         options.linkerCache === false
           ? ''
@@ -2946,6 +3036,7 @@ export function angularLinkerPlugin(options = {}) {
           linkerJitMode,
           unknownDeclarationVersionHandling,
           optimizeForBundling,
+          enableCssVarNamespacing,
         };
         const cacheKey = isNodeModules ? computeLinkerCacheKey(code, linkOpts) : '';
         if (cacheKey && isOneShot) {

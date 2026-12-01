@@ -55,6 +55,7 @@ pub struct ParsedLegacyAnimationEventName {
 pub struct BindingParser<'a> {
     expr_parser: &'a Parser,
     schema_registry: &'a dyn ElementSchemaRegistry,
+    enable_css_var_namespacing: bool,
     pub errors: Vec<ParseError>,
 }
 
@@ -67,8 +68,26 @@ impl<'a> BindingParser<'a> {
         Self {
             expr_parser,
             schema_registry,
+            enable_css_var_namespacing: false,
             errors,
         }
+    }
+
+    /// Configures whether `[style.--*]` bindings inject Angular 22+ `%NS%` namespace placeholders.
+    #[must_use]
+    pub const fn with_css_var_namespacing(mut self, enable: bool) -> Self {
+        self.enable_css_var_namespacing = enable;
+        self
+    }
+
+    /// Updates whether `[style.--*]` bindings inject Angular 22+ `%NS%` namespace placeholders.
+    pub fn set_enable_css_var_namespacing(&mut self, enable: bool) {
+        self.enable_css_var_namespacing = enable;
+    }
+
+    /// Returns whether `[style.--*]` bindings inject Angular 22+ `%NS%` namespace placeholders.
+    pub const fn enable_css_var_namespacing(&self) -> bool {
+        self.enable_css_var_namespacing
     }
 
     /// Returns the underlying expression [`Parser`].
@@ -677,7 +696,7 @@ impl<'a> BindingParser<'a> {
                     None
                 };
                 let bound_name = parts[1];
-                if !bound_name.starts_with("--") {
+                if !bound_name.starts_with("--") || !self.enable_css_var_namespacing {
                     bound_property_name = Some(bound_name.to_string());
                 } else {
                     bound_property_name = Some(namespace_css_variable(bound_name));
@@ -1226,13 +1245,21 @@ mod tests {
 
             let css_var_bep = bp.create_bound_element_property(Some("div"), &props[4], false, true);
             assert_eq!(css_var_bep.binding_type, BindingType::Style);
-            assert_eq!(css_var_bep.name, "--%NS%accent");
+            assert_eq!(css_var_bep.name, "--accent");
             assert_eq!(css_var_bep.security_context, SecurityContext::Style);
 
             let global_var_bep =
                 bp.create_bound_element_property(Some("div"), &props[5], false, true);
             assert_eq!(global_var_bep.binding_type, BindingType::Style);
-            assert_eq!(global_var_bep.name, "--theme");
+            assert_eq!(global_var_bep.name, "--global--theme");
+
+            bp.set_enable_css_var_namespacing(true);
+            let ns_css_var_bep =
+                bp.create_bound_element_property(Some("div"), &props[4], false, true);
+            assert_eq!(ns_css_var_bep.name, "--%NS%accent");
+            let ns_global_var_bep =
+                bp.create_bound_element_property(Some("div"), &props[5], false, true);
+            assert_eq!(ns_global_var_bep.name, "--theme");
         });
     }
 

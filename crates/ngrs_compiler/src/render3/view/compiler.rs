@@ -39,20 +39,25 @@ const CONTENT_ATTR: &str = "_ngcontent-%COMP%";
 const MAX_SHIMMED_CSS_CACHE_ENTRIES: usize = 4096;
 
 static EMULATED_SHIMMED_CSS_CACHE: std::sync::LazyLock<
-    std::sync::RwLock<rustc_hash::FxHashMap<String, String>>,
+    std::sync::RwLock<rustc_hash::FxHashMap<(bool, String), String>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn compile_emulated_style_cached(raw_css: &str) -> String {
-    if let Some(cached) = EMULATED_SHIMMED_CSS_CACHE.read().unwrap().get(raw_css) {
+fn compile_emulated_style_cached(raw_css: &str, enable_css_var_namespacing: bool) -> String {
+    let key = (enable_css_var_namespacing, raw_css.to_owned());
+    if let Some(cached) = EMULATED_SHIMMED_CSS_CACHE.read().unwrap().get(&key) {
         return cached.clone();
     }
-    let namespaced = namespace_css_variables(raw_css);
-    let shimmed = ShadowCss::new().shim_css_text(&namespaced, CONTENT_ATTR, HOST_ATTR);
+    let shimmed = if enable_css_var_namespacing {
+        let namespaced = namespace_css_variables(raw_css);
+        ShadowCss::new().shim_css_text(&namespaced, CONTENT_ATTR, HOST_ATTR)
+    } else {
+        ShadowCss::new().shim_css_text(raw_css, CONTENT_ATTR, HOST_ATTR)
+    };
     let mut guard = EMULATED_SHIMMED_CSS_CACHE.write().unwrap();
     if guard.len() >= MAX_SHIMMED_CSS_CACHE_ENTRIES {
         guard.clear();
     }
-    guard.insert(raw_css.to_owned(), shimmed.clone());
+    guard.insert(key, shimmed.clone());
     shimmed
 }
 
@@ -61,6 +66,7 @@ fn base_directive_fields(
     constant_pool: &mut ConstantPool,
     binding_parser: &mut BindingParser<'_>,
 ) -> DefinitionMap {
+    binding_parser.set_enable_css_var_namespacing(meta.enable_css_var_namespacing);
     let mut definition_map = DefinitionMap::new();
     let selectors = parse_selector_to_r3_selector(meta.selector.as_deref());
 
@@ -103,6 +109,7 @@ fn base_directive_fields(
         &meta.name,
         &mut definition_map,
         meta.legacy_optional_chaining,
+        meta.enable_css_var_namespacing,
     );
     definition_map.set("hostBindings", host_bindings_fn);
 
@@ -357,16 +364,19 @@ pub fn compile_component_from_metadata<D: R3TemplateDependency>(
         .is_some_and(|s| !s.is_empty());
 
     if !meta.styles.is_empty() {
+        let enable_css_ns = meta.directive.enable_css_var_namespacing;
         let style_values: Vec<String> = if encapsulation == ViewEncapsulation::Emulated {
             meta.styles
                 .iter()
-                .map(|s| compile_emulated_style_cached(s))
+                .map(|s| compile_emulated_style_cached(s, enable_css_ns))
                 .collect()
-        } else {
+        } else if enable_css_ns {
             meta.styles
                 .iter()
                 .map(|s| namespace_css_variables(s))
                 .collect()
+        } else {
+            meta.styles.clone()
         };
 
         let mut style_nodes: Vec<o::Expression> = Vec::new();
@@ -582,6 +592,7 @@ fn create_host_bindings_function(
     name: &str,
     definition_map: &mut DefinitionMap,
     legacy_optional_chaining: bool,
+    enable_css_var_namespacing: bool,
 ) -> Option<o::Expression> {
     let bindings = binding_parser
         .create_bound_host_properties(&host_bindings_metadata.properties, type_source_span);
@@ -614,6 +625,7 @@ fn create_host_bindings_function(
             attributes,
             events: event_bindings,
             legacy_optional_chaining,
+            enable_css_var_namespacing,
         },
         binding_parser,
         constant_pool,

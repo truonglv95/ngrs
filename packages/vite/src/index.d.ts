@@ -17,6 +17,7 @@ export interface AngularLinkerOptions {
   linkerJitMode?: boolean;
   unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error';
   optimizeForBundling?: boolean;
+  enableCssVarNamespacing?: boolean;
 }
 
 export interface DevServerRebuildInfo {
@@ -135,6 +136,11 @@ export interface AngularVitePluginOptions {
    * Override `supportJitMode` during production builds.
    */
   supportJitMode?: boolean;
+  /**
+   * Enable or disable Angular 22+ `%NS%` CSS custom property namespacing (auto-detected from the
+   * installed `@angular/platform-browser` version; `false` on Angular `<= 21`).
+   */
+  enableCssVarNamespacing?: boolean;
   /**
    * Enable Vitest / Angular TestBed compilation mode (`tsconfig.spec.json` + `supportTestBed: true`).
    */

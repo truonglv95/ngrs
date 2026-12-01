@@ -50,6 +50,8 @@ pub struct ParseTemplateOptions {
     pub enable_block_syntax: Option<bool>,
     /// Whether the `@let` syntax is enabled (defaults to `true`).
     pub enable_let_syntax: Option<bool>,
+    /// Whether to inject Angular 22+ `%NS%` CSS variable namespace placeholders (defaults to `false`).
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 /// Information about a template extracted during [`parse_template`].
@@ -90,7 +92,8 @@ pub fn parse_template(
         .unwrap_or(false);
     let collect_comments = options.collect_comment_nodes.unwrap_or(false);
 
-    let mut binding_parser = make_binding_parser();
+    let mut binding_parser = make_binding_parser()
+        .with_css_var_namespacing(options.enable_css_var_namespacing.unwrap_or(false));
     let html_parser = HtmlParser::new();
     let tokenize_options = TokenizeOptions {
         tokenize_expansion_forms: Some(true),

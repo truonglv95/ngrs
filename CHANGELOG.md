@@ -2,6 +2,18 @@
 
 All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Angular CLI builders (`@ngrs/build`), and Nx plugin (`@ngrs/nx`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **CSS Custom Properties (`var(--*)` / `[style.--*]`) Compatibility on Angular `<= 21` (`ngrs_compiler`, `ngrs_ngtsc`, `@ngrs/compiler`, `@ngrs/vite`, `@ngrs/build`)**:
+  - Gated Angular 22+ `%NS%` CSS variable namespace placeholder injection (`namespace_css_variables` & `namespace_css_variable`) behind `enable_css_var_namespacing` (default **`false`** on all Angular 17–21 runtimes) across all 4 compiler/linker emission paths:
+    1. Component & Partial-Ivy linked library styles (`compile_component_from_metadata` — both `ViewEncapsulation.Emulated` shimmed styles and `None` / `ShadowDom` styles), keyed cleanly in `EMULATED_SHIMMED_CSS_CACHE`.
+    2. Template `[style.--*]` custom property bindings (`BindingParser::create_bound_element_property` / `ParseTemplateOptions.enable_css_var_namespacing`).
+    3. Directive & component host `[style.--*]` / `@HostBinding('style.--*')` bindings (`parse_host_style_properties`).
+    4. Standalone N-API `compileTemplate` style compilation (`napi/src/lib.rs`).
+  - Added automatic workspace runtime detection (`detect_css_var_namespacing_support` in `crates/ngrs_ngtsc/src/perform_compile.rs` and `detectWorkspaceCssVarNamespacing` in `@ngrs/vite` & `@ngrs/build`) that enables `%NS%` **only** when the workspace's installed `@angular/platform-browser` is `>= 22` and exports `provideCssVarNamespacing` / `CSS_VAR_NAMESPACE` (or when `enableCssVarNamespacing: true` is explicitly configured in `tsconfig.json` `angularCompilerOptions`, `NgrsProgramOptions`, `LinkerOptions`, or `AngularVitePluginOptions`).
+  - Included `COMPILER_CACHE_VERSION` and `enableCssVarNamespacing` in `.angular/cache/ngrs-linker` keys, `@ngrs/vite` Rolldown/esbuild `optimizeDeps` plugin version metadata, and `@ngrs/build:dev-server` Vite `cacheDir` (`.angular/cache/<version>/ngrs-vite/<project>`) so upgrading `@ngrs/*` automatically invalidates any previously cached prebundled or linked `node_modules` libraries.
+
 ## [0.3.9] - 2026-12-01
 
 ### Added & Improved

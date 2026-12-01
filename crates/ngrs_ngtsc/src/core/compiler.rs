@@ -1132,6 +1132,12 @@ impl CompilationPipeline {
         });
         let legacy_optional_chaining = options.legacy_optional_chaining
             || core_ver.is_some_and(|ver| !core_version_supports_feature(ver, ">= 22.0.0"));
+        let enable_css_var_namespacing = options.enable_css_var_namespacing.unwrap_or_else(|| {
+            core_ver.is_some_and(|ver| {
+                ver != super::feature_detection::PLACEHOLDER_CORE_VERSION
+                    && core_version_supports_feature(ver, ">= 22.4.0-0")
+            })
+        });
         let include_class_metadata = options.support_test_bed;
         let cycle_strategy = options.cycle_handling_strategy.unwrap_or({
             if options.flat_module_out_file.is_some()
@@ -1198,6 +1204,7 @@ impl CompilationPipeline {
                 type_check_host_bindings,
                 emit_declaration_only,
                 legacy_optional_chaining,
+                enable_css_var_namespacing,
                 enable_template_source_locations: options.enable_template_source_locations,
             },
         )
@@ -1228,6 +1235,7 @@ impl CompilationPipeline {
                 type_check_host_bindings,
                 emit_declaration_only,
                 legacy_optional_chaining,
+                enable_css_var_namespacing,
             },
         )
         .with_scope_registry(scope_reg_ref)

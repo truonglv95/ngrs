@@ -33,6 +33,7 @@ use crate::file_system::AbsoluteFsPath;
 pub struct PartialDirectiveLinkerVersion1 {
     source_url: AbsoluteFsPath,
     code: String,
+    enable_css_var_namespacing: bool,
 }
 
 impl PartialDirectiveLinkerVersion1 {
@@ -40,7 +41,14 @@ impl PartialDirectiveLinkerVersion1 {
         Self {
             source_url,
             code: code.into(),
+            enable_css_var_namespacing: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_css_var_namespacing(mut self, enable: bool) -> Self {
+        self.enable_css_var_namespacing = enable;
+        self
     }
 }
 
@@ -51,8 +59,10 @@ impl PartialLinker<P<Node>> for PartialDirectiveLinkerVersion1 {
         meta_obj: &AstObject<'_, P<Node>>,
         version: &str,
     ) -> Result<LinkedDefinition, FatalLinkerError> {
-        let meta = to_r3_directive_meta(meta_obj, &self.code, &self.source_url, version)?;
-        let mut binding_parser = make_binding_parser();
+        let mut meta = to_r3_directive_meta(meta_obj, &self.code, &self.source_url, version)?;
+        meta.enable_css_var_namespacing = self.enable_css_var_namespacing;
+        let mut binding_parser = make_binding_parser()
+            .with_css_var_namespacing(self.enable_css_var_namespacing);
         let compiled = compile_directive_from_metadata(&meta, constant_pool, &mut binding_parser);
         Ok(compiled.into())
     }
@@ -214,6 +224,7 @@ pub fn to_r3_directive_meta(
         is_standalone,
         host_directives,
         legacy_optional_chaining: major < 22 && version != PLACEHOLDER_VERSION,
+        enable_css_var_namespacing: false,
     })
 }
 

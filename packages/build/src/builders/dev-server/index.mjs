@@ -32,6 +32,7 @@ import {
   toPosixPath,
 } from '../../workspace.mjs';
 import {
+  COMPILER_CACHE_VERSION,
   compileGlobalStyleBundle,
   resolvePolyfillImportSpecifier,
 } from '../application/index.mjs';
@@ -1259,6 +1260,7 @@ export async function startDevServer(
           appOptions.workspaceRoot,
           '.angular',
           'cache',
+          COMPILER_CACHE_VERSION,
           'ngrs-vite',
           serveOptions.projectName,
         ),

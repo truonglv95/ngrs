@@ -493,6 +493,7 @@ mod tests {
                 attributes,
                 events,
                 legacy_optional_chaining: false,
+                enable_css_var_namespacing: false,
             },
             &mut binding_parser,
             &mut pool,

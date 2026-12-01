@@ -314,6 +314,7 @@ fn compile_template_to_js(template_html: &str) -> String {
             is_standalone: true,
             host_directives: None,
             legacy_optional_chaining: false,
+            enable_css_var_namespacing: false,
         },
         template: R3ComponentTemplateMetadata {
             nodes: parsed.nodes.into(),

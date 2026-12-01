@@ -49,10 +49,13 @@ pub struct LinkerOptions {
     /// How to handle a partial declaration whose `minVersion` exceeds all supported linker
     /// versions (default: [`UnknownDeclarationVersionHandling::Error`]).
     pub unknown_declaration_version_handling: UnknownDeclarationVersionHandling,
+    /// Whether to inject Angular 22+ `%NS%` CSS variable namespace placeholders (default: `false`).
+    #[serde(default)]
+    pub enable_css_var_namespacing: bool,
 }
 
 /// Default linker options (`source_mapping: true`, `linker_jit_mode: false`,
-/// `unknown_declaration_version_handling: Error`).
+/// `unknown_declaration_version_handling: Error`, `enable_css_var_namespacing: false`).
 ///
 /// Mirrors `DEFAULT_LINKER_OPTIONS` in
 /// `@angular/compiler-cli/linker/src/file_linker/linker_options.ts`.
@@ -60,6 +63,7 @@ pub const DEFAULT_LINKER_OPTIONS: LinkerOptions = LinkerOptions {
     source_mapping: true,
     linker_jit_mode: false,
     unknown_declaration_version_handling: UnknownDeclarationVersionHandling::Error,
+    enable_css_var_namespacing: false,
 };
 
 impl Default for LinkerOptions {
@@ -75,6 +79,8 @@ pub struct PartialLinkerOptions {
     pub source_mapping: Option<bool>,
     pub linker_jit_mode: Option<bool>,
     pub unknown_declaration_version_handling: Option<UnknownDeclarationVersionHandling>,
+    #[serde(default)]
+    pub enable_css_var_namespacing: Option<bool>,
 }
 
 impl PartialLinkerOptions {
@@ -91,6 +97,9 @@ impl PartialLinkerOptions {
             unknown_declaration_version_handling: self
                 .unknown_declaration_version_handling
                 .unwrap_or(DEFAULT_LINKER_OPTIONS.unknown_declaration_version_handling),
+            enable_css_var_namespacing: self
+                .enable_css_var_namespacing
+                .unwrap_or(DEFAULT_LINKER_OPTIONS.enable_css_var_namespacing),
         }
     }
 }
@@ -101,6 +110,7 @@ impl From<LinkerOptions> for PartialLinkerOptions {
             source_mapping: Some(opts.source_mapping),
             linker_jit_mode: Some(opts.linker_jit_mode),
             unknown_declaration_version_handling: Some(opts.unknown_declaration_version_handling),
+            enable_css_var_namespacing: Some(opts.enable_css_var_namespacing),
         }
     }
 }

@@ -704,6 +704,7 @@ pub struct ExtractDirectiveConfig {
     pub implicit_standalone_value: bool,
     pub emit_declaration_only: bool,
     pub legacy_optional_chaining: bool,
+    pub enable_css_var_namespacing: bool,
 }
 
 impl Default for ExtractDirectiveConfig {
@@ -717,6 +718,7 @@ impl Default for ExtractDirectiveConfig {
             implicit_standalone_value: true,
             emit_declaration_only: false,
             legacy_optional_chaining: false,
+            enable_css_var_namespacing: false,
         }
     }
 }
@@ -1158,6 +1160,7 @@ pub fn extract_directive_metadata<H: ReflectionHost + ?Sized>(
         is_standalone,
         host_directives: r3_host_directives,
         legacy_optional_chaining: config.legacy_optional_chaining,
+        enable_css_var_namespacing: config.enable_css_var_namespacing,
     };
 
     // Build `DirectiveMeta` for `MetadataRegistry` & TCB

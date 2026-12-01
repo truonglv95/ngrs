@@ -215,6 +215,9 @@ pub trait CompilationJob {
     fn pool_mut(&mut self) -> &mut ConstantPool;
     fn mode(&self) -> TemplateCompilationMode;
     fn legacy_optional_chaining(&self) -> bool;
+    fn enable_css_var_namespacing(&self) -> bool {
+        false
+    }
     fn kind(&self) -> CompilationJobKind;
     fn fn_suffix(&self) -> &str;
     fn root_xref(&self) -> ir::XrefId;
@@ -577,6 +580,7 @@ pub struct HostBindingCompilationJob<'a> {
     pub pool: &'a mut ConstantPool,
     pub mode: TemplateCompilationMode,
     pub legacy_optional_chaining: bool,
+    pub enable_css_var_namespacing: bool,
     next_xref_id: u32,
     pub root: HostBindingCompilationUnit,
     pub features: TemplateJobFeatures,
@@ -594,6 +598,7 @@ impl<'a> HostBindingCompilationJob<'a> {
             pool,
             mode,
             legacy_optional_chaining,
+            enable_css_var_namespacing: false,
             next_xref_id: 0,
             root: HostBindingCompilationUnit::new(),
             features: TemplateJobFeatures::all_enabled(),
@@ -622,6 +627,9 @@ impl CompilationJob for HostBindingCompilationJob<'_> {
     }
     fn legacy_optional_chaining(&self) -> bool {
         self.legacy_optional_chaining
+    }
+    fn enable_css_var_namespacing(&self) -> bool {
+        self.enable_css_var_namespacing
     }
     fn kind(&self) -> CompilationJobKind {
         CompilationJobKind::Host

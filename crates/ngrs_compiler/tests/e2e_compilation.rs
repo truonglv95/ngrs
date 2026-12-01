@@ -63,6 +63,7 @@ fn base_directive_meta(name: &str, selector: &str) -> R3DirectiveMetadata {
         is_standalone: true,
         host_directives: None,
         legacy_optional_chaining: false,
+        enable_css_var_namespacing: false,
     }
 }
 
@@ -626,4 +627,62 @@ fn e2e_partial_declarations_for_library_distribution() {
     ));
     assert!(async_cls_js.contains("i0.ɵɵngDeclareClassMetadataAsync("), "{async_cls_js}");
     assert!(async_cls_js.contains("minVersion: '18.0.0'"), "{async_cls_js}");
+}
+
+#[test]
+fn css_custom_properties_do_not_inject_ns_placeholder_by_default_and_gate_on_flag() {
+    let raw_style = ".tcb-website-header-profile{gap:var(--comp-website-header-size-gap-horizontal-1, 8px);color:var(--comp-website-header-color-icon-primary)}";
+    let tpl_html = r#"<div class="tcb-website-header-profile" [style.--comp-accent]="accent"></div>"#;
+
+    // 1. Default (`enable_css_var_namespacing = false`): Angular <= 21 runtime compatibility
+    let parsed_default = parse_template(tpl_html, "header.html", ParseTemplateOptions::default());
+    let mut meta_default = base_component_meta("TcbHeaderProfile", "tcb-header-profile", tpl_html);
+    meta_default.template.nodes = parsed_default.nodes.into();
+    meta_default.styles = vec![raw_style.to_string()];
+    meta_default
+        .directive
+        .host
+        .properties
+        .insert("style.--comp-host-gap".to_string(), "gap".to_string());
+
+    let js_default = emit_component_js(&meta_default);
+    assert!(
+        !js_default.contains("%NS%"),
+        "Default compilation must not inject %NS% into styles, template bindings, or host bindings:\n{js_default}"
+    );
+    assert!(
+        js_default.contains("var(--comp-website-header-size-gap-horizontal-1, 8px)"),
+        "{js_default}"
+    );
+    assert!(
+        js_default.contains("var(--comp-website-header-color-icon-primary)"),
+        "{js_default}"
+    );
+    assert!(js_default.contains("'--comp-accent'"), "{js_default}");
+    assert!(js_default.contains("'--comp-host-gap'"), "{js_default}");
+
+    // 2. Explicit opt-in (`enable_css_var_namespacing = true` for Angular >= 22.4 `CSS_VAR_NAMESPACE`)
+    let parsed_ns = parse_template(
+        tpl_html,
+        "header.html",
+        ParseTemplateOptions {
+            enable_css_var_namespacing: Some(true),
+            ..ParseTemplateOptions::default()
+        },
+    );
+    let mut meta_ns = meta_default;
+    meta_ns.template.nodes = parsed_ns.nodes.into();
+    meta_ns.directive.enable_css_var_namespacing = true;
+
+    let js_ns = emit_component_js(&meta_ns);
+    assert!(
+        js_ns.contains("var(--%NS%comp-website-header-size-gap-horizontal-1, 8px)"),
+        "{js_ns}"
+    );
+    assert!(
+        js_ns.contains("var(--%NS%comp-website-header-color-icon-primary)"),
+        "{js_ns}"
+    );
+    assert!(js_ns.contains("'--%NS%comp-accent'"), "{js_ns}");
+    assert!(js_ns.contains("'--%NS%comp-host-gap'"), "{js_ns}");
 }

@@ -98,6 +98,7 @@ pub struct PartialComponentLinkerVersion1 {
     get_source_file: GetSourceFileFn,
     source_url: AbsoluteFsPath,
     code: String,
+    enable_css_var_namespacing: bool,
 }
 
 impl PartialComponentLinkerVersion1 {
@@ -110,7 +111,14 @@ impl PartialComponentLinkerVersion1 {
             get_source_file,
             source_url,
             code: code.into(),
+            enable_css_var_namespacing: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_css_var_namespacing(mut self, enable: bool) -> Self {
+        self.enable_css_var_namespacing = enable;
+        self
     }
 
     fn to_r3_component_meta(
@@ -158,6 +166,7 @@ impl PartialComponentLinkerVersion1 {
                 i18n_normalize_line_endings_in_icus: Some(is_inline),
                 enable_block_syntax: Some(enable_block_syntax),
                 enable_let_syntax: Some(enable_let_syntax),
+                enable_css_var_namespacing: Some(self.enable_css_var_namespacing),
                 ..ParseTemplateOptions::default()
             },
         );
@@ -220,6 +229,7 @@ impl PartialComponentLinkerVersion1 {
 
         let mut base_meta = to_r3_directive_meta(meta_obj, &self.code, &self.source_url, version)?;
         base_meta.legacy_optional_chaining = major < 22 && version != PLACEHOLDER_VERSION;
+        base_meta.enable_css_var_namespacing = self.enable_css_var_namespacing;
 
         let defer_block_dependencies = Self::create_r3_component_defer_metadata(meta_obj, &template)?;
         let mut has_directive_dependencies = false;
@@ -460,7 +470,8 @@ impl PartialLinker<P<Node>> for PartialComponentLinkerVersion1 {
         version: &str,
     ) -> Result<LinkedDefinition, FatalLinkerError> {
         let meta = self.to_r3_component_meta(meta_obj, version)?;
-        let mut binding_parser = make_binding_parser();
+        let mut binding_parser =
+            make_binding_parser().with_css_var_namespacing(self.enable_css_var_namespacing);
         let compiled = compile_component_from_metadata(&meta, constant_pool, &mut binding_parser);
         Ok(compiled.into())
     }

@@ -40,8 +40,73 @@ const {
   version: getCompilerVersion,
 } = localRequire('@ngrs/compiler');
 
-const COMPILER_CACHE_VERSION =
+export const COMPILER_CACHE_VERSION =
   typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.2.0';
+
+/** @type {Map<string, boolean>} */
+const cssVarNamespacingSupportCache = new Map();
+
+function detectWorkspaceCssVarNamespacing(startDir) {
+  const root = path.resolve(startDir || process.cwd());
+  const cached = cssVarNamespacingSupportCache.get(root);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let cur = root;
+  let supported = false;
+  while (true) {
+    const pbPkgPath = path.join(cur, 'node_modules', '@angular', 'platform-browser', 'package.json');
+    if (fs.existsSync(pbPkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pbPkgPath, 'utf8'));
+        const ver = String(pkg?.version || '').trim();
+        const majorMatch = /^(\d+)\./.exec(ver);
+        const major = majorMatch ? Number(majorMatch[1]) : 0;
+        if (ver && !ver.startsWith('0.0.0') && major < 22) {
+          supported = false;
+          break;
+        }
+        for (const rel of [
+          'types/platform-browser.d.ts',
+          'index.d.ts',
+          'fesm2022/platform-browser.mjs',
+        ]) {
+          const candidate = path.join(cur, 'node_modules', '@angular', 'platform-browser', rel);
+          if (fs.existsSync(candidate)) {
+            const text = fs.readFileSync(candidate, 'utf8');
+            supported =
+              text.includes('provideCssVarNamespacing') || text.includes('CSS_VAR_NAMESPACE');
+            break;
+          }
+        }
+      } catch {
+        supported = false;
+      }
+      break;
+    }
+    const corePkgPath = path.join(cur, 'node_modules', '@angular', 'core', 'package.json');
+    if (fs.existsSync(corePkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(corePkgPath, 'utf8'));
+        const ver = String(pkg?.version || '').trim();
+        const m = /^(\d+)\.(\d+)/.exec(ver);
+        const major = m ? Number(m[1]) : 0;
+        const minor = m ? Number(m[2]) : 0;
+        supported = !ver.startsWith('0.0.0') && (major > 22 || (major === 22 && minor >= 4));
+      } catch {
+        supported = false;
+      }
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+  cssVarNamespacingSupportCache.set(root, supported);
+  return supported;
+}
 
 const fastSha1Hex =
   typeof crypto.hash === 'function'
@@ -58,7 +123,7 @@ function enqueueDirectLinkFileRayon(filePath, source, opts) {
       ? linkFileAsync(filePath, source, opts)
       : Promise.resolve(linkFile(filePath, source, opts));
   }
-  const optsKey = `${opts?.sourceMapping ? 1 : 0}:${opts?.linkerJitMode ? 1 : 0}:${opts?.unknownDeclarationVersionHandling ?? ''}:${opts?.optimizeForBundling ? 1 : 0}`;
+  const optsKey = `${opts?.sourceMapping ? 1 : 0}:${opts?.linkerJitMode ? 1 : 0}:${opts?.unknownDeclarationVersionHandling ?? ''}:${opts?.optimizeForBundling ? 1 : 0}:${opts?.enableCssVarNamespacing === undefined ? '' : opts.enableCssVarNamespacing ? 1 : 0}`;
   let batch = pendingDirectLinkerBatches.get(optsKey);
   if (!batch) {
     batch = { opts, items: [] };
@@ -1189,6 +1254,7 @@ async function executeDirectRolldownBrowserBuild({
   const optimizeForBundling = Boolean(
     appOptions.optimization.scripts && !linkerJitMode && !isBundlingOptimizationDisabledByEnv(),
   );
+  const enableCssVarNamespacing = detectWorkspaceCssVarNamespacing(appOptions.workspaceRoot);
   const includePaths = programOpts.styleIncludePaths || [];
 
   const opened = await (
@@ -1419,8 +1485,9 @@ async function executeDirectRolldownBrowserBuild({
                 linkerJitMode,
                 unknownDeclarationVersionHandling: 'error',
                 optimizeForBundling,
+                enableCssVarNamespacing,
               };
-              const cachePrefix = `${COMPILER_CACHE_VERSION}|${enableSourceMap ? 1 : 0}|${linkerJitMode ? 1 : 0}|error|${optimizeForBundling ? 1 : 0}|`;
+              const cachePrefix = `${COMPILER_CACHE_VERSION}|${enableSourceMap ? 1 : 0}|${linkerJitMode ? 1 : 0}|error|${optimizeForBundling ? 1 : 0}|${enableCssVarNamespacing ? 1 : 0}|`;
               const cacheKey = isNodeModules ? fastSha1Hex(cachePrefix, code) : '';
 
               if (cacheKey) {
