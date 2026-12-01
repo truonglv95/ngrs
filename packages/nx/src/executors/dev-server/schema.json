@@ -6,14 +6,27 @@
   "properties": {
     "buildTarget": { "type": "string" },
     "browserTarget": { "type": "string" },
-    "port": { "type": "number", "default": 4200 },
-    "host": { "type": "string", "default": "localhost" },
+    "port": { "type": "number" },
+    "host": { "type": "string" },
     "proxyConfig": { "type": "string" },
-    "ssl": { "type": "boolean", "default": false },
-    "open": { "type": "boolean", "default": false },
-    "hmr": { "type": "boolean", "default": true },
-    "liveReload": { "type": "boolean", "default": true },
-    "watch": { "type": "boolean", "default": true }
+    "ssl": { "type": "boolean" },
+    "sslKey": { "type": "string" },
+    "sslCert": { "type": "string" },
+    "open": { "type": "boolean" },
+    "hmr": { "type": "boolean" },
+    "liveReload": { "type": "boolean" },
+    "headers": { "type": "object" },
+    "allowedHosts": {
+      "oneOf": [{ "type": "boolean" }, { "type": "array", "items": { "type": "string" } }]
+    },
+    "servePath": { "type": "string" },
+    "prebundle": {
+      "oneOf": [{ "type": "boolean" }, { "type": "object" }]
+    },
+    "watch": { "type": "boolean" },
+    "poll": { "type": "number" },
+    "verbose": { "type": "boolean" },
+    "progress": { "type": "boolean" }
   },
   "additionalProperties": true
 }

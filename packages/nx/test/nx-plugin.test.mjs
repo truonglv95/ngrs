@@ -14,6 +14,7 @@ import {
   initGenerator,
   migrateNxWorkspaceOnDisk,
   packageExecutor,
+  unitTestExecutor,
 } from '../src/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -91,6 +92,7 @@ async function createNxMonorepoFixture(dir) {
         name: 'acme-monorepo',
         private: true,
         devDependencies: {
+          '@ngrs/nx': '^0.3.8',
           jsdom: '^28.0.0',
           vitest: '^4.0.8',
         },
@@ -106,7 +108,10 @@ async function createNxMonorepoFixture(dir) {
   "defaultProject": "shop",
   "targetDefaults": {
     "@nx/angular:application": {
-      "cache": true
+      "cache": true,
+      "options": {
+        "outputPath": "dist/{projectRoot}"
+      }
     }
   }
 }
@@ -125,13 +130,20 @@ async function createNxMonorepoFixture(dir) {
         baseUrl: '.',
         paths: {
           '@acme/ui-kit': ['dist/libs/ui-kit'],
+          '@acme/ui-kit/button': ['dist/libs/ui-kit/button'],
         },
       },
     }),
   );
 
-  // Buildable Angular library `libs/ui-kit`
+  // Buildable Angular library `libs/ui-kit` with `assets` + secondary entry point `libs/ui-kit/button`
   await mkdir(path.join(dir, 'libs', 'ui-kit', 'src', 'lib'), { recursive: true });
+  await mkdir(path.join(dir, 'libs', 'ui-kit', 'styles'), { recursive: true });
+  await mkdir(path.join(dir, 'libs', 'ui-kit', 'button', 'src'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'libs', 'ui-kit', 'styles', '_theme.scss'),
+    `$ui-radius: 6px;\n`,
+  );
   await writeFile(
     path.join(dir, 'libs', 'ui-kit', 'package.json'),
     JSON.stringify({
@@ -144,7 +156,28 @@ async function createNxMonorepoFixture(dir) {
     JSON.stringify({
       dest: '../../dist/libs/ui-kit',
       lib: { entryFile: 'src/index.ts' },
+      assets: ['./styles/**/*.scss'],
     }),
+  );
+  await writeFile(
+    path.join(dir, 'libs', 'ui-kit', 'button', 'ng-package.json'),
+    JSON.stringify({
+      lib: { entryFile: 'src/index.ts' },
+    }),
+  );
+  await writeFile(
+    path.join(dir, 'libs', 'ui-kit', 'button', 'src', 'index.ts'),
+    `import { Component } from '@angular/core';
+import { UiBadgeComponent } from '@acme/ui-kit';
+
+@Component({
+  selector: 'acme-button',
+  standalone: true,
+  imports: [UiBadgeComponent],
+  template: '<button class="acme-btn"><acme-badge></acme-badge></button>',
+})
+export class UiButtonComponent {}
+`,
   );
   await writeFile(
     path.join(dir, 'libs', 'ui-kit', 'tsconfig.lib.json'),
@@ -205,12 +238,13 @@ export class UiBadgeComponent {}
     path.join(dir, 'apps', 'shop', 'src', 'app', 'app.component.ts'),
     `import { Component } from '@angular/core';
 import { UiBadgeComponent } from '@acme/ui-kit';
+import { UiButtonComponent } from '@acme/ui-kit/button';
 
 @Component({
   selector: 'shop-root',
   standalone: true,
-  imports: [UiBadgeComponent],
-  template: '<h1>Nx Shop</h1><acme-badge></acme-badge>',
+  imports: [UiBadgeComponent, UiButtonComponent],
+  template: '<h1>Nx Shop</h1><acme-button></acme-button>',
 })
 export class ShopAppComponent {}
 `,
@@ -237,11 +271,10 @@ export class ShopAppComponent {}
     "build": {
       "executor": "@nx/angular:application",
       "options": {
-        "outputPath": "dist/apps/shop",
-        "index": "apps/shop/src/index.html",
-        "browser": "apps/shop/src/main.ts",
-        "tsConfig": "apps/shop/tsconfig.app.json",
-        "styles": ["apps/shop/src/styles.scss"]
+        "index": "{projectRoot}/src/index.html",
+        "browser": "{projectRoot}/src/main.ts",
+        "tsConfig": "{projectRoot}/tsconfig.app.json",
+        "styles": ["{projectRoot}/src/styles.scss"]
       },
       "configurations": {
         "production": {
@@ -264,7 +297,7 @@ export class ShopAppComponent {}
       "defaultConfiguration": "development"
     },
     "test": {
-      "executor": "@nx/vite:test"
+      "executor": "@analogjs/vitest-angular:test"
     }
   }
 }
@@ -283,10 +316,20 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
   const { updates } = await migrateNxWorkspaceOnDisk(dir);
   assert.ok(updates.length >= 6);
 
+  const nxPkgJson = JSON.parse(
+    await readFile(path.join(REPO_ROOT, 'packages', 'nx', 'package.json'), 'utf8'),
+  );
+  assert.equal('happy-dom' in (nxPkgJson.dependencies || {}), false);
+  assert.equal(nxPkgJson.peerDependencies.vite, '^8.0.0');
+  assert.equal(nxPkgJson.peerDependenciesMeta.jsdom.optional, true);
+  assert.equal(nxPkgJson.peerDependenciesMeta['happy-dom'].optional, true);
+
   const migratedPkgJson = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
-  assert.equal('jsdom' in (migratedPkgJson.devDependencies || {}), false);
-  assert.equal(migratedPkgJson.devDependencies['happy-dom'], '^20.0.0');
-  assert.match(migratedPkgJson.devDependencies['@ngrs/nx'], /^\^\d+\.\d+\.\d+/);
+  // Existing `jsdom` MUST be preserved (never deleted!), `happy-dom` not forced, `@ngrs/nx` pinned exact, `vite` added!
+  assert.equal(migratedPkgJson.devDependencies.jsdom, '^28.0.0');
+  assert.equal('happy-dom' in (migratedPkgJson.devDependencies || {}), false);
+  assert.doesNotMatch(migratedPkgJson.devDependencies['@ngrs/nx'], /^[~^]/);
+  assert.equal(migratedPkgJson.devDependencies.vite, '^8.3.8');
 
   // Verify `angularTesting()` hardcodes `happy-dom`, disables optimizeDeps crawling, and externalizes node_modules
   const testingPlugins = angularTesting({ workspaceRoot: dir });
@@ -342,7 +385,7 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
   assert.equal(nodeResults.length, 2);
   const shopInferred = nodeResults[0][1].projects['apps/shop'].targets;
   assert.equal(shopInferred.build.cache, true);
-  assert.deepEqual(shopInferred.build.outputs, ['{options.outputPath}']);
+  assert.deepEqual(shopInferred.build.outputs, ['{workspaceRoot}/dist/apps/shop']);
   assert.deepEqual(shopInferred.test.outputs, ['{workspaceRoot}/coverage/apps/shop']);
 
   // 3. Verify `@ngrs/build` `loadWorkspace` discovers pure Nx `nx.json` + `**/project.json`
@@ -366,27 +409,55 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
   assert.equal(libBuildOut.success, true, JSON.stringify(libBuildOut));
 
   const fesmPath = path.join(dir, 'dist', 'libs', 'ui-kit', 'fesm2022', 'acme-ui-kit.mjs');
+  const secFesmPath = path.join(dir, 'dist', 'libs', 'ui-kit', 'fesm2022', 'acme-ui-kit-button.mjs');
   const dtsPath = path.join(dir, 'dist', 'libs', 'ui-kit', 'lib', 'ui-badge.component.d.ts');
+  const secDtsPath = path.join(dir, 'dist', 'libs', 'ui-kit', 'button', 'index.d.ts');
+  const copiedScssAsset = path.join(dir, 'dist', 'libs', 'ui-kit', 'styles', '_theme.scss');
   assert.equal(fs.existsSync(fesmPath), true);
+  assert.equal(fs.existsSync(secFesmPath), true, 'Expected secondary entry point FESM2022 bundle');
   assert.equal(fs.existsSync(dtsPath), true);
+  assert.equal(fs.existsSync(secDtsPath), true, 'Expected secondary entry point index.d.ts');
+  assert.equal(fs.existsSync(copiedScssAsset), true, 'Expected ng-package.json assets copied to dist');
+  const emittedLibPkg = JSON.parse(
+    await readFile(path.join(dir, 'dist', 'libs', 'ui-kit', 'package.json'), 'utf8'),
+  );
+  assert.ok(emittedLibPkg.exports['./button'], 'Expected ./button export in dist package.json');
   const fesmCode = await readFile(fesmPath, 'utf8');
+  const secFesmCode = await readFile(secFesmPath, 'utf8');
   // APF library output uses Partial-Ivy `ɵɵngDeclareComponent`, resolved directly via tsconfig.base.json `paths`!
   assert.match(fesmCode, /ɵɵngDeclareComponent/);
   assert.match(fesmCode, /Nx APF Badge/);
+  assert.match(secFesmCode, /ɵɵngDeclareComponent/);
+  assert.match(secFesmCode, /acme-btn/);
 
-  // 5. Execute `@ngrs/nx:application` on `apps/shop` via Nx `ExecutorContext`!
+  // 4b. Verify `unitTestExecutor` supports Nx `passWithNoTests: true` on spec-less libraries
+  const testOuts = [];
+  for await (const tOut of unitTestExecutor(
+    { passWithNoTests: true },
+    {
+      root: dir,
+      projectName: 'ui-kit',
+      targetName: 'test',
+      projectsConfigurations: { version: 2, projects: loadedWs.workspace.projects },
+      nxJsonConfiguration: loadedWs.workspace.nxJson,
+      logger: silentLogger,
+    },
+  )) {
+    testOuts.push(tOut);
+  }
+  assert.equal(testOuts[0]?.success, true);
+
+  // 5. Execute `@ngrs/nx:application` on `apps/shop` via Nx `ExecutorContext` (inheriting `outputPath: "dist/{projectRoot}"` from `nx.json` `targetDefaults` and `{projectRoot}` tokens in `project.json`!)
   const appOutputs = [];
   for await (const out of applicationExecutor(
-    {
-      ...shopProjJson.targets.build.options,
-      outputHashing: 'all',
-    },
+    {},
     {
       root: dir,
       projectName: 'shop',
       targetName: 'build',
       configurationName: 'production',
       projectsConfigurations: { version: 2, projects: loadedWs.workspace.projects },
+      nxJsonConfiguration: loadedWs.workspace.nxJson,
       logger: silentLogger,
     },
   )) {
@@ -399,12 +470,13 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
   const mainJsFile = fs.readdirSync(shopBrowserDir).find((f) => /^main-.*\.js$/.test(f));
   assert.ok(mainJsFile);
   const mainJs = await readFile(path.join(shopBrowserDir, mainJsFile), 'utf8');
-  // Partial-Ivy `@acme/ui-kit` was linked into full Ivy (`Nx APF Badge` present, zero `ɵɵngDeclare`!)
+  // Partial-Ivy `@acme/ui-kit` + `@acme/ui-kit/button` were linked into full Ivy (`Nx APF Badge` + `acme-btn` present, zero `ɵɵngDeclare`!)
   assert.match(mainJs, /Nx Shop/);
   assert.match(mainJs, /Nx APF Badge/);
+  assert.match(mainJs, /acme-btn/);
   assert.doesNotMatch(mainJs, /ɵɵngDeclare/);
 
-  // 6. Execute `@ngrs/nx:dev-server` on `apps/shop` via Nx `ExecutorContext`!
+  // 6. Execute `@ngrs/nx:dev-server` on `apps/shop` via Nx `ExecutorContext` (resolving `{projectRoot}` + `nx.json` `targetDefaults` via `buildTarget`!)
   for await (const srv of devServerExecutor(
     { port: 0, watch: false, prebundle: false },
     {
@@ -413,13 +485,17 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
       targetName: 'serve',
       configurationName: 'development',
       projectsConfigurations: { version: 2, projects: loadedWs.workspace.projects },
+      nxJsonConfiguration: loadedWs.workspace.nxJson,
       logger: silentLogger,
     },
   )) {
     assert.equal(srv.success, true);
     const res = await fetch(srv.baseUrl);
     assert.equal(res.status, 200);
-    assert.match(await res.text(), /<shop-root><\/shop-root>/);
+    const html = await res.text();
+    assert.match(html, /<shop-root><\/shop-root>/);
+    assert.match(html, /<link\s+rel="stylesheet"\s+href="styles\.css"\s*>/i);
+    assert.doesNotMatch(html, /\/@fs\//);
     break;
   }
 });

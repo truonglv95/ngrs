@@ -2,6 +2,22 @@
 
 All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Angular CLI builders (`@ngrs/build`), and Nx plugin (`@ngrs/nx`) are documented in this file.
 
+## [0.3.9] - 2026-12-01
+
+### Added & Improved
+- **First-Class `@ngrs/nx` Monorepo Experience (`@ngrs/nx`, `@ngrs/build`)**:
+  - Added `ngrs-nx` CLI (`npx ngrs-nx init`, `build`, `serve`, `test`, `package`, `extract-i18n`) for zero-friction Nx setup alongside `npx nx add @ngrs/nx`.
+  - Updated `@ngrs/nx` `init` generator to preserve existing `jsdom` / `@types/jsdom`, pin exact `0.x` `@ngrs/nx` versions, add `vite` (`^8.3.8`) to `devDependencies`, invoke `@nx/devkit` `installPackagesTask`, migrate `@analogjs/vitest-angular:test`, and support optional `--migrate-karma` / `--migrate-jest` flags.
+  - Added `nx.json` `targetDefaults` merging and recursive `{projectRoot}`, `{projectName}`, `{workspaceRoot}` token interpolation across `resolveTargetOptions`, `normalizeApplicationOptions`, and `toArchitectContext`.
+  - Upgraded `@ngrs/nx:package` to discover, topologically sort, and build APF **secondary entry points** (`libs/ui/<subPath>/ng-package.json`), copy `ng-package.json` `assets`, and pass `lib.styleIncludePaths`.
+  - Aligned `@ngrs/nx` `package.json` (`vite: "^8.0.0"` peerDependency, optional `happy-dom` & `jsdom` peers) and `unit-test` executor/schema (`jsdom` support, `passWithNoTests`, `configFile`, `testFile`, `reportsDirectory`, `codeCoverage`).
+
+### Fixed
+- **Dev-Server Global Styles & `angular.json` `assets` Resolution (`@ngrs/build`, `@ngrs/compiler`, `@ngrs/vite`)**:
+  - Served injected global `styles` at `/<bundleName>.css` (`styles.css` by default) in `@ngrs/build:dev-server` instead of Vite `/@fs/<disk-root>/.../src/styles.scss`, matching `@angular/build` 1:1 so relative `@import` and `url(...)` paths resolve against web root (`/assets/...`) rather than bypassing `angular.json` `assets` middleware via `/@fs/`.
+  - Wired `assetMap` (`angular.json` `assets` web destination -> source path) and root-mapped asset directories (`public/`) into Rust `bundleGlobalStyle` (`napi/src/styles_pipeline.rs`) with virtual web-directory `url(...)` rebasing so `src/styles.scss` -> `@use 'global.scss'` (`_global.scss`) -> `@import 'assets/style.css'` resolves seamlessly in both `ng serve` and `ng build`.
+  - Added live CSS HMR (`css-update` on `/<bundleName>.css`) and `mtimeMs`-validated in-memory caching for global style bundles and all watched Sass/CSS partials in `@ngrs/build:dev-server`.
+
 ## [0.3.8] - 2026-12-01
 
 ### Fixed

@@ -2259,6 +2259,7 @@ pub struct GlobalStyleBundleOptions {
     pub include_paths: Option<Vec<String>>,
     pub minify: Option<bool>,
     pub remove_special_comments: Option<bool>,
+    pub asset_map: Option<HashMap<String, String>>,
 }
 
 /// Bundles one or more global `.scss`, `.sass`, or `.css` stylesheets (resolving `@use`, `@forward`,
@@ -2278,6 +2279,7 @@ pub fn bundle_global_style(
         include_paths: options.include_paths.unwrap_or_default(),
         minify: options.minify.unwrap_or(false),
         remove_special_comments: options.remove_special_comments.unwrap_or(true),
+        asset_map: options.asset_map.unwrap_or_default(),
     };
     styles_pipeline::bundle_global_style_native(&input).map_err(napi::Error::from_reason)
 }

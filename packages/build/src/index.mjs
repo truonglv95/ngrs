@@ -29,6 +29,7 @@ export {
 } from './proxy.mjs';
 export {
   findWorkspaceFile,
+  interpolateNxTokens,
   isSubDirectory,
   loadWorkspace,
   normalizeApplicationOptions,

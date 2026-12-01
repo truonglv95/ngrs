@@ -510,9 +510,22 @@ async function collectDevServerInitialStats(
         styles: { ...appOptions.optimization.styles, minify: false },
       },
     };
+    const styleState = statsOptions.globalStyleState ?? null;
+    let resolvedAssets = styleState?.resolvedAssets;
+    if (styleState && (!Array.isArray(resolvedAssets) || resolvedAssets.length === 0)) {
+      resolvedAssets = await resolveAssets(appOptions.assets, appOptions.workspaceRoot);
+      styleState.resolvedAssets = resolvedAssets;
+    }
     for (const styleBundle of appOptions.globalStyles) {
       try {
-        const css = await compileGlobalStyleBundle(styleBundle, devAppOpts, onStyleDiagnostics);
+        const loadedFiles = new Set();
+        const entryDirs = [];
+        const css = await compileGlobalStyleBundle(styleBundle, devAppOpts, onStyleDiagnostics, {
+          loadedFiles,
+          entryDirs,
+          resolvedAssets,
+        });
+        styleState?.storeBundle(styleBundle.name, css, loadedFiles);
         browserStats.push({
           initial: styleBundle.initial,
           stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(css, 'utf8'), '-'],
@@ -520,6 +533,7 @@ async function collectDevServerInitialStats(
           isGlobalStyle: true,
         });
       } catch (err) {
+        styleState?.invalidateBundle(styleBundle.name);
         if (statsOptions.styleErrors) {
           statsOptions.styleErrors.push(err instanceof Error ? err.message : String(err));
         }
@@ -646,7 +660,12 @@ function createAngularViteCustomLogger(logger, verbose = false, clearScreen = fa
   };
 }
 
-function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
+function createDevServerPlugin(
+  serveOptions,
+  appOptions,
+  extensions = {},
+  globalStyleState = null,
+) {
   const polyfillImports = appOptions.polyfills.map((spec) =>
     resolvePolyfillImportSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
   );
@@ -661,9 +680,14 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
 
   /** @type {Map<string, string>} urlPathname -> sourceAbsPath */
   let assetRouteMap = new Map();
+  let latestResolvedAssets = [];
 
   async function refreshAssetRoutes() {
     const entries = await resolveAssets(appOptions.assets, appOptions.workspaceRoot);
+    latestResolvedAssets = entries;
+    if (globalStyleState) {
+      globalStyleState.resolvedAssets = entries;
+    }
     const map = new Map();
     for (const item of entries) {
       const route = '/' + toPosixPath(item.destination).replace(/^\/+/, '');
@@ -772,13 +796,31 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
           const styleBundle = appOptions.globalStyles.find((b) => b.name === candidateStyleName);
           if (styleBundle) {
             try {
-              const css = await compileGlobalStyleBundle(styleBundle, {
-                ...appOptions,
-                optimization: {
-                  ...appOptions.optimization,
-                  styles: { ...appOptions.optimization.styles, minify: false },
-                },
-              });
+              let css = globalStyleState?.getFreshCss(styleBundle.name) ?? null;
+              if (css === null) {
+                if (!latestResolvedAssets.length && appOptions.assets?.length) {
+                  await refreshAssetRoutes();
+                }
+                const loadedFiles = new Set();
+                const entryDirs = [];
+                css = await compileGlobalStyleBundle(
+                  styleBundle,
+                  {
+                    ...appOptions,
+                    optimization: {
+                      ...appOptions.optimization,
+                      styles: { ...appOptions.optimization.styles, minify: false },
+                    },
+                  },
+                  undefined,
+                  {
+                    loadedFiles,
+                    entryDirs,
+                    resolvedAssets: globalStyleState?.resolvedAssets ?? latestResolvedAssets,
+                  },
+                );
+                globalStyleState?.storeBundle(styleBundle.name, css, loadedFiles, server);
+              }
               res.statusCode = 200;
               res.setHeader('Content-Type', 'text/css; charset=utf-8');
               res.setHeader('Cache-Control', 'no-cache');
@@ -887,16 +929,9 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
             const styleLinks = [];
             for (const styleBundle of appOptions.globalStyles) {
               if (!styleBundle.initial) continue;
-              for (const rawStyle of styleBundle.files) {
-                const absStyle = resolvePolyfillImportSpecifier(
-                  rawStyle,
-                  appOptions.workspaceRoot,
-                  appOptions.projectRoot,
-                );
-                styleLinks.push({
-                  href: `${basePrefix}/@fs/${encodeURI(toPosixPath(absStyle).replace(/^\/+/, ''))}`,
-                });
-              }
+              styleLinks.push({
+                href: `${styleBundle.name}.css`,
+              });
             }
 
             const scriptTags = [];
@@ -913,8 +948,9 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
               isModule: true,
             });
 
-            let html = transformIndexHtmlContent({
-              html: rawHtml,
+            let html = await server.transformIndexHtml(req.url, rawHtml, req.originalUrl);
+            html = transformIndexHtmlContent({
+              html,
               baseHref: appOptions.baseHref ?? serveOptions.servePath,
               deployUrl: appOptions.deployUrl,
               crossOrigin: appOptions.crossOrigin,
@@ -922,8 +958,6 @@ function createDevServerPlugin(serveOptions, appOptions, extensions = {}) {
               styles: styleLinks,
               scripts: scriptTags,
             });
-
-            html = await server.transformIndexHtml(req.url, html, req.originalUrl);
             if (typeof extensions.indexHtmlTransformer === 'function') {
               html = await extensions.indexHtmlTransformer(html);
             }
@@ -1034,6 +1068,94 @@ export async function startDevServer(
   let cachedTsconfigMappings = loadDevServerTsconfigPathMappings(
     appOptions.tsconfigPath || path.join(appOptions.workspaceRoot, 'tsconfig.app.json'),
   );
+
+  const globalStyleState = {
+    /** @type {Map<string, { css: string, mtimes: Map<string, number> }>} */
+    bundles: new Map(),
+    /** @type {Set<string>} */
+    watchedFiles: new Set(),
+    /** @type {Array<{ destination: string, source: string }>} */
+    resolvedAssets: [],
+    storeBundle(bundleName, css, loadedFiles, srv = activeViteServer) {
+      const mtimes = new Map();
+      const filesToWatch = [];
+      for (const rawPath of loadedFiles || []) {
+        const abs = path.resolve(rawPath);
+        try {
+          const st = fs.statSync(abs);
+          mtimes.set(abs, st.mtimeMs);
+        } catch {
+          // Ignore transient stat race
+        }
+        const posixAbs = toPosixPath(abs);
+        if (!this.watchedFiles.has(posixAbs)) {
+          this.watchedFiles.add(posixAbs);
+          filesToWatch.push(abs);
+        }
+        try {
+          const canon = toPosixPath(fs.realpathSync(abs));
+          this.watchedFiles.add(canon);
+        } catch {
+          // Ignore missing realpath
+        }
+      }
+      this.bundles.set(bundleName, { css, mtimes });
+      if (filesToWatch.length > 0 && typeof srv?.watcher?.add === 'function') {
+        srv.watcher.add(filesToWatch);
+      }
+    },
+    invalidateBundle(bundleName) {
+      this.bundles.delete(bundleName);
+    },
+    getFreshCss(bundleName) {
+      const entry = this.bundles.get(bundleName);
+      if (!entry) return null;
+      for (const [abs, savedMtime] of entry.mtimes.entries()) {
+        try {
+          if (fs.statSync(abs).mtimeMs !== savedMtime) {
+            return null;
+          }
+        } catch {
+          return null;
+        }
+      }
+      return entry.css;
+    },
+    touchesFile(filePath) {
+      if (!filePath || this.watchedFiles.size === 0) return false;
+      const norm = toPosixPath(path.resolve(filePath));
+      if (this.watchedFiles.has(norm)) return true;
+      try {
+        return this.watchedFiles.has(toPosixPath(fs.realpathSync(filePath)));
+      } catch {
+        return false;
+      }
+    },
+  };
+
+  const sendGlobalStyleHmrUpdate = () => {
+    if (!activeViteServer?.ws) return;
+    if (serveOptions.hmr !== false) {
+      const timestamp = Date.now();
+      const basePrefix = (activeViteServer.config.base || '/').replace(/\/+$/, '');
+      const updates = appOptions.globalStyles
+        .filter((b) => b.initial)
+        .map((b) => {
+          const cssPath = `${basePrefix}/${b.name}.css`;
+          return {
+            type: 'css-update',
+            timestamp,
+            path: cssPath,
+            acceptedPath: cssPath,
+          };
+        });
+      if (updates.length > 0) {
+        activeViteServer.ws.send({ type: 'update', updates });
+      }
+    } else if (serveOptions.liveReload !== false) {
+      activeViteServer.ws.send({ type: 'full-reload', path: '*' });
+    }
+  };
 
   const updateBaselineStats = (stats) => {
     previousChunkHashes = new Map(stats.map((s) => [s.stats[0], s.hash]));
@@ -1176,7 +1298,7 @@ export async function startDevServer(
           exclude: prebundleExclude.length > 0 ? prebundleExclude : undefined,
         },
         plugins: [
-          createDevServerPlugin(serveOptions, appOptions, extensions),
+          createDevServerPlugin(serveOptions, appOptions, extensions, globalStyleState),
           ...angular({
             tsconfig: appOptions.tsconfigPath,
             workspaceRoot: appOptions.workspaceRoot,
@@ -1241,6 +1363,7 @@ export async function startDevServer(
                     tsconfigMappings: cachedTsconfigMappings,
                     polyfillPkgBytesCache,
                     styleErrors,
+                    globalStyleState,
                   },
                 );
                 if (styleErrors.length > 0) {
@@ -1273,8 +1396,13 @@ export async function startDevServer(
                 return null;
               }
 
+              const touchesGlobalStyles =
+                Boolean(event.alsoUpdatedGlobalStyles) || globalStyleState.touchesFile(event.file);
+              if (touchesGlobalStyles) {
+                event.alsoUpdatedGlobalStyles = true;
+              }
               const needFreshGlobalStyles =
-                !serverAnnounced || Boolean(event.alsoUpdatedGlobalStyles) || !cachedGlobalStyleStats;
+                !serverAnnounced || touchesGlobalStyles || !cachedGlobalStyleStats;
               if (needFreshGlobalStyles) {
                 globalStyleDiagnostics = [];
               }
@@ -1286,6 +1414,7 @@ export async function startDevServer(
                   tsconfigMappings: cachedTsconfigMappings,
                   polyfillPkgBytesCache,
                   cachedGlobalStyleStats: needFreshGlobalStyles ? null : cachedGlobalStyleStats,
+                  globalStyleState,
                 },
               );
               if (!serverAnnounced) {
@@ -1376,6 +1505,7 @@ export async function startDevServer(
                 }
                 logger.info('Component update sent to client(s).');
                 if (event.alsoUpdatedGlobalStyles) {
+                  sendGlobalStyleHmrUpdate();
                   logger.info('Stylesheet update sent to client(s).');
                 }
                 extensions?._onWatchBuildResult?.({
@@ -1448,6 +1578,7 @@ export async function startDevServer(
                   hadError = false;
                   activeViteServer.ws.send({ type: 'update', updates: [] });
                 }
+                sendGlobalStyleHmrUpdate();
                 logger.info('Stylesheet update sent to client(s).');
                 extensions?._onWatchBuildResult?.({
                   success: true,
@@ -1548,6 +1679,7 @@ export async function startDevServer(
       });
 
       await viteServer.listen();
+      activeViteServer = viteServer;
       const hasInitError = (initialDiagnostics || []).some((d) => d.category === 'error');
       let stats = [];
       if (!hasInitError) {
@@ -1558,6 +1690,7 @@ export async function startDevServer(
           {
             tsconfigMappings: cachedTsconfigMappings,
             polyfillPkgBytesCache,
+            globalStyleState,
           },
         );
       } else {
@@ -1571,7 +1704,19 @@ export async function startDevServer(
         };
         for (const styleBundle of appOptions.globalStyles) {
           try {
-            await compileGlobalStyleBundle(styleBundle, devAppOpts, recordGlobalStyleDiags);
+            const loadedFiles = new Set();
+            const entryDirs = [];
+            const css = await compileGlobalStyleBundle(
+              styleBundle,
+              devAppOpts,
+              recordGlobalStyleDiags,
+              {
+                loadedFiles,
+                entryDirs,
+                resolvedAssets: globalStyleState.resolvedAssets,
+              },
+            );
+            globalStyleState.storeBundle(styleBundle.name, css, loadedFiles, viteServer);
           } catch {
             // Ignore missing/invalid style error during failed initial compile
           }

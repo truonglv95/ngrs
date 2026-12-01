@@ -209,6 +209,7 @@ export interface GlobalStyleBundleOptions {
   includePaths?: Array<string>
   minify?: boolean
   removeSpecialComments?: boolean
+  assetMap?: Record<string, string>
 }
 
 /** Output of [`extract_i18n_from_template`]. */

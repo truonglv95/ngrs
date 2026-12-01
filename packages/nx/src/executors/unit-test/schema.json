@@ -1,26 +1,46 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema",
   "title": "@ngrs/nx Unit-Test Executor Schema",
-  "description": "Run Vitest unit tests for an Nx Angular application or library.",
+  "description": "Run Vitest unit tests for an Nx Angular application or library (compatible with @angular/build:unit-test, @nx/vite:test, and @analogjs/vitest-angular:test).",
   "type": "object",
   "properties": {
     "tsConfig": { "type": "string" },
     "buildTarget": { "type": "string" },
+    "configFile": { "type": "string" },
+    "runnerConfig": {
+      "oneOf": [{ "type": "boolean" }, { "type": "string" }]
+    },
     "environment": {
       "type": "string",
-      "enum": ["happy-dom", "node"],
-      "default": "happy-dom"
+      "description": "Vitest execution environment (auto-detects 'happy-dom' or 'jsdom' from package.json when omitted; also supports 'node' or custom environments)."
     },
     "include": { "type": "array", "items": { "type": "string" } },
     "exclude": { "type": "array", "items": { "type": "string" } },
+    "testFile": { "type": "string" },
+    "testFiles": { "type": "array", "items": { "type": "string" } },
     "filter": { "type": "string" },
+    "testNamePattern": { "type": "string" },
     "watch": { "type": "boolean" },
-    "coverage": { "type": "boolean", "default": false },
+    "coverage": { "type": "boolean" },
+    "codeCoverage": { "type": "boolean" },
+    "reportsDirectory": { "type": "string" },
+    "coverageReporters": { "type": "array" },
+    "coverageInclude": { "type": "array", "items": { "type": "string" } },
+    "coverageExclude": { "type": "array", "items": { "type": "string" } },
+    "coverageThresholds": { "type": "object" },
     "reporters": { "type": "array" },
+    "outputFile": { "type": "string" },
+    "passWithNoTests": { "type": "boolean" },
+    "isolate": { "type": "boolean" },
     "providersFile": { "type": "string" },
     "setupFiles": { "type": "array", "items": { "type": "string" } },
     "polyfills": { "type": "array", "items": { "type": "string" } },
-    "listTests": { "type": "boolean", "default": false }
+    "browsers": { "type": "array", "items": { "type": "string" } },
+    "headless": { "type": "boolean" },
+    "ui": { "type": "boolean" },
+    "listTests": { "type": "boolean" },
+    "progress": { "type": "boolean" },
+    "debug": { "type": "boolean" }
   },
   "additionalProperties": true
 }

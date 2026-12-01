@@ -796,10 +796,11 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
     assert.match(indexHtml, /\/@ngrs\/entry\.js/);
     assert.match(indexHtml, /\/@ngrs\/scripts\/scripts\.js/);
 
-    // 1b. Fetch injected `<link rel="stylesheet" href=".../src/styles.scss">` with `Accept: text/css`
-    // (exact browser behavior after `ng new` + `ng add @ngrs/build` WITHOUT `sass` or `sass-embedded`!)
-    const styleHrefMatch = indexHtml.match(/<link\s+rel="stylesheet"\s+href="([^"]+styles\.scss)"/i);
-    assert.ok(styleHrefMatch, `Expected styles.scss <link> in index.html:\n${indexHtml}`);
+    // 1b. Fetch injected `<link rel="stylesheet" href="styles.css">` with `Accept: text/css`
+    // (served at root `/styles.css` 1:1 with `@angular/build`, NEVER via `/@fs/.../src/styles.scss`!)
+    assert.doesNotMatch(indexHtml, /\/@fs\/[^"]*styles\.scss/i);
+    const styleHrefMatch = indexHtml.match(/<link\s+rel="stylesheet"\s+href="([^"]*styles\.css)"/i);
+    assert.ok(styleHrefMatch, `Expected styles.css <link> in index.html:\n${indexHtml}`);
     const styleUrl = new URL(styleHrefMatch[1], srv.baseUrl).href;
     const globalStyleRes1 = await fetch(styleUrl, {
       headers: { Accept: 'text/css,*/*;q=0.1' },
@@ -940,11 +941,11 @@ test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compil
         typeof e === 'object' &&
         e.type === 'update' &&
         Array.isArray(e.updates) &&
-        e.updates.some((u) => u.type === 'css-update' && u.path.includes('styles.scss')),
+        e.updates.some((u) => u.type === 'css-update' && u.path === '/styles.css'),
     );
     assert.ok(
       cssHmrUpdates.length >= 1,
-      `Expected Vite css-update HMR event for global styles.scss when shared _vars.scss changes, got: ${JSON.stringify(hmrEvents)}`,
+      `Expected Vite css-update HMR event for /styles.css when shared _vars.scss changes, got: ${JSON.stringify(hmrEvents)}`,
     );
 
     const globalStyleRes2 = await fetch(`${styleUrl}?t=${Date.now()}`, {
@@ -2151,4 +2152,94 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
       'Class body executable source-map lines must match @angular/compiler-cli 1:1',
     );
   }
+});
+
+test('Dev-server & buildApplication serve global styles at /styles.css (zero /@fs/) with @use global.scss (_global.scss) + angular.json assets/style.css', async (t) => {
+  const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-dev-global-assets-'));
+  t.after(() => rm(appDir, { recursive: true, force: true }));
+
+  await createAngularWorkspaceFixture(appDir);
+  await mkdir(path.join(appDir, 'public', 'assets', 'images'), { recursive: true });
+  await writeFile(path.join(appDir, 'public', 'assets', 'images', 'hero.png'), 'FAKE_PNG_DATA');
+  await writeFile(
+    path.join(appDir, 'public', 'assets', 'style.css'),
+    `:root { --asset-accent: #0a58ca; }\n.asset-hero { background-image: url('./images/hero.png'); color: #00aa55; }\n`,
+  );
+  await writeFile(
+    path.join(appDir, 'src', '_global.scss'),
+    `@import 'assets/style.css';\nhtml, body { margin: 0; background-color: #f4f7fb; }\n`,
+  );
+  await writeFile(
+    path.join(appDir, 'src', 'styles.scss'),
+    `@use 'global.scss';\napp-root { display: block; }\n`,
+  );
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  const ac = new AbortController();
+  const serveGen = serveApplication(
+    { port: 0, host: '127.0.0.1' },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'serve' },
+      logger: silentLogger,
+    },
+    { signal: ac.signal },
+  );
+
+  try {
+    const { value: srv } = await serveGen.next();
+    assert.equal(srv?.success, true);
+
+    const htmlRes = await fetch(srv.baseUrl);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.doesNotMatch(html, /\/@fs\//, `Dev index.html must not serve styles via Vite /@fs/:\n${html}`);
+    assert.match(html, /<link\s+rel="stylesheet"\s+href="styles\.css"\s*>/i);
+
+    // `/styles.css` inlines `_global.scss` + `assets/style.css` and rebases `./images/hero.png` -> `./assets/images/hero.png`
+    const stylesRes = await fetch(new URL('styles.css', srv.baseUrl));
+    assert.equal(stylesRes.status, 200);
+    const stylesText = await stylesRes.text();
+    assert.doesNotMatch(stylesText, /@import\b/);
+    assert.match(stylesText, /\.asset-hero\s*\{/);
+    assert.match(stylesText, /#00aa55/);
+    assert.match(stylesText, /\.\/assets\/images\/hero\.png/);
+
+    // Direct asset route `/assets/style.css` and `/assets/images/hero.png` are also served from `angular.json` `assets`
+    const assetCssRes = await fetch(new URL('assets/style.css', srv.baseUrl));
+    assert.equal(assetCssRes.status, 200);
+    assert.match(await assetCssRes.text(), /\.asset-hero/);
+    const heroImgRes = await fetch(new URL('assets/images/hero.png', srv.baseUrl));
+    assert.equal(heroImgRes.status, 200);
+    assert.equal(await heroImgRes.text(), 'FAKE_PNG_DATA');
+
+    // Editing `_global.scss` updates `/styles.css` immediately on next request
+    await writeFile(
+      path.join(appDir, 'src', '_global.scss'),
+      `@import 'assets/style.css';\nhtml, body { margin: 0; background-color: #112233; }\n`,
+    );
+    const updatedStylesRes = await fetch(new URL(`styles.css?t=${Date.now()}`, srv.baseUrl));
+    assert.equal(updatedStylesRes.status, 200);
+    assert.match(await updatedStylesRes.text(), /#112233/);
+  } finally {
+    ac.abort();
+    await serveGen.return?.();
+  }
+
+  // Production `buildApplication` also bundles `assets/style.css` + `_global.scss` and inlines critical rules
+  const buildOuts = [];
+  for await (const out of buildApplication(
+    { configuration: 'production' },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'build', configuration: 'production' },
+      logger: silentLogger,
+    },
+  )) {
+    buildOuts.push(out);
+  }
+  assert.equal(buildOuts[0]?.success, true);
+  const prodHtml = await readFile(path.join(appDir, 'dist', 'modern-app', 'browser', 'index.html'), 'utf8');
+  assert.match(prodHtml, /<style>.*--asset-accent:#0a58ca.*<\/style>/s);
+  assert.match(prodHtml, /<style>.*background-color:#(?:123|112233).*<\/style>/s);
 });

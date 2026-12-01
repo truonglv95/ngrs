@@ -6,6 +6,8 @@
   "properties": {
     "browser": { "type": "string" },
     "main": { "type": "string" },
+    "server": { "type": "string" },
+    "ssr": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
     "tsConfig": { "type": "string" },
     "outputPath": {
       "oneOf": [{ "type": "string" }, { "type": "object" }]
@@ -16,6 +18,8 @@
     "polyfills": {
       "oneOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "string" }]
     },
+    "inlineStyleLanguage": { "type": "string" },
+    "stylePreprocessorOptions": { "type": "object" },
     "assets": { "type": "array" },
     "styles": { "type": "array" },
     "scripts": { "type": "array" },
@@ -24,7 +28,20 @@
     "sourceMap": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
     "outputHashing": { "type": "string" },
     "budgets": { "type": "array" },
+    "aot": { "type": "boolean" },
+    "baseHref": { "type": "string" },
+    "deployUrl": { "type": "string" },
+    "define": { "type": "object" },
+    "externalDependencies": { "type": "array", "items": { "type": "string" } },
+    "namedChunks": { "type": "boolean" },
+    "subresourceIntegrity": { "type": "boolean" },
+    "crossOrigin": { "type": "string" },
+    "extractLicenses": { "type": "boolean" },
+    "deleteOutputPath": { "type": "boolean" },
+    "clean": { "type": "boolean" },
+    "statsJson": { "type": "boolean" },
     "watch": { "type": "boolean" },
+    "poll": { "type": "number" },
     "verbose": { "type": "boolean" },
     "progress": { "type": "boolean" }
   },

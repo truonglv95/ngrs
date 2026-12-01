@@ -451,16 +451,38 @@ export async function compileGlobalStyleBundle(
       entryDirs?.push(path.dirname(absFile));
       localLoadedFiles.add(absFile);
     }
+    const mergedIncludePaths = [...(appOptions.stylePreprocessorOptions?.includePaths || [])];
+    for (const assetCfg of appOptions.assets || []) {
+      if (assetCfg && typeof assetCfg.input === 'string' && !assetCfg.output) {
+        const absInput = path.resolve(appOptions.workspaceRoot, assetCfg.input);
+        if (!mergedIncludePaths.includes(absInput)) {
+          mergedIncludePaths.push(absInput);
+        }
+      }
+    }
+    const assetMap = {};
+    const resolvedAssets = styleContext?.resolvedAssets;
+    if (Array.isArray(resolvedAssets)) {
+      for (const item of resolvedAssets) {
+        if (item?.destination && item?.source) {
+          const cleanDest = toPosixPath(item.destination).replace(/^\/+/, '');
+          if (cleanDest) {
+            assetMap[cleanDest] = item.source;
+          }
+        }
+      }
+    }
     try {
       const nativeRes = nativeBundleGlobalStyle(bundle.files, {
         workspaceRoot: appOptions.workspaceRoot,
         projectRoot: appOptions.projectRoot,
         projectSourceRoot: appOptions.projectSourceRoot,
-        includePaths: appOptions.stylePreprocessorOptions?.includePaths || [],
+        includePaths: mergedIncludePaths,
         minify: Boolean(appOptions.optimization?.styles?.minify),
         removeSpecialComments: Boolean(
           appOptions.optimization?.styles?.removeSpecialComments ?? true,
         ),
+        assetMap,
       });
       if (Array.isArray(nativeRes.loadedFiles)) {
         for (const lf of nativeRes.loadedFiles) {
@@ -1619,14 +1641,18 @@ export async function executeApplicationBuild(
           loadedFiles: new Set(),
           entryDirs: [],
         }));
-        const prebuildGlobalStylesPromise = Promise.all(
-          appOptions.globalStyles.map((styleBundle, idx) =>
-            compileGlobalStyleBundle(
-              styleBundle,
-              appOptions,
-              recordDiagnostics,
-              styleContexts[idx],
-            ),
+        const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
+        const prebuildGlobalStylesPromise = prebuildAssetsPromise.then((resolvedAssetFiles) =>
+          Promise.all(
+            appOptions.globalStyles.map((styleBundle, idx) => {
+              styleContexts[idx].resolvedAssets = resolvedAssetFiles;
+              return compileGlobalStyleBundle(
+                styleBundle,
+                appOptions,
+                recordDiagnostics,
+                styleContexts[idx],
+              );
+            }),
           ),
         );
         const prebuildGlobalScriptsPromise = Promise.all(
@@ -1634,7 +1660,6 @@ export async function executeApplicationBuild(
             compileGlobalScriptBundle(scriptBundle, appOptions),
           ),
         );
-        const prebuildAssetsPromise = resolveAssets(appOptions.assets, appOptions.workspaceRoot);
         prebuildGlobalStylesPromise.catch(() => {});
         prebuildGlobalScriptsPromise.catch(() => {});
         prebuildAssetsPromise.catch(() => {});
@@ -1890,7 +1915,7 @@ export async function executeApplicationBuild(
           css = await rewriteAndCollectCssMediaAssets({
             css,
             targetCssFileName: provisionalName,
-            candidateDirs: [...(styleContexts[i]?.entryDirs || []), ...loadedDirs],
+            candidateDirs: [...(styleContexts[i]?.entryDirs || []), ...loadedDirs, browserOutDir],
             appOptions,
             mediaSubdir: outputOptions.media,
             hashMedia,
@@ -2317,26 +2342,35 @@ export async function* buildApplication(options = {}, context = {}, extensions) 
   const requestedConfig = context?.target?.configuration || effectiveOptions.configuration;
   delete effectiveOptions.configuration;
 
-  if (!effectiveOptions.tsConfig && loadedWorkspace) {
-    const targets =
-      loadedWorkspace.projects?.[projectName]?.architect ||
-      loadedWorkspace.projects?.[projectName]?.targets ||
-      {};
+  if (!effectiveOptions.tsConfig) {
     const targetName = context?.target?.target || 'build';
-    if (targets[targetName]) {
-      const workspaceTargetOpts = resolveTargetOptions(
-        loadedWorkspace,
-        {
-          project: projectName,
-          target: targetName,
-          ...(requestedConfig ? { configuration: requestedConfig } : {}),
-        },
-        'production',
-      );
-      effectiveOptions = {
-        ...workspaceTargetOpts,
-        ...effectiveOptions,
-      };
+    const targetSpec = {
+      project: projectName,
+      target: targetName,
+      ...(requestedConfig ? { configuration: requestedConfig } : {}),
+    };
+    if (loadedWorkspace) {
+      const targets =
+        loadedWorkspace.projects?.[projectName]?.architect ||
+        loadedWorkspace.projects?.[projectName]?.targets ||
+        {};
+      if (targets[targetName]) {
+        const workspaceTargetOpts = resolveTargetOptions(loadedWorkspace, targetSpec, 'production');
+        effectiveOptions = {
+          ...workspaceTargetOpts,
+          ...effectiveOptions,
+        };
+      }
+    } else if (typeof context?.getTargetOptions === 'function') {
+      try {
+        const ctxTargetOpts = (await context.getTargetOptions(targetSpec)) || {};
+        effectiveOptions = {
+          ...ctxTargetOpts,
+          ...effectiveOptions,
+        };
+      } catch {
+        // Ignore missing target on custom mock contexts
+      }
     }
   }
 

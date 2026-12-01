@@ -13,6 +13,21 @@
       "type": "boolean",
       "default": true,
       "description": "Register '@ngrs/nx/plugin' in nx.json plugins array for automatic cache outputs inference."
+    },
+    "migrateKarma": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also migrate '@angular-devkit/build-angular:karma' targets to '@ngrs/nx:unit-test'."
+    },
+    "migrateJest": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also migrate '@nx/jest:jest' targets on Angular projects to '@ngrs/nx:unit-test'."
+    },
+    "skipInstall": {
+      "type": "boolean",
+      "default": false,
+      "description": "Skip running package manager install after updating package.json."
     }
   },
   "additionalProperties": true

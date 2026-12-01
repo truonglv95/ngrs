@@ -2530,7 +2530,7 @@ export function angularCompilerPlugin(options = {}) {
             },
           );
           await options.onDevServerUpdate?.(styleEvent, prepared);
-          if (styleEvent.hasErrors) {
+          if (styleEvent.hasErrors || options.devServerControlsReload) {
             return [];
           }
         }

@@ -26,6 +26,7 @@ const NX_EXECUTOR_MIGRATIONS = Object.freeze({
   // Unit-test (Vitest)
   '@nx/angular:unit-test': '@ngrs/nx:unit-test',
   '@angular/build:unit-test': '@ngrs/nx:unit-test',
+  '@analogjs/vitest-angular:test': '@ngrs/nx:unit-test',
   // Buildable/Publishable Angular libraries
   '@nx/angular:package': '@ngrs/nx:package',
   '@nx/angular:ng-packagr-lite': '@ngrs/nx:package',
@@ -45,7 +46,7 @@ const IGNORE_DIRS = new Set([
   '_submodules',
 ]);
 
-function migrateProjectJsonText(rawText, defaultProjectName, requestedProject) {
+function migrateProjectJsonText(rawText, defaultProjectName, requestedProject, options = {}) {
   const parsed = parse(rawText, [], { allowTrailingComma: true });
   if (!parsed || typeof parsed !== 'object') {
     return { updatedText: rawText, changed: false, updates: [] };
@@ -56,6 +57,9 @@ function migrateProjectJsonText(rawText, defaultProjectName, requestedProject) {
     return { updatedText: rawText, changed: false, updates: [] };
   }
 
+  const hasAngularTag =
+    Array.isArray(parsed.tags) && parsed.tags.some((t) => String(t).includes('angular'));
+
   // Detect whether this Nx project is an Angular project (either via angular tags/executors or tsconfig)
   let updatedText = rawText;
   const updates = [];
@@ -64,16 +68,19 @@ function migrateProjectJsonText(rawText, defaultProjectName, requestedProject) {
     const targetsObj = parsed[sectionKey];
     if (!targetsObj || typeof targetsObj !== 'object') continue;
 
-    const hasAngularSibling = Object.values(targetsObj).some((t) => {
-      const ex = t && (t.executor || t.builder);
-      return (
-        typeof ex === 'string' &&
-        (ex.startsWith('@nx/angular:') ||
-          ex.startsWith('@angular/') ||
-          ex.startsWith('@angular-devkit/') ||
-          ex.startsWith('@ngrs/'))
-      );
-    });
+    const hasAngularSibling =
+      hasAngularTag ||
+      Object.values(targetsObj).some((t) => {
+        const ex = t && (t.executor || t.builder);
+        return (
+          typeof ex === 'string' &&
+          (ex.startsWith('@nx/angular:') ||
+            ex.startsWith('@angular/') ||
+            ex.startsWith('@angular-devkit/') ||
+            ex.startsWith('@analogjs/') ||
+            ex.startsWith('@ngrs/'))
+        );
+      });
 
     for (const [targetName, targetDef] of Object.entries(targetsObj)) {
       if (!targetDef || typeof targetDef !== 'object') continue;
@@ -84,6 +91,16 @@ function migrateProjectJsonText(rawText, defaultProjectName, requestedProject) {
 
       let nextExecutor = NX_EXECUTOR_MIGRATIONS[current];
       if (!nextExecutor && current === '@nx/vite:test' && hasAngularSibling) {
+        nextExecutor = '@ngrs/nx:unit-test';
+      }
+      if (
+        !nextExecutor &&
+        options.migrateKarma &&
+        (current === '@angular-devkit/build-angular:karma' || current === '@angular/build:karma')
+      ) {
+        nextExecutor = '@ngrs/nx:unit-test';
+      }
+      if (!nextExecutor && options.migrateJest && current === '@nx/jest:jest' && hasAngularSibling) {
         nextExecutor = '@ngrs/nx:unit-test';
       }
       if (!nextExecutor) continue;
@@ -274,54 +291,108 @@ function collectProjectJsonPathsInTree(tree) {
   return found.sort();
 }
 
-const HAPPY_DOM_VERSION = '^20.0.0';
-const ownPkg = require('../../../package.json');
-const NGRS_NX_VERSION = `^${ownPkg.version}`;
+const { createRequire } = require('node:module');
 
-function migratePackageJsonForHappyDom(rawPkgText) {
+const HAPPY_DOM_VERSION = '^20.0.0';
+const VITE_VERSION = '^8.3.8';
+const ownPkg = require('../../../package.json');
+const IS_ZERO_MAJOR = String(ownPkg.version).startsWith('0.');
+const NGRS_NX_VERSION = IS_ZERO_MAJOR ? ownPkg.version : `^${ownPkg.version}`;
+
+function isViteEightCompatibleRange(spec) {
+  if (typeof spec !== 'string') {
+    return false;
+  }
+  const trimmed = spec.trim();
+  return (
+    /^(?:[~^]|>=?\s*)?8(?:\.|$|\s)/.test(trimmed) ||
+    trimmed === 'latest' ||
+    trimmed === '*' ||
+    trimmed.startsWith('workspace:') ||
+    trimmed.startsWith('catalog:')
+  );
+}
+
+function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
   const pkg = parse(rawPkgText, [], { allowTrailingComma: true });
   if (!pkg || typeof pkg !== 'object') {
-    return { updatedText: rawPkgText, changed: false, updates: [] };
+    return {
+      updatedText: rawPkgText,
+      changed: false,
+      updates: [],
+      addedNgrsNx: false,
+      pinnedNgrsNx: false,
+      addedVite: false,
+      addedHappyDom: false,
+      keptJsdom: false,
+    };
   }
 
   let updatedText = rawPkgText;
   const updates = [];
+  let addedNgrsNx = false;
+  let pinnedNgrsNx = false;
+  let addedVite = false;
+  let addedHappyDom = false;
 
-  for (const section of ['devDependencies', 'dependencies']) {
-    if (pkg[section] && typeof pkg[section] === 'object') {
-      for (const legacyPkg of ['jsdom', '@types/jsdom']) {
-        if (legacyPkg in pkg[section]) {
-          const edits = modify(updatedText, [section, legacyPkg], undefined, {
-            formattingOptions: { tabSize: 2, insertSpaces: true },
-          });
-          updatedText = applyEdits(updatedText, edits);
-          updates.push({ packageJson: 'remove', dependency: legacyPkg });
-        }
-      }
-    }
-  }
+  const ensureNgrsNx = options.ensureNgrsNx !== false;
+  const inDevDeps = Boolean(pkg.devDependencies && '@ngrs/nx' in pkg.devDependencies);
+  const inDeps = Boolean(pkg.dependencies && '@ngrs/nx' in pkg.dependencies);
+  const hasNgrsNx = inDevDeps || inDeps;
 
-  const hasNgrsNx =
-    (pkg.devDependencies && '@ngrs/nx' in pkg.devDependencies) ||
-    (pkg.dependencies && '@ngrs/nx' in pkg.dependencies);
-
-  if (!hasNgrsNx) {
+  if (ensureNgrsNx && !hasNgrsNx) {
     const edits = modify(updatedText, ['devDependencies', '@ngrs/nx'], NGRS_NX_VERSION, {
       formattingOptions: { tabSize: 2, insertSpaces: true },
     });
     updatedText = applyEdits(updatedText, edits);
+    addedNgrsNx = true;
     updates.push({ packageJson: 'add', dependency: '@ngrs/nx', version: NGRS_NX_VERSION });
+  } else if (ensureNgrsNx && IS_ZERO_MAJOR && hasNgrsNx) {
+    const section = inDevDeps ? 'devDependencies' : 'dependencies';
+    const existingRange = String(pkg[section]['@ngrs/nx'] || '').trim();
+    if (/^[~^]0\.\d+\.\d+/.test(existingRange)) {
+      const stripped = existingRange.slice(1);
+      const exactVer = stripped === ownPkg.version ? NGRS_NX_VERSION : stripped;
+      const edits = modify(updatedText, [section, '@ngrs/nx'], exactVer, {
+        formattingOptions: { tabSize: 2, insertSpaces: true },
+      });
+      updatedText = applyEdits(updatedText, edits);
+      pinnedNgrsNx = true;
+      updates.push({ packageJson: 'pin', dependency: '@ngrs/nx', version: exactVer });
+    }
+  }
+
+  const ensureVite = options.ensureVite !== false;
+  if (ensureVite) {
+    const existingVite =
+      (pkg.devDependencies && pkg.devDependencies.vite) ||
+      (pkg.dependencies && pkg.dependencies.vite);
+    if (!existingVite || !isViteEightCompatibleRange(existingVite)) {
+      const targetViteSection =
+        pkg.dependencies && 'vite' in pkg.dependencies ? 'dependencies' : 'devDependencies';
+      const edits = modify(updatedText, [targetViteSection, 'vite'], VITE_VERSION, {
+        formattingOptions: { tabSize: 2, insertSpaces: true },
+      });
+      updatedText = applyEdits(updatedText, edits);
+      addedVite = true;
+      updates.push({ packageJson: 'add', dependency: 'vite', version: VITE_VERSION });
+    }
   }
 
   const hasHappyDom =
     (pkg.devDependencies && 'happy-dom' in pkg.devDependencies) ||
     (pkg.dependencies && 'happy-dom' in pkg.dependencies);
+  const hasJsdom =
+    (pkg.devDependencies && 'jsdom' in pkg.devDependencies) ||
+    (pkg.dependencies && 'jsdom' in pkg.dependencies);
 
-  if (!hasHappyDom) {
+  // Preserve `jsdom` / `@types/jsdom` when already declared; only add `happy-dom` when neither DOM package exists
+  if (!hasHappyDom && !hasJsdom) {
     const edits = modify(updatedText, ['devDependencies', 'happy-dom'], HAPPY_DOM_VERSION, {
       formattingOptions: { tabSize: 2, insertSpaces: true },
     });
     updatedText = applyEdits(updatedText, edits);
+    addedHappyDom = true;
     updates.push({ packageJson: 'add', dependency: 'happy-dom', version: HAPPY_DOM_VERSION });
   }
 
@@ -329,19 +400,26 @@ function migratePackageJsonForHappyDom(rawPkgText) {
     updatedText,
     changed: updatedText !== rawPkgText,
     updates,
+    addedNgrsNx,
+    pinnedNgrsNx,
+    addedVite,
+    addedHappyDom,
+    keptJsdom: Boolean(hasJsdom && !hasHappyDom),
   };
 }
 
 function executeInitOnTree(tree, options = {}, logger) {
   const allUpdates = [];
+  let packageJsonChanged = false;
 
-  // 0. Update root `package.json` (`happy-dom` in devDependencies, prune legacy `jsdom`)
+  // 0. Update root `package.json` (`@ngrs/nx` exact pin, `vite: "^8.3.8"`, preserve `jsdom` or add `happy-dom`)
   const pkgFile = readTreeFile(tree, 'package.json');
   if (pkgFile) {
-    const pkgRes = migratePackageJsonForHappyDom(pkgFile.text);
+    const pkgRes = migratePackageJsonForHappyDom(pkgFile.text, options);
     if (pkgRes.changed) {
       writeTreeFile(tree, pkgFile.key, pkgRes.updatedText);
       allUpdates.push(...pkgRes.updates);
+      packageJsonChanged = true;
     }
   }
 
@@ -371,7 +449,7 @@ function executeInitOnTree(tree, options = {}, logger) {
     const fileEntry = readTreeFile(tree, projPath);
     if (!fileEntry) continue;
     const defaultName = path.posix.basename(path.posix.dirname(projPath.replace(/^\/+/, '')));
-    const res = migrateProjectJsonText(fileEntry.text, defaultName, options.project);
+    const res = migrateProjectJsonText(fileEntry.text, defaultName, options.project, options);
     if (res.changed) {
       writeTreeFile(tree, fileEntry.key, res.updatedText);
       allUpdates.push(...res.updates);
@@ -381,7 +459,50 @@ function executeInitOnTree(tree, options = {}, logger) {
     }
   }
 
-  return allUpdates;
+  return { updates: allUpdates, packageJsonChanged };
+}
+
+function tryResolveNxInstallPackagesTask(tree) {
+  const roots = [tree?.root, process.cwd()].filter(Boolean);
+  for (const root of roots) {
+    try {
+      const req = createRequire(path.join(path.resolve(root), 'package.json'));
+      const devkit = req('@nx/devkit');
+      if (typeof devkit?.installPackagesTask === 'function') {
+        return devkit.installPackagesTask;
+      }
+    } catch {
+      // Try next root
+    }
+  }
+  try {
+    const devkit = require('@nx/devkit');
+    if (typeof devkit?.installPackagesTask === 'function') {
+      return devkit.installPackagesTask;
+    }
+  } catch {
+    // Optional in standalone tests
+  }
+  return null;
+}
+
+function tryScheduleAngularInstallTask(context) {
+  if (typeof context?.addTask !== 'function') return;
+  const loaders = [
+    () => createRequire(path.join(process.cwd(), 'package.json'))('@angular-devkit/schematics/tasks'),
+    () => require('@angular-devkit/schematics/tasks'),
+  ];
+  for (const load of loaders) {
+    try {
+      const tasksMod = load();
+      if (tasksMod && typeof tasksMod.NodePackageInstallTask === 'function') {
+        context.addTask(new tasksMod.NodePackageInstallTask());
+        return;
+      }
+    } catch {
+      // Optional in standalone tests
+    }
+  }
 }
 
 /**
@@ -394,14 +515,24 @@ function initGenerator(firstArg, secondArg) {
   if (firstArg && typeof firstArg === 'object' && typeof firstArg.exists === 'function') {
     const tree = firstArg;
     const options = secondArg || {};
-    executeInitOnTree(tree, options, console);
-    return async () => {};
+    const { packageJsonChanged } = executeInitOnTree(tree, options, console);
+    return async () => {
+      if (packageJsonChanged && !options.skipInstall) {
+        const installFn = tryResolveNxInstallPackagesTask(tree);
+        if (installFn) {
+          installFn(tree);
+        }
+      }
+    };
   }
 
   // Mode 2: Angular Schematics `(options) => (tree, context)`
   const options = firstArg || {};
   return (tree, context) => {
-    executeInitOnTree(tree, options, context?.logger);
+    const { packageJsonChanged } = executeInitOnTree(tree, options, context?.logger);
+    if (packageJsonChanged && !options.skipInstall) {
+      tryScheduleAngularInstallTask(context);
+    }
     return tree;
   };
 }
@@ -413,6 +544,7 @@ function initGenerator(firstArg, secondArg) {
 async function migrateNxWorkspaceOnDisk(workspaceRoot, options = {}) {
   const absRoot = path.resolve(workspaceRoot);
   const diskTree = {
+    root: absRoot,
     exists(rel) {
       return fs.existsSync(path.join(absRoot, rel.replace(/^\/+/, '')));
     },
@@ -435,7 +567,7 @@ async function migrateNxWorkspaceOnDisk(workspaceRoot, options = {}) {
     },
   };
 
-  const updates = executeInitOnTree(diskTree, options, options.logger);
+  const { updates } = executeInitOnTree(diskTree, options, options.logger);
   return { updates };
 }
 
@@ -445,4 +577,6 @@ module.exports.initGenerator = initGenerator;
 module.exports.NX_EXECUTOR_MIGRATIONS = NX_EXECUTOR_MIGRATIONS;
 module.exports.migrateProjectJsonText = migrateProjectJsonText;
 module.exports.migrateNxJsonText = migrateNxJsonText;
+module.exports.migratePackageJsonForHappyDom = migratePackageJsonForHappyDom;
+module.exports.migratePackageJsonForNx = migratePackageJsonForHappyDom;
 module.exports.migrateNxWorkspaceOnDisk = migrateNxWorkspaceOnDisk;

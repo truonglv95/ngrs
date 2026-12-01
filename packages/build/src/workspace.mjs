@@ -128,7 +128,19 @@ export async function loadWorkspace(startDirOrFile = process.cwd()) {
       }
     : parsedRoot;
 
+  workspace._workspaceRoot = workspaceRoot;
   workspace.projects ??= {};
+  if (!workspace.nxJson) {
+    const candNxJson = path.join(workspaceRoot, NX_WORKSPACE_FILENAME);
+    if (fs.existsSync(candNxJson)) {
+      try {
+        const nxRaw = await readFile(candNxJson, 'utf8');
+        workspace.nxJson = parseJsonc(nxRaw, [], { allowTrailingComma: true }) || {};
+      } catch {
+        // Ignore unreadable nx.json
+      }
+    }
+  }
 
   // Discover standalone Nx `project.json` files when running in an Nx or hybrid workspace
   if (isNxRootFile || fs.existsSync(path.join(workspaceRoot, NX_WORKSPACE_FILENAME))) {
@@ -246,9 +258,59 @@ export function parseTargetString(
 }
 
 /**
- * Merges `architect[target].options` with one or more comma-separated `configurations[name]`
- * entries, falling back to `defaultConfiguration` or `fallbackConfiguration` (`'production'` for
- * `build`, `'development'` for `serve`).
+ * Recursively interpolates Nx configuration tokens (`{projectRoot}`, `{projectName}`,
+ * `{workspaceRoot}`) inside strings, arrays, and plain objects.
+ */
+export function interpolateNxTokens(
+  value,
+  { projectRoot = '', projectName = '', workspaceRoot = '' } = {},
+) {
+  if (typeof value === 'string') {
+    if (!value.includes('{')) {
+      return value;
+    }
+    const cleanProjRoot = toPosixPath(String(projectRoot || '')).replace(/^\/+|\/+$/g, '');
+    const cleanWsRoot = workspaceRoot
+      ? toPosixPath(path.resolve(workspaceRoot)).replace(/\/+$/, '')
+      : '';
+    let out = value;
+    if (out.includes('{projectRoot}')) {
+      if (!cleanProjRoot || cleanProjRoot === '.') {
+        out = out
+          .replace(/\{projectRoot\}\/+/g, '')
+          .replace(/\/+\{projectRoot\}/g, '')
+          .replace(/\{projectRoot\}/g, '.');
+      } else {
+        out = out.replace(/\{projectRoot\}/g, cleanProjRoot);
+      }
+    }
+    if (projectName && out.includes('{projectName}')) {
+      out = out.replace(/\{projectName\}/g, projectName);
+    }
+    if (cleanWsRoot && out.includes('{workspaceRoot}')) {
+      out = out.replace(/\{workspaceRoot\}/g, cleanWsRoot);
+    }
+    return out;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      interpolateNxTokens(item, { projectRoot, projectName, workspaceRoot }),
+    );
+  }
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const next = {};
+    for (const [k, v] of Object.entries(value)) {
+      next[k] = interpolateNxTokens(v, { projectRoot, projectName, workspaceRoot });
+    }
+    return next;
+  }
+  return value;
+}
+
+/**
+ * Merges `nx.json` `targetDefaults` + `architect[target].options` with one or more comma-separated
+ * `configurations[name]` entries, falling back to `defaultConfiguration` or `fallbackConfiguration`
+ * (`'production'` for `build`, `'development'` for `serve`).
  */
 export function resolveTargetOptions(
   workspace,
@@ -268,17 +330,62 @@ export function resolveTargetOptions(
     );
   }
 
-  const baseOptions = structuredClone(targetDef.options || {});
-  const configurations = targetDef.configurations || {};
+  const targetDefaults = workspace?.nxJson?.targetDefaults;
+  const executorName = targetDef.executor || targetDef.builder;
+  const matchingDefaults = [];
+  if (targetDefaults && typeof targetDefaults === 'object') {
+    if (targetDefaults[targetSpec.target] && typeof targetDefaults[targetSpec.target] === 'object') {
+      matchingDefaults.push(targetDefaults[targetSpec.target]);
+    }
+    if (
+      executorName &&
+      executorName !== targetSpec.target &&
+      targetDefaults[executorName] &&
+      typeof targetDefaults[executorName] === 'object'
+    ) {
+      matchingDefaults.push(targetDefaults[executorName]);
+    }
+  }
 
+  let defaultBaseOpts = {};
+  const defaultConfigs = {};
+  let defaultFallbackConfigName;
+  for (const def of matchingDefaults) {
+    if (def.options && typeof def.options === 'object') {
+      defaultBaseOpts = { ...defaultBaseOpts, ...structuredClone(def.options) };
+    }
+    if (def.configurations && typeof def.configurations === 'object') {
+      for (const [cName, cObj] of Object.entries(def.configurations)) {
+        if (cObj && typeof cObj === 'object') {
+          defaultConfigs[cName] = { ...(defaultConfigs[cName] || {}), ...structuredClone(cObj) };
+        }
+      }
+    }
+    if (def.defaultConfiguration && !defaultFallbackConfigName) {
+      defaultFallbackConfigName = def.defaultConfiguration;
+    }
+  }
+
+  const baseOptions = {
+    ...defaultBaseOpts,
+    ...structuredClone(targetDef.options || {}),
+  };
+  const configurations = { ...defaultConfigs };
+  for (const [cName, cObj] of Object.entries(targetDef.configurations || {})) {
+    if (cObj && typeof cObj === 'object') {
+      configurations[cName] = { ...(configurations[cName] || {}), ...structuredClone(cObj) };
+    }
+  }
+
+  const effectiveDefaultCfg = targetDef.defaultConfiguration || defaultFallbackConfigName;
   let configNames = [];
   if (targetSpec.configuration) {
     configNames = targetSpec.configuration
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-  } else if (targetDef.defaultConfiguration) {
-    configNames = targetDef.defaultConfiguration
+  } else if (effectiveDefaultCfg) {
+    configNames = effectiveDefaultCfg
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -300,7 +407,11 @@ export function resolveTargetOptions(
     };
   }
 
-  return merged;
+  return interpolateNxTokens(merged, {
+    projectRoot: project.root ?? '',
+    projectName: targetSpec.project,
+    workspaceRoot: workspace?._workspaceRoot ?? '',
+  });
 }
 
 /**
@@ -602,13 +713,18 @@ function normalizeExternals(externalDependencies) {
  * canonical configuration object.
  */
 export function normalizeApplicationOptions(
-  rawOptions,
+  rawOptionsInput,
   projectMetadata,
   workspaceRoot,
   projectName,
 ) {
   const resolvedWorkspaceRoot = path.resolve(workspaceRoot);
   const relProjectRoot = projectMetadata?.root ?? '';
+  const rawOptions = interpolateNxTokens(rawOptionsInput || {}, {
+    projectRoot: relProjectRoot,
+    projectName: projectName || '',
+    workspaceRoot: resolvedWorkspaceRoot,
+  });
   const projectRoot = path.resolve(resolvedWorkspaceRoot, relProjectRoot);
   const relSourceRoot =
     projectMetadata?.sourceRoot ?? path.posix.join(toPosixPath(relProjectRoot), 'src');

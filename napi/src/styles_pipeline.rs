@@ -30,6 +30,9 @@ pub struct GlobalStyleBundleInput {
     pub include_paths: Vec<String>,
     pub minify: bool,
     pub remove_special_comments: bool,
+    /// Optional mapping of normalized `angular.json` asset web destinations (e.g. `"assets/style.css"`)
+    /// to their absolute source paths on disk (e.g. `"/app/public/assets/style.css"`).
+    pub asset_map: HashMap<String, String>,
 }
 
 fn to_posix_string(path: &Path) -> String {
@@ -65,14 +68,73 @@ fn resolve_entry_file(raw_file: &str, workspace_root: &Path, project_root: &Path
     ws_cand
 }
 
+struct ResolvedCssImport {
+    file_path: PathBuf,
+    virtual_web_dir: Option<String>,
+}
+
+fn normalize_virtual_posix(raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let replaced = raw.replace('\\', "/");
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
+}
+
+fn lookup_in_asset_map(
+    spec: &str,
+    asset_map: &HashMap<String, PathBuf>,
+) -> Option<ResolvedCssImport> {
+    if asset_map.is_empty() {
+        return None;
+    }
+    let norm = normalize_virtual_posix(spec);
+    if norm.is_empty() {
+        return None;
+    }
+    let check_key = |key: &str| -> Option<ResolvedCssImport> {
+        let src = asset_map.get(key)?;
+        if !src.is_file() {
+            return None;
+        }
+        let vdir = match key.rfind('/') {
+            Some(idx) => key[..idx].to_owned(),
+            None => String::new(),
+        };
+        Some(ResolvedCssImport {
+            file_path: src.clone(),
+            virtual_web_dir: Some(vdir),
+        })
+    };
+    if let Some(hit) = check_key(&norm) {
+        return Some(hit);
+    }
+    if Path::new(&norm).extension().is_none() {
+        let with_css = format!("{norm}.css");
+        if let Some(hit) = check_key(&with_css) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 fn resolve_css_import_specifier(
     specifier: &str,
     origin_dirs: &[PathBuf],
+    current_virtual_web_dir: Option<&str>,
     include_paths: &[PathBuf],
     project_source_root: &Path,
     project_root: &Path,
     workspace_root: &Path,
-) -> Option<PathBuf> {
+    asset_map: &HashMap<String, PathBuf>,
+) -> Option<ResolvedCssImport> {
     let clean = specifier.trim();
     if clean.is_empty()
         || clean.starts_with("http://")
@@ -97,33 +159,65 @@ fn resolve_css_import_specifier(
     };
 
     if clean.starts_with("./") || clean.starts_with("../") {
+        if let Some(vdir) = current_virtual_web_dir {
+            let combined = if vdir.is_empty() {
+                clean.to_owned()
+            } else {
+                format!("{vdir}/{clean}")
+            };
+            if let Some(hit) = lookup_in_asset_map(&combined, asset_map) {
+                return Some(hit);
+            }
+        }
         for dir in origin_dirs {
             if let Some(hit) = try_with_css_ext(dir.join(clean)) {
-                return Some(hit);
+                return Some(ResolvedCssImport {
+                    file_path: hit,
+                    virtual_web_dir: None,
+                });
             }
         }
     }
 
     let bare = clean
         .strip_prefix('~')
-        .map(|s| s.trim_start_matches('/'))
-        .unwrap_or(clean);
+        .unwrap_or(clean)
+        .trim_start_matches('/');
+    if bare.is_empty() {
+        return None;
+    }
 
-    for dir in origin_dirs {
-        if let Some(hit) = try_with_css_ext(dir.join(bare)) {
-            return Some(hit);
+    if !clean.starts_with('/') {
+        for dir in origin_dirs {
+            if let Some(hit) = try_with_css_ext(dir.join(bare)) {
+                return Some(ResolvedCssImport {
+                    file_path: hit,
+                    virtual_web_dir: None,
+                });
+            }
         }
     }
+
+    if let Some(hit) = lookup_in_asset_map(bare, asset_map) {
+        return Some(hit);
+    }
+
     for inc in include_paths {
         if let Some(hit) = try_with_css_ext(inc.join(bare)) {
-            return Some(hit);
+            return Some(ResolvedCssImport {
+                file_path: hit,
+                virtual_web_dir: None,
+            });
         }
     }
     for root in [project_source_root, project_root, workspace_root] {
         if !root.as_os_str().is_empty()
             && let Some(hit) = try_with_css_ext(root.join(bare))
         {
-            return Some(hit);
+            return Some(ResolvedCssImport {
+                file_path: hit,
+                virtual_web_dir: None,
+            });
         }
     }
 
@@ -138,7 +232,10 @@ fn resolve_css_import_specifier(
         let mut cur: Option<&Path> = Some(start);
         while let Some(dir) = cur {
             if let Some(hit) = try_with_css_ext(dir.join("node_modules").join(bare)) {
-                return Some(hit);
+                return Some(ResolvedCssImport {
+                    file_path: hit,
+                    virtual_web_dir: None,
+                });
             }
             cur = dir.parent();
         }
@@ -190,10 +287,11 @@ fn relative_posix_path(from_dir: &Path, to_file: &Path) -> Option<String> {
     }
 }
 
-/// Rebases relative `url(...)` references in `css_text` from `from_dir` to `to_dir` while ignoring
-/// `url(...)` inside comments or strings, external URLs, `data:` URIs, `#fragment`s, and `/root` paths.
-pub fn rebase_css_urls_in_text(css_text: &str, from_dir: &Path, to_dir: &Path) -> String {
-    if from_dir == to_dir || !css_text.to_ascii_lowercase().contains("url(") {
+fn rewrite_css_urls_with<F>(css_text: &str, mut map_url: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !css_text.to_ascii_lowercase().contains("url(") {
         return css_text.to_owned();
     }
 
@@ -275,8 +373,7 @@ pub fn rebase_css_urls_in_text(css_text: &str, from_dir: &Path, to_dir: &Path) -
                         if p < len && bytes[p] == b')' {
                             p += 1;
                             let raw_url = css_text[val_start..val_end].trim();
-                            if let Some(rebased) = try_rebase_single_url(raw_url, from_dir, to_dir)
-                            {
+                            if let Some(rebased) = map_url(raw_url) {
                                 let q_ch = q as char;
                                 out.push_str("url(");
                                 out.push(q_ch);
@@ -301,7 +398,7 @@ pub fn rebase_css_urls_in_text(css_text: &str, from_dir: &Path, to_dir: &Path) -
                     if p < len && bytes[p] == b')' {
                         p += 1;
                         let raw_url = css_text[val_start..val_end].trim();
-                        if let Some(rebased) = try_rebase_single_url(raw_url, from_dir, to_dir) {
+                        if let Some(rebased) = map_url(raw_url) {
                             out.push_str("url(\"");
                             out.push_str(&rebased);
                             out.push_str("\")");
@@ -321,6 +418,46 @@ pub fn rebase_css_urls_in_text(css_text: &str, from_dir: &Path, to_dir: &Path) -
     }
 
     out
+}
+
+/// Rebases relative `url(...)` references in `css_text` from `from_dir` to `to_dir` while ignoring
+/// `url(...)` inside comments or strings, external URLs, `data:` URIs, `#fragment`s, and `/root` paths.
+pub fn rebase_css_urls_in_text(css_text: &str, from_dir: &Path, to_dir: &Path) -> String {
+    if from_dir == to_dir {
+        return css_text.to_owned();
+    }
+    rewrite_css_urls_with(css_text, |raw_url| try_rebase_single_url(raw_url, from_dir, to_dir))
+}
+
+fn rebase_virtual_web_urls_in_text(css_text: &str, virtual_web_dir: &str) -> String {
+    if virtual_web_dir.is_empty() {
+        return css_text.to_owned();
+    }
+    rewrite_css_urls_with(css_text, |raw_url| {
+        let lower = raw_url.to_ascii_lowercase();
+        if raw_url.is_empty()
+            || raw_url.starts_with('/')
+            || raw_url.starts_with('#')
+            || lower.starts_with("data:")
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("//")
+            || lower.starts_with("blob:")
+            || lower.starts_with("chrome:")
+        {
+            return None;
+        }
+        let split_idx = raw_url.find(['?', '#']);
+        let (clean_rel, suffix) = match split_idx {
+            Some(idx) => (&raw_url[..idx], &raw_url[idx..]),
+            None => (raw_url, ""),
+        };
+        let norm = normalize_virtual_posix(&format!("{virtual_web_dir}/{clean_rel}"));
+        if norm.is_empty() {
+            return None;
+        }
+        Some(format!("./{norm}{suffix}"))
+    })
 }
 
 fn try_rebase_single_url(raw_url: &str, from_dir: &Path, to_dir: &Path) -> Option<String> {
@@ -508,17 +645,27 @@ fn inline_css_imports_in_text(
     raw_css: &str,
     current_dir: &Path,
     extra_origin_dirs: &[PathBuf],
+    current_virtual_web_dir: Option<&str>,
     root_entry_dir: &Path,
     include_paths: &[PathBuf],
     project_source_root: &Path,
     project_root: &Path,
     workspace_root: &Path,
+    asset_map: &HashMap<String, PathBuf>,
     loaded_files: &mut IndexMap<String, ()>,
     visited: &mut FxHashSet<PathBuf>,
 ) -> String {
+    let rebase_segment = |segment: &str| -> String {
+        if let Some(vdir) = current_virtual_web_dir {
+            rebase_virtual_web_urls_in_text(segment, vdir)
+        } else {
+            rebase_css_urls_in_text(segment, current_dir, root_entry_dir)
+        }
+    };
+
     let imports = scan_css_imports(raw_css);
     if imports.is_empty() {
-        return rebase_css_urls_in_text(raw_css, current_dir, root_entry_dir);
+        return rebase_segment(raw_css);
     }
 
     let mut origin_dirs = Vec::with_capacity(1 + extra_origin_dirs.len());
@@ -536,23 +683,26 @@ fn inline_css_imports_in_text(
     for imp in imports {
         let before = &raw_css[last_idx..imp.full_start];
         if !before.is_empty() {
-            chunks.push(rebase_css_urls_in_text(before, current_dir, root_entry_dir));
+            chunks.push(rebase_segment(before));
         }
         last_idx = imp.full_end;
 
         let Some(resolved) = resolve_css_import_specifier(
             &imp.specifier,
             &origin_dirs,
+            current_virtual_web_dir,
             include_paths,
             project_source_root,
             project_root,
             workspace_root,
+            asset_map,
         ) else {
             external_imports.push(raw_css[imp.full_start..imp.full_end].to_owned());
             continue;
         };
 
-        let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let canon =
+            std::fs::canonicalize(&resolved.file_path).unwrap_or_else(|_| resolved.file_path.clone());
         if !visited.insert(canon.clone()) {
             continue;
         }
@@ -564,11 +714,13 @@ fn inline_css_imports_in_text(
                 &child_css,
                 child_dir,
                 &[],
+                resolved.virtual_web_dir.as_deref(),
                 root_entry_dir,
                 include_paths,
                 project_source_root,
                 project_root,
                 workspace_root,
+                asset_map,
                 loaded_files,
                 visited,
             );
@@ -584,7 +736,7 @@ fn inline_css_imports_in_text(
 
     let tail = &raw_css[last_idx..];
     if !tail.is_empty() {
-        chunks.push(rebase_css_urls_in_text(tail, current_dir, root_entry_dir));
+        chunks.push(rebase_segment(tail));
     }
 
     let mut out = String::new();
@@ -744,6 +896,18 @@ pub fn bundle_global_style_native(input: &GlobalStyleBundleInput) -> Result<Sass
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect();
+    let asset_map_buf: HashMap<String, PathBuf> = input
+        .asset_map
+        .iter()
+        .filter_map(|(k, v)| {
+            let nk = normalize_virtual_posix(k);
+            if nk.is_empty() || v.is_empty() {
+                None
+            } else {
+                Some((nk, PathBuf::from(v)))
+            }
+        })
+        .collect();
 
     let mut loaded_files: IndexMap<String, ()> = IndexMap::new();
     let mut warnings: Vec<NgrsDiagnostic> = Vec::new();
@@ -811,11 +975,13 @@ pub fn bundle_global_style_native(input: &GlobalStyleBundleInput) -> Result<Sass
                 &res.css,
                 &entry_dir,
                 &partial_dirs,
+                None,
                 &entry_dir,
                 &include_paths_buf,
                 &proj_src_root,
                 &proj_root,
                 &ws_root,
+                &asset_map_buf,
                 &mut loaded_files,
                 &mut visited,
             );
@@ -829,11 +995,13 @@ pub fn bundle_global_style_native(input: &GlobalStyleBundleInput) -> Result<Sass
                 &raw_css,
                 &entry_dir,
                 &[],
+                None,
                 &entry_dir,
                 &include_paths_buf,
                 &proj_src_root,
                 &proj_root,
                 &ws_root,
+                &asset_map_buf,
                 &mut loaded_files,
                 &mut visited,
             );
@@ -2169,6 +2337,7 @@ mod tests {
             include_paths: Vec::new(),
             minify: true,
             remove_special_comments: true,
+            asset_map: HashMap::new(),
         })
         .expect("bundle_global_style_native succeeded");
 
@@ -2178,5 +2347,57 @@ mod tests {
         assert!(bundled.css.contains("--tok-gap:16px") || bundled.css.contains("--tok-gap: 16px"), "expected tokens.css content: {}", bundled.css);
         assert!(bundled.css.contains("./sub/fonts/brand.woff2"), "expected relative url() rebased to src/styles/: {}", bundled.css);
         assert!(bundled.css.contains("app-root{display:block}") || bundled.css.contains("app-root { display: block"), "expected style.scss rules: {}", bundled.css);
+    }
+
+    #[test]
+    fn bundle_global_style_native_resolves_angular_json_asset_map_imports_and_rebases_web_urls() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ngrs_asset_map_bundle_{unique}"));
+        let pub_assets = tmp.join("public").join("assets");
+        std::fs::create_dir_all(pub_assets.join("images")).unwrap();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(pub_assets.join("images").join("bg.png"), b"PNG").unwrap();
+        std::fs::write(
+            pub_assets.join("style.css"),
+            ".asset-banner { background-image: url('./images/bg.png'); color: #123456; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src").join("_global.scss"),
+            "@import 'assets/style.css';\nbody { margin: 0; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src").join("styles.scss"),
+            "@use 'global.scss';\n",
+        )
+        .unwrap();
+
+        let mut asset_map = HashMap::new();
+        asset_map.insert(
+            "assets/style.css".to_owned(),
+            pub_assets.join("style.css").to_string_lossy().into_owned(),
+        );
+
+        let bundled = bundle_global_style_native(&GlobalStyleBundleInput {
+            files: vec!["src/styles.scss".to_owned()],
+            workspace_root: tmp.to_string_lossy().into_owned(),
+            project_root: Some(tmp.to_string_lossy().into_owned()),
+            project_source_root: Some(tmp.join("src").to_string_lossy().into_owned()),
+            include_paths: Vec::new(),
+            minify: false,
+            remove_special_comments: true,
+            asset_map,
+        })
+        .expect("bundle_global_style_native with asset_map succeeded");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(!bundled.css.contains("@import"), "asset_map @import must be inlined: {}", bundled.css);
+        assert!(bundled.css.contains(".asset-banner"), "expected asset style.css rules: {}", bundled.css);
+        assert!(bundled.css.contains("./assets/images/bg.png"), "expected virtual web-dir url() rebasing: {}", bundled.css);
     }
 }

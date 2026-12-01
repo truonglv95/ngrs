@@ -208,6 +208,11 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
   }
 
   if (discoveredTestFiles.length === 0) {
+    if (options.passWithNoTests) {
+      logger.info(`No tests found for "${projectName || 'app'}" (passWithNoTests: true).`);
+      yield { success: true, testFiles: [] };
+      return;
+    }
     logger.error(
       'No tests found matching the following patterns:\n' +
         `- Included: ${includePatterns.join(', ')}\n` +
@@ -403,7 +408,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     config: externalConfigPath,
     root: projectRoot,
     watch,
-    passWithNoTests: false,
+    passWithNoTests: Boolean(options.passWithNoTests ?? false),
     ...(options.filter !== undefined ? { testNamePattern: options.filter } : {}),
     ...(options.outputFile !== undefined ? { outputFile: options.outputFile } : {}),
     ...(normalizedReporters ? { reporters: normalizedReporters } : {}),
@@ -414,7 +419,9 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
             enabled: true,
             excludeAfterRemap: true,
             reportOnFailure: true,
-            reportsDirectory: toPosixPath(path.join('coverage', projectName || 'app')),
+            reportsDirectory: options.reportsDirectory
+              ? toPosixPath(path.resolve(workspaceRoot, options.reportsDirectory))
+              : toPosixPath(path.join('coverage', projectName || 'app')),
             ...(normalizedCoverageReporters ? { reporter: normalizedCoverageReporters } : {}),
             ...(options.coverageInclude?.length ? { include: options.coverageInclude } : {}),
             ...(options.coverageExclude?.length
