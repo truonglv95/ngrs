@@ -4347,163 +4347,6 @@ impl PathManipulation for ProjectOverlayFileSystem {
     }
 }
 
-fn strip_jsonc_for_tsconfig(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            out.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b',' {
-            let mut look = i + 1;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
-            }
-            if look < bytes.len() && (bytes[look] == b'}' || bytes[look] == b']') {
-                i += 1;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn normalize_legacy_tsconfig_json(file_path: &str, raw: String) -> String {
-    let lower = Path::new(file_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !std::path::Path::new(&lower)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        || !lower.contains("tsconfig")
-        || (!raw.contains("\"baseUrl\"") && !raw.contains("\"paths\""))
-    {
-        return raw;
-    }
-
-    let cleaned = strip_jsonc_for_tsconfig(&raw);
-    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
-        return raw;
-    };
-    let Some(compiler_opts) = root
-        .get_mut("compilerOptions")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return raw;
-    };
-
-    let mut changed = false;
-    let base_url_opt = compiler_opts
-        .remove("baseUrl")
-        .and_then(|v| v.as_str().map(str::to_owned));
-    if base_url_opt.is_some() {
-        changed = true;
-    }
-
-    let base_prefix = match base_url_opt.as_deref().map(str::trim) {
-        None | Some("" | "." | "./") => String::new(),
-        Some(other) => {
-            let norm = other.replace('\\', "/");
-            let trimmed = norm.trim_end_matches('/');
-            if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/') {
-                trimmed.to_owned()
-            } else {
-                format!("./{trimmed}")
-            }
-        }
-    };
-
-    if base_url_opt.is_some() && !compiler_opts.contains_key("paths") {
-        compiler_opts.insert(
-            "paths".to_owned(),
-            serde_json::Value::Object(serde_json::Map::new()),
-        );
-    }
-
-    if let Some(paths_obj) = compiler_opts
-        .get_mut("paths")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for arr_val in paths_obj.values_mut() {
-            let Some(arr) = arr_val.as_array_mut() else {
-                continue;
-            };
-            for item in arr.iter_mut() {
-                let Some(s) = item.as_str() else {
-                    continue;
-                };
-                let norm = s.replace('\\', "/");
-                if norm.starts_with("./") || norm.starts_with("../") || norm.starts_with('/') {
-                    continue;
-                }
-                let rewritten = if base_prefix.is_empty() {
-                    format!("./{}", norm.trim_start_matches('/'))
-                } else {
-                    format!("{}/{}", base_prefix, norm.trim_start_matches('/'))
-                };
-                *item = serde_json::Value::String(rewritten);
-                changed = true;
-            }
-        }
-        if base_url_opt.is_some() && !paths_obj.contains_key("*") {
-            let wildcard_target = if base_prefix.is_empty() {
-                "./*".to_owned()
-            } else {
-                format!("{base_prefix}/*")
-            };
-            paths_obj.insert("*".to_owned(), serde_json::json!([wildcard_target]));
-            changed = true;
-        }
-    }
-
-    if changed && let Ok(serialized) = serde_json::to_string(&root) {
-        return serialized;
-    }
-    raw
-}
-
 impl ReadonlyFileSystem for ProjectOverlayFileSystem {
     fn is_case_sensitive(&self) -> bool {
         self.os_fs.is_case_sensitive()
@@ -4540,8 +4383,7 @@ impl ReadonlyFileSystem for ProjectOverlayFileSystem {
                 message: e.to_string(),
             });
         }
-        let raw = self.os_fs.read_file(target)?;
-        Ok(normalize_legacy_tsconfig_json(target.as_str(), raw))
+        self.os_fs.read_file(target)
     }
 
     fn read_file_buffer(&self, path: &AbsoluteFsPath) -> FsResult<Vec<u8>> {
@@ -4555,11 +4397,6 @@ impl ReadonlyFileSystem for ProjectOverlayFileSystem {
         };
         if let Some(bytes) = override_bytes {
             return Ok(bytes);
-        }
-        let raw_bytes = self.os_fs.read_file_buffer(target)?;
-        if let Ok(raw_str) = String::from_utf8(raw_bytes) {
-            let norm = normalize_legacy_tsconfig_json(target.as_str(), raw_str);
-            return Ok(norm.into_bytes());
         }
         self.os_fs.read_file_buffer(target)
     }
@@ -7739,5 +7576,178 @@ export class AppComponent {
                 "forbidden non-code/decorator .ts line {forbidden} received source-map segment! mapped lines: {ts_lines_1based:?}"
             );
         }
+    }
+
+    #[test]
+    fn ngrs_program_wraps_circular_ng_module_imports_in_forward_ref() {
+        let proj = TempProjectGuard::new("ngrs_circular_ngmodule");
+        let tsconfig = proj.write(
+            "tsconfig.json",
+            r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true
+  },
+  "files": ["src/index.ts", "src/direct-a.ts", "src/direct-b.ts", "src/acyclic.ts"]
+}"#,
+        );
+        proj.write(
+            "node_modules/@angular/core/index.d.ts",
+            &format!(
+                "{DEFAULT_ANGULAR_CORE_DTS}\n\
+export interface NgModule {{ declarations?: any[]; imports?: any[]; exports?: any[]; providers?: any[]; }}\n\
+export declare function NgModule(meta?: NgModule): ClassDecorator;\n\
+export declare function forwardRef(fn: () => any): any;\n\
+export declare function ɵɵdefineNgModule(def: any): any;\n\
+export declare function ɵɵdefineInjector(def: any): any;\n\
+export declare function ɵɵsetNgModuleScope(type: any, scope: any): void;\n"
+            ),
+        );
+
+        // 1. Barrel-mediated cycle: index.ts re-exports mod-a & mod-b; mod-a imports ModuleB via ./index
+        let mod_a = proj.write(
+            "src/mod-a.ts",
+            r#"import { NgModule } from '@angular/core';
+import { ModuleB } from './index';
+
+@NgModule({ imports: [ModuleB] })
+export class ModuleA {}
+"#,
+        );
+        proj.write(
+            "src/mod-b.ts",
+            r#"import { NgModule } from '@angular/core';
+@NgModule({})
+export class ModuleB {}
+"#,
+        );
+        proj.write(
+            "src/index.ts",
+            r#"export * from './mod-a';
+export * from './mod-b';
+"#,
+        );
+
+        // 2. Direct non-barrel cycle: direct-a <-> direct-b
+        let direct_a = proj.write(
+            "src/direct-a.ts",
+            r#"import { NgModule } from '@angular/core';
+import { DirectB } from './direct-b';
+
+@NgModule({ imports: [DirectB] })
+export class DirectA {}
+"#,
+        );
+        proj.write(
+            "src/direct-b.ts",
+            r#"import { NgModule } from '@angular/core';
+import { DirectA } from './direct-a';
+
+export const DIRECT_REF = () => DirectA;
+
+@NgModule({})
+export class DirectB {}
+"#,
+        );
+
+        // 3. Acyclic module: should NOT wrap in forwardRef
+        proj.write(
+            "src/leaf.ts",
+            r#"import { NgModule } from '@angular/core';
+@NgModule({})
+export class LeafModule {}
+"#,
+        );
+        let acyclic = proj.write(
+            "src/acyclic.ts",
+            r#"import { NgModule } from '@angular/core';
+import { LeafModule } from './leaf';
+
+@NgModule({ imports: [LeafModule] })
+export class AcyclicModule {}
+"#,
+        );
+
+        let prog = NgrsProgram::open_internal(
+            tsconfig.as_str().to_owned(),
+            Some(NgrsProgramOptions {
+                support_jit_mode: Some(true),
+                support_test_bed: Some(true),
+                ..NgrsProgramOptions::default()
+            }),
+            false,
+        )
+        .expect("NgrsProgram::open_internal succeeded");
+
+        let mod_a_js = prog
+            .get_emitted_module(mod_a.as_str().to_owned())
+            .expect("emitted mod-a.ts")
+            .code;
+        assert!(
+            mod_a_js.contains("forwardRef(() => ModuleB)"),
+            "expected barrel-cyclic ModuleA ɵinj.imports to use forwardRef, got:\n{mod_a_js}"
+        );
+        assert!(
+            mod_a_js.contains("imports: () => [ModuleB]"),
+            "expected barrel-cyclic ModuleA ɵɵsetNgModuleScope to use lazy getter, got:\n{mod_a_js}"
+        );
+
+        let direct_a_js = prog
+            .get_emitted_module(direct_a.as_str().to_owned())
+            .expect("emitted direct-a.ts")
+            .code;
+        assert!(
+            direct_a_js.contains("forwardRef(() => DirectB)"),
+            "expected direct-cyclic DirectA ɵinj.imports to use forwardRef, got:\n{direct_a_js}"
+        );
+        assert!(
+            direct_a_js.contains("imports: () => [DirectB]"),
+            "expected direct-cyclic DirectA ɵɵsetNgModuleScope to use lazy getter, got:\n{direct_a_js}"
+        );
+
+        let acyclic_js = prog
+            .get_emitted_module(acyclic.as_str().to_owned())
+            .expect("emitted acyclic.ts")
+            .code;
+        assert!(
+            !acyclic_js.contains("forwardRef"),
+            "acyclic module should NOT wrap imports in forwardRef, got:\n{acyclic_js}"
+        );
+    }
+
+    #[test]
+    fn transform_angular_files_handles_stub_classes_without_nameresolver_panic() {
+        let out = transform_angular_files(
+            vec![VirtualFile {
+                path: "/src/stub.spec.ts".to_owned(),
+                content: r#"
+import { Component, Input } from '@angular/core';
+class BaseStub {}
+
+@Component({ selector: 'stub-cmp', standalone: true, template: '' })
+class StubCmp extends BaseStub {
+  @Input() label = 'hi';
+  constructor(public name: string) { super(); }
+  greet() { return this.name + this.label; }
+}
+
+const mockProvider = {
+  provide: 'SVC',
+  useClass: class MockSvc<T> {
+    val!: T;
+    run(x: T) { return x; }
+  }
+};
+export { StubCmp, mockProvider };
+"#
+                .to_owned(),
+            }],
+            None,
+        );
+        assert_eq!(out.files.len(), 1);
+        assert!(out.files[0].js.contains("StubCmp"));
+        assert!(out.files[0].js.contains("MockSvc"));
     }
 }

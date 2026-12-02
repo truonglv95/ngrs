@@ -405,7 +405,7 @@ impl<'a> TypeCheckFile<'a> {
         }
         let ctx_name = self.env.emit_env.canonical_file_name().to_owned();
         self.env.emit_env.copied_source_origin_path = Some(origin_path);
-        self.env.emit_env.set_context_file(parse_source_file(
+        let parsed_ctx = parse_source_file(
             SourceFileParseOptions {
                 file_name: ctx_name.clone(),
                 path: Path::new(&ctx_name),
@@ -413,7 +413,9 @@ impl<'a> TypeCheckFile<'a> {
             },
             source_file.text(),
             ScriptKind::TS,
-        ));
+        );
+        tsrs_binder::bind_source_file(parsed_ctx);
+        self.env.emit_env.set_context_file(parsed_ctx);
     }
 
     /// Sets pre-rendered copied source text before [`Self::render`].

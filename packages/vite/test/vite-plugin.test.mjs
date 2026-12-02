@@ -785,10 +785,13 @@ test('angularTesting uses non-\\0 setup paths for isolate:false invalidation, pa
     setupFiles.find((s) => s.endsWith(VIRTUAL_INIT_TESTBED_FILE)),
   );
   assert.match(testBedInitCode, /getTestBed\(\)\.resetTestingModule\(\)/);
+  assert.match(testBedInitCode, /testBed\.initTestEnvironment\s*=/);
+  assert.match(testBedInitCode, /testBed\.resetTestEnvironment\(\)/);
   const mockPatchCode = setupPlugin.load(
     setupFiles.find((s) => s.endsWith(VIRTUAL_MOCK_PATCH_FILE)),
   );
   assert.match(mockPatchCode, /@angular\/cli\/vitest-mock-patch/);
+  assert.doesNotMatch(mockPatchCode, /not supported for relative imports/);
   assert.ok(setupFiles.some((s) => s.endsWith(VIRTUAL_INIT_COMPILER_FILE)));
 
   // 3. Verify unimported `.ts` component compiles on-demand with real AST VLQ source maps in test mode
@@ -834,4 +837,180 @@ test('angularTesting uses non-\\0 setup paths for isolate:false invalidation, pa
   const vite8Cfg = linker.config.call({ meta: { rolldownVersion: '1.0.0' } }, {}, { command: 'serve' });
   assert.ok(vite8Cfg.optimizeDeps?.rolldownOptions?.plugins?.length === 1, 'Vite 8 context must use rolldownOptions');
   assert.equal(vite8Cfg.optimizeDeps?.esbuildOptions, undefined);
+});
+
+test('angularTesting handles circular NgModule imports (#6), cooperative TestBed re-init (#7), and relative vi.mock (#8)', async (t) => {
+  const {
+    angularTesting,
+    VIRTUAL_INIT_TESTBED_FILE,
+    VIRTUAL_MOCK_PATCH_FILE,
+  } = await import('../src/testing.mjs');
+  const { createServer } = await import('vite');
+
+  const dir = await createTempAngularFixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Extend @angular/core stub with NgModule, forwardRef, ɵɵdefineNgModule, ɵɵdefineInjector, ɵɵsetNgModuleScope
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'index.d.ts'),
+    `export interface Component { selector?: string; standalone?: boolean; template?: string; templateUrl?: string; styleUrl?: string; styleUrls?: string[]; imports?: any[]; }
+export declare function Component(meta?: Component): ClassDecorator;
+export interface NgModule { declarations?: any[]; imports?: any[]; exports?: any[]; providers?: any[]; }
+export declare function NgModule(meta?: NgModule): ClassDecorator;
+export declare function forwardRef(fn: () => any): any;
+export declare function ɵɵdefineComponent(def: any): any;
+export declare function ɵɵdefineNgModule(def: any): any;
+export declare function ɵɵdefineInjector(def: any): any;
+export declare function ɵɵsetNgModuleScope(type: any, scope: any): void;
+`,
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'index.mjs'),
+    `export function Component() { return (cls) => cls; }
+export function NgModule() { return (cls) => cls; }
+export function forwardRef(fn) { fn.__forward_ref__ = forwardRef; return fn; }
+export function ɵɵdefineComponent(def) { return def; }
+export function ɵɵdefineNgModule(def) { return def; }
+export function ɵɵdefineInjector(def) { return def; }
+export function ɵsetClassMetadata() {}
+export function ɵɵsetClassMetadata() {}
+export function ɵɵsetNgModuleScope(type, scope) {
+  if (type && type.ɵmod) {
+    type.ɵmod.imports = scope.imports;
+  }
+}
+`,
+  );
+
+  // 1. Issue #6: Both barrel-mediated AND direct non-barrel circular NgModule imports
+  await writeFile(
+    path.join(dir, 'src', 'mod-a.ts'),
+    `import { NgModule } from '@angular/core';
+import { ModuleB } from './index';
+@NgModule({ imports: [ModuleB] })
+export class ModuleA {}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'mod-b.ts'),
+    `import { NgModule } from '@angular/core';
+@NgModule({})
+export class ModuleB {}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'index.ts'),
+    `export * from './mod-a';
+export * from './mod-b';
+`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'direct-a.ts'),
+    `import { NgModule } from '@angular/core';
+import { DirectB } from './direct-b';
+@NgModule({ imports: [DirectB] })
+export class DirectA {}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'src', 'direct-b.ts'),
+    `import { NgModule } from '@angular/core';
+import { DirectA } from './direct-a';
+export const DIRECT_A_REF = () => DirectA;
+@NgModule({})
+export class DirectB {}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'tsconfig.spec.json'),
+    JSON.stringify({
+      extends: './tsconfig.app.json',
+      files: ['src/index.ts', 'src/direct-a.ts', 'src/direct-b.ts'],
+    }),
+  );
+
+  const plugins = angularTesting({ tsconfig: 'tsconfig.spec.json', workspaceRoot: dir, projectRoot: '.' });
+  const server = await createServer({
+    configFile: false,
+    root: dir,
+    mode: 'test',
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true, include: [] },
+    plugins,
+    server: { port: 0, watch: null },
+  });
+  try {
+    await server.listen();
+    const barrel = await server.ssrLoadModule('/src/index.ts');
+    assert.equal(typeof barrel.ModuleA?.ɵinj?.imports?.[0], 'function', 'Barrel cycle ModuleA.ɵinj.imports[0] must be a forwardRef function');
+    assert.equal(barrel.ModuleA.ɵinj.imports[0](), barrel.ModuleB);
+
+    const directA = await server.ssrLoadModule('/src/direct-a.ts');
+    const directB = await server.ssrLoadModule('/src/direct-b.ts');
+    assert.equal(typeof directA.DirectA?.ɵinj?.imports?.[0], 'function', 'Direct cycle DirectA.ɵinj.imports[0] must be a forwardRef function');
+    assert.equal(directA.DirectA.ɵinj.imports[0](), directB.DirectB);
+  } finally {
+    await server.close();
+  }
+
+  // 2. Issue #7 & #8: Verify cooperative initTestEnvironment wrapper & no relative vi.mock block
+  const setupPlugin = plugins.find((p) => p.name === 'ngrs:vitest-setup');
+  const setupFiles = setupPlugin.config({}).test.setupFiles;
+  const mockPatchCode = setupPlugin.load(setupFiles.find((s) => s.endsWith(VIRTUAL_MOCK_PATCH_FILE)));
+  assert.doesNotMatch(mockPatchCode, /not supported for relative imports/);
+
+  const initTestBedCode = setupPlugin.load(setupFiles.find((s) => s.endsWith(VIRTUAL_INIT_TESTBED_FILE)));
+  // Simulate TestBed runtime: second initTestEnvironment without reset throws NG0400 unless wrapper resets first
+  let initialized = false;
+  let initCalls = [];
+  const fakeTestBed = {
+    resetTestingModule() {},
+    resetTestEnvironment() {
+      initialized = false;
+    },
+    initTestEnvironment(mod, plat, opts) {
+      if (initialized) {
+        throw new Error('NG0400: Cannot set base providers because it has already been called');
+      }
+      initialized = true;
+      initCalls.push({ mod, plat, opts });
+    },
+  };
+  const body = initTestBedCode
+    .replace(/^import .*$/gm, '')
+    .replace('const providers = [];', 'const providers = [];')
+    .replace('beforeEach(getCleanupHook(false));', '')
+    .replace('afterEach(getCleanupHook(true));', '');
+  const prevKey = globalThis[Symbol.for('@angular/cli/testbed-setup')];
+  delete globalThis[Symbol.for('@angular/cli/testbed-setup')];
+  try {
+    const runInit = new Function(
+      'i0',
+      'getTestBed',
+      'TestComponentRenderer',
+      'BrowserTestingModule',
+      'platformBrowserTesting',
+      'ɵgetDOM',
+      body,
+    );
+    runInit(
+      { ɵɵdefineNgModule: (d) => d, ɵɵdefineInjector: (d) => d },
+      () => fakeTestBed,
+      class TestComponentRenderer {},
+      class BrowserTestingModule {},
+      () => ({ name: 'platform' }),
+      () => ({ getDefaultDocument: () => null, remove: () => {} }),
+    );
+    assert.doesNotThrow(() => {
+      fakeTestBed.initTestEnvironment(class UserTestingModule {}, { name: 'user-platform' });
+    }, 'User setupFiles calling initTestEnvironment again must not throw NG0400');
+    assert.equal(initCalls.length, 2);
+    assert.ok(Array.isArray(initCalls[1].mod) && initCalls[1].mod.length === 2, 'NgrsTestProvidersModule must be preserved');
+  } finally {
+    if (prevKey === undefined) {
+      delete globalThis[Symbol.for('@angular/cli/testbed-setup')];
+    } else {
+      globalThis[Symbol.for('@angular/cli/testbed-setup')] = prevKey;
+    }
+  }
 });

@@ -41,6 +41,7 @@ use super::module_with_providers::{
     as_resolved_module_with_providers, create_module_with_providers_resolver,
     promote_to_class_reference,
 };
+use crate::cycles::CycleAnalyzer;
 use crate::diagnostics::{
     ErrorCode, FatalDiagnosticError, NgDiagnostic, NgDiagnosticCategory, NgRelatedInformation,
     add_diagnostic_chain, make_diagnostic, make_diagnostic_chain, make_diagnostic_with_category,
@@ -85,6 +86,33 @@ pub use crate::transform::{
     HandlerPrecedence, ResolveResult,
 };
 
+/// Returns `true` if `sf` imports from a relative barrel (`./index`, `.`, `..`, `../`), which
+/// commonly forms an ESM cycle where `NgModule.imports` entries are still `undefined` at the
+/// time the decorator definition is evaluated.
+fn source_imports_barrel(sf: P<SourceFile>) -> bool {
+    sf.text().lines().any(|line| {
+        let line = line.trim_start();
+        if !(line.starts_with("import ") || line.starts_with("export ")) {
+            return false;
+        }
+        let Some(idx) = line.rfind(" from ") else {
+            return false;
+        };
+        let spec = line[idx + 6..]
+            .trim()
+            .trim_end_matches(';')
+            .trim_matches(|c| c == '\'' || c == '"');
+        matches!(spec, "." | ".." | "./" | "../")
+            || spec.ends_with("/index")
+            || (spec.starts_with('.') && spec.ends_with('/'))
+    })
+}
+
+/// Wraps `expr` as `i0.forwardRef(() => expr)` so it is resolved lazily.
+fn wrap_in_forward_ref(expr: Expression) -> Expression {
+    import_expr(R3::forward_ref()).call_fn(vec![o::arrow_fn(Vec::new(), expr)])
+}
+
 /// A top-level expression inside `@NgModule.imports` paired with its resolved class references.
 ///
 /// Mirrors `TopLevelImportedExpression` in `ng_module/src/handler.ts`.
@@ -117,6 +145,7 @@ pub struct NgModuleAnalysis {
     pub providers_requiring_factory: Option<Vec<Reference<ClassDeclaration>>>,
     pub providers: Option<P<Node>>,
     pub remote_scopes_may_require_cycle_protection: bool,
+    pub imports_may_be_cyclic: bool,
     pub decorator: Option<P<Node>>,
 }
 
@@ -184,6 +213,7 @@ pub struct NgModuleDecoratorHandler<'a, H: ReflectionHost + ?Sized = dyn Reflect
     local_compilation_extra_imports_tracker:
         Option<&'a RefCell<LocalCompilationExtraImportsTracker<'a>>>,
     jit_declaration_registry: &'a JitDeclarationRegistry,
+    cycle_analyzer: Option<&'a CycleAnalyzer<'a>>,
     options: NgModuleHandlerOptions,
 }
 
@@ -225,8 +255,42 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
             perf: perf.unwrap_or(&NOOP_PERF_RECORDER),
             local_compilation_extra_imports_tracker,
             jit_declaration_registry,
+            cycle_analyzer: None,
             options,
         }
+    }
+
+    /// Attaches a [`CycleAnalyzer`] so circular ESM `NgModule` imports (direct, transitive, or
+    /// barrel-mediated) are detected and lazily wrapped with `forwardRef`.
+    #[must_use]
+    pub const fn with_cycle_analyzer(mut self, cycle_analyzer: &'a CycleAnalyzer<'a>) -> Self {
+        self.cycle_analyzer = Some(cycle_analyzer);
+        self
+    }
+
+    fn is_ng_module_in_import_cycle(
+        &self,
+        from_sf: P<SourceFile>,
+        import_refs: &[Reference<ClassDeclaration>],
+    ) -> bool {
+        if let Some(ca) = self.cycle_analyzer {
+            if import_refs.iter().any(|r| {
+                get_source_file(r.node.node)
+                    .is_some_and(|to_sf| to_sf != from_sf && ca.would_create_cycle(from_sf, to_sf).is_some())
+            }) {
+                return true;
+            }
+            if ca
+                .import_graph()
+                .imports_of(from_sf)
+                .into_iter()
+                .any(|direct_sf| direct_sf != from_sf && ca.would_create_cycle(from_sf, direct_sf).is_some())
+            {
+                return true;
+            }
+            return false;
+        }
+        source_imports_barrel(from_sf)
     }
 
     #[inline]
@@ -519,12 +583,16 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
             )?);
         }
 
+        let imports_may_be_cyclic = !imports.is_empty()
+            && get_source_file(node.node)
+                .is_some_and(|sf| self.is_ng_module_in_import_cycle(sf, &import_refs));
         let is_forward_ref =
             |r: &R3Reference| is_expression_forward_reference(&r.value, node.name_node, value_context);
         let contains_forward_decls = bootstrap.iter().any(is_forward_ref)
             || declarations.iter().any(is_forward_ref)
             || imports.iter().any(is_forward_ref)
-            || exports.iter().any(is_forward_ref);
+            || exports.iter().any(is_forward_ref)
+            || imports_may_be_cyclic;
 
         let r#type = wrap_type_reference(node);
 
@@ -709,6 +777,7 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
                 class_metadata,
                 factory_symbol_name: name,
                 remote_scopes_may_require_cycle_protection,
+                imports_may_be_cyclic,
                 decorator: Some(decorator.node),
             }),
         })
@@ -909,6 +978,13 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
         let factory_fn = compile_ng_factory_def_field(&analysis.fac);
         let mut inj_meta = analysis.inj.clone();
         inj_meta.imports.clone_from(&resolution.injector_imports);
+        if analysis.imports_may_be_cyclic {
+            inj_meta.imports = inj_meta
+                .imports
+                .into_iter()
+                .map(wrap_in_forward_ref)
+                .collect();
+        }
         let ng_injector_def = compile_injector(&inj_meta);
         let mut ng_module_def = compile_ng_module(&analysis.r#mod);
 
@@ -1182,6 +1258,7 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
                 class_metadata: None,
                 factory_symbol_name: name.to_owned(),
                 remote_scopes_may_require_cycle_protection: false,
+                imports_may_be_cyclic: false,
                 decorator: Some(decorator.node),
             }),
         })

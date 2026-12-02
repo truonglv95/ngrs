@@ -19,7 +19,7 @@ use rustc_hash::FxHashSet;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tsrs_compiler::Program;
 use tsrs_core::{
-    CompilerOptions, P, ProjectReference, Tristate, compute_ecma_line_starts,
+    CompilerOptions, ModuleResolutionKind, P, ProjectReference, Tristate, compute_ecma_line_starts,
     position_to_line_and_byte_offset, tspath,
 };
 use tsrs_tsoptions::{
@@ -432,7 +432,13 @@ pub fn read_configuration_with_cache_and_overrides(
             .as_str()
             .clone_into(&mut ts_options.config_file_path);
     }
-    normalize_legacy_ts5_base_url_and_paths(&mut ts_options, &mut errors);
+    normalize_legacy_ts5_base_url_and_paths(
+        &mut ts_options,
+        &mut errors,
+        &**fs,
+        case_sensitive,
+        base_path.as_str(),
+    );
 
     // Parse JSONC and recursively merge `"angularCompilerOptions"` from base -> leaf!
     let mut visited = FxHashSet::default();
@@ -569,48 +575,154 @@ struct ExtraEmitFlagsConfig {
     skip_template_codegen: bool,
 }
 
-/// Translates legacy TypeScript 5 `compilerOptions.baseUrl` (and non-relative `paths` targets)
-/// into TypeScript 7's `paths_base_path` + relative `./` `paths` substitutions, preventing
-/// spurious `TS5102` (`Option 'baseUrl' has been removed`) and `TS5090` (`Non-relative paths are
-/// not allowed`) errors on Angular 16–20 `tsconfig.json` files.
+/// Translates legacy TypeScript 4/5 compiler options (`baseUrl`, non-relative `paths`,
+/// `downlevelIteration`, `moduleResolution: "node"`, `ignoreDeprecations`, etc.) into
+/// TypeScript 7 semantics while preserving inherited `tsconfig.base.json` wildcard `paths` (`/*`)
+/// across multi-level `extends` chains.
 fn normalize_legacy_ts5_base_url_and_paths(
     ts_options: &mut CompilerOptions,
     errors: &mut Vec<NgDiagnostic>,
+    fs: &dyn FileSystem,
+    case_sensitive: bool,
+    default_base_path: &str,
 ) {
-    if ts_options.base_url.is_empty() {
-        return;
+    // Normalize legacy TS 4/5 options removed in TS 7 (`program.rs:1730-1798`)
+    ts_options.downlevel_iteration = Tristate::Unknown;
+    ts_options.ignore_deprecations.clear();
+    if matches!(
+        ts_options.module_resolution,
+        ModuleResolutionKind::NODE10 | ModuleResolutionKind::CLASSIC
+    ) {
+        ts_options.module_resolution = ModuleResolutionKind::BUNDLER;
     }
-    let base_url = std::mem::take(&mut ts_options.base_url);
-    ts_options.paths_base_path = base_url;
+    if ts_options.es_module_interop.is_false() {
+        ts_options.es_module_interop = Tristate::Unknown;
+    }
+    if ts_options.allow_synthetic_default_imports.is_false() {
+        ts_options.allow_synthetic_default_imports = Tristate::Unknown;
+    }
+    if ts_options.always_strict.is_false() {
+        ts_options.always_strict = Tristate::Unknown;
+    }
+    if !ts_options.out_file.is_empty() {
+        ts_options.out_file.clear();
+    }
 
-    let mut next_paths = ts_options
-        .paths
-        .as_deref()
-        .cloned()
-        .unwrap_or_else(|| tsrs_core::collections::new_ordered_map_with_size_hint(4));
+    let orig_paths_base = ts_options.paths_base_path.clone();
+    if !ts_options.base_url.is_empty() {
+        let base_url = std::mem::take(&mut ts_options.base_url);
+        ts_options.paths_base_path.clone_from(&base_url);
 
-    for (_pattern, targets_opt) in &mut next_paths {
-        if let Some(targets) = targets_opt {
+        let compare_opts = tspath::ComparePathsOptions {
+            use_case_sensitive_file_names: case_sensitive,
+            current_directory: base_url.clone(),
+        };
+
+        let mut next_paths = ts_options
+            .paths
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| tsrs_core::collections::new_ordered_map_with_size_hint(4));
+
+        for (_pattern, targets_opt) in &mut next_paths {
+            let Some(targets) = targets_opt else {
+                continue;
+            };
             for subst in targets.iter_mut() {
-                if !tspath::path_is_relative(subst) && !tspath::path_is_absolute(subst) {
-                    *subst = format!("./{subst}");
+                let norm = subst.replace('\\', "/");
+                if tspath::path_is_relative(&norm) {
+                    if !orig_paths_base.is_empty() && orig_paths_base != base_url {
+                        let abs_target =
+                            tspath::get_normalized_absolute_path(&norm, &orig_paths_base);
+                        let mut rel = tspath::get_relative_path_from_directory(
+                            &base_url,
+                            &abs_target,
+                            &compare_opts,
+                        );
+                        if !tspath::path_is_relative(&rel) {
+                            rel = format!("./{rel}");
+                        }
+                        *subst = rel;
+                    } else if norm != *subst {
+                        *subst = norm;
+                    }
+                } else if !tspath::path_is_absolute(&norm) {
+                    if !orig_paths_base.is_empty() && orig_paths_base != base_url {
+                        let probe = norm.split('*').next().unwrap_or(&norm).trim_end_matches('/');
+                        if !probe.is_empty() {
+                            let in_base = AbsoluteFsPath::new_unchecked(
+                                tspath::get_normalized_absolute_path(probe, &base_url),
+                            );
+                            let in_orig = AbsoluteFsPath::new_unchecked(
+                                tspath::get_normalized_absolute_path(probe, &orig_paths_base),
+                            );
+                            if !fs.exists(&in_base) && fs.exists(&in_orig) {
+                                let abs_target =
+                                    tspath::get_normalized_absolute_path(&norm, &orig_paths_base);
+                                let mut rel = tspath::get_relative_path_from_directory(
+                                    &base_url,
+                                    &abs_target,
+                                    &compare_opts,
+                                );
+                                if !tspath::path_is_relative(&rel) {
+                                    rel = format!("./{rel}");
+                                }
+                                *subst = rel;
+                                continue;
+                            }
+                        }
+                    }
+                    *subst = format!("./{}", norm.trim_start_matches('/'));
                 }
             }
         }
-    }
 
-    if !next_paths.contains_key("*") {
-        next_paths.insert("*".to_owned(), Some(vec!["./*".to_owned()]));
-    }
+        if !next_paths.contains_key("*") {
+            next_paths.insert("*".to_owned(), Some(vec!["./*".to_owned()]));
+        }
 
-    ts_options.paths = Some(Arc::new(next_paths));
+        ts_options.paths = Some(Arc::new(next_paths));
+    } else if let Some(existing_paths) = ts_options.paths.as_deref() {
+        let mut changed = false;
+        let mut next_paths = existing_paths.clone();
+        for (_pattern, targets_opt) in &mut next_paths {
+            let Some(targets) = targets_opt else {
+                continue;
+            };
+            for subst in targets.iter_mut() {
+                let norm = subst.replace('\\', "/");
+                if !tspath::path_is_relative(&norm) && !tspath::path_is_absolute(&norm) {
+                    *subst = format!("./{}", norm.trim_start_matches('/'));
+                    changed = true;
+                } else if norm != *subst {
+                    *subst = norm;
+                    changed = true;
+                }
+            }
+        }
+        if ts_options.paths_base_path.is_empty() {
+            default_base_path.clone_into(&mut ts_options.paths_base_path);
+        }
+        if changed {
+            ts_options.paths = Some(Arc::new(next_paths));
+        }
+    }
 
     errors.retain(|d| {
-        if d.code == 5090 {
+        if matches!(d.code, 5090 | 5101 | 5102 | 5103 | 5107 | 5108) {
             return false;
         }
-        if d.code == 5102 && d.flatten_message().contains("'baseUrl'") {
-            return false;
+        if d.code == 5023 {
+            let msg = d.flatten_message();
+            if msg.contains("suppressImplicitAnyIndexErrors")
+                || msg.contains("importsNotUsedAsValues")
+                || msg.contains("preserveValueImports")
+                || msg.contains("keyofStringsOnly")
+                || msg.contains("noImplicitUseStrict")
+                || msg.contains("charset")
+            {
+                return false;
+            }
         }
         true
     });

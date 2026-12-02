@@ -79,7 +79,8 @@
               "input": { "type": "string" },
               "output": { "type": "string", "default": "" },
               "ignore": { "type": "array", "items": { "type": "string" } },
-              "followSymlinks": { "type": "boolean", "default": false }
+              "followSymlinks": { "type": "boolean", "default": false },
+              "flatten": { "type": "boolean", "default": false }
             },
             "required": ["glob", "input"],
             "additionalProperties": false
@@ -98,7 +99,8 @@
             "properties": {
               "input": { "type": "string" },
               "bundleName": { "type": "string" },
-              "inject": { "type": "boolean", "default": true }
+              "inject": { "type": "boolean", "default": true },
+              "lazy": { "type": "boolean" }
             },
             "required": ["input"],
             "additionalProperties": false
@@ -117,7 +119,8 @@
             "properties": {
               "input": { "type": "string" },
               "bundleName": { "type": "string" },
-              "inject": { "type": "boolean", "default": true }
+              "inject": { "type": "boolean", "default": true },
+              "lazy": { "type": "boolean" }
             },
             "required": ["input"],
             "additionalProperties": false

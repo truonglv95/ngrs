@@ -302,8 +302,10 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
         if !tsrs_ast::is_source_file(node) && node.parent().is_none() {
             return None;
         }
-        if tsrs_ast::is_source_file(node) && node.symbol().is_none() {
-            tsrs_binder::bind_source_file(node.as_source_file_p());
+        if let Some(sf) = tsrs_ast::get_source_file_of_node(Some(node))
+            && sf.symbol().is_none()
+        {
+            tsrs_binder::bind_source_file(sf);
         }
         self.with_checker_for_node(node, |checker| {
             let sym = checker.get_symbol_at_location_exported(node)?;

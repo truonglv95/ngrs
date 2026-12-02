@@ -373,32 +373,35 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
   }
 
   const baseDir = hasExplicitBaseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
-  const own = [];
+  const ownPaths = [];
   if (rawPaths && typeof rawPaths === 'object') {
     for (const [pattern, targets] of Object.entries(rawPaths)) {
       if (!Array.isArray(targets) || targets.length === 0) continue;
       const starIdx = pattern.indexOf('*');
-      own.push({
+      ownPaths.push({
         pattern,
         hasWildcard: starIdx !== -1,
+        isBaseUrlFallback: false,
         prefix: starIdx === -1 ? pattern : pattern.slice(0, starIdx),
         suffix: starIdx === -1 ? '' : pattern.slice(starIdx + 1),
         targets: targets
           .filter((t) => typeof t === 'string')
-          .map((t) => path.resolve(baseDir, t)),
+          .map((t) => path.resolve(baseDir, t.replace(/\$\{configDir\}/g, configDir))),
       });
     }
   }
 
+  const ownBaseUrlDirs = [];
   if (hasExplicitBaseUrl && fs.existsSync(baseDir)) {
     try {
       for (const dirent of fs.readdirSync(baseDir, { withFileTypes: true })) {
         if (!dirent.isDirectory()) continue;
         const dirName = dirent.name;
         if (dirName.startsWith('.') || IGNORED_BASEURL_DIRS.has(dirName)) continue;
-        own.push({
+        ownBaseUrlDirs.push({
           pattern: `${dirName}/*`,
           hasWildcard: true,
+          isBaseUrlFallback: true,
           prefix: `${dirName}/`,
           suffix: '',
           targets: [path.resolve(baseDir, dirName, '*')],
@@ -409,7 +412,15 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
     }
   }
 
-  return [...own, ...inherited];
+  // Explicit `paths` (own first, then inherited when child did not override `paths`) must take
+  // priority ahead of synthetic `baseUrl` directory fallbacks!
+  const effectiveExplicitPaths =
+    rawPaths && typeof rawPaths === 'object'
+      ? ownPaths
+      : inherited.filter((e) => !e.isBaseUrlFallback);
+  const inheritedFallbacks = inherited.filter((e) => e.isBaseUrlFallback);
+
+  return [...effectiveExplicitPaths, ...ownBaseUrlDirs, ...inheritedFallbacks];
 }
 
 function resolveCandidateModuleTarget(absCandidate) {
@@ -456,27 +467,44 @@ function resolveCandidateModuleTarget(absCandidate) {
 }
 
 function resolveViaTsconfigPaths(source, mappings) {
+  // 1. Exact matches first (matching TypeScript's `matchPatternOrExact`)
   for (const entry of mappings) {
-    if (!entry.hasWildcard) {
-      if (source !== entry.pattern) continue;
+    if (!entry.hasWildcard && source === entry.pattern) {
       for (const targetAbs of entry.targets) {
         const hit = resolveCandidateModuleTarget(targetAbs);
         if (hit) return hit;
       }
-    } else if (
+    }
+  }
+
+  // 2. Wildcard matches ordered by explicit `paths` before `baseUrl` fallbacks, then longest prefix
+  const wildcardMatches = [];
+  for (const entry of mappings) {
+    if (
+      entry.hasWildcard &&
       source.startsWith(entry.prefix) &&
       source.endsWith(entry.suffix) &&
       source.length >= entry.prefix.length + entry.suffix.length
     ) {
-      const matchedWildcard = source.slice(
-        entry.prefix.length,
-        source.length - entry.suffix.length,
-      );
-      for (const targetPattern of entry.targets) {
-        const substituted = targetPattern.replace('*', matchedWildcard);
-        const hit = resolveCandidateModuleTarget(substituted);
-        if (hit) return hit;
-      }
+      wildcardMatches.push(entry);
+    }
+  }
+  wildcardMatches.sort((a, b) => {
+    if (Boolean(a.isBaseUrlFallback) !== Boolean(b.isBaseUrlFallback)) {
+      return a.isBaseUrlFallback ? 1 : -1;
+    }
+    return b.prefix.length - a.prefix.length;
+  });
+
+  for (const entry of wildcardMatches) {
+    const matchedWildcard = source.slice(
+      entry.prefix.length,
+      source.length - entry.suffix.length,
+    );
+    for (const targetPattern of entry.targets) {
+      const substituted = targetPattern.replaceAll('*', matchedWildcard);
+      const hit = resolveCandidateModuleTarget(substituted);
+      if (hit) return hit;
     }
   }
   return null;

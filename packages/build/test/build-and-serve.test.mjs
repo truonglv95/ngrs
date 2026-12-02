@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -45,6 +45,7 @@ export interface Component {
   styleUrls?: string[];
   styleUrl?: string;
   imports?: any[];
+  host?: Record<string, string>;
 }
 export interface Directive {
   selector?: string;
@@ -2311,6 +2312,7 @@ import { TcbHeaderProfileComponent } from '@tcb/header-profile';
 })
 export class AppComponent {
   shellGap = '16px';
+  env = 'test';
   accent = '#0055ff';
 }
 `,

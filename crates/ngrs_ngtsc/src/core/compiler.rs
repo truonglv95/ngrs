@@ -1295,7 +1295,8 @@ impl CompilationPipeline {
                 compilation_mode: effective_compilation_mode,
                 emit_declaration_only,
             },
-        );
+        )
+        .with_cycle_analyzer(&l1.cycle_analyzer);
 
         let service_handler = InjectableServiceHandler::new(
             reflector_dyn,
@@ -5476,14 +5477,18 @@ impl NgCompiler {
         let mut out = Vec::new();
         for d in self.program.get_config_file_parsing_diagnostics() {
             let diag = NgDiagnostic::from_ts_diagnostic(d);
-            if diag.flatten_message().contains("target=ES5") {
+            if matches!(diag.code, 5090 | 5101 | 5102 | 5103 | 5107 | 5108)
+                || diag.flatten_message().contains("target=ES5")
+            {
                 continue;
             }
             out.push(diag);
         }
         for d in self.program.get_program_diagnostics() {
             let diag = NgDiagnostic::from_ts_diagnostic(d);
-            if diag.flatten_message().contains("target=ES5") || diag.code == 5011 {
+            if matches!(diag.code, 5011 | 5090 | 5101 | 5102 | 5103 | 5107 | 5108)
+                || diag.flatten_message().contains("target=ES5")
+            {
                 continue;
             }
             out.push(diag);

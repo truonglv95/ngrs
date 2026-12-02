@@ -25,6 +25,21 @@
       "type": "string",
       "description": "Vitest execution environment (auto-detects 'happy-dom' or 'jsdom' when omitted; also supports 'node' or custom environments)."
     },
+    "inlineStyleLanguage": {
+      "type": "string",
+      "enum": ["css", "less", "sass", "scss"]
+    },
+    "stylePreprocessorOptions": {
+      "type": "object",
+      "properties": {
+        "includePaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sass": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
     "polyfills": {
       "type": "array",
       "items": { "type": "string" }

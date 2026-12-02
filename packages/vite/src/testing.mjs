@@ -73,38 +73,11 @@ export function detectDefaultTestEnvironment(searchDirs) {
 }
 
 function createVitestMockPatchCode() {
+  // Relative `vi.mock('./x')` / `vi.doMock('../x')` are supported: Vitest hoists them on the
+  // JavaScript that `@ngrs/vite` emits, so no rejection patch is installed.
   return `\
-import { vi } from 'vitest';
-
 const ANGULAR_VITEST_MOCK_PATCH = Symbol.for('@angular/cli/vitest-mock-patch');
-if (!globalThis[ANGULAR_VITEST_MOCK_PATCH]) {
-  globalThis[ANGULAR_VITEST_MOCK_PATCH] = true;
-
-  const error = new Error(
-    'The "vi.mock" and related methods are not supported for relative imports with the Angular unit-test system. ' +
-      'Please use Angular TestBed for mocking dependencies.',
-  );
-
-  const { mock, doMock, importMock, unmock, doUnmock } = vi;
-
-  function patch(original) {
-    if (typeof original !== 'function') {
-      return original;
-    }
-    return (targetPath, ...args) => {
-      if (typeof targetPath === 'string' && /^[./]/.test(targetPath)) {
-        throw error;
-      }
-      return original(targetPath, ...args);
-    };
-  }
-
-  vi.mock = patch(mock);
-  vi.doMock = patch(doMock);
-  vi.importMock = patch(importMock);
-  vi.unmock = patch(unmock);
-  vi.doUnmock = patch(doUnmock);
-}
+globalThis[ANGULAR_VITEST_MOCK_PATCH] = true;
 `;
 }
 
@@ -241,15 +214,34 @@ if (!globalThis[ANGULAR_TESTBED_SETUP]) {
     ],
   });
 
-  getTestBed().initTestEnvironment(
+  const testBed = getTestBed();
+  const ngrsInitOptions = {
+    errorOnUnknownElements: true,
+    errorOnUnknownProperties: true,
+    ${teardown === false ? 'teardown: { destroyAfterEach: false },' : ''}
+  };
+  const originalInit = testBed.initTestEnvironment.bind(testBed);
+  originalInit(
     [BrowserTestingModule, NgrsTestProvidersModule],
     platformBrowserTesting(),
-    {
-      errorOnUnknownElements: true,
-      errorOnUnknownProperties: true,
-      ${teardown === false ? 'teardown: { destroyAfterEach: false },' : ''}
-    },
+    ngrsInitOptions,
   );
+
+  // User \`setupFiles\` (e.g. src/test-setup.ts) commonly call \`initTestEnvironment\` again, which
+  // would throw NG0400 / "Cannot set base providers because it has already been called".
+  // Make repeated calls cooperative: reset, then re-init while keeping ngrs providers.
+  testBed.initTestEnvironment = (ngModule, platform, options) => {
+    try {
+      testBed.resetTestEnvironment();
+    } catch {
+      // Ignore if nothing to reset
+    }
+    const modules = Array.isArray(ngModule) ? [...ngModule] : [ngModule];
+    if (!modules.includes(NgrsTestProvidersModule)) {
+      modules.push(NgrsTestProvidersModule);
+    }
+    return originalInit(modules, platform, { ...ngrsInitOptions, ...(options || {}) });
+  };
 }
 `;
 }

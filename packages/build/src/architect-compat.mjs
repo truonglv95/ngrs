@@ -108,6 +108,7 @@ export function createWorkspaceBuilderContext({
     },
     logger,
     workspaceRoot,
+    _workspace: workspace,
     currentDirectory: process.cwd(),
     target,
     teardowns,

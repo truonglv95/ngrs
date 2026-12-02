@@ -6,6 +6,10 @@
   "properties": {
     "tsConfig": { "type": "string" },
     "buildTarget": { "type": "string" },
+    "runner": {
+      "type": "string",
+      "enum": ["vitest", "karma"]
+    },
     "configFile": { "type": "string" },
     "runnerConfig": {
       "oneOf": [{ "type": "boolean" }, { "type": "string" }]
@@ -13,6 +17,21 @@
     "environment": {
       "type": "string",
       "description": "Vitest execution environment (auto-detects 'happy-dom' or 'jsdom' from package.json when omitted; also supports 'node' or custom environments)."
+    },
+    "inlineStyleLanguage": {
+      "type": "string",
+      "enum": ["css", "less", "sass", "scss"]
+    },
+    "stylePreprocessorOptions": {
+      "type": "object",
+      "properties": {
+        "includePaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sass": { "type": "object" }
+      },
+      "additionalProperties": true
     },
     "include": { "type": "array", "items": { "type": "string" } },
     "exclude": { "type": "array", "items": { "type": "string" } },
@@ -24,11 +43,49 @@
     "coverage": { "type": "boolean" },
     "codeCoverage": { "type": "boolean" },
     "reportsDirectory": { "type": "string" },
-    "coverageReporters": { "type": "array" },
+    "coverageReporters": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "object" },
+          {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "object" },
+                { "type": "boolean" },
+                { "type": "number" }
+              ]
+            }
+          }
+        ]
+      }
+    },
     "coverageInclude": { "type": "array", "items": { "type": "string" } },
     "coverageExclude": { "type": "array", "items": { "type": "string" } },
     "coverageThresholds": { "type": "object" },
-    "reporters": { "type": "array" },
+    "reporters": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "object" },
+          {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "object" },
+                { "type": "boolean" },
+                { "type": "number" }
+              ]
+            }
+          }
+        ]
+      }
+    },
     "outputFile": { "type": "string" },
     "passWithNoTests": { "type": "boolean" },
     "isolate": { "type": "boolean" },
@@ -36,6 +93,7 @@
     "setupFiles": { "type": "array", "items": { "type": "string" } },
     "polyfills": { "type": "array", "items": { "type": "string" } },
     "browsers": { "type": "array", "items": { "type": "string" } },
+    "browserViewport": { "type": "string" },
     "headless": { "type": "boolean" },
     "ui": { "type": "boolean" },
     "listTests": { "type": "boolean" },

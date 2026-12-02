@@ -4,42 +4,279 @@
   "description": "Build an Angular application in an Nx workspace using @ngrs/build & Vite 8 Rolldown.",
   "type": "object",
   "properties": {
-    "browser": { "type": "string" },
-    "main": { "type": "string" },
-    "server": { "type": "string" },
-    "ssr": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
-    "tsConfig": { "type": "string" },
+    "browser": {
+      "type": "string",
+      "description": "The full path for the browser entry point to the application, relative to the current workspace."
+    },
+    "main": {
+      "type": "string",
+      "description": "Legacy browser entry point alias for 'browser', relative to the current workspace."
+    },
+    "server": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "boolean" }
+      ],
+      "description": "The full path for the server entry point to the application, relative to the current workspace."
+    },
+    "ssr": {
+      "oneOf": [{ "type": "boolean" }, { "type": "object" }]
+    },
+    "prerender": {
+      "oneOf": [{ "type": "boolean" }, { "type": "object" }]
+    },
+    "appShell": { "type": "boolean" },
+    "outputMode": { "type": "string", "enum": ["static", "server"] },
+    "tsConfig": {
+      "type": "string",
+      "description": "The full path for the TypeScript configuration file, relative to the current workspace."
+    },
+    "webWorkerTsConfig": { "type": "string" },
     "outputPath": {
-      "oneOf": [{ "type": "string" }, { "type": "object" }]
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "base": { "type": "string" },
+            "browser": { "type": "string", "default": "browser" },
+            "server": { "type": "string", "default": "server" },
+            "media": { "type": "string", "default": "media" }
+          },
+          "required": ["base"],
+          "additionalProperties": false
+        },
+        { "type": "string" }
+      ]
     },
     "index": {
-      "oneOf": [{ "type": "string" }, { "type": "object" }, { "type": "boolean" }]
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "properties": {
+            "input": { "type": "string" },
+            "output": { "type": "string", "default": "index.html" },
+            "preloadInitial": { "type": "boolean" }
+          },
+          "required": ["input"]
+        },
+        { "type": "boolean" }
+      ]
     },
     "polyfills": {
-      "oneOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "string" }]
+      "oneOf": [
+        { "type": "array", "items": { "type": "string" } },
+        { "type": "string" }
+      ]
     },
-    "inlineStyleLanguage": { "type": "string" },
-    "stylePreprocessorOptions": { "type": "object" },
-    "assets": { "type": "array" },
-    "styles": { "type": "array" },
-    "scripts": { "type": "array" },
-    "fileReplacements": { "type": "array" },
-    "optimization": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
-    "sourceMap": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
-    "outputHashing": { "type": "string" },
-    "budgets": { "type": "array" },
+    "inlineStyleLanguage": {
+      "type": "string",
+      "enum": ["css", "less", "sass", "scss"]
+    },
+    "stylePreprocessorOptions": {
+      "type": "object",
+      "properties": {
+        "includePaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sass": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "glob": { "type": "string" },
+              "input": { "type": "string" },
+              "output": { "type": "string", "default": "" },
+              "ignore": { "type": "array", "items": { "type": "string" } },
+              "followSymlinks": { "type": "boolean", "default": false },
+              "flatten": { "type": "boolean", "default": false }
+            },
+            "required": ["glob", "input"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "styles": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "input": { "type": "string" },
+              "bundleName": { "type": "string" },
+              "inject": { "type": "boolean", "default": true },
+              "lazy": { "type": "boolean" }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "scripts": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "input": { "type": "string" },
+              "bundleName": { "type": "string" },
+              "inject": { "type": "boolean", "default": true },
+              "lazy": { "type": "boolean" }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "fileReplacements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "replace": { "type": "string" },
+          "with": { "type": "string" },
+          "replaceWith": { "type": "string" }
+        },
+        "required": ["replace"],
+        "additionalProperties": false
+      }
+    },
+    "optimization": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "scripts": { "type": "boolean" },
+            "styles": {
+              "oneOf": [
+                { "type": "boolean" },
+                {
+                  "type": "object",
+                  "properties": {
+                    "minify": { "type": "boolean" },
+                    "inlineCritical": { "type": "boolean" },
+                    "removeSpecialComments": { "type": "boolean" }
+                  }
+                }
+              ]
+            },
+            "fonts": {
+              "oneOf": [
+                { "type": "boolean" },
+                {
+                  "type": "object",
+                  "properties": {
+                    "inline": { "type": "boolean" }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "sourceMap": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "scripts": { "type": "boolean" },
+            "styles": { "type": "boolean" },
+            "hidden": { "type": "boolean" },
+            "vendor": { "type": "boolean" },
+            "sourcesContent": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "outputHashing": {
+      "type": "string",
+      "enum": ["none", "all", "media", "bundles"]
+    },
+    "budgets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["all", "allScript", "any", "anyScript", "anyComponentStyle", "bundle", "initial"]
+          },
+          "name": { "type": "string" },
+          "baseline": { "type": "string" },
+          "maximumWarning": { "type": "string" },
+          "maximumError": { "type": "string" },
+          "minimumWarning": { "type": "string" },
+          "minimumError": { "type": "string" },
+          "warning": { "type": "string" },
+          "error": { "type": "string" }
+        },
+        "required": ["type"],
+        "additionalProperties": false
+      }
+    },
     "aot": { "type": "boolean" },
     "baseHref": { "type": "string" },
     "deployUrl": { "type": "string" },
-    "define": { "type": "object" },
+    "define": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
     "externalDependencies": { "type": "array", "items": { "type": "string" } },
+    "conditions": { "type": "array", "items": { "type": "string" } },
+    "allowedCommonJsDependencies": { "type": "array", "items": { "type": "string" } },
+    "loader": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["text", "binary", "file", "dataurl", "base64", "empty"]
+      }
+    },
     "namedChunks": { "type": "boolean" },
     "subresourceIntegrity": { "type": "boolean" },
     "crossOrigin": { "type": "string" },
     "extractLicenses": { "type": "boolean" },
+    "preserveSymlinks": { "type": "boolean" },
     "deleteOutputPath": { "type": "boolean" },
     "clean": { "type": "boolean" },
     "statsJson": { "type": "boolean" },
+    "serviceWorker": {
+      "oneOf": [{ "type": "boolean" }, { "type": "string" }]
+    },
+    "localize": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "array", "items": { "type": "string" } }
+      ]
+    },
+    "i18nMissingTranslation": {
+      "type": "string",
+      "enum": ["warning", "error", "ignore"]
+    },
+    "i18nDuplicateTranslation": {
+      "type": "string",
+      "enum": ["warning", "error", "ignore"]
+    },
+    "security": { "type": "object" },
+    "colors": { "type": "boolean" },
+    "clearScreen": { "type": "boolean" },
     "watch": { "type": "boolean" },
     "poll": { "type": "number" },
     "verbose": { "type": "boolean" },

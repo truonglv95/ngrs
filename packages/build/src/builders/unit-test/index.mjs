@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { angularTesting } from '@ngrs/vite/testing';
+import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import {
@@ -103,6 +104,158 @@ function normalizeNonEmptyReporters(reporters) {
       (entry && typeof entry === 'object' && !Array.isArray(entry)),
   );
   return cleaned.length > 0 ? cleaned : undefined;
+}
+
+async function resolveUnitTestStyleOptions({
+  options,
+  baseBuildOpts,
+  hasExplicitBuildTarget,
+  projectName,
+  projectRoot,
+  workspaceRoot,
+  context,
+  loadedWorkspace,
+}) {
+  const seenPaths = new Set();
+  const mergedIncludePaths = [];
+  const appendIncludePaths = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        const trimmed = item.trim();
+        if (!seenPaths.has(trimmed)) {
+          seenPaths.add(trimmed);
+          mergedIncludePaths.push(trimmed);
+        }
+      }
+    }
+  };
+
+  appendIncludePaths(options?.stylePreprocessorOptions?.includePaths);
+  appendIncludePaths(baseBuildOpts?.stylePreprocessorOptions?.includePaths);
+
+  let mergedSass =
+    baseBuildOpts?.stylePreprocessorOptions?.sass || options?.stylePreprocessorOptions?.sass
+      ? {
+          ...(baseBuildOpts?.stylePreprocessorOptions?.sass || {}),
+          ...(options?.stylePreprocessorOptions?.sass || {}),
+        }
+      : undefined;
+
+  // Check `ng-package.json` (`lib.styleIncludePaths`) for buildable/publishable Angular libraries
+  const ngPkgCandidates = [];
+  if (typeof baseBuildOpts?.project === 'string' && baseBuildOpts.project.trim()) {
+    ngPkgCandidates.push(path.resolve(workspaceRoot, baseBuildOpts.project.trim()));
+  }
+  ngPkgCandidates.push(path.join(projectRoot, 'ng-package.json'));
+  for (const ngPkgPath of ngPkgCandidates) {
+    try {
+      if (!fs.existsSync(ngPkgPath) || !fs.statSync(ngPkgPath).isFile()) continue;
+      const parsed = parseJsonc(fs.readFileSync(ngPkgPath, 'utf8'), [], {
+        allowTrailingComma: true,
+      });
+      const libStylePaths = parsed?.lib?.styleIncludePaths;
+      if (Array.isArray(libStylePaths)) {
+        const pkgDir = path.dirname(ngPkgPath);
+        appendIncludePaths(
+          libStylePaths
+            .filter((p) => typeof p === 'string' && p.trim())
+            .map((p) => {
+              const abs = path.resolve(pkgDir, p.trim());
+              return toPosixPath(path.relative(workspaceRoot, abs) || '.');
+            }),
+        );
+      }
+      break;
+    } catch {
+      // Ignore unreadable ng-package.json
+    }
+  }
+
+  // Fallback for workspace libraries without their own `build` target `stylePreprocessorOptions`:
+  // inherit `stylePreprocessorOptions` (and `inlineStyleLanguage`) from workspace application `build` targets
+  let fallbackInlineStyleLanguage;
+  if (!hasExplicitBuildTarget && mergedIncludePaths.length === 0) {
+    let ws = context?._workspace || loadedWorkspace;
+    if (!ws) {
+      try {
+        const loaded = await loadWorkspace(workspaceRoot);
+        ws = loaded.workspace;
+      } catch {
+        ws = null;
+      }
+    }
+    if (ws?.projects && typeof ws.projects === 'object') {
+      const allNames = Object.keys(ws.projects).filter((n) => n !== projectName);
+      const orderedNames = [];
+      const pushCandidate = (n) => {
+        if (n && n !== projectName && ws.projects[n] && !orderedNames.includes(n)) {
+          orderedNames.push(n);
+        }
+      };
+      pushCandidate(ws.defaultProject);
+      for (const n of allNames) {
+        if (ws.projects[n]?.projectType === 'application') {
+          pushCandidate(n);
+        }
+      }
+      for (const n of allNames) {
+        pushCandidate(n);
+      }
+
+      for (const candName of orderedNames) {
+        let candBuildOpts = null;
+        try {
+          candBuildOpts = resolveTargetOptions(
+            ws,
+            { project: candName, target: 'build' },
+            'development',
+          );
+        } catch {
+          try {
+            candBuildOpts = resolveTargetOptions(ws, { project: candName, target: 'build' });
+          } catch {
+            candBuildOpts = null;
+          }
+        }
+        if (!candBuildOpts) continue;
+        if (!fallbackInlineStyleLanguage && typeof candBuildOpts.inlineStyleLanguage === 'string') {
+          fallbackInlineStyleLanguage = candBuildOpts.inlineStyleLanguage;
+        }
+        const candStyleOpts = candBuildOpts.stylePreprocessorOptions;
+        if (candStyleOpts?.includePaths?.length) {
+          appendIncludePaths(candStyleOpts.includePaths);
+        }
+        if (!mergedSass && candStyleOpts?.sass && typeof candStyleOpts.sass === 'object') {
+          mergedSass = { ...candStyleOpts.sass };
+        }
+      }
+    }
+  }
+
+  const inlineStyleLanguage =
+    options?.inlineStyleLanguage ??
+    baseBuildOpts?.inlineStyleLanguage ??
+    fallbackInlineStyleLanguage ??
+    'css';
+
+  let stylePreprocessorOptions =
+    options?.stylePreprocessorOptions || baseBuildOpts?.stylePreprocessorOptions
+      ? {
+          ...(baseBuildOpts?.stylePreprocessorOptions || {}),
+          ...(options?.stylePreprocessorOptions || {}),
+        }
+      : undefined;
+
+  if (mergedIncludePaths.length > 0 || mergedSass) {
+    stylePreprocessorOptions = {
+      ...(stylePreprocessorOptions || {}),
+      ...(mergedIncludePaths.length > 0 ? { includePaths: mergedIncludePaths } : {}),
+      ...(mergedSass ? { sass: mergedSass } : {}),
+    };
+  }
+
+  return { inlineStyleLanguage, stylePreprocessorOptions };
 }
 
 /**
@@ -361,6 +514,20 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     }))
     .filter((r) => r.replace && r.with);
 
+  const {
+    inlineStyleLanguage: effectiveInlineStyleLanguage,
+    stylePreprocessorOptions: effectiveStylePreprocessorOptions,
+  } = await resolveUnitTestStyleOptions({
+    options,
+    baseBuildOpts,
+    hasExplicitBuildTarget,
+    projectName,
+    projectRoot,
+    workspaceRoot,
+    context,
+    loadedWorkspace,
+  });
+
   /** @type {(() => Promise<{ warnings: string[], errors: string[] }>) | null} */
   let flushDeferredTypecheck = null;
 
@@ -371,8 +538,8 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     polyfills: rawPolyfills,
     providersFile: options.providersFile,
     setupFiles: options.setupFiles?.length ? options.setupFiles : undefined,
-    inlineStyleLanguage: baseBuildOpts.inlineStyleLanguage ?? 'css',
-    stylePreprocessorOptions: baseBuildOpts.stylePreprocessorOptions,
+    inlineStyleLanguage: effectiveInlineStyleLanguage,
+    stylePreprocessorOptions: effectiveStylePreprocessorOptions,
     fileReplacements,
     environment: explicitEnv ?? (externalConfigPath ? undefined : targetEnv),
     isolate: options.isolate,

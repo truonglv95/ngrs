@@ -42,6 +42,179 @@ impl NgtscVfsAdapter {
     pub fn fs_arc(&self) -> &Arc<dyn FileSystem> {
         &self.fs
     }
+
+    fn normalize_export_rel(rel: &str) -> String {
+        if rel.starts_with("./") || rel.starts_with("../") {
+            rel.to_string()
+        } else {
+            format!("./{}", rel.trim_start_matches('/'))
+        }
+    }
+
+    fn resolve_existing_dts(&self, pkg_dir: &str, rel: &str) -> Option<String> {
+        let norm = Self::normalize_export_rel(rel);
+        let abs = tspath::combine_paths(pkg_dir, &[&norm]);
+        self.file_exists(&abs).then_some(norm)
+    }
+
+    fn has_js_export_condition(cond_map: &serde_json::Map<String, serde_json::Value>) -> bool {
+        const JS_CONDS: &[&str] = &[
+            "default",
+            "import",
+            "require",
+            "module",
+            "node",
+            "browser",
+            "es2022",
+            "es2020",
+            "es2015",
+            "esm2022",
+            "esm2020",
+            "fesm2022",
+            "fesm2020",
+            "development",
+            "production",
+        ];
+        JS_CONDS.iter().any(|k| cond_map.contains_key(*k))
+    }
+
+    fn dts_from_cond_targets(
+        &self,
+        pkg_dir: &str,
+        cond_map: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        for val in cond_map.values() {
+            let Some(target) = val.as_str() else {
+                continue;
+            };
+            for (ext, replacements) in [
+                (".mjs", &[".d.mts", ".d.ts"][..]),
+                (".cjs", &[".d.cts", ".d.ts"][..]),
+                (".js", &[".d.ts"][..]),
+            ] {
+                if let Some(stem) = target.strip_suffix(ext) {
+                    for rep in replacements {
+                        let cand = format!("{stem}{rep}");
+                        if let Some(found) = self.resolve_existing_dts(pkg_dir, &cand) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn prepend_types_condition(
+        cond_map: &mut serde_json::Map<String, serde_json::Value>,
+        dts_rel: String,
+    ) {
+        let mut updated = serde_json::Map::with_capacity(cond_map.len() + 1);
+        updated.insert("types".to_string(), serde_json::Value::String(dts_rel));
+        for (k, v) in std::mem::take(cond_map) {
+            updated.insert(k, v);
+        }
+        *cond_map = updated;
+    }
+
+    /// Legacy Angular Package Format (APF v12–v15) packages in `node_modules` often declare
+    /// top-level `"typings": "./index.d.ts"` alongside `"exports": { ".": { "es2020": "...", "default": "..." } }`
+    /// without `"types"` inside `"exports"`. Under TS 7 `moduleResolution: "bundler"`, `package.json`
+    /// `exports` are respected and non-TS `.mjs` targets are skipped without falling back to top-level
+    /// `"typings"` unless `"types"` is present as the first condition in `"exports"`.
+    fn augment_legacy_apf_package_json_exports(
+        &self,
+        pkg_json_path: &str,
+        raw: &str,
+    ) -> Option<String> {
+        let mut root: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let top_types = root
+            .get("typings")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| root.get("types").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let pkg_dir = self.fs.dirname_str(pkg_json_path);
+        let exports_map = root.get_mut("exports")?.as_object_mut()?;
+        if exports_map.is_empty() {
+            return None;
+        }
+
+        let is_subpath_map = exports_map
+            .keys()
+            .any(|k| k == "." || k.starts_with("./"));
+        let mut changed = false;
+
+        if !is_subpath_map {
+            if !exports_map.contains_key("types")
+                && !exports_map.contains_key("typings")
+                && Self::has_js_export_condition(exports_map)
+            {
+                let dts = top_types
+                    .as_deref()
+                    .and_then(|t| self.resolve_existing_dts(&pkg_dir, t))
+                    .or_else(|| self.resolve_existing_dts(&pkg_dir, "./index.d.ts"))
+                    .or_else(|| self.dts_from_cond_targets(&pkg_dir, exports_map));
+                if let Some(dts_rel) = dts {
+                    Self::prepend_types_condition(exports_map, dts_rel);
+                    changed = true;
+                }
+            }
+        } else {
+            for (subpath_key, subpath_val) in exports_map.iter_mut() {
+                let Some(cond_map) = subpath_val.as_object_mut() else {
+                    continue;
+                };
+                if cond_map.contains_key("types")
+                    || cond_map.contains_key("typings")
+                    || !Self::has_js_export_condition(cond_map)
+                    || subpath_key.contains('*')
+                {
+                    continue;
+                }
+                let dts = if subpath_key == "." {
+                    top_types
+                        .as_deref()
+                        .and_then(|t| self.resolve_existing_dts(&pkg_dir, t))
+                        .or_else(|| self.resolve_existing_dts(&pkg_dir, "./index.d.ts"))
+                        .or_else(|| self.dts_from_cond_targets(&pkg_dir, cond_map))
+                } else if let Some(sub_rel) = subpath_key.strip_prefix("./") {
+                    let sec_pkg_abs = self.fs.resolve(&[&pkg_dir, sub_rel, "package.json"]);
+                    let from_sec_pkg = self
+                        .fs
+                        .read_file(&sec_pkg_abs)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| {
+                            v.get("typings")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| v.get("types").and_then(serde_json::Value::as_str))
+                                .map(str::to_string)
+                        })
+                        .and_then(|sec_t| {
+                            let combined = tspath::combine_paths(sub_rel, &[&sec_t]);
+                            self.resolve_existing_dts(&pkg_dir, &combined)
+                        });
+                    from_sec_pkg
+                        .or_else(|| {
+                            self.resolve_existing_dts(&pkg_dir, &format!("./{sub_rel}/index.d.ts"))
+                        })
+                        .or_else(|| {
+                            self.resolve_existing_dts(&pkg_dir, &format!("./{sub_rel}.d.ts"))
+                        })
+                        .or_else(|| self.dts_from_cond_targets(&pkg_dir, cond_map))
+                } else {
+                    None
+                };
+
+                if let Some(dts_rel) = dts {
+                    Self::prepend_types_condition(cond_map, dts_rel);
+                    changed = true;
+                }
+            }
+        }
+
+        changed.then(|| serde_json::to_string(&root).ok()).flatten()
+    }
 }
 
 /// Converts any `ngrs_ngtsc` [`FileSystem`] into an `Arc<dyn tsrs_vfs::FS>` wrapped with
@@ -69,7 +242,16 @@ impl FS for NgtscVfsAdapter {
             return Some(embedded.to_string());
         }
         let abs_path = self.fs.resolve(&[path]);
-        self.fs.read_file(&abs_path).ok()
+        let raw = self.fs.read_file(&abs_path).ok()?;
+        let path_str = abs_path.as_str();
+        if (path_str.ends_with("/package.json") || path_str.ends_with("\\package.json"))
+            && (path_str.contains("/node_modules/") || path_str.contains("\\node_modules\\"))
+            && raw.contains("\"exports\"")
+            && let Some(augmented) = self.augment_legacy_apf_package_json_exports(path_str, &raw)
+        {
+            return Some(augmented);
+        }
+        Some(raw)
     }
 
     fn write_file(&self, path: &str, data: &str) -> Result<(), String> {

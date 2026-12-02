@@ -241,6 +241,7 @@ export interface LinkerOptions {
   linkerJitMode?: boolean
   unknownDeclarationVersionHandling?: string
   optimizeForBundling?: boolean
+  enableCssVarNamespacing?: boolean
 }
 
 /**
@@ -313,6 +314,7 @@ export interface NgrsProgramOptions {
   disableNativeExternalSass?: boolean
   emitOnError?: boolean
   silenceSassDeprecations?: Array<string>
+  enableCssVarNamespacing?: boolean
 }
 
 /** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */
@@ -368,6 +370,7 @@ export interface TemplateOptions {
   styles?: Array<string>
   isStandalone?: boolean
   compilationMode?: string
+  enableCssVarNamespacing?: boolean
 }
 
 /**
@@ -382,6 +385,7 @@ export interface TransformOptions {
   sourceMap?: boolean
   strictTemplates?: boolean
   additionalFiles?: Array<VirtualFile>
+  enableCssVarNamespacing?: boolean
 }
 
 /** Returns the `ngrs_napi` crate version. */
