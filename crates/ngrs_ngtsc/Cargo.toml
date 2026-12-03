@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_ngtsc"
-version = "0.3.10"
+version = "0.3.11"
 description = "Angular ngtsc compiler in Rust (@angular/compiler-cli)"
 authors.workspace = true
 repository.workspace = true

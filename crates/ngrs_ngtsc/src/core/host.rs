@@ -47,7 +47,7 @@ pub struct NgCompilerHost {
     modified_resource_files: Option<FxHashSet<String>>,
     transform_resource: Option<Arc<ResourceTransformFn>>,
     prior_shim_texts: IndexMap<AbsoluteFsPath, String>,
-    prior_shim_program: Option<&'static Program>,
+    prior_shim_program: Arc<std::sync::Mutex<Option<&'static Program>>>,
 }
 
 impl NgCompilerHost {
@@ -142,7 +142,7 @@ impl NgCompilerHost {
             modified_resource_files,
             transform_resource,
             prior_shim_texts: IndexMap::new(),
-            prior_shim_program: None,
+            prior_shim_program: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -155,7 +155,19 @@ impl NgCompilerHost {
     /// Seeds the previous type-check `Program` so unchanged `.ngtypecheck.ts` `SourceFile` ASTs
     /// can be reused directly without re-parsing.
     pub fn set_prior_shim_program(&mut self, program: &'static Program) {
-        self.prior_shim_program = Some(program);
+        *self
+            .prior_shim_program
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(program);
+    }
+
+    /// Clears any retained pointer to the previous type-check `Program` once the new `Program` has
+    /// finished parsing/reusing `SourceFile`s so the old `Program` can be safely freed.
+    pub fn clear_prior_shim_program(&self) {
+        *self
+            .prior_shim_program
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Builder variant of [`Self::set_prior_shim_texts`].
@@ -303,7 +315,7 @@ impl NgCompilerHost {
             inner: self.effective_tsrs_host(),
             overlay_fs,
             shims: active_shims,
-            prior_shim_program: self.prior_shim_program,
+            prior_shim_program: Arc::clone(&self.prior_shim_program),
         });
         (files, wrapped_host)
     }
@@ -338,6 +350,7 @@ impl NgCompilerHost {
                 let (reused_prog, _, reused) =
                     old_prog.reuse_program(&changed_path, Arc::clone(&host), None, None);
                 if reused && let Some(prog) = reused_prog {
+                    self.clear_prior_shim_program();
                     return prog;
                 }
             }
@@ -355,7 +368,10 @@ impl NgCompilerHost {
         let mut prog_opts = ProgramOptions::new(cmd, host);
         prog_opts.single_threaded = ts_options.single_threaded;
         prog_opts.canonical_diagnostics = false;
-        tsrs_compiler::new_program(prog_opts)
+        prog_opts.checker_regions = true;
+        let prog = tsrs_compiler::new_program(prog_opts);
+        self.clear_prior_shim_program();
+        prog
     }
 
     /// Creates a single-threaded `tsrs_compiler::Program` (enforcing `single_threaded: Tristate::True`
@@ -392,6 +408,7 @@ impl NgCompilerHost {
                 let (reused_prog, _, reused) =
                     old_prog.reuse_program(&changed_path, Arc::clone(&host), None, None);
                 if reused && let Some(prog) = reused_prog {
+                    self.clear_prior_shim_program();
                     return prog;
                 }
             }
@@ -409,7 +426,10 @@ impl NgCompilerHost {
         let mut prog_opts = ProgramOptions::new(cmd, host);
         prog_opts.single_threaded = Tristate::True;
         prog_opts.canonical_diagnostics = false;
-        tsrs_compiler::new_program(prog_opts)
+        prog_opts.checker_regions = true;
+        let prog = tsrs_compiler::new_program(prog_opts);
+        self.clear_prior_shim_program();
+        prog
     }
 
     /// Builds an [`NgtscCompilerAdapter`] bound to `program` and `options`.
@@ -603,7 +623,7 @@ struct PriorShimOverlayHost {
     inner: Arc<dyn CompilerHost>,
     overlay_fs: Arc<dyn FS>,
     shims: FxHashMap<Path, (String, String, AbsoluteFsPath)>,
-    prior_shim_program: Option<&'static Program>,
+    prior_shim_program: Arc<std::sync::Mutex<Option<&'static Program>>>,
 }
 
 impl CompilerHost for PriorShimOverlayHost {
@@ -625,7 +645,11 @@ impl CompilerHost for PriorShimOverlayHost {
 
     fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
         if let Some((_, text, orig_abs)) = self.shims.get(&opts.path) {
-            if let Some(prev_prog) = self.prior_shim_program
+            let prev_prog_opt = *self
+                .prior_shim_program
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(prev_prog) = prev_prog_opt
                 && let Some(prev_sf) = prev_prog
                     .get_source_file_by_path(&opts.path)
                     .map(|sf| sf.canonical_source_file().unwrap_or(sf))

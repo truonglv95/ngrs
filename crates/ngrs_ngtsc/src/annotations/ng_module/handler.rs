@@ -957,7 +957,7 @@ impl<'a, H: ReflectionHost + ?Sized> NgModuleDecoratorHandler<'a, H> {
             if s.compilation.is_poisoned || s.exported.is_poisoned {
                 None
             } else {
-                s.reexports
+                s.reexports.clone()
             }
         });
 

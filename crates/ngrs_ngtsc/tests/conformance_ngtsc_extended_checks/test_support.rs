@@ -420,14 +420,14 @@ impl ComponentScopeReader for FakeScopeReader {
 
         let scope = self.scope_map.get(clazz).cloned().unwrap_or_default();
 
-        Some(ComponentScope::NgModule(LocalModuleScope {
+        Some(ComponentScope::NgModule(std::sync::Arc::new(LocalModuleScope {
             kind: ComponentScopeKind::NgModule,
             ng_module,
             compilation: scope.clone(),
             reexports: Some(Vec::new()),
             schemas: Vec::new(),
             exported: scope,
-        }))
+        })))
     }
 
     fn get_remote_scope(&self, _clazz: &ClassDeclaration) -> Option<RemoteScope> {
@@ -536,7 +536,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>) -> (&'static Program, Box<dyn Tem
                 TestDeclaration::Directive(dir_decl) => {
                     let meta = build_directive_meta(dir_decl, program, sf);
                     local_meta.register_directive_metadata(meta.clone());
-                    scope.dependencies.push(ScopeDependency::Directive(meta));
+                    scope.dependencies.push(ScopeDependency::Directive(std::sync::Arc::new(meta)));
                 }
             }
         }
@@ -642,7 +642,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>) -> (&'static Program, Box<dyn Tem
                 let class_ref = Reference::new(class_decl.clone());
                 let template_context = TemplateContext {
                     nodes: parsed.nodes.into(),
-                    pipes: IndexMap::new(),
+                    pipes: Arc::new(IndexMap::new()),
                     source_mapping: TemplateSourceMapping::External {
                         component_class: class_decl.clone(),
                         node: class_decl.name_node,

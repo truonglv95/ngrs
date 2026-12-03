@@ -119,7 +119,7 @@ where
         }
 
         let mut dependencies: Vec<StandaloneScopeDependency> =
-            vec![StandaloneScopeDependency::Directive(clazz_meta.clone())];
+            vec![StandaloneScopeDependency::Directive(Arc::new(clazz_meta.clone()))];
         let mut deferred_dependencies: Vec<ScopeDependency> = Vec::new();
         let mut seen: FxHashSet<tsrs_core::P<tsrs_ast::Node>> = FxHashSet::default();
         seen.insert(clazz.node);
@@ -151,7 +151,7 @@ where
                         is_poisoned = true;
                     }
                     dir_meta.r#ref = ref_.clone();
-                    dependencies.push(StandaloneScopeDependency::Directive(dir_meta));
+                    dependencies.push(StandaloneScopeDependency::Directive(Arc::new(dir_meta)));
                     continue;
                 }
 
@@ -166,13 +166,13 @@ where
                         is_poisoned = true;
                     }
                     pipe_meta.r#ref = ref_.clone();
-                    dependencies.push(StandaloneScopeDependency::Pipe(pipe_meta));
+                    dependencies.push(StandaloneScopeDependency::Pipe(Arc::new(pipe_meta)));
                     continue;
                 }
 
                 if let Some(mut ng_module_meta) = self.meta_reader.get_ng_module_metadata(ref_) {
                     ng_module_meta.r#ref = ref_.clone();
-                    dependencies.push(StandaloneScopeDependency::NgModule(ng_module_meta));
+                    dependencies.push(StandaloneScopeDependency::NgModule(Arc::new(ng_module_meta)));
 
                     let is_dts =
                         is_from_dts_file(ref_.node.node) || is_dts_path(&ref_.node.source_file_path);
@@ -252,7 +252,7 @@ where
                     dir_meta.r#ref = ref_.clone();
                     dir_meta.is_explicitly_deferred = true;
                     dir_meta.deferred_blocks = deferred_blocks;
-                    deferred_dependencies.push(ScopeDependency::Directive(dir_meta));
+                    deferred_dependencies.push(ScopeDependency::Directive(Arc::new(dir_meta)));
                     continue;
                 }
 
@@ -269,7 +269,7 @@ where
                     pipe_meta.r#ref = ref_.clone();
                     pipe_meta.is_explicitly_deferred = true;
                     pipe_meta.deferred_blocks = deferred_blocks;
-                    deferred_dependencies.push(ScopeDependency::Pipe(pipe_meta));
+                    deferred_dependencies.push(ScopeDependency::Pipe(Arc::new(pipe_meta)));
                     continue;
                 }
 

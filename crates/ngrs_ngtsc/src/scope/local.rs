@@ -57,7 +57,7 @@ pub struct DeclarationData {
 #[derive(Debug, Clone)]
 enum CachedModuleScope {
     InProgress,
-    Resolved(Option<LocalModuleScope>),
+    Resolved(Option<Arc<LocalModuleScope>>),
 }
 
 #[derive(Debug, Clone)]
@@ -219,7 +219,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
 
     /// Computes and returns the [`LocalModuleScope`] of `clazz`, or `None` if `clazz` is not a
     /// registered local `NgModule` (or is caught in a cycle).
-    pub fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+    pub fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>> {
         let mod_ref = self.state.borrow().module_to_ref.get(clazz).cloned()?;
         match self.get_scope_of_module_reference(&mod_ref) {
             ModuleScopeOutcome::Resolved(scope) => scope,
@@ -319,11 +319,12 @@ impl<'a> LocalModuleScopeRegistry<'a> {
         };
 
         let mut diagnostics: Vec<NgDiagnostic> = Vec::new();
-        let mut compilation_directives: IndexMap<ClassDeclaration, DirectiveMeta> = IndexMap::new();
-        let mut compilation_pipes: IndexMap<ClassDeclaration, PipeMeta> = IndexMap::new();
+        let mut compilation_directives: IndexMap<ClassDeclaration, Arc<DirectiveMeta>> =
+            IndexMap::new();
+        let mut compilation_pipes: IndexMap<ClassDeclaration, Arc<PipeMeta>> = IndexMap::new();
         let mut declared: IndexSet<ClassDeclaration> = IndexSet::new();
-        let mut export_directives: IndexMap<ClassDeclaration, DirectiveMeta> = IndexMap::new();
-        let mut export_pipes: IndexMap<ClassDeclaration, PipeMeta> = IndexMap::new();
+        let mut export_directives: IndexMap<ClassDeclaration, Arc<DirectiveMeta>> = IndexMap::new();
+        let mut export_pipes: IndexMap<ClassDeclaration, Arc<PipeMeta>> = IndexMap::new();
 
         let mut is_poisoned = ng_module.is_poisoned
             || self
@@ -379,7 +380,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
 
             if let Some(directive) = self.full_reader.get_directive_metadata(decl) {
                 if directive.is_standalone {
-                    compilation_directives.insert(decl.node.clone(), directive);
+                    compilation_directives.insert(decl.node.clone(), Arc::new(directive));
                 } else {
                     let kind = if directive.is_component {
                         NotStandaloneKind::Component
@@ -399,7 +400,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
 
             if let Some(pipe) = self.full_reader.get_pipe_metadata(decl) {
                 if pipe.is_standalone {
-                    compilation_pipes.insert(decl.node.clone(), pipe);
+                    compilation_pipes.insert(decl.node.clone(), Arc::new(pipe));
                 } else {
                     diagnostics.push(make_not_standalone_diagnostic(
                         self,
@@ -445,7 +446,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
                     is_poisoned = true;
                 }
                 directive.r#ref = decl.clone();
-                compilation_directives.insert(decl.node.clone(), directive);
+                compilation_directives.insert(decl.node.clone(), Arc::new(directive));
             } else if let Some(mut pipe) = pipe {
                 if pipe.is_standalone {
                     diagnostics.push(make_diagnostic(
@@ -462,7 +463,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
                 }
 
                 pipe.r#ref = decl.clone();
-                compilation_pipes.insert(decl.node.clone(), pipe);
+                compilation_pipes.insert(decl.node.clone(), Arc::new(pipe));
             } else {
                 let error_node = get_diagnostic_node(decl, ng_module.raw_declarations);
                 diagnostics.push(make_diagnostic(
@@ -586,7 +587,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
             .collect();
         compilation_deps.extend(compilation_pipes.into_values().map(ScopeDependency::Pipe));
 
-        let scope = LocalModuleScope {
+        let scope = Arc::new(LocalModuleScope {
             kind: ComponentScopeKind::NgModule,
             ng_module: ng_module.r#ref.node.clone(),
             compilation: ScopeData {
@@ -596,7 +597,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
             exported,
             reexports,
             schemas: ng_module.schemas,
-        };
+        });
 
         let mut state = self.state.borrow_mut();
         if !diagnostics.is_empty() {
@@ -607,7 +608,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
         }
         state
             .cache
-            .insert(ref_.node.clone(), CachedModuleScope::Resolved(Some(scope.clone())));
+            .insert(ref_.node.clone(), CachedModuleScope::Resolved(Some(Arc::clone(&scope))));
 
         ModuleScopeOutcome::Resolved(Some(scope))
     }
@@ -741,7 +742,7 @@ impl<'a> LocalModuleScopeRegistry<'a> {
 }
 
 enum ModuleScopeOutcome {
-    Resolved(Option<LocalModuleScope>),
+    Resolved(Option<Arc<LocalModuleScope>>),
     Cycle,
 }
 
@@ -787,29 +788,29 @@ impl ComponentScopeReader for LocalModuleScopeRegistry<'_> {
 /// Read-only lookup trait abstracting [`LocalModuleScopeRegistry`] and thread-safe snapshots for
 /// [`super::standalone::StandaloneComponentScopeReader`].
 pub trait LocalModuleScopeLookup: ComponentScopeReader {
-    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope>;
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>>;
 }
 
 impl<T: LocalModuleScopeLookup + ?Sized> LocalModuleScopeLookup for &T {
-    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>> {
         (**self).get_scope_of_module(clazz)
     }
 }
 
 impl<T: LocalModuleScopeLookup + ?Sized> LocalModuleScopeLookup for Rc<T> {
-    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>> {
         (**self).get_scope_of_module(clazz)
     }
 }
 
 impl<T: LocalModuleScopeLookup + ?Sized> LocalModuleScopeLookup for Arc<T> {
-    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>> {
         (**self).get_scope_of_module(clazz)
     }
 }
 
 impl LocalModuleScopeLookup for LocalModuleScopeRegistry<'_> {
-    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>> {
         LocalModuleScopeRegistry::get_scope_of_module(self, clazz)
     }
 }
@@ -819,7 +820,7 @@ impl LocalModuleScopeLookup for LocalModuleScopeRegistry<'_> {
 #[derive(Clone, Default)]
 pub struct FrozenLocalModuleScopeSnapshot {
     declaration_to_module: FxHashMap<ClassDeclaration, ClassDeclaration>,
-    module_scopes: FxHashMap<ClassDeclaration, Option<LocalModuleScope>>,
+    module_scopes: FxHashMap<ClassDeclaration, Option<Arc<LocalModuleScope>>>,
     remote_scoping: FxHashMap<ClassDeclaration, RemoteScope>,
 }
 
@@ -866,7 +867,7 @@ impl ComponentScopeReader for FrozenLocalModuleScopeSnapshot {
 }
 
 impl LocalModuleScopeLookup for FrozenLocalModuleScopeSnapshot {
-    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<LocalModuleScope> {
+    fn get_scope_of_module(&self, clazz: &ClassDeclaration) -> Option<Arc<LocalModuleScope>> {
         self.module_scopes.get(clazz).and_then(Clone::clone)
     }
 }

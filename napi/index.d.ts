@@ -52,6 +52,11 @@ export declare class NgrsProgram {
    * extraction on the JavaScript side.
    */
   getEmittedModule(filePath: string): EmittedModule | null
+  /**
+   * Returns only the emitted JavaScript `code` for `file_path` without cloning or
+   * Base64-encoding source maps across N-API.
+   */
+  getEmittedCode(filePath: string): string | null
   /** Returns the compiled CSS text produced by native `grass_compiler` for `style_path`, if any. */
   getCompiledStyleCss(stylePath: string): string | null
   /**
@@ -64,6 +69,11 @@ export declare class NgrsProgram {
    * `grass_compiler` and require fallback compilation via JS `sass`.
    */
   getUncompiledExternalSassFiles(): Array<string>
+  /**
+   * Returns the source `.ts` paths that currently have emitted JavaScript in cache without
+   * cloning JS or Base64 source-map payloads across N-API.
+   */
+  getEmittedSourcePaths(): Array<string>
   /** Returns all currently cached emitted JavaScript / `.d.ts` files for the project. */
   getAllEmittedFiles(): Array<EmittedFile>
   /** Returns diagnostics from the most recent compilation (`open` or `rebuild`). */

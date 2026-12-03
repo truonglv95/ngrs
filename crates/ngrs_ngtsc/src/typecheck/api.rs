@@ -523,7 +523,7 @@ impl From<&TemplateDiagnostic> for P<Diagnostic> {
 pub struct TypeCheckBlockMetadata {
     pub id: TemplateId,
     pub bound_target: Arc<dyn BoundTarget<TypeCheckableDirectiveMeta> + Send + Sync>,
-    pub pipes: Option<IndexMap<String, PipeMeta>>,
+    pub pipes: Option<Arc<IndexMap<String, PipeMeta>>>,
     pub schemas: Vec<SchemaMetadata>,
     pub is_standalone: bool,
     pub preserve_whitespaces: bool,
@@ -1062,7 +1062,7 @@ pub struct TemplateContext {
     pub source_mapping: TemplateSourceMapping,
     pub file: Arc<ParseSourceFile>,
     pub parse_errors: Option<Vec<ParseError>>,
-    pub pipes: IndexMap<String, PipeMeta>,
+    pub pipes: Arc<IndexMap<String, PipeMeta>>,
     pub preserve_whitespaces: bool,
 }
 
@@ -1692,6 +1692,10 @@ pub trait TemplateTypeChecker {
     /// diagnostics finish in one-shot CLI mode while preserving `get_type_check_program()` and
     /// `has_any_inline_type_check_blocks()` for `.d.ts` emission.
     fn drop_transient_one_shot_data(&mut self) {}
+
+    /// Frees any derived template type-checking `Program` (and its `CheckerPool` arena regions)
+    /// once diagnostics and `.d.ts` emission are complete.
+    fn release_type_check_program(&mut self, _clear_overlays: bool) {}
 
     /// Checks whether `ts_type` at `location` has a call signature AND a Signal brand property
     /// (`SIGNAL`, `ɵSIGNAL`, `ɵINPUT_SIGNAL_BRAND_WRITE_TYPE`, etc.), reusing any worker-held

@@ -13,11 +13,14 @@ use crate::metadata::{DirectiveMeta, MetaKind, NgModuleMeta, PipeMeta};
 use crate::reflection::ClassDeclaration;
 
 /// A directive or pipe dependency inside a [`ScopeData`] or `deferred_dependencies` list.
-#[allow(clippy::large_enum_variant)]
+///
+/// Metadata payloads are reference-counted via [`Arc`] so large `NgModule`-based projects with
+/// hundreds of modules re-exporting shared UI libraries share a single allocation per directive or
+/// pipe instead of deep-cloning `DirectiveMeta` across `O(Modules × Directives)` scopes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScopeDependency {
-    Directive(DirectiveMeta),
-    Pipe(PipeMeta),
+    Directive(Arc<DirectiveMeta>),
+    Pipe(Arc<PipeMeta>),
 }
 
 impl ScopeDependency {
@@ -44,11 +47,15 @@ impl ScopeDependency {
     pub fn with_ref(self, ref_: Reference<ClassDeclaration>) -> Self {
         match self {
             Self::Directive(mut d) => {
-                d.r#ref = ref_;
+                if d.r#ref != ref_ {
+                    Arc::make_mut(&mut d).r#ref = ref_;
+                }
                 Self::Directive(d)
             }
             Self::Pipe(mut p) => {
-                p.r#ref = ref_;
+                if p.r#ref != ref_ {
+                    Arc::make_mut(&mut p).r#ref = ref_;
+                }
                 Self::Pipe(p)
             }
         }
@@ -66,13 +73,15 @@ impl ScopeDependency {
         }
         match self {
             Self::Directive(mut d) => {
-                d.is_explicitly_deferred = true;
-                d.deferred_blocks = deferred_blocks;
+                let inner = Arc::make_mut(&mut d);
+                inner.is_explicitly_deferred = true;
+                inner.deferred_blocks = deferred_blocks;
                 Self::Directive(d)
             }
             Self::Pipe(mut p) => {
-                p.is_explicitly_deferred = true;
-                p.deferred_blocks = deferred_blocks;
+                let inner = Arc::make_mut(&mut p);
+                inner.is_explicitly_deferred = true;
+                inner.deferred_blocks = deferred_blocks;
                 Self::Pipe(p)
             }
         }
@@ -80,18 +89,18 @@ impl ScopeDependency {
 
     /// Returns the [`DirectiveMeta`] if this is [`ScopeDependency::Directive`].
     #[inline]
-    pub const fn as_directive(&self) -> Option<&DirectiveMeta> {
+    pub fn as_directive(&self) -> Option<&DirectiveMeta> {
         match self {
-            Self::Directive(d) => Some(d),
+            Self::Directive(d) => Some(d.as_ref()),
             Self::Pipe(_) => None,
         }
     }
 
     /// Returns the [`PipeMeta`] if this is [`ScopeDependency::Pipe`].
     #[inline]
-    pub const fn as_pipe(&self) -> Option<&PipeMeta> {
+    pub fn as_pipe(&self) -> Option<&PipeMeta> {
         match self {
-            Self::Pipe(p) => Some(p),
+            Self::Pipe(p) => Some(p.as_ref()),
             Self::Directive(_) => None,
         }
     }
@@ -99,23 +108,34 @@ impl ScopeDependency {
 
 impl From<DirectiveMeta> for ScopeDependency {
     fn from(value: DirectiveMeta) -> Self {
+        Self::Directive(Arc::new(value))
+    }
+}
+
+impl From<Arc<DirectiveMeta>> for ScopeDependency {
+    fn from(value: Arc<DirectiveMeta>) -> Self {
         Self::Directive(value)
     }
 }
 
 impl From<PipeMeta> for ScopeDependency {
     fn from(value: PipeMeta) -> Self {
+        Self::Pipe(Arc::new(value))
+    }
+}
+
+impl From<Arc<PipeMeta>> for ScopeDependency {
+    fn from(value: Arc<PipeMeta>) -> Self {
         Self::Pipe(value)
     }
 }
 
 /// Dependency entry inside a [`StandaloneScope`] (`DirectiveMeta | PipeMeta | NgModuleMeta`).
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum StandaloneScopeDependency {
-    Directive(DirectiveMeta),
-    Pipe(PipeMeta),
-    NgModule(NgModuleMeta),
+    Directive(Arc<DirectiveMeta>),
+    Pipe(Arc<PipeMeta>),
+    NgModule(Arc<NgModuleMeta>),
 }
 
 impl StandaloneScopeDependency {
@@ -140,25 +160,25 @@ impl StandaloneScopeDependency {
     }
 
     #[inline]
-    pub const fn as_directive(&self) -> Option<&DirectiveMeta> {
+    pub fn as_directive(&self) -> Option<&DirectiveMeta> {
         match self {
-            Self::Directive(d) => Some(d),
+            Self::Directive(d) => Some(d.as_ref()),
             Self::Pipe(_) | Self::NgModule(_) => None,
         }
     }
 
     #[inline]
-    pub const fn as_pipe(&self) -> Option<&PipeMeta> {
+    pub fn as_pipe(&self) -> Option<&PipeMeta> {
         match self {
-            Self::Pipe(p) => Some(p),
+            Self::Pipe(p) => Some(p.as_ref()),
             Self::Directive(_) | Self::NgModule(_) => None,
         }
     }
 
     #[inline]
-    pub const fn as_ng_module(&self) -> Option<&NgModuleMeta> {
+    pub fn as_ng_module(&self) -> Option<&NgModuleMeta> {
         match self {
-            Self::NgModule(m) => Some(m),
+            Self::NgModule(m) => Some(m.as_ref()),
             Self::Directive(_) | Self::Pipe(_) => None,
         }
     }
@@ -175,18 +195,36 @@ impl From<ScopeDependency> for StandaloneScopeDependency {
 
 impl From<DirectiveMeta> for StandaloneScopeDependency {
     fn from(value: DirectiveMeta) -> Self {
+        Self::Directive(Arc::new(value))
+    }
+}
+
+impl From<Arc<DirectiveMeta>> for StandaloneScopeDependency {
+    fn from(value: Arc<DirectiveMeta>) -> Self {
         Self::Directive(value)
     }
 }
 
 impl From<PipeMeta> for StandaloneScopeDependency {
     fn from(value: PipeMeta) -> Self {
+        Self::Pipe(Arc::new(value))
+    }
+}
+
+impl From<Arc<PipeMeta>> for StandaloneScopeDependency {
+    fn from(value: Arc<PipeMeta>) -> Self {
         Self::Pipe(value)
     }
 }
 
 impl From<NgModuleMeta> for StandaloneScopeDependency {
     fn from(value: NgModuleMeta) -> Self {
+        Self::NgModule(Arc::new(value))
+    }
+}
+
+impl From<Arc<NgModuleMeta>> for StandaloneScopeDependency {
+    fn from(value: Arc<NgModuleMeta>) -> Self {
         Self::NgModule(value)
     }
 }
@@ -252,10 +290,9 @@ pub struct StandaloneScope {
 }
 
 /// Compilation scope of a component (`NgModule` or `Standalone`).
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComponentScope {
-    NgModule(LocalModuleScope),
+    NgModule(Arc<LocalModuleScope>),
     Standalone(Arc<StandaloneScope>),
 }
 
@@ -289,9 +326,9 @@ impl ComponentScope {
 
     /// Returns the underlying [`LocalModuleScope`] if `NgModule`.
     #[inline]
-    pub const fn as_ng_module(&self) -> Option<&LocalModuleScope> {
+    pub fn as_ng_module(&self) -> Option<&LocalModuleScope> {
         match self {
-            Self::NgModule(s) => Some(s),
+            Self::NgModule(s) => Some(s.as_ref()),
             Self::Standalone(_) => None,
         }
     }
@@ -308,6 +345,12 @@ impl ComponentScope {
 
 impl From<LocalModuleScope> for ComponentScope {
     fn from(value: LocalModuleScope) -> Self {
+        Self::NgModule(Arc::new(value))
+    }
+}
+
+impl From<Arc<LocalModuleScope>> for ComponentScope {
+    fn from(value: Arc<LocalModuleScope>) -> Self {
         Self::NgModule(value)
     }
 }

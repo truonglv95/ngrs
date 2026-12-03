@@ -207,9 +207,9 @@ impl ComponentHandlerOptions {
 
 #[derive(Debug, Clone)]
 enum AnyScopeDep {
-    Directive(Box<DirectiveMeta>),
-    Pipe(PipeMeta),
-    NgModule(NgModuleMeta),
+    Directive(std::sync::Arc<DirectiveMeta>),
+    Pipe(std::sync::Arc<PipeMeta>),
+    NgModule(std::sync::Arc<NgModuleMeta>),
 }
 
 impl AnyScopeDep {
@@ -305,7 +305,7 @@ struct PreboundTcbEntry {
     bound_target: std::sync::Arc<
         dyn ngrs_compiler::render3::view::t2_api::BoundTarget<DirectiveMeta> + Send + Sync,
     >,
-    pipes: IndexMap<String, PipeMeta>,
+    pipes: std::sync::Arc<IndexMap<String, PipeMeta>>,
     schemas: Vec<SchemaMetadata>,
     host_ctx: Option<crate::typecheck::api::HostBindingsContext>,
 }
@@ -2898,13 +2898,13 @@ fn compute_component_dependencies_pure(
             for dep in &mod_scope.compilation.dependencies {
                 match dep {
                     crate::scope::ScopeDependency::Directive(d) => {
-                        dependencies.push(AnyScopeDep::Directive(Box::new(d.clone())));
+                        dependencies.push(AnyScopeDep::Directive(std::sync::Arc::clone(d)));
                     }
                     crate::scope::ScopeDependency::Pipe(p) => {
                         if let Some(name) = &p.name {
-                            pipes.insert(name.clone(), p.clone());
+                            pipes.insert(name.clone(), (**p).clone());
                         }
-                        dependencies.push(AnyScopeDep::Pipe(p.clone()));
+                        dependencies.push(AnyScopeDep::Pipe(std::sync::Arc::clone(p)));
                     }
                 }
             }
@@ -2913,26 +2913,26 @@ fn compute_component_dependencies_pure(
             for dep in &st_scope.dependencies {
                 match dep {
                     StandaloneScopeDependency::Directive(d) => {
-                        dependencies.push(AnyScopeDep::Directive(Box::new(d.clone())));
+                        dependencies.push(AnyScopeDep::Directive(std::sync::Arc::clone(d)));
                     }
                     StandaloneScopeDependency::Pipe(p) => {
                         if let Some(name) = &p.name {
-                            pipes.insert(name.clone(), p.clone());
+                            pipes.insert(name.clone(), (**p).clone());
                         }
-                        dependencies.push(AnyScopeDep::Pipe(p.clone()));
+                        dependencies.push(AnyScopeDep::Pipe(std::sync::Arc::clone(p)));
                     }
                     StandaloneScopeDependency::NgModule(m) => {
-                        dependencies.push(AnyScopeDep::NgModule(m.clone()));
+                        dependencies.push(AnyScopeDep::NgModule(std::sync::Arc::clone(m)));
                     }
                 }
             }
             for dep in &st_scope.deferred_dependencies {
                 match dep {
                     crate::scope::ScopeDependency::Directive(d) => {
-                        explicitly_deferred.push(AnyScopeDep::Directive(Box::new(d.clone())));
+                        explicitly_deferred.push(AnyScopeDep::Directive(std::sync::Arc::clone(d)));
                     }
                     crate::scope::ScopeDependency::Pipe(p) => {
-                        explicitly_deferred.push(AnyScopeDep::Pipe(p.clone()));
+                        explicitly_deferred.push(AnyScopeDep::Pipe(std::sync::Arc::clone(p)));
                     }
                 }
             }
@@ -2964,7 +2964,7 @@ fn compute_component_dependencies_pure(
             match dep {
                 AnyScopeDep::Pipe(p) => {
                     if let Some(name) = &p.name {
-                        pipes.insert(name.clone(), p.clone());
+                        pipes.insert(name.clone(), (**p).clone());
                     }
                 }
                 AnyScopeDep::Directive(d) => {
@@ -3083,7 +3083,7 @@ fn create_matcher_from_scope(scope: &ComponentScope) -> SelectorMatcher<Vec<Dire
                     && let Some(sel) = &d.selector
                     && let Ok(parsed) = CssSelector::parse(sel)
                 {
-                    matcher.add_selectables(&parsed, vec![d.clone()]);
+                    matcher.add_selectables(&parsed, vec![(**d).clone()]);
                 }
             }
         }
@@ -3093,7 +3093,7 @@ fn create_matcher_from_scope(scope: &ComponentScope) -> SelectorMatcher<Vec<Dire
                     && let Some(sel) = &d.selector
                     && let Ok(parsed) = CssSelector::parse(sel)
                 {
-                    matcher.add_selectables(&parsed, vec![d.clone()]);
+                    matcher.add_selectables(&parsed, vec![(**d).clone()]);
                 }
             }
         }
@@ -4480,9 +4480,9 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                                 },
                                         }
                                     });
-                                    let matcher = prepared_scope.take_selector_matcher();
+                                    let matcher = prepared_scope.take_or_share_selector_matcher();
                                     let binder = R3TargetBinder::new(
-                                        matcher.as_ref(),
+                                        matcher.as_deref(),
                                         prepared_scope.t2_foreign_matcher.as_ref(),
                                     );
                                     let target = Target {
@@ -5097,9 +5097,9 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                                             node: clazz.name_node,
                                         },
                                 });
-                            let matcher = prepared_scope.build_selector_matcher();
+                            let matcher = prepared_scope.build_or_share_selector_matcher();
                             let binder = R3TargetBinder::new(
-                                matcher.as_ref(),
+                                matcher.as_deref(),
                                 prepared_scope.t2_foreign_matcher.as_ref(),
                             );
                             let target = Target {
@@ -5169,9 +5169,9 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
                     jobs.into_par_iter()
                         .map(|job| {
                             tsrs_ast::use_id_blocks();
-                            let matcher = job.prepared_scope.build_selector_matcher();
+                            let matcher = job.prepared_scope.build_or_share_selector_matcher();
                             let binder = R3TargetBinder::new(
-                                matcher.as_ref(),
+                                matcher.as_deref(),
                                 job.prepared_scope.t2_foreign_matcher.as_ref(),
                             );
                             let target = Target {

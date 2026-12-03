@@ -603,6 +603,7 @@ impl NgtscCompilerHost {
     pub fn create_program(&self, config: P<ParsedCommandLine>) -> &'static Program {
         let mut opts = ProgramOptions::new(config, self.tsrs_host());
         opts.single_threaded = self.options.single_threaded;
+        opts.checker_regions = true;
         tsrs_compiler::new_program(opts)
     }
 
@@ -611,6 +612,7 @@ impl NgtscCompilerHost {
     pub fn create_single_threaded_program(&self, config: P<ParsedCommandLine>) -> &'static Program {
         let mut opts = ProgramOptions::new(config, self.tsrs_host());
         opts.single_threaded = tsrs_core::Tristate::True;
+        opts.checker_regions = true;
         tsrs_compiler::new_program(opts)
     }
 }

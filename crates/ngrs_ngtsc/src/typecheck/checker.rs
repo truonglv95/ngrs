@@ -667,7 +667,7 @@ where
                     self.component_scope_reader
                         .get_scope_for_component(&dir.r#ref.node)
                         .and_then(|s| match s {
-                            ComponentScope::NgModule(m) => Some(m.ng_module),
+                            ComponentScope::NgModule(m) => Some(m.ng_module.clone()),
                             ComponentScope::Standalone(_) => None,
                         })
                 };
@@ -844,7 +844,7 @@ where
             .component_scope_reader
             .get_scope_for_component(&dep.r#ref.node)
             .and_then(|s| match s {
-                ComponentScope::NgModule(m) => Some(m.ng_module),
+                ComponentScope::NgModule(m) => Some(m.ng_module.clone()),
                 ComponentScope::Standalone(_) => None,
             });
 
@@ -1081,6 +1081,13 @@ where
                 scope_vec.into_par_iter().for_each(drop);
             });
         }
+    }
+
+    fn release_type_check_program(&mut self, clear_overlays: bool) {
+        self.completion_cache = FxHashMap::default();
+        self.symbol_builder_cache = FxHashMap::default();
+        self.element_tag_cache = FxHashMap::default();
+        self.program_driver.release_type_check_program(clear_overlays);
     }
 
     fn get_shim_paths_for_file(&self, sf: P<SourceFile>) -> Vec<AbsoluteFsPath> {
@@ -1647,7 +1654,7 @@ where
             return None;
         }
         match self.component_scope_reader.get_scope_for_component(component)? {
-            ComponentScope::NgModule(m) => Some(m.ng_module),
+            ComponentScope::NgModule(m) => Some(m.ng_module.clone()),
             ComponentScope::Standalone(_) => None,
         }
     }
@@ -2907,7 +2914,7 @@ impl<'a> WorkerReadOnlyTypeChecker<'a> {
                         .par_scope_reader
                         .get_scope_for_component(&dir.r#ref.node)
                         .and_then(|s| match s {
-                            ComponentScope::NgModule(m) => Some(m.ng_module),
+                            ComponentScope::NgModule(m) => Some(m.ng_module.clone()),
                             ComponentScope::Standalone(_) => None,
                         });
                     module_map.insert(dir.r#ref.node.id, ng_mod);
@@ -3373,7 +3380,7 @@ impl TemplateTypeChecker for WorkerReadOnlyTypeChecker<'_> {
             return None;
         }
         match self.par_scope_reader.get_scope_for_component(component)? {
-            ComponentScope::NgModule(m) => Some(m.ng_module),
+            ComponentScope::NgModule(m) => Some(m.ng_module.clone()),
             ComponentScope::Standalone(_) => None,
         }
     }

@@ -431,6 +431,15 @@ fn link_file_internal(
     let can_prune_subtrees = !has_any_hooks;
     let can_record_splices = !has_any_hooks && !options.optimize_for_bundling;
 
+    // Route all parsed `.mjs`/`.js` AST nodes, synthesized Ivy `ɵɵdefine*` expressions, and
+    // `EmitContext` allocations into a per-file scratch region so linking `node_modules` packages
+    // returns 100% of AST arena memory immediately when `link_file` finishes.
+    let scratch_region =
+        (!has_any_hooks).then(|| tsrs_core::arena::Region::new_scratch(64 << 10));
+    let _scratch_guard = scratch_region
+        .as_ref()
+        .map(tsrs_core::arena::Region::enter_scratch);
+
     let source_url = match &options.cwd {
         Some(cwd) => options.file_system.resolve(&[cwd.as_str(), filename]),
         None => options.file_system.resolve(&[filename]),

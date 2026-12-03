@@ -41,9 +41,9 @@ pub struct TypeCheckScope {
     /// use with [`R3TargetBinder`].
     pub t2_foreign_matcher: Option<SelectorlessMatcher<T2ForeignComponentMeta>>,
     /// All directives available in the component's compilation scope.
-    pub directives: Vec<DirectiveMeta>,
+    pub directives: Arc<Vec<DirectiveMeta>>,
     /// Available pipes keyed by pipe template name (`@Pipe({ name })`).
-    pub pipes: IndexMap<String, PipeMeta>,
+    pub pipes: Arc<IndexMap<String, PipeMeta>>,
     /// Active schemas (`CUSTOM_ELEMENTS_SCHEMA`, `NO_ERRORS_SCHEMA`, etc.).
     pub schemas: Vec<SchemaMetadata>,
     /// Whether the underlying compilation or export scope contained semantic errors.
@@ -63,7 +63,7 @@ impl TypeCheckScope {
     pub fn to_tcb_selector_matcher(&self) -> Option<SelectorMatcher<Vec<TcbDirectiveMetadata>>> {
         self.matcher.as_ref()?;
         let mut tcb_matcher = SelectorMatcher::new();
-        for dir in &self.directives {
+        for dir in self.directives.iter() {
             let Some(selector) = dir.selector.as_deref() else {
                 continue;
             };
@@ -81,7 +81,7 @@ impl TypeCheckScope {
     /// `ngrs_compiler::typecheck::TcbTypeCheckBlockMetadata`.
     pub fn to_tcb_pipes(&self) -> IndexMap<String, TcbPipeMetadata> {
         let mut out = IndexMap::with_capacity(self.pipes.len());
-        for (name, pipe_meta) in &self.pipes {
+        for (name, pipe_meta) in self.pipes.iter() {
             if let Some(tcb_pipe) = pipe_meta.to_default_tcb_pipe_metadata() {
                 out.insert(name.clone(), tcb_pipe);
             }
@@ -93,8 +93,8 @@ impl TypeCheckScope {
 #[derive(Clone)]
 struct CachedScopeCore {
     matcher: Arc<SelectorMatcher<Vec<DirectiveMeta>>>,
-    directives: Vec<DirectiveMeta>,
-    pipes: IndexMap<String, PipeMeta>,
+    directives: Arc<Vec<DirectiveMeta>>,
+    pipes: Arc<IndexMap<String, PipeMeta>>,
     schemas: Vec<SchemaMetadata>,
     is_poisoned: bool,
 }
@@ -109,7 +109,7 @@ pub struct TypeCheckScopeRegistry<S, M, H> {
     scope_reader: S,
     meta_reader: M,
     host_directives_resolver: H,
-    flattened_directive_meta_cache: Arc<RwLock<FxHashMap<P<Node>, DirectiveMeta>>>,
+    flattened_directive_meta_cache: Arc<RwLock<FxHashMap<P<Node>, Arc<DirectiveMeta>>>>,
     directive_matcher_entry_cache: Arc<RwLock<FxHashMap<P<Node>, CachedMatcherEntry>>>,
     scope_cache: Arc<RwLock<FxHashMap<P<Node>, CachedScopeCore>>>,
 }
@@ -226,8 +226,8 @@ where
                 matcher: None,
                 foreign_matcher,
                 t2_foreign_matcher,
-                directives: Vec::new(),
-                pipes: IndexMap::new(),
+                directives: Arc::new(Vec::new()),
+                pipes: Arc::new(IndexMap::new()),
                 schemas: Vec::new(),
                 is_poisoned: false,
                 directives_on_host,
@@ -276,7 +276,7 @@ where
         };
 
         let matcher = Arc::new(self.get_selector_matcher(&all_dependencies));
-        let mut directives = Vec::new();
+        let mut directives = Vec::with_capacity(all_dependencies.len());
         let mut pipes = IndexMap::new();
 
         for dep in all_dependencies.drain(..) {
@@ -292,18 +292,20 @@ where
                                 dir.deferred_blocks.clone(),
                             )
                         })
-                        .unwrap_or(dir);
+                        .unwrap_or_else(|| Arc::unwrap_or_clone(dir));
                     directives.push(resolved);
                 }
                 StandaloneScopeDependency::Pipe(pipe) => {
                     if let Some(name) = &pipe.name {
-                        pipes.insert(name.clone(), pipe);
+                        pipes.insert(name.clone(), Arc::unwrap_or_clone(pipe));
                     }
                 }
                 StandaloneScopeDependency::NgModule(_) => {}
             }
         }
 
+        let directives = Arc::new(directives);
+        let pipes = Arc::new(pipes);
         let schemas = scope.schemas().to_vec();
         let is_poisoned = scope.is_poisoned();
 
@@ -314,8 +316,8 @@ where
         if matches!(scope, ComponentScope::NgModule(_)) {
             let core = CachedScopeCore {
                 matcher: Arc::clone(&matcher),
-                directives: directives.clone(),
-                pipes: pipes.clone(),
+                directives: Arc::clone(&directives),
+                pipes: Arc::clone(&pipes),
                 schemas: schemas.clone(),
                 is_poisoned,
             };
@@ -339,20 +341,28 @@ where
         &self,
         ref_: &Reference<ClassDeclaration>,
     ) -> Option<DirectiveMeta> {
+        self.get_type_check_directive_metadata_arc(ref_)
+            .map(|arc| (*arc).clone())
+    }
+
+    fn get_type_check_directive_metadata_arc(
+        &self,
+        ref_: &Reference<ClassDeclaration>,
+    ) -> Option<Arc<DirectiveMeta>> {
         if let Some(cached) = self
             .flattened_directive_meta_cache
             .read()
             .unwrap()
             .get(&ref_.node.node)
         {
-            return Some(cached.clone());
+            return Some(Arc::clone(cached));
         }
 
-        let meta = flatten_inherited_directive_metadata(&self.meta_reader, ref_)?;
+        let meta = Arc::new(flatten_inherited_directive_metadata(&self.meta_reader, ref_)?);
         self.flattened_directive_meta_cache
             .write()
             .unwrap()
-            .insert(ref_.node.node, meta.clone());
+            .insert(ref_.node.node, Arc::clone(&meta));
         Some(meta)
     }
 
@@ -434,12 +444,15 @@ where
 /// threads without touching [`TypeCheckScopeRegistry`]'s `RefCell` caches.
 #[derive(Debug, Clone)]
 pub struct PreparedTypeCheckScope {
+    /// Pre-built shared [`SelectorMatcher`] for `NgModule` scopes (avoids cloning hundreds of
+    /// `DirectiveMeta` entries or rebuilding the trie per component).
+    pub shared_matcher: Option<Arc<SelectorMatcher<Vec<DirectiveMeta>>>>,
     /// `(parsed_selectors, combined_directives_with_host_directives)` pairs for [`SelectorMatcher`].
     pub matcher_entries: Vec<(Arc<Vec<CssSelector>>, Vec<DirectiveMeta>)>,
     /// [`SelectorlessMatcher`] projected to `ngrs_compiler`'s [`T2ForeignComponentMeta`].
     pub t2_foreign_matcher: Option<SelectorlessMatcher<T2ForeignComponentMeta>>,
     /// Available pipes keyed by pipe template name (`@Pipe({ name })`).
-    pub pipes: IndexMap<String, PipeMeta>,
+    pub pipes: Arc<IndexMap<String, PipeMeta>>,
     /// Active schemas (`CUSTOM_ELEMENTS_SCHEMA`, `NO_ERRORS_SCHEMA`, etc.).
     pub schemas: Vec<SchemaMetadata>,
     /// Whether the underlying compilation or export scope contained semantic errors.
@@ -451,29 +464,40 @@ pub struct PreparedTypeCheckScope {
 }
 
 impl PreparedTypeCheckScope {
-    /// Consumes `matcher_entries` to build the [`SelectorMatcher`] on the current worker thread
-    /// without cloning `Vec<DirectiveMeta>` a second time.
-    pub fn take_selector_matcher(&mut self) -> Option<SelectorMatcher<Vec<DirectiveMeta>>> {
+    /// Returns the shared `NgModule` [`SelectorMatcher`] directly or consumes `matcher_entries` to
+    /// build one on the current worker thread without cloning `Vec<DirectiveMeta>` a second time.
+    pub fn take_or_share_selector_matcher(
+        &mut self,
+    ) -> Option<Arc<SelectorMatcher<Vec<DirectiveMeta>>>> {
         if !self.has_scope {
             return None;
+        }
+        if let Some(shared) = self.shared_matcher.take() {
+            return Some(shared);
         }
         let mut matcher = SelectorMatcher::new();
         for (parsed, selectables) in std::mem::take(&mut self.matcher_entries) {
             matcher.add_selectables(&parsed, selectables);
         }
-        Some(matcher)
+        Some(Arc::new(matcher))
     }
 
-    /// Builds the [`SelectorMatcher`] on the current (possibly Rayon worker) thread.
-    pub fn build_selector_matcher(&self) -> Option<SelectorMatcher<Vec<DirectiveMeta>>> {
+    /// Returns the shared `NgModule` [`SelectorMatcher`] directly or builds a fresh one on the
+    /// current (possibly Rayon worker) thread.
+    pub fn build_or_share_selector_matcher(
+        &self,
+    ) -> Option<Arc<SelectorMatcher<Vec<DirectiveMeta>>>> {
         if !self.has_scope {
             return None;
+        }
+        if let Some(ref shared) = self.shared_matcher {
+            return Some(Arc::clone(shared));
         }
         let mut matcher = SelectorMatcher::new();
         for (parsed, selectables) in &self.matcher_entries {
             matcher.add_selectables(parsed, selectables.clone());
         }
-        Some(matcher)
+        Some(Arc::new(matcher))
     }
 }
 
@@ -561,9 +585,10 @@ where
 
         let Some(scope) = scope else {
             return PreparedTypeCheckScope {
+                shared_matcher: None,
                 matcher_entries: Vec::new(),
                 t2_foreign_matcher,
-                pipes: IndexMap::new(),
+                pipes: Arc::new(IndexMap::new()),
                 schemas: Vec::new(),
                 is_poisoned: false,
                 directives_on_host,
@@ -571,14 +596,109 @@ where
             };
         };
 
+        if let ComponentScope::NgModule(ng_scope) = &scope {
+            let cache_key = ng_scope.ng_module.node;
+            if let Some(cached) = self.scope_cache.read().unwrap().get(&cache_key).cloned() {
+                return PreparedTypeCheckScope {
+                    shared_matcher: Some(cached.matcher),
+                    matcher_entries: Vec::new(),
+                    t2_foreign_matcher,
+                    pipes: cached.pipes,
+                    schemas: cached.schemas,
+                    is_poisoned: cached.is_poisoned,
+                    directives_on_host,
+                    has_scope: true,
+                };
+            }
+
+            let mut matcher = SelectorMatcher::new();
+            let mut directives = Vec::with_capacity(ng_scope.compilation.dependencies.len());
+            let mut pipes = IndexMap::new();
+            for dep in &ng_scope.compilation.dependencies {
+                match dep {
+                    super::api::ScopeDependency::Directive(meta) => {
+                        if let Some((parsed, selectables)) = self.get_cached_matcher_entry(meta) {
+                            matcher.add_selectables(&parsed, selectables);
+                        }
+                        let resolved = self
+                            .get_type_check_directive_metadata(&meta.r#ref)
+                            .map(|ext| {
+                                apply_explicitly_deferred_directive(
+                                    ext,
+                                    meta.r#ref.clone(),
+                                    meta.is_explicitly_deferred,
+                                    meta.deferred_blocks.clone(),
+                                )
+                            })
+                            .unwrap_or_else(|| (**meta).clone());
+                        directives.push(resolved);
+                    }
+                    super::api::ScopeDependency::Pipe(pipe) => {
+                        if let Some(name) = &pipe.name {
+                            pipes.insert(name.clone(), (**pipe).clone());
+                        }
+                    }
+                }
+            }
+
+            let matcher = Arc::new(matcher);
+            let directives = Arc::new(directives);
+            let pipes = Arc::new(pipes);
+            let schemas = scope.schemas().to_vec();
+            let is_poisoned = scope.is_poisoned();
+            self.scope_cache.write().unwrap().insert(
+                cache_key,
+                CachedScopeCore {
+                    matcher: Arc::clone(&matcher),
+                    directives,
+                    pipes: Arc::clone(&pipes),
+                    schemas: schemas.clone(),
+                    is_poisoned,
+                },
+            );
+
+            return PreparedTypeCheckScope {
+                shared_matcher: Some(matcher),
+                matcher_entries: Vec::new(),
+                t2_foreign_matcher,
+                pipes,
+                schemas,
+                is_poisoned,
+                directives_on_host,
+                has_scope: true,
+            };
+        }
+
         let mut matcher_entries = Vec::new();
         let mut pipes = IndexMap::new();
 
-        match &scope {
-            ComponentScope::NgModule(ng_scope) => {
-                matcher_entries.reserve(ng_scope.compilation.dependencies.len());
-                for dep in &ng_scope.compilation.dependencies {
-                    match dep {
+        if let ComponentScope::Standalone(st_scope) = &scope {
+            matcher_entries.reserve(
+                st_scope.dependencies.len() + st_scope.deferred_dependencies.len(),
+            );
+            for dep in &st_scope.dependencies {
+                match dep {
+                    StandaloneScopeDependency::Directive(meta) => {
+                        if let Some(entry) = self.get_cached_matcher_entry(meta) {
+                            matcher_entries.push(entry);
+                        }
+                    }
+                    StandaloneScopeDependency::Pipe(pipe) => {
+                        if let Some(name) = &pipe.name {
+                            pipes.insert(name.clone(), (**pipe).clone());
+                        }
+                    }
+                    StandaloneScopeDependency::NgModule(_) => {}
+                }
+            }
+            if !st_scope.deferred_dependencies.is_empty() {
+                let mut seen: FxHashSet<P<Node>> =
+                    st_scope.dependencies.iter().map(|d| d.ref_().node.node).collect();
+                for def_dep in &st_scope.deferred_dependencies {
+                    if !seen.insert(def_dep.ref_().node.node) {
+                        continue;
+                    }
+                    match def_dep {
                         super::api::ScopeDependency::Directive(meta) => {
                             if let Some(entry) = self.get_cached_matcher_entry(meta) {
                                 matcher_entries.push(entry);
@@ -586,48 +706,7 @@ where
                         }
                         super::api::ScopeDependency::Pipe(pipe) => {
                             if let Some(name) = &pipe.name {
-                                pipes.insert(name.clone(), pipe.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            ComponentScope::Standalone(st_scope) => {
-                matcher_entries.reserve(
-                    st_scope.dependencies.len() + st_scope.deferred_dependencies.len(),
-                );
-                for dep in &st_scope.dependencies {
-                    match dep {
-                        StandaloneScopeDependency::Directive(meta) => {
-                            if let Some(entry) = self.get_cached_matcher_entry(meta) {
-                                matcher_entries.push(entry);
-                            }
-                        }
-                        StandaloneScopeDependency::Pipe(pipe) => {
-                            if let Some(name) = &pipe.name {
-                                pipes.insert(name.clone(), pipe.clone());
-                            }
-                        }
-                        StandaloneScopeDependency::NgModule(_) => {}
-                    }
-                }
-                if !st_scope.deferred_dependencies.is_empty() {
-                    let mut seen: FxHashSet<P<Node>> =
-                        st_scope.dependencies.iter().map(|d| d.ref_().node.node).collect();
-                    for def_dep in &st_scope.deferred_dependencies {
-                        if !seen.insert(def_dep.ref_().node.node) {
-                            continue;
-                        }
-                        match def_dep {
-                            super::api::ScopeDependency::Directive(meta) => {
-                                if let Some(entry) = self.get_cached_matcher_entry(meta) {
-                                    matcher_entries.push(entry);
-                                }
-                            }
-                            super::api::ScopeDependency::Pipe(pipe) => {
-                                if let Some(name) = &pipe.name {
-                                    pipes.insert(name.clone(), pipe.clone());
-                                }
+                                pipes.insert(name.clone(), (**pipe).clone());
                             }
                         }
                     }
@@ -636,9 +715,10 @@ where
         }
 
         PreparedTypeCheckScope {
+            shared_matcher: None,
             matcher_entries,
             t2_foreign_matcher,
-            pipes,
+            pipes: Arc::new(pipes),
             schemas: scope.schemas().to_vec(),
             is_poisoned: scope.is_poisoned(),
             directives_on_host,

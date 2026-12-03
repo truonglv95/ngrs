@@ -324,7 +324,10 @@ async function collectDevServerInitialStats(
     if (moduleInfoCache.has(resolved)) {
       return moduleInfoCache.get(resolved);
     }
-    let rawCode = compiler?.getEmittedJs(resolved) ?? null;
+    let rawCode =
+      typeof compiler?.getEmittedCode === 'function'
+        ? compiler.getEmittedCode(resolved)
+        : (compiler?.getEmittedModule?.(resolved)?.code ?? compiler?.getEmittedJs(resolved) ?? null);
     if ((rawCode === null || rawCode === undefined) && /\.[cm]?js$/.test(resolved)) {
       try {
         rawCode = fs.readFileSync(resolved, 'utf8');
@@ -332,7 +335,9 @@ async function collectDevServerInitialStats(
         rawCode = '';
       }
     }
-    const cleanCode = (rawCode || '').replace(INLINE_MAP_TAIL_RE, '\n');
+    const cleanCode = (rawCode || '').includes('sourceMappingURL=')
+      ? (rawCode || '').replace(INLINE_MAP_TAIL_RE, '\n')
+      : rawCode || '';
     const size = Buffer.byteLength(cleanCode, 'utf8');
     const hash = createHash('sha1').update(cleanCode).digest('hex');
     const staticImports = [];

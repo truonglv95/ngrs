@@ -1705,6 +1705,25 @@ impl NgCompiler {
             .map_or(self.program, |p| p.layer5.template_type_checker.get_type_check_program())
     }
 
+    /// Frees any derived template type-checking `Program`s (and their `CheckerPool` arena regions)
+    /// and clears transient `.d.ts` / `TypeCheckScope` memoization caches once diagnostics and
+    /// `.d.ts` emission have completed.
+    pub fn release_type_check_program(&mut self, clear_overlays: bool) {
+        if let Some(pipeline) = &mut self.pipeline {
+            pipeline
+                .layer5
+                .template_type_checker
+                .release_type_check_program(clear_overlays);
+            unsafe {
+                let l1 = &*pipeline.layer1;
+                let l3b = &*pipeline.layer3b;
+                l1.dts_meta_reader.clear_cache();
+                l3b.standalone_scope_reader.clear_cache();
+                l3b.type_check_scope_registry.clear_caches();
+            }
+        }
+    }
+
     /// Active [`NgCompilerOptions`].
     #[inline]
     pub fn options(&self) -> &NgCompilerOptions {
@@ -3124,6 +3143,7 @@ impl NgCompiler {
                 external_sources:
                     crate::translator::typescript_ast_factory::RecordedExternalSources,
                 js_out_path: String,
+                _scratch_region: Option<tsrs_core::arena::Region>,
             }
 
             if can_fuse_parallel_js {
@@ -3312,15 +3332,15 @@ impl NgCompiler {
                                 let (orig_sf, mut prepared) = job_slot.take()?;
                                 let js_out_path =
                                     compute_js_output_path(orig_sf, &ts_options, program);
+                                let scratch_region =
+                                    tsrs_core::arena::Region::new_scratch(32 << 10);
+                                let scratch_guard = scratch_region.enter_scratch();
                                 prepared.materialize_streaming_components();
                                 let _ = crate::translator::typescript_ast_factory::take_raw_template_overrides();
                                 crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
                                 crate::transform::transform::clear_tracked_synthetic_comments();
 
                                 {
-                                    let scratch_region =
-                                        tsrs_core::arena::Region::new_scratch(32 << 10);
-                                    let _scratch_guard = scratch_region.enter_scratch();
                                     let _emit_ctx_guard =
                                         crate::translator::ScopedTranslatorEmitContextGuard::enter();
 
@@ -3592,6 +3612,7 @@ impl NgCompiler {
                                         })
                                     }
                                 } else {
+                                    drop(scratch_guard);
                                     Some(FusedJsSlot::NeedsChecker(PendingJsEmit {
                                         orig_sf,
                                         transformed_sf: transformed,
@@ -3600,6 +3621,7 @@ impl NgCompiler {
                                         recorded_comments: Some(drained_comments),
                                         external_sources: ext_sources,
                                         js_out_path,
+                                        _scratch_region: Some(scratch_region),
                                     }))
                                 }
                             })
@@ -3916,6 +3938,13 @@ impl NgCompiler {
             crate::translator::typescript_ast_factory::clear_recorded_synthetic_comments();
 
             for &sf in emit_chunk {
+                let sf_scratch = (!emit_declaration_only
+                    && custom_transformers.is_none()
+                    && !support_jit)
+                    .then(|| tsrs_core::arena::Region::new_scratch(32 << 10));
+                let sf_scratch_guard = sf_scratch
+                    .as_ref()
+                    .map(tsrs_core::arena::Region::enter_scratch);
                 let emit_ctx = tsrs_printer::new_emit_context();
                 let mut default_import_tracker = DefaultImportTracker::new();
                 let precomputed_constant_pool = precomputed_pools.remove(&sf);
@@ -4022,6 +4051,7 @@ impl NgCompiler {
                     crate::translator::typescript_ast_factory::take_recorded_synthetic_comments();
                 let recorded_comments = (!has_custom_ts_transformers).then_some(drained_comments);
 
+                drop(sf_scratch_guard);
                 if !emit_declaration_only {
                     let js_out_path = compute_js_output_path(sf, &ts_options, self.program);
                     pending_js_emits.push(PendingJsEmit {
@@ -4032,6 +4062,7 @@ impl NgCompiler {
                         recorded_comments,
                         external_sources: ext_sources,
                         js_out_path,
+                        _scratch_region: sf_scratch,
                     });
                 }
             }
@@ -4183,6 +4214,13 @@ impl NgCompiler {
                                 .into_par_iter()
                                 .map(|(p, plan, prelowered)| {
                                     tsrs_ast::use_id_blocks();
+                                    let _lower_guard = (plan.is_some())
+                                        .then(|| {
+                                            p._scratch_region
+                                                .as_ref()
+                                                .map(tsrs_core::arena::Region::enter_scratch)
+                                        })
+                                        .flatten();
                                     let js_sf = match (plan, prelowered) {
                                         (Some(syntactic_plan), _) => lower_transformed_sf_syntactic(
                                             program,
@@ -4259,6 +4297,10 @@ impl NgCompiler {
                             &ts_options,
                             const_enum_names,
                         ) {
+                            let _lower_guard = p
+                                ._scratch_region
+                                .as_ref()
+                                .map(tsrs_core::arena::Region::enter_scratch);
                             let js_sf = lower_transformed_sf_syntactic(
                                 self.program,
                                 p.transformed_sf,
@@ -5097,6 +5139,9 @@ impl NgCompiler {
         }
         self.ensure_analyzed();
         let pipeline = self.pipeline.as_ref()?;
+        let scratch_region = tsrs_core::arena::Region::new_scratch(16 << 10);
+        let _scratch_guard = scratch_region.enter_scratch();
+        let _emit_ctx_guard = crate::translator::ScopedTranslatorEmitContextGuard::enter();
         let update_decl_node = pipeline
             .l4()
             .trait_compiler

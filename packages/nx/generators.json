@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/nx",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "generators": {
     "init": {
       "factory": "./src/generators/init/index.cjs",

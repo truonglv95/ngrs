@@ -1271,7 +1271,7 @@ pub fn tcb(
     let meta = TypeCheckBlockMetadata {
         id: "tcb".into(),
         bound_target,
-        pipes: Some(pipes),
+        pipes: Some(Arc::new(pipes)),
         schemas: Vec::new(),
         is_standalone: false,
         preserve_whitespaces: false,
@@ -1362,14 +1362,14 @@ impl ComponentScopeReader for FakeScopeReader {
             .find(|c| c.name == mod_name)?;
 
         let scope = self.scope_map.get(clazz).cloned().unwrap_or_default();
-        Some(ComponentScope::NgModule(LocalModuleScope {
+        Some(ComponentScope::NgModule(std::sync::Arc::new(LocalModuleScope {
             kind: ComponentScopeKind::NgModule,
             ng_module,
             compilation: scope.clone(),
             reexports: Some(Vec::new()),
             schemas: Vec::new(),
             exported: scope,
-        }))
+        })))
     }
 
     fn get_remote_scope(&self, _clazz: &ClassDeclaration) -> Option<RemoteScope> {
@@ -1531,7 +1531,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>, overrides: SetupOverrides) -> Set
                         let meta = build_directive_meta(dir_decl, resolve_fn);
                         local_meta.register_directive_metadata(meta.clone());
                         if is_root {
-                            scope.dependencies.push(ScopeDependency::Directive(meta));
+                            scope.dependencies.push(ScopeDependency::Directive(std::sync::Arc::new(meta)));
                         }
                         if let Some(hds) = &dir_decl.host_directives {
                             for hd in hds {
@@ -1561,7 +1561,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>, overrides: SetupOverrides) -> Set
                     pmeta.is_standalone = pipe_decl.is_standalone;
                     pmeta.is_explicitly_deferred = pipe_decl.is_explicitly_deferred;
                     local_meta.register_pipe_metadata(pmeta.clone());
-                    scope.dependencies.push(ScopeDependency::Pipe(pmeta));
+                    scope.dependencies.push(ScopeDependency::Pipe(std::sync::Arc::new(pmeta)));
                 }
             }
         }
@@ -1680,7 +1680,7 @@ pub fn setup(targets: Vec<TypeCheckingTarget>, overrides: SetupOverrides) -> Set
 
                 let template_context = TemplateContext {
                     nodes: parsed.nodes.into(),
-                    pipes: pipes.clone(),
+                    pipes: Arc::new(pipes.clone()),
                     source_mapping,
                     file: Arc::new(ParseSourceFile::new(template, &template_url)),
                     parse_errors: parsed.errors,

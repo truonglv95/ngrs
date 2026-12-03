@@ -247,4 +247,10 @@ pub trait ProgramDriver: Send + Sync {
     /// Releases retained in-memory `.ngtypecheck.ts` overlay source buffers in one-shot CLI mode
     /// after `tc_program` has already parsed all overlay `SourceFile`s and completed type-checking.
     fn drop_one_shot_overlays(&mut self) {}
+
+    /// Frees any derived template type-checking `Program`s (and their `CheckerPool` arena regions)
+    /// owned by this driver after diagnostics and `.d.ts` emission have completed, resetting the
+    /// active program back to `original_program`. When `clear_overlays` is `true`, in-memory
+    /// `.ngtypecheck.ts` overlay texts are also dropped.
+    fn release_type_check_program(&mut self, _clear_overlays: bool) {}
 }

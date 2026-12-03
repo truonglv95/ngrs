@@ -18,6 +18,7 @@ export interface AngularLinkerOptions {
   unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error';
   optimizeForBundling?: boolean;
   enableCssVarNamespacing?: boolean;
+  cacheDir?: string;
 }
 
 export interface DevServerRebuildInfo {

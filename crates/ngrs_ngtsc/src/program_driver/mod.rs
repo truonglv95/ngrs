@@ -48,6 +48,9 @@ mod tests {
     }
 
     fn make_test_program(files: &[(&str, &str)], root_files: &[&str]) -> &'static Program {
+        crate::file_system::set_file_system(Arc::new(
+            crate::file_system::testing::MockFileSystemPosix::new(true),
+        ));
         let vfs = vfstest::from_map(files.iter().map(|&(k, v)| (k, v)), true);
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(vfs));
         let opts = P::new(test_compiler_options());

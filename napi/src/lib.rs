@@ -978,11 +978,13 @@ impl napi::Task for LinkFileAsyncTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let _id_guard = tsrs_ast::use_id_blocks();
-        Ok(link_file(
+        let res = link_file(
             std::mem::take(&mut self.path),
             std::mem::take(&mut self.source),
             self.options.take(),
-        ))
+        );
+        tsrs_core::ptr::release_own_arena();
+        Ok(res)
     }
 
     fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1027,7 +1029,9 @@ pub fn link_files(
             .with_max_len(1)
             .map(|(orig_idx, f)| {
                 let _id_guard = tsrs_ast::use_id_blocks();
-                (orig_idx, link_file(f.path, f.content, options.clone()))
+                let res = link_file(f.path, f.content, options.clone());
+                tsrs_core::ptr::release_own_arena();
+                (orig_idx, res)
             })
             .collect()
     });
@@ -2477,6 +2481,8 @@ pub struct NgrsProgram {
     live_compiler: Option<NgCompiler>,
     prior_program: Option<&'static Program>,
     prior_state: Option<NgIncrementalState>,
+    owned_main_programs: FxHashSet<usize>,
+    owned_shared_program_data: FxHashMap<usize, tsrs_compiler::SharedProgramData>,
     file_versions: IndexMap<AbsoluteFsPath, String>,
     source_file_cache: Arc<Mutex<FxHashMap<String, P<SourceFile>>>>,
     canon_cache: Mutex<FxHashMap<String, String>>,
@@ -2486,7 +2492,7 @@ pub struct NgrsProgram {
     sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
     sass_warnings: Arc<Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>>,
     failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
-    emitted_by_output_path: IndexMap<String, EmittedFile>,
+    emitted_dts_by_output_path: IndexMap<String, Option<String>>,
     source_to_output_path: HashMap<String, String>,
     diagnostics: Vec<NgrsDiagnostic>,
     ts_to_resources: HashMap<String, Vec<String>>,
@@ -2497,6 +2503,36 @@ pub struct NgrsProgram {
     defer_active: bool,
     deferred_rx: DeferredTypecheckReceiverSlot,
     deferred_outcome: DeferredTypecheckOutcomeSlot,
+}
+
+impl Drop for NgrsProgram {
+    fn drop(&mut self) {
+        let _ = self.reclaim_deferred_compiler();
+        if let Some(mut comp) = self.live_compiler.take() {
+            // SAFETY: Exclusive ownership is held during `Drop`.
+            unsafe {
+                comp.adopt_current_thread();
+            }
+            comp.release_type_check_program(true);
+            drop(comp);
+        }
+        self.prior_program = None;
+        self.prior_state = None;
+        self.source_file_cache.lock().unwrap().clear();
+        for addr in self.owned_main_programs.drain() {
+            // SAFETY: `live_compiler`, `prior_program`, and `source_file_cache` have been dropped
+            // above, so no external references to `addr` remain.
+            unsafe {
+                tsrs_compiler::free_program(&*(addr as *const Program));
+            }
+        }
+        for (_, shared) in self.owned_shared_program_data.drain() {
+            // SAFETY: Every `Program` sharing this `(processed, mapper)` pair was freed above.
+            unsafe {
+                shared.free();
+            }
+        }
+    }
 }
 
 #[napi]
@@ -2600,6 +2636,8 @@ impl NgrsProgram {
             live_compiler: None,
             prior_program: None,
             prior_state: None,
+            owned_main_programs: FxHashSet::default(),
+            owned_shared_program_data: FxHashMap::default(),
             file_versions: IndexMap::new(),
             source_file_cache: Arc::new(Mutex::new(FxHashMap::default())),
             canon_cache: Mutex::new(FxHashMap::default()),
@@ -2609,7 +2647,7 @@ impl NgrsProgram {
             sass_partials: Arc::new(Mutex::new(FxHashMap::default())),
             sass_warnings: Arc::new(Mutex::new(IndexMap::new())),
             failed_external_sass: Arc::new(Mutex::new(FxHashSet::default())),
-            emitted_by_output_path: IndexMap::new(),
+            emitted_dts_by_output_path: IndexMap::new(),
             source_to_output_path: HashMap::new(),
             diagnostics: Vec::new(),
             ts_to_resources: HashMap::new(),
@@ -2622,7 +2660,7 @@ impl NgrsProgram {
             deferred_outcome: Arc::new(Mutex::new(None)),
         };
 
-        let _ = instance.execute_compilation(None, false, &[], false);
+        let _ = instance.execute_compilation(None, false, &[], false, false);
         if auto_start_deferred_typecheck
             && defer_active
             && instance.failed_external_sass.lock().unwrap().is_empty()
@@ -2667,6 +2705,9 @@ impl NgrsProgram {
                 let mut comp = send_comp.take().expect("compiler present");
                 let mut raw_diags = config_errors;
                 raw_diags.extend(comp.get_diagnostics());
+                // Immediately free the derived `.ngtypecheck.ts` `Program` and all of its
+                // `CheckerPool` arena regions on the background worker thread!
+                comp.release_type_check_program(is_one_shot);
                 let mut diags = deduplicate_napi_diagnostics(&raw_diags, &*fs_dyn);
                 for pre in pre_emit_diags {
                     if !diags.contains(&pre) {
@@ -2722,8 +2763,9 @@ impl NgrsProgram {
             self.diagnostics.clone_from(&diags);
             if let Some(comp) = send_comp.take() {
                 self.prior_program = Some(comp.program());
-                self.prior_state = Some(comp.incremental_state());
+                self.prior_state = None;
                 self.live_compiler = Some(comp);
+                self.prune_retired_programs();
             }
             return Ok(());
         }
@@ -2735,8 +2777,9 @@ impl NgrsProgram {
                 && let Some(comp) = send_comp.take()
             {
                 self.prior_program = Some(comp.program());
-                self.prior_state = Some(comp.incremental_state());
+                self.prior_state = None;
                 self.live_compiler = Some(comp);
+                self.prune_retired_programs();
             }
         }
         Ok(())
@@ -2797,6 +2840,26 @@ impl NgrsProgram {
         None
     }
 
+    /// Returns only the emitted JavaScript `code` for `file_path` without cloning or
+    /// Base64-encoding source maps across N-API.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_emitted_code(&self, file_path: String) -> Option<String> {
+        let stripped = strip_query_and_hash(&file_path);
+        if !stripped.is_empty() && self.os_fs.is_rooted(stripped) {
+            let norm_fast = normalize_forward_slashes(stripped);
+            if let Some(js) = self.cached_js.get(&norm_fast) {
+                return Some(js.to_string());
+            }
+        }
+        for candidate in self.lookup_keys_for_path(&file_path) {
+            if let Some(js) = self.cached_js.get(&candidate) {
+                return Some(js.to_string());
+            }
+        }
+        None
+    }
+
     /// Returns the compiled CSS text produced by native `grass_compiler` for `style_path`, if any.
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
@@ -2836,10 +2899,40 @@ impl NgrsProgram {
             .collect()
     }
 
+    /// Returns the source `.ts` paths that currently have emitted JavaScript in cache without
+    /// cloning JS or Base64 source-map payloads across N-API.
+    #[napi]
+    pub fn get_emitted_source_paths(&self) -> Vec<String> {
+        self.source_to_output_path.keys().cloned().collect()
+    }
+
     /// Returns all currently cached emitted JavaScript / `.d.ts` files for the project.
     #[napi]
     pub fn get_all_emitted_files(&self) -> Vec<EmittedFile> {
-        self.emitted_by_output_path.values().cloned().collect()
+        self.emitted_dts_by_output_path
+            .iter()
+            .map(|(out_path, dts_opt)| {
+                let keys = self.lookup_keys_for_path(out_path);
+                let raw_js = keys
+                    .iter()
+                    .find_map(|k| self.cached_js.get(k).cloned())
+                    .unwrap_or_else(|| Arc::from(""));
+                let map_opt = keys.iter().find_map(|k| self.cached_maps.get(k).cloned());
+                let full_js = if let Some(ref map_json) = map_opt
+                    && !raw_js.is_empty()
+                    && !raw_js.contains("sourceMappingURL=")
+                {
+                    attach_inline_source_map_json(&raw_js, map_json)
+                } else {
+                    raw_js.to_string()
+                };
+                EmittedFile {
+                    path: out_path.clone(),
+                    js: full_js,
+                    dts: dts_opt.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Returns diagnostics from the most recent compilation (`open` or `rebuild`).
@@ -3087,6 +3180,7 @@ impl NgrsProgram {
             self.file_versions.clear();
             self.source_file_cache.lock().unwrap().clear();
             self.canon_cache.lock().unwrap().clear();
+            self.prune_retired_programs();
         }
 
         if needs_config_reload {
@@ -3109,6 +3203,7 @@ impl NgrsProgram {
             only_resources_changed,
             &changed_ts_files,
             needs_config_reload,
+            true,
         )
     }
 
@@ -3258,12 +3353,79 @@ impl NgrsProgram {
         }
     }
 
+    fn register_owned_main_program(&mut self, program: &'static Program) {
+        self.owned_main_programs
+            .insert(std::ptr::from_ref::<Program>(program) as usize);
+        let proc_addr = std::ptr::from_ref(&**program) as usize;
+        self.owned_shared_program_data
+            .entry(proc_addr)
+            .or_insert_with(|| tsrs_compiler::shared_program_data(program));
+    }
+
+    fn prune_retired_programs(&mut self) {
+        if self.deferred_rx.lock().unwrap().is_some()
+            || self.deferred_outcome.lock().unwrap().is_some()
+        {
+            return;
+        }
+        let mut keep: FxHashSet<usize> = FxHashSet::default();
+        let mut keep_proc_addrs: FxHashSet<usize> = FxHashSet::default();
+        if let Some(p) = self.prior_program {
+            keep.insert(std::ptr::from_ref::<Program>(p) as usize);
+            keep_proc_addrs.insert(std::ptr::from_ref(&**p) as usize);
+        }
+        if let Some(ref comp) = self.live_compiler {
+            let main_p = comp.program();
+            let cur_p = comp.get_current_program();
+            keep.insert(std::ptr::from_ref::<Program>(main_p) as usize);
+            keep.insert(std::ptr::from_ref::<Program>(cur_p) as usize);
+            keep_proc_addrs.insert(std::ptr::from_ref(&**main_p) as usize);
+            keep_proc_addrs.insert(std::ptr::from_ref(&**cur_p) as usize);
+        }
+        let retired: Vec<usize> = self
+            .owned_main_programs
+            .iter()
+            .copied()
+            .filter(|addr| !keep.contains(addr))
+            .collect();
+        for addr in retired {
+            self.owned_main_programs.remove(&addr);
+            // SAFETY: Every address in `owned_main_programs` was created by `NgCompilerHost`,
+            // `ProjectSourceFileCacheHost` and `PriorShimOverlayHost` cleared their temporary
+            // `old_program` pointers immediately after program creation, and no live compiler or
+            // prior_program references `addr`.
+            unsafe {
+                tsrs_compiler::free_program(&*(addr as *const Program));
+            }
+        }
+        for &addr in &self.owned_main_programs {
+            // SAFETY: `addr` is still live and retained in `keep`.
+            let prog = unsafe { &*(addr as *const Program) };
+            keep_proc_addrs.insert(std::ptr::from_ref(&**prog) as usize);
+        }
+        let retired_procs: Vec<usize> = self
+            .owned_shared_program_data
+            .keys()
+            .copied()
+            .filter(|proc_addr| !keep_proc_addrs.contains(proc_addr))
+            .collect();
+        for proc_addr in retired_procs {
+            if let Some(shared) = self.owned_shared_program_data.remove(&proc_addr) {
+                // SAFETY: Every `Program` referencing `proc_addr` has been freed above.
+                unsafe {
+                    shared.free();
+                }
+            }
+        }
+    }
+
     fn execute_compilation(
         &mut self,
         modified_resources: Option<FxHashSet<String>>,
         only_resources_changed: bool,
         changed_ts_files: &[String],
         needs_config_reload: bool,
+        collect_outputs: bool,
     ) -> RebuildResult {
         let config = self.cached_config.clone();
         if !config.errors.is_empty() && config.root_names.is_empty() {
@@ -3362,10 +3524,10 @@ impl NgrsProgram {
                 let caching_host = Arc::new(ProjectSourceFileCacheHost {
                     inner: host.effective_tsrs_host(),
                     cache: Arc::clone(&self.source_file_cache),
-                    old_program: Some(old_program),
+                    old_program: Mutex::new(Some(old_program)),
                     fs: Arc::clone(&self.fs_dyn),
                 });
-                host = host.with_custom_tsrs_host(caching_host);
+                host = host.with_custom_tsrs_host(Arc::clone(&caching_host) as Arc<dyn CompilerHost>);
 
                 let reuse_candidate = if let Some(tc_prog) = old_tc_program
                     && !std::ptr::eq(tc_prog, old_program)
@@ -3399,6 +3561,8 @@ impl NgrsProgram {
                     Some(reuse_candidate),
                     single_changed_owned.as_deref(),
                 );
+                caching_host.clear_old_program();
+                self.register_owned_main_program(new_program);
                 self.sync_program_file_versions(new_program);
                 let adapter = host.create_adapter(new_program, &config.ng_options);
                 let ticket = incremental_from_state_ticket(
@@ -3420,6 +3584,7 @@ impl NgrsProgram {
                 next_compiler
             } else if is_one_shot {
                 let program = host.create_program(config.ng_options.ts_options);
+                self.register_owned_main_program(program);
                 let adapter = host.create_adapter(program, &config.ng_options);
                 let ticket = fresh_compilation_ticket(program, Box::new(adapter), None);
                 NgCompiler::from_ticket(ticket, config.ng_options.clone())
@@ -3427,12 +3592,13 @@ impl NgrsProgram {
                 let caching_host = Arc::new(ProjectSourceFileCacheHost {
                     inner: host.effective_tsrs_host(),
                     cache: Arc::clone(&self.source_file_cache),
-                    old_program: None,
+                    old_program: Mutex::new(None),
                     fs: Arc::clone(&self.fs_dyn),
                 });
                 host = host.with_custom_tsrs_host(caching_host);
 
                 let program = host.create_program(config.ng_options.ts_options);
+                self.register_owned_main_program(program);
                 self.sync_program_file_versions(program);
                 let adapter = host.create_adapter(program, &config.ng_options);
                 let ticket = fresh_compilation_ticket(
@@ -3480,6 +3646,7 @@ impl NgrsProgram {
                     compiler.program(),
                     &config.ts_options,
                     &emit_result,
+                    collect_outputs,
                 );
                 if config.ng_options.enable_hmr {
                     let hmr_filter = (is_incremental_build && !needs_config_reload)
@@ -3500,6 +3667,7 @@ impl NgrsProgram {
             self.prior_program = (!is_one_shot || has_failed_sass).then(|| compiler.program());
             self.prior_state = None;
             self.live_compiler = Some(compiler);
+            self.prune_retired_programs();
             return RebuildResult {
                 emitted_files: outputs,
                 diagnostics,
@@ -3548,6 +3716,7 @@ impl NgrsProgram {
                     compiler.program(),
                     &config.ts_options,
                     &emit_result,
+                    collect_outputs,
                 );
                 if config.ng_options.enable_hmr {
                     let hmr_filter = (is_incremental_build && !needs_config_reload)
@@ -3557,6 +3726,10 @@ impl NgrsProgram {
                 outputs
             }
         };
+
+        // Release the derived `.ngtypecheck.ts` `Program` and all of its `CheckerPool` arena
+        // regions now that both diagnostics and any `.d.ts` emission have completed!
+        compiler.release_type_check_program(is_one_shot);
 
         let has_any_error = raw_diags
             .iter()
@@ -3578,9 +3751,10 @@ impl NgrsProgram {
             self.live_compiler = Some(compiler);
         } else {
             self.prior_program = Some(compiler.program());
-            self.prior_state = Some(compiler.incremental_state());
+            self.prior_state = None;
             self.live_compiler = Some(compiler);
         }
+        self.prune_retired_programs();
 
         RebuildResult {
             emitted_files: emitted_this_build,
@@ -3816,6 +3990,7 @@ impl NgrsProgram {
         program: &Program,
         ts_options: &CompilerOptions,
         emit_result: &NgEmitResult,
+        collect_outputs: bool,
     ) -> (Vec<EmittedFile>, FxHashSet<String>) {
         let attach_inline_sourcemap =
             ts_options.source_map.is_true() || ts_options.inline_source_map.is_true();
@@ -3849,7 +4024,12 @@ impl NgrsProgram {
                 }
 
                 let mut build_outputs: IndexMap<String, EmittedFile> =
-                    IndexMap::with_capacity(emit_result.emitted_files.len());
+                    if collect_outputs {
+                        IndexMap::with_capacity(emit_result.emitted_files.len())
+                    } else {
+                        IndexMap::new()
+                    };
+                let mut seen_out_paths: FxHashSet<String> = FxHashSet::default();
                 let mut reemitted_sf_names: FxHashSet<String> = FxHashSet::default();
 
                 for sf in user_sfs {
@@ -3875,27 +4055,33 @@ impl NgrsProgram {
                             None
                         };
                     let clean_js_arc: Arc<str> = Arc::from(raw_js);
-                    let full_js_for_emitted = if let Some(ref map_json) = map_json_arc {
-                        attach_inline_source_map_json(raw_js, map_json)
-                    } else {
-                        raw_js.to_owned()
-                    };
 
                     let dts_path = matching_dts_path(&js_out_path);
                     let dts_code = emit_result.get(&dts_path).map(str::to_owned).or_else(|| {
-                        self.emitted_by_output_path
+                        self.emitted_dts_by_output_path
                             .get(&js_out_path)
-                            .and_then(|prev| prev.dts.clone())
+                            .and_then(Clone::clone)
                     });
 
-                    let entry = EmittedFile {
-                        path: js_out_path.clone(),
-                        js: full_js_for_emitted,
-                        dts: dts_code,
-                    };
-                    self.emitted_by_output_path
-                        .insert(js_out_path.clone(), entry.clone());
-                    build_outputs.insert(js_out_path.clone(), entry);
+                    self.emitted_dts_by_output_path
+                        .insert(js_out_path.clone(), dts_code.clone());
+                    seen_out_paths.insert(js_out_path.clone());
+
+                    if collect_outputs {
+                        let full_js_for_emitted = if let Some(ref map_json) = map_json_arc {
+                            attach_inline_source_map_json(raw_js, map_json)
+                        } else {
+                            raw_js.to_owned()
+                        };
+                        build_outputs.insert(
+                            js_out_path.clone(),
+                            EmittedFile {
+                                path: js_out_path.clone(),
+                                js: full_js_for_emitted,
+                                dts: dts_code,
+                            },
+                        );
+                    }
 
                     let stem_js = default_stem_js_path(sf_name);
                     for key in self
@@ -3914,7 +4100,7 @@ impl NgrsProgram {
                 }
 
                 for emitted in collect_emitted_files(emit_result) {
-                    if build_outputs.contains_key(&emitted.path) {
+                    if seen_out_paths.contains(&emitted.path) {
                         continue;
                     }
                     if !emitted.js.is_empty() {
@@ -3924,9 +4110,11 @@ impl NgrsProgram {
                             self.cached_maps.remove(&key);
                         }
                     }
-                    self.emitted_by_output_path
-                        .insert(emitted.path.clone(), emitted.clone());
-                    build_outputs.insert(emitted.path.clone(), emitted);
+                    self.emitted_dts_by_output_path
+                        .insert(emitted.path.clone(), emitted.dts.clone());
+                    if collect_outputs {
+                        build_outputs.insert(emitted.path.clone(), emitted);
+                    }
                 }
 
                 return (build_outputs.into_values().collect(), reemitted_sf_names);
@@ -3935,6 +4123,7 @@ impl NgrsProgram {
         let mut active_output_paths: HashSet<String> = HashSet::new();
         let mut current_source_to_output: HashMap<String, String> = HashMap::new();
         let mut build_outputs: IndexMap<String, EmittedFile> = IndexMap::new();
+        let mut seen_out_paths: FxHashSet<String> = FxHashSet::default();
         let mut reemitted_sf_names: FxHashSet<String> = FxHashSet::default();
 
         for &sf in program.get_source_files() {
@@ -3967,27 +4156,33 @@ impl NgrsProgram {
                         None
                     };
                 let clean_js_arc: Arc<str> = Arc::from(raw_js);
-                let full_js_for_emitted = if let Some(ref map_json) = map_json_arc {
-                    attach_inline_source_map_json(raw_js, map_json)
-                } else {
-                    raw_js.to_owned()
-                };
 
                 let dts_path = matching_dts_path(&js_out_path);
                 let dts_code = emit_result.get(&dts_path).map(str::to_owned).or_else(|| {
-                    self.emitted_by_output_path
+                    self.emitted_dts_by_output_path
                         .get(&js_out_path)
-                        .and_then(|prev| prev.dts.clone())
+                        .and_then(Clone::clone)
                 });
 
-                let entry = EmittedFile {
-                    path: js_out_path.clone(),
-                    js: full_js_for_emitted,
-                    dts: dts_code,
-                };
-                self.emitted_by_output_path
-                    .insert(js_out_path.clone(), entry.clone());
-                build_outputs.insert(js_out_path.clone(), entry);
+                self.emitted_dts_by_output_path
+                    .insert(js_out_path.clone(), dts_code.clone());
+                seen_out_paths.insert(js_out_path.clone());
+
+                if collect_outputs {
+                    let full_js_for_emitted = if let Some(ref map_json) = map_json_arc {
+                        attach_inline_source_map_json(raw_js, map_json)
+                    } else {
+                        raw_js.to_owned()
+                    };
+                    build_outputs.insert(
+                        js_out_path.clone(),
+                        EmittedFile {
+                            path: js_out_path.clone(),
+                            js: full_js_for_emitted,
+                            dts: dts_code,
+                        },
+                    );
+                }
 
                 let stem_js = default_stem_js_path(sf_name);
                 for key in self
@@ -4009,7 +4204,7 @@ impl NgrsProgram {
         // Also capture any synthetic / flat-module outputs emitted directly in `emit_result`.
         for emitted in collect_emitted_files(emit_result) {
             active_output_paths.insert(emitted.path.clone());
-            if build_outputs.contains_key(&emitted.path) {
+            if seen_out_paths.contains(&emitted.path) {
                 continue;
             }
             if !emitted.js.is_empty() {
@@ -4019,9 +4214,11 @@ impl NgrsProgram {
                     self.cached_maps.remove(&key);
                 }
             }
-            self.emitted_by_output_path
-                .insert(emitted.path.clone(), emitted.clone());
-            build_outputs.insert(emitted.path.clone(), emitted);
+            self.emitted_dts_by_output_path
+                .insert(emitted.path.clone(), emitted.dts.clone());
+            if collect_outputs {
+                build_outputs.insert(emitted.path.clone(), emitted);
+            }
         }
 
         // Prune removed `.ts` files from caches.
@@ -4030,7 +4227,7 @@ impl NgrsProgram {
             if !self.source_to_output_path.contains_key(&old_src)
                 && !active_output_paths.contains(&old_out)
             {
-                self.emitted_by_output_path.shift_remove(&old_out);
+                self.emitted_dts_by_output_path.shift_remove(&old_out);
                 let stem_js = default_stem_js_path(&old_src);
                 for key in self
                     .lookup_keys_for_path(&old_src)
@@ -4496,8 +4693,14 @@ impl FileSystem for ProjectOverlayFileSystem {
 struct ProjectSourceFileCacheHost {
     inner: Arc<dyn CompilerHost>,
     cache: Arc<Mutex<FxHashMap<String, P<SourceFile>>>>,
-    old_program: Option<&'static Program>,
+    old_program: Mutex<Option<&'static Program>>,
     fs: Arc<dyn FileSystem>,
+}
+
+impl ProjectSourceFileCacheHost {
+    fn clear_old_program(&self) {
+        *self.old_program.lock().unwrap() = None;
+    }
 }
 
 impl CompilerHost for ProjectSourceFileCacheHost {
@@ -4525,7 +4728,8 @@ impl CompilerHost for ProjectSourceFileCacheHost {
             return Some(cached_sf);
         }
 
-        if let Some(old_prog) = self.old_program
+        let old_prog_opt = *self.old_program.lock().unwrap();
+        if let Some(old_prog) = old_prog_opt
             && let Some(old_sf) = old_prog.get_source_file_by_path(&opts.path)
             && old_sf.canonical_source_file().is_none()
         {
@@ -4608,6 +4812,18 @@ fn load_project_configuration(
     } else {
         Tristate::False
     };
+    if config.ts_options.single_threaded != Tristate::True && config.ts_options.checkers.is_none() {
+        let env_checkers = std::env::var("NGRS_CHECKERS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&n| n > 0);
+        let default_cap = if project_options.one_shot == Some(true) {
+            4
+        } else {
+            2
+        };
+        config.ts_options.checkers = Some(env_checkers.unwrap_or(default_cap));
+    }
     // Ensure in-memory JS emission is never suppressed by `"noEmit": true` or remapped by
     // `"outDir": "./out-tsc/app"` in Angular CLI Vite/bundler tsconfigs.
     config.ts_options.no_emit = Tristate::False;

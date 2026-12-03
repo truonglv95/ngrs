@@ -643,7 +643,41 @@ function loadEmittedModuleFromCompiler(
 }
 
 /** @type {Map<string, { code: string, sourceMap: string | null }>} */
-const linkerMemoryCache = new Map();
+const linkerMemoryCacheMap = new Map();
+const LINKER_MEMORY_CACHE_MAX_BYTES = Number(process.env.NGRS_LINKER_CACHE_MB || 16) * 1024 * 1024;
+let linkerMemoryCacheBytes = 0;
+
+// Size-bounded LRU: the on-disk cache (`.angular/cache/ngrs-linker`) is the source of truth, so the
+// in-memory layer only keeps the hottest entries instead of every linked `node_modules` file.
+const linkerMemoryCache = {
+  get(key) {
+    const entry = linkerMemoryCacheMap.get(key);
+    if (entry) {
+      linkerMemoryCacheMap.delete(key);
+      linkerMemoryCacheMap.set(key, entry);
+    }
+    return entry;
+  },
+  set(key, entry) {
+    const prev = linkerMemoryCacheMap.get(key);
+    if (prev) {
+      linkerMemoryCacheBytes -= prev.code.length + (prev.sourceMap?.length || 0);
+      linkerMemoryCacheMap.delete(key);
+    }
+    const size = entry.code.length + (entry.sourceMap?.length || 0);
+    if (size > LINKER_MEMORY_CACHE_MAX_BYTES / 4) {
+      return;
+    }
+    linkerMemoryCacheMap.set(key, entry);
+    linkerMemoryCacheBytes += size;
+    for (const oldKey of linkerMemoryCacheMap.keys()) {
+      if (linkerMemoryCacheBytes <= LINKER_MEMORY_CACHE_MAX_BYTES) break;
+      const old = linkerMemoryCacheMap.get(oldKey);
+      linkerMemoryCacheMap.delete(oldKey);
+      linkerMemoryCacheBytes -= old.code.length + (old.sourceMap?.length || 0);
+    }
+  },
+};
 
 const fastSha1Hex =
   typeof crypto.hash === 'function'
@@ -1341,6 +1375,8 @@ export function createRolldownLinkerPlugin(options = {}) {
   const unknownDeclarationVersionHandling =
     options.unknownDeclarationVersionHandling ?? 'ignore';
   const enableCssVarNamespacing = options.enableCssVarNamespacing;
+  const cacheDir = options.cacheDir ?? '';
+  let cacheDirExists = Boolean(cacheDir && fs.existsSync(cacheDir));
 
   return {
     name: 'ngrs:rolldown-ivy-linker',
@@ -1357,6 +1393,29 @@ export function createRolldownLinkerPlugin(options = {}) {
       if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
         return null;
       }
+      const linkOpts = {
+        sourceMapping,
+        linkerJitMode,
+        unknownDeclarationVersionHandling,
+        optimizeForBundling: false,
+        enableCssVarNamespacing,
+      };
+      const isNodeModules = normalizedPath.includes('/node_modules/');
+      const cacheKey = isNodeModules && cacheDir ? computeLinkerCacheKey(code, linkOpts) : '';
+      if (cacheKey) {
+        const cached = readLinkerCacheSync(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+        if (cached) {
+          let map = null;
+          if (sourceMapping && cached.sourceMap) {
+            try {
+              map = JSON.parse(cached.sourceMap);
+            } catch {
+              map = null;
+            }
+          }
+          return { code: cached.code, map };
+        }
+      }
       const linked = linkFile(cleanId, code, {
         sourceMapping,
         linkerJitMode,
@@ -1365,6 +1424,19 @@ export function createRolldownLinkerPlugin(options = {}) {
       });
       if (!linked.linked) {
         return null;
+      }
+      if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
+        cacheDirExists = true;
+        flushLinkerCacheWrites(cacheDir, [
+          {
+            key: cacheKey,
+            entry: {
+              code: linked.code,
+              sourceMap: sourceMapping ? (linked.sourceMap ?? null) : null,
+            },
+            sourceMapping,
+          },
+        ]);
       }
       let map = null;
       if (sourceMapping && linked.sourceMap) {
@@ -1395,6 +1467,8 @@ export function createEsbuildLinkerPlugin(options = {}) {
   const unknownDeclarationVersionHandling =
     options.unknownDeclarationVersionHandling ?? 'ignore';
   const enableCssVarNamespacing = options.enableCssVarNamespacing;
+  const cacheDir = options.cacheDir ?? '';
+  let cacheDirExists = Boolean(cacheDir && fs.existsSync(cacheDir));
 
   return {
     name: 'ngrs-esbuild-ivy-linker',
@@ -1414,6 +1488,25 @@ export function createEsbuildLinkerPlugin(options = {}) {
         if (!needsLinking(args.path, source) && !source.includes('\\u0275')) {
           return undefined;
         }
+        const linkOpts = {
+          sourceMapping,
+          linkerJitMode,
+          unknownDeclarationVersionHandling,
+          optimizeForBundling: false,
+          enableCssVarNamespacing,
+        };
+        const cacheKey = cacheDir ? computeLinkerCacheKey(source, linkOpts) : '';
+        if (cacheKey) {
+          const cached = await readLinkerCache(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+          if (cached) {
+            let contents = cached.code;
+            if (sourceMapping && cached.sourceMap) {
+              const b64 = Buffer.from(cached.sourceMap, 'utf8').toString('base64');
+              contents += `\n//# sourceMappingURL=data:application/json;base64,${b64}\n`;
+            }
+            return { contents, loader: 'js' };
+          }
+        }
         const linked = linkFile(args.path, source, {
           sourceMapping,
           linkerJitMode,
@@ -1422,6 +1515,19 @@ export function createEsbuildLinkerPlugin(options = {}) {
         });
         if (!linked.linked) {
           return undefined;
+        }
+        if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
+          cacheDirExists = true;
+          flushLinkerCacheWrites(cacheDir, [
+            {
+              key: cacheKey,
+              entry: {
+                code: linked.code,
+                sourceMap: sourceMapping ? (linked.sourceMap ?? null) : null,
+              },
+              sourceMapping,
+            },
+          ]);
         }
         let contents = linked.code;
         if (sourceMapping && linked.sourceMap) {
@@ -1489,9 +1595,10 @@ export function angularCompilerPlugin(options = {}) {
   const jsFallbackSassWarnings = new Map();
   let hadDevServerErrorOverlay = false;
   const compiledComponentStyleCss = new Map();
+  const compiledComponentStyleSet = new Set();
   /** @type {Map<string, string>} encodedHmrId -> active HMR update ESM module */
   const activeHmrUpdates = new Map();
-  /** @type {Map<string, string>} normalizedAbsFilePath -> last compiled disk contents */
+  /** @type {Map<string, { hash: string, mtimeMs: number, size: number }>} normalizedAbsFilePath -> last compiled disk snapshot */
   const fileContentSnapshots = new Map();
 
   const initialIsTestMode = Boolean(options.test || process.env.VITEST);
@@ -1579,18 +1686,66 @@ export function angularCompilerPlugin(options = {}) {
     }
   }
 
-  function recordSnapshot(absPath) {
+  // Snapshots store `{ hash, mtimeMs, size }` (not the full file text) so large workspaces with
+  // thousands of `.ts`/`.html`/`.scss` files neither retain a second copy of every source in V8
+  // nor re-read untouched files on initial browser `transform()` bursts when `mtimeMs` matches.
+  function hashSnapshotText(text) {
+    return crypto.createHash('sha1').update(text).digest('base64');
+  }
+
+  function recordSnapshot(absPath, onlyIfMissing = false) {
     const norm = toPosixPath(path.resolve(workspaceRoot, absPath));
+    if (onlyIfMissing && fileContentSnapshots.has(norm)) {
+      return;
+    }
+    let mtimeMs = -1;
+    let size = -1;
+    try {
+      const st = fs.statSync(norm);
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      return;
+    }
     const text = readDiskTextSafe(norm);
     if (text !== null) {
-      fileContentSnapshots.set(norm, text);
+      const snap = { hash: hashSnapshotText(text), mtimeMs, size };
+      fileContentSnapshots.set(norm, snap);
       try {
         const realNorm = toPosixPath(fs.realpathSync(norm));
-        fileContentSnapshots.set(realNorm, text);
+        if (realNorm !== norm) {
+          fileContentSnapshots.set(realNorm, snap);
+        }
       } catch {
         // Ignore missing realpath
       }
     }
+  }
+
+  function hasSnapshotFileChanged(normPath) {
+    const snap = fileContentSnapshots.get(normPath);
+    if (!snap) {
+      return false;
+    }
+    let st;
+    try {
+      st = fs.statSync(normPath);
+    } catch {
+      return false;
+    }
+    if (snap.mtimeMs >= 0 && st.mtimeMs === snap.mtimeMs && st.size === snap.size) {
+      return false;
+    }
+    const curText = readDiskTextSafe(normPath);
+    if (curText === null) {
+      return false;
+    }
+    if (hashSnapshotText(curText) === snap.hash) {
+      snap.mtimeMs = st.mtimeMs;
+      snap.size = st.size;
+      return false;
+    }
+    return true;
   }
 
   function collectChangedDepsOnDisk(tsAbsPath) {
@@ -1598,32 +1753,20 @@ export function angularCompilerPlugin(options = {}) {
       return { changedTs: false, changedResources: [] };
     }
     const normTs = toPosixPath(path.resolve(workspaceRoot, tsAbsPath));
-    let changedTs = false;
-    if (fileContentSnapshots.has(normTs)) {
-      const curTs = readDiskTextSafe(normTs);
-      if (curTs !== null && curTs !== fileContentSnapshots.get(normTs)) {
-        changedTs = true;
-      }
-    }
+    const changedTs = hasSnapshotFileChanged(normTs);
 
     const changedResources = [];
     const deps = compiler.getResourceDependencies(tsAbsPath) || [];
     for (const dep of deps) {
       const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
-      const curDep = readDiskTextSafe(normDep);
-      if (
-        curDep !== null &&
-        fileContentSnapshots.has(normDep) &&
-        curDep !== fileContentSnapshots.get(normDep)
-      ) {
+      if (hasSnapshotFileChanged(normDep)) {
         changedResources.push(normDep);
         continue;
       }
       const partials = componentStyleToPartials.get(normDep);
       if (partials) {
         for (const p of partials) {
-          const curP = readDiskTextSafe(p);
-          if (curP !== null && fileContentSnapshots.has(p) && curP !== fileContentSnapshots.get(p)) {
+          if (hasSnapshotFileChanged(p)) {
             changedResources.push(normDep);
             break;
           }
@@ -1754,7 +1897,10 @@ export function angularCompilerPlugin(options = {}) {
         }
       }
       componentStyleToPartials.set(normStylePath, nextPartials);
-      compiledComponentStyleCss.set(normStylePath, css);
+      compiledComponentStyleSet.add(normStylePath);
+      if (typeof options.onComponentStylesCollected === 'function') {
+        compiledComponentStyleCss.set(normStylePath, css);
+      }
       recordSnapshot(normStylePath);
       overrides.push({ path: absStylePath, content: css });
     }
@@ -1771,8 +1917,10 @@ export function angularCompilerPlugin(options = {}) {
       if (!/\.(?:css|scss|sass|less)$/i.test(resPath)) {
         continue;
       }
-      const norm = toPosixPath(path.resolve(workspaceRoot, resPath));
-      const cssText = compiledComponentStyleCss.get(norm);
+      const absRes = path.resolve(workspaceRoot, resPath);
+      const norm = toPosixPath(absRes);
+      const cssText =
+        compiledComponentStyleCss.get(norm) ?? compiler.getCompiledStyleCss?.(absRes) ?? undefined;
       if (cssText !== undefined) {
         collected.push({
           file: norm,
@@ -2114,6 +2262,7 @@ export function angularCompilerPlugin(options = {}) {
       partialToComponentStyles.clear();
       componentStyleToPartials.clear();
       compiledComponentStyleCss.clear();
+      compiledComponentStyleSet.clear();
       jsFallbackSassWarnings.clear();
       hadDevServerErrorOverlay = false;
       fileContentSnapshots.clear();
@@ -2201,30 +2350,40 @@ export function angularCompilerPlugin(options = {}) {
 
         if (!oneShotExec) {
           recordSnapshot(tsconfigPath);
-          recordSnapshot(path.join(workspaceRoot, 'tsconfig.json'));
+          recordSnapshot(path.join(workspaceRoot, 'tsconfig.json'), true);
           for (const res of allResources) {
-            recordSnapshot(res);
+            recordSnapshot(res, true);
           }
-          for (const em of opened.getAllEmittedFiles?.() || []) {
-            if (em?.path) {
-              recordSnapshot(em.path);
-              const candidateTs = em.path.replace(/\.(?:m?js|cjs)$/i, '.ts');
-              if (candidateTs !== em.path) {
-                recordSnapshot(candidateTs);
-              }
+          const emittedSourcePaths =
+            typeof opened.getEmittedSourcePaths === 'function'
+              ? opened.getEmittedSourcePaths()
+              : (opened.getAllEmittedFiles?.() || []).map((em) => em?.path).filter(Boolean);
+          for (const emPath of emittedSourcePaths) {
+            recordSnapshot(emPath, true);
+            const candidateTs = emPath.replace(/\.(?:m?js|cjs)$/i, '.ts');
+            if (candidateTs !== emPath) {
+              recordSnapshot(candidateTs, true);
             }
           }
         }
 
         if (canUseNativeExternalSass) {
           if (!oneShotExec || needCollectedComponentStyles) {
+            const fallbackNormSet = new Set(
+              fallbackScss.map((f) => toPosixPath(path.resolve(workspaceRoot, f))),
+            );
             for (const rawRes of allResources) {
               if (!SASS_FILE_RE.test(rawRes)) continue;
               const absRes = path.resolve(workspaceRoot, rawRes);
               const normStylePath = toPosixPath(absRes);
-              const compiledCss = opened.getCompiledStyleCss(absRes);
-              if (compiledCss !== null && compiledCss !== undefined) {
-                compiledComponentStyleCss.set(normStylePath, compiledCss);
+              if (!fallbackNormSet.has(normStylePath)) {
+                compiledComponentStyleSet.add(normStylePath);
+              }
+              if (needCollectedComponentStyles) {
+                const compiledCss = opened.getCompiledStyleCss(absRes);
+                if (compiledCss !== null && compiledCss !== undefined) {
+                  compiledComponentStyleCss.set(normStylePath, compiledCss);
+                }
               }
               if (!oneShotExec) {
                 const partials = opened.getSassPartialsForStyle(absRes) || [];
@@ -2233,7 +2392,7 @@ export function angularCompilerPlugin(options = {}) {
                   const normLoaded = toPosixPath(loaded);
                   if (normLoaded !== normStylePath) {
                     nextPartials.add(normLoaded);
-                    recordSnapshot(normLoaded);
+                    recordSnapshot(normLoaded, true);
                     let dependents = partialToComponentStyles.get(normLoaded);
                     if (!dependents) {
                       dependents = new Set();
@@ -2485,16 +2644,16 @@ export function angularCompilerPlugin(options = {}) {
               }
 
               if (!isOneShotExecution()) {
-                recordSnapshot(cleanId);
+                recordSnapshot(cleanId, true);
                 const resourceDeps = activeCompiler.getResourceDependencies(cleanId);
                 for (const dep of resourceDeps) {
-                  recordSnapshot(dep);
+                  recordSnapshot(dep, true);
                   this.addWatchFile(dep);
                   const normDep = toPosixPath(path.resolve(workspaceRoot, dep));
                   const partials = componentStyleToPartials.get(normDep);
                   if (partials) {
                     for (const partialPath of partials) {
-                      recordSnapshot(partialPath);
+                      recordSnapshot(partialPath, true);
                       this.addWatchFile(partialPath);
                     }
                   }
@@ -2530,12 +2689,18 @@ export function angularCompilerPlugin(options = {}) {
   }
 
   function isUnchangedOrStaleStartupFile(normTarget) {
-    const diskNow = readDiskTextSafe(normTarget);
-    if (diskNow === null) {
-      return false;
-    }
-    if (fileContentSnapshots.has(normTarget)) {
-      return fileContentSnapshots.get(normTarget) === diskNow;
+    const snap = fileContentSnapshots.get(normTarget);
+    if (snap) {
+      try {
+        const st = fs.statSync(normTarget);
+        if (snap.mtimeMs >= 0 && st.mtimeMs === snap.mtimeMs && st.size === snap.size) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      const diskNow = readDiskTextSafe(normTarget);
+      return diskNow !== null && snap.hash === hashSnapshotText(diskNow);
     }
     if (compilerOpenStartMs > 0) {
       try {
@@ -2861,11 +3026,21 @@ export function angularCompilerPlugin(options = {}) {
         recordSnapshot(cleanFile);
 
         // Check if newly added/edited component introduced new .scss resources
+        const hasJsCustomSass = Boolean(
+          options.stylePreprocessorOptions?.sass?.functions !== undefined ||
+            options.stylePreprocessorOptions?.sass?.importers !== undefined,
+        );
         const postResources = compiler.getAllResources();
         const uncompiledScss = postResources.filter((r) => {
           if (!SASS_FILE_RE.test(r)) return false;
-          const norm = toPosixPath(path.resolve(workspaceRoot, r));
-          return !compiledComponentStyleCss.has(norm);
+          const absR = path.resolve(workspaceRoot, r);
+          const norm = toPosixPath(absR);
+          if (compiledComponentStyleSet.has(norm)) return false;
+          if (!hasJsCustomSass && compiler.getCompiledStyleCss?.(absR) != null) {
+            compiledComponentStyleSet.add(norm);
+            return false;
+          }
+          return true;
         });
         if (uncompiledScss.length > 0) {
           const extraOverrides = await preprocessComponentStyles(uncompiledScss);
@@ -2953,6 +3128,10 @@ export function angularLinkerPlugin(options = {}) {
 
     config(userConfig, env) {
       const configRoot = path.resolve(options.workspaceRoot || userConfig.root || process.cwd());
+      const prebundleCacheDir =
+        options.linkerCache === false
+          ? ''
+          : path.join(configRoot, '.angular', 'cache', 'ngrs-linker');
       const resolvedPrebundleNs =
         options.enableCssVarNamespacing ?? detectWorkspaceCssVarNamespacing(configRoot);
       const prebundleSourceMap =
@@ -2970,6 +3149,7 @@ export function angularLinkerPlugin(options = {}) {
           linkerJitMode,
           unknownDeclarationVersionHandling: 'ignore',
           enableCssVarNamespacing: resolvedPrebundleNs,
+          cacheDir: prebundleCacheDir,
         });
         const existingPlugins = userConfig.optimizeDeps?.rolldownOptions?.plugins;
         const normalizedExisting = Array.isArray(existingPlugins)
@@ -2991,6 +3171,7 @@ export function angularLinkerPlugin(options = {}) {
         linkerJitMode,
         unknownDeclarationVersionHandling: 'ignore',
         enableCssVarNamespacing: resolvedPrebundleNs,
+        cacheDir: prebundleCacheDir,
       });
       const existingPlugins = userConfig.optimizeDeps?.esbuildOptions?.plugins || [];
       return {
@@ -3139,8 +3320,11 @@ export function angularLinkerPlugin(options = {}) {
               code: result.code,
               sourceMap: sourceMapping ? (result.sourceMap ?? null) : null,
             };
-            linkerMemoryCache.set(cacheKey, entry);
+            if (isOneShot || !linkerCacheDir) {
+              linkerMemoryCache.set(cacheKey, entry);
+            }
             if (linkerCacheDir) {
+              linkerCacheDirExists = true;
               if (resolvedConfig?.command === 'build') {
                 pendingLinkerCacheWrites.push({ key: cacheKey, entry, sourceMapping });
               } else {

@@ -294,7 +294,7 @@ impl FS for OverlayVfs {
 struct UpdatedProgramHost {
     inner: Arc<dyn CompilerHost>,
     original_program: &'static Program,
-    old_program: &'static Program,
+    old_program: Mutex<Option<&'static Program>>,
     all_overlay_paths: FxHashSet<Path>,
     changed_overlay_paths: FxHashSet<Path>,
     shim_suffixes: Vec<String>,
@@ -317,7 +317,7 @@ impl UpdatedProgramHost {
         Self {
             inner,
             original_program,
-            old_program,
+            old_program: Mutex::new(Some(old_program)),
             all_overlay_paths,
             changed_overlay_paths,
             shim_suffixes,
@@ -366,6 +366,10 @@ impl UpdatedProgramHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .finalize();
+        *self
+            .old_program
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -398,6 +402,10 @@ impl CompilerHost for UpdatedProgramHost {
         //    distinct from `original_program` (preserving untagged `referenced_files` on
         //    `original_program` while `new_prog` is tagged for `getReuseTsProgram()`).
         // 3. Unchanged `.ngtypecheck.ts` / inline overlay files from `old_program`.
+        let old_program_opt = *self
+            .old_program
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.all_overlay_paths.contains(&opts.path) {
             if let Some(orig) = delegate_sf
                 && orig.canonical_source_file().is_none()
@@ -407,9 +415,9 @@ impl CompilerHost for UpdatedProgramHost {
             {
                 return Some(orig);
             }
-            if !std::ptr::eq(self.old_program, self.original_program)
-                && let Some(old_user_sf) = self
-                    .old_program
+            if let Some(old_prog) = old_program_opt
+                && !std::ptr::eq(old_prog, self.original_program)
+                && let Some(old_user_sf) = old_prog
                     .get_source_file_by_path(&opts.path)
                     .map(|sf| sf.canonical_source_file().unwrap_or(sf))
                 && old_user_sf.canonical_source_file().is_none()
@@ -427,8 +435,8 @@ impl CompilerHost for UpdatedProgramHost {
                 return Some(old_user_sf);
             }
         } else if !self.changed_overlay_paths.contains(&opts.path)
-            && let Some(old_shim) = self
-                .old_program
+            && let Some(old_prog) = old_program_opt
+            && let Some(old_shim) = old_prog
                 .get_source_file_by_path(&opts.path)
                 .map(|sf| sf.canonical_source_file().unwrap_or(sf))
             && old_shim.canonical_source_file().is_none()
@@ -507,6 +515,12 @@ pub struct TsCreateProgramDriver {
     last_overlay_vfs: Option<Arc<OverlayVfs>>,
     /// Latest type-checking `Program` incorporating `overlays`.
     program: &'static Program,
+    /// Derived type-check `Program` addresses created by this driver (distinct from `original_program`)
+    /// so `release_type_check_program` can free their `CheckerPool` arena regions once diagnostics complete.
+    owned_tc_programs: FxHashSet<usize>,
+    /// Leaked `ProcessedFiles` + `ProjectReferenceFileMapper` (`loader_host`) pairs allocated by
+    /// `new_program` inside `update_files`, freed once all derived `owned_tc_programs` are released.
+    owned_tc_shared_data: Vec<tsrs_compiler::SharedProgramData>,
     /// When `true`, unchanged user `.ts` `SourceFile` ASTs from `original_program` are shared
     /// directly without re-parsing or mutating `referenced_files` shim tags (used in multi-core
     /// whole-program compilations where all `.ngtypecheck.ts` shims are explicit root files).
@@ -536,6 +550,8 @@ impl TsCreateProgramDriver {
             overlays: IndexMap::new(),
             last_overlay_vfs: None,
             program: original_program,
+            owned_tc_programs: FxHashSet::default(),
+            owned_tc_shared_data: Vec::new(),
             reuse_original_source_files: false,
         }
     }
@@ -692,6 +708,38 @@ impl ProgramDriver for TsCreateProgramDriver {
         }
     }
 
+    fn release_type_check_program(&mut self, clear_overlays: bool) {
+        if clear_overlays {
+            self.drop_one_shot_overlays();
+        } else if let Some(vfs) = self.last_overlay_vfs.take() {
+            vfs.clear_overlay_texts();
+        }
+        if !self.reuse_original_source_files && !std::ptr::eq(self.program, self.original_program) {
+            untag_all_ts_files(self.program);
+        }
+        let orig_addr = std::ptr::from_ref::<Program>(self.original_program) as usize;
+        self.program = self.original_program;
+        for addr in self.owned_tc_programs.drain() {
+            if addr != orig_addr {
+                // SAFETY: Every address in `owned_tc_programs` was produced by `new_program` or
+                // `reuse_program` inside `TsCreateProgramDriver::update_files`, `UpdatedProgramHost`
+                // cleared its temporary `old_program` pointer during `post_program_creation_cleanup`,
+                // and `self.program` has been reset to `self.original_program`.
+                unsafe {
+                    tsrs_compiler::free_program(&*(addr as *const Program));
+                }
+            }
+        }
+        for shared in self.owned_tc_shared_data.drain(..) {
+            // SAFETY: Every `Program` created by `new_program` (or derived from it via `reuse_program`)
+            // in `owned_tc_programs` has been freed above, and `original_program`'s `SharedProgramData`
+            // is never pushed into `owned_tc_shared_data`.
+            unsafe {
+                shared.free();
+            }
+        }
+    }
+
     fn update_files(
         &mut self,
         contents: IndexMap<AbsoluteFsPath, FileUpdate>,
@@ -723,25 +771,16 @@ impl ProgramDriver for TsCreateProgramDriver {
             let path = self.to_path(&normalized_name);
 
             // Fast skip on incremental updates when an out-of-line shim's text is byte-for-byte
-            // identical to the `SourceFile` already present in `self.program` (or existing overlay).
+            // identical to the `SourceFile` already present in `self.program`.
             if update_mode == UpdateMode::Incremental
                 && update.original_file.is_none()
                 && update.original_text.is_none()
-            {
-                if let Some(existing) = self.overlays.get(&abs_path) {
-                    if existing.original_file.is_none()
-                        && existing.original_text.is_none()
-                        && existing.new_text == update.new_text
-                    {
-                        continue;
-                    }
-                } else if self
+                && self
                     .program
                     .get_source_file_by_path(&path)
                     .is_some_and(|sf| sf.text() == update.new_text)
-                {
-                    continue;
-                }
+            {
+                continue;
             }
 
             changed_overlay_paths.insert(path.clone());
@@ -845,6 +884,10 @@ impl ProgramDriver for TsCreateProgramDriver {
                     retag_all_ts_files(program);
                 }
                 self.attach_original_file_metadata(program);
+                if !std::ptr::eq(program, self.original_program) {
+                    self.owned_tc_programs
+                        .insert(std::ptr::from_ref::<Program>(program) as usize);
+                }
                 self.program = program;
                 return;
             }
@@ -874,6 +917,7 @@ impl ProgramDriver for TsCreateProgramDriver {
             self.options.single_threaded
         };
         prog_opts.canonical_diagnostics = false;
+        prog_opts.checker_regions = true;
 
         let new_prog = new_program(prog_opts);
         tagging_host.post_program_creation_cleanup();
@@ -882,6 +926,12 @@ impl ProgramDriver for TsCreateProgramDriver {
             retag_all_ts_files(new_prog);
         }
         self.attach_original_file_metadata(new_prog);
+        if !std::ptr::eq(new_prog, self.original_program) {
+            self.owned_tc_programs
+                .insert(std::ptr::from_ref::<Program>(new_prog) as usize);
+            self.owned_tc_shared_data
+                .push(tsrs_compiler::shared_program_data(new_prog));
+        }
         self.program = new_prog;
     }
 }

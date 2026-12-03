@@ -100,11 +100,11 @@ impl<R: MetadataReader> ParallelMetadataDtsModuleScopeResolver<R> {
         let mut hit_cycle = false;
         for export_ref in &meta.exports {
             if let Some(directive) = self.dts_meta_reader.get_directive_metadata(export_ref) {
-                dependencies.push(ScopeDependency::Directive(directive));
+                dependencies.push(ScopeDependency::Directive(Arc::new(directive)));
                 continue;
             }
             if let Some(pipe) = self.dts_meta_reader.get_pipe_metadata(export_ref) {
-                dependencies.push(ScopeDependency::Pipe(pipe));
+                dependencies.push(ScopeDependency::Pipe(Arc::new(pipe)));
                 continue;
             }
             let (sub_scope, sub_cycle) = self.resolve_inner(export_ref, resolving);
@@ -238,7 +238,7 @@ impl<'a, R: MetadataReader> MetadataDtsModuleScopeResolver<'a, R> {
             if let Some(directive) = self.dts_meta_reader.get_directive_metadata(export_ref) {
                 let is_re_export = !declarations.contains(&export_ref.node);
                 dependencies.push(self.maybe_alias(
-                    ScopeDependency::Directive(directive),
+                    ScopeDependency::Directive(Arc::new(directive)),
                     source_file,
                     is_re_export,
                 ));
@@ -248,7 +248,7 @@ impl<'a, R: MetadataReader> MetadataDtsModuleScopeResolver<'a, R> {
             if let Some(pipe) = self.dts_meta_reader.get_pipe_metadata(export_ref) {
                 let is_re_export = !declarations.contains(&export_ref.node);
                 dependencies.push(self.maybe_alias(
-                    ScopeDependency::Pipe(pipe),
+                    ScopeDependency::Pipe(Arc::new(pipe)),
                     source_file,
                     is_re_export,
                 ));
