@@ -77,6 +77,50 @@ use tsrs_tsoptions::outputpaths::{self, ForceEmitPaths};
 #[global_allocator]
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
+#[cfg(not(any(feature = "system-alloc", miri)))]
+mod mimalloc_tuning {
+    use std::ffi::{c_int, c_long};
+    use std::sync::Once;
+
+    // `c_src/mimalloc3/include/mimalloc.h` enum indices:
+    // 4 = `mi_option_arena_eager_commit` (0 = commit pages on demand instead of 1 GiB upfront)
+    // 15 = `mi_option_purge_delay` (0 = purge freed pages back to OS immediately)
+    const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
+    const MI_OPTION_PURGE_DELAY: c_int = 15;
+
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+        fn mi_option_set(option: c_int, value: c_long);
+    }
+
+    static INIT: Once = Once::new();
+
+    pub fn configure_once() {
+        INIT.call_once(|| unsafe {
+            mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+            mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        });
+    }
+
+    pub fn purge_all_threads() {
+        configure_once();
+        unsafe {
+            mi_collect(true);
+        }
+        ngrs_ngtsc::worker_pool().install(|| {
+            rayon::broadcast(|_| unsafe {
+                mi_collect(true);
+            });
+        });
+    }
+}
+
+#[cfg(any(feature = "system-alloc", miri))]
+mod mimalloc_tuning {
+    pub fn configure_once() {}
+    pub fn purge_all_threads() {}
+}
+
 const CONTENT_ATTR_PLACEHOLDER: &str = "_ngcontent-%COMP%";
 const HOST_ATTR_PLACEHOLDER: &str = "_nghost-%COMP%";
 
@@ -252,6 +296,7 @@ pub struct NgrsProgramOptions {
     pub emit_on_error: Option<bool>,
     pub silence_sass_deprecations: Option<Vec<String>>,
     pub enable_css_var_namespacing: Option<bool>,
+    pub skip_typecheck: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -1076,6 +1121,13 @@ pub fn link_files_async(
 #[napi]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+/// Immediately purges unused native allocator pages across the calling thread and Rayon worker pool
+/// back to the operating system (`MADV_FREE_REUSABLE` / `MADV_DONTNEED` / `MEM_DECOMMIT`).
+#[napi]
+pub fn purge_memory() {
+    mimalloc_tuning::purge_all_threads();
 }
 
 #[derive(Debug, Default)]
@@ -2488,8 +2540,8 @@ pub struct NgrsProgram {
     canon_cache: Mutex<FxHashMap<String, String>>,
     cached_js: HashMap<String, Arc<str>>,
     cached_maps: HashMap<String, Arc<str>>,
-    compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
-    sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
+    compiled_styles: Arc<Mutex<FxHashMap<String, Arc<str>>>>,
+    sass_partials: Arc<Mutex<FxHashMap<String, Arc<[String]>>>>,
     sass_warnings: Arc<Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>>,
     failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
     emitted_dts_by_output_path: IndexMap<String, Option<String>>,
@@ -2532,6 +2584,7 @@ impl Drop for NgrsProgram {
                 shared.free();
             }
         }
+        mimalloc_tuning::purge_all_threads();
     }
 }
 
@@ -2578,6 +2631,7 @@ impl NgrsProgram {
         options: Option<NgrsProgramOptions>,
         auto_start_deferred_typecheck: bool,
     ) -> napi::Result<Self> {
+        mimalloc_tuning::configure_once();
         let os_fs = Arc::new(OsFileSystem::new());
         let resolved_paths = calc_project_file_and_base_path(&tsconfig_path, &*os_fs);
         if !os_fs.exists(&resolved_paths.project_file)
@@ -2615,7 +2669,8 @@ impl NgrsProgram {
             &fs_dyn,
         );
 
-        let defer_active = project_options.defer_typecheck == Some(true);
+        let defer_active = project_options.defer_typecheck == Some(true)
+            && project_options.skip_typecheck != Some(true);
         let base_norm = normalize_forward_slashes(resolved_paths.base_path.as_str());
         let canon_base_norm = normalize_forward_slashes(
             canonicalize_with_existing_ancestor(&resolved_paths.base_path, &os_fs).as_str(),
@@ -2674,6 +2729,10 @@ impl NgrsProgram {
     /// extended diagnostics concurrently while Vite / Rolldown bundles emitted JavaScript.
     #[napi]
     pub fn start_deferred_typecheck(&mut self) -> napi::Result<()> {
+        if self.project_options.skip_typecheck == Some(true) {
+            self.defer_active = false;
+            return Ok(());
+        }
         if self.deferred_rx.lock().unwrap().is_some() {
             return Ok(());
         }
@@ -2708,6 +2767,9 @@ impl NgrsProgram {
                 // Immediately free the derived `.ngtypecheck.ts` `Program` and all of its
                 // `CheckerPool` arena regions on the background worker thread!
                 comp.release_type_check_program(is_one_shot);
+                if !is_one_shot {
+                    mimalloc_tuning::purge_all_threads();
+                }
                 let mut diags = deduplicate_napi_diagnostics(&raw_diags, &*fs_dyn);
                 for pre in pre_emit_diags {
                     if !diags.contains(&pre) {
@@ -2867,7 +2929,7 @@ impl NgrsProgram {
         let guard = self.compiled_styles.lock().unwrap();
         for candidate in self.lookup_keys_for_path(&style_path) {
             if let Some(css) = guard.get(&candidate) {
-                return Some(css.clone());
+                return Some(css.to_string());
             }
         }
         None
@@ -2881,7 +2943,7 @@ impl NgrsProgram {
         let guard = self.sass_partials.lock().unwrap();
         for candidate in self.lookup_keys_for_path(&style_path) {
             if let Some(partials) = guard.get(&candidate) {
-                return partials.clone();
+                return partials.to_vec();
             }
         }
         Vec::new()
@@ -3388,6 +3450,7 @@ impl NgrsProgram {
             .copied()
             .filter(|addr| !keep.contains(addr))
             .collect();
+        let mut any_freed = !retired.is_empty();
         for addr in retired {
             self.owned_main_programs.remove(&addr);
             // SAFETY: Every address in `owned_main_programs` was created by `NgCompilerHost`,
@@ -3411,11 +3474,15 @@ impl NgrsProgram {
             .collect();
         for proc_addr in retired_procs {
             if let Some(shared) = self.owned_shared_program_data.remove(&proc_addr) {
+                any_freed = true;
                 // SAFETY: Every `Program` referencing `proc_addr` has been freed above.
                 unsafe {
                     shared.free();
                 }
             }
+        }
+        if any_freed && self.project_options.one_shot != Some(true) {
+            mimalloc_tuning::purge_all_threads();
         }
     }
 
@@ -3618,7 +3685,8 @@ impl NgrsProgram {
             }
         });
 
-        if self.defer_active {
+        let skip_typecheck = self.project_options.skip_typecheck == Some(true);
+        if self.defer_active || skip_typecheck {
             compiler.analyze_sync();
             let has_failed_sass = !self.failed_external_sass.lock().unwrap().is_empty();
             if !only_resources_changed && (want_resources || has_failed_sass) {
@@ -3663,6 +3731,11 @@ impl NgrsProgram {
                     }
                 }
             }
+            let exit_code = if skip_typecheck {
+                i32::from(diagnostics.iter().any(|d| d.category == "error"))
+            } else {
+                0
+            };
             self.diagnostics.clone_from(&diagnostics);
             self.prior_program = (!is_one_shot || has_failed_sass).then(|| compiler.program());
             self.prior_state = None;
@@ -3671,7 +3744,7 @@ impl NgrsProgram {
             return RebuildResult {
                 emitted_files: outputs,
                 diagnostics,
-                exit_code: 0,
+                exit_code,
             };
         }
 
@@ -3730,6 +3803,9 @@ impl NgrsProgram {
         // Release the derived `.ngtypecheck.ts` `Program` and all of its `CheckerPool` arena
         // regions now that both diagnostics and any `.d.ts` emission have completed!
         compiler.release_type_check_program(is_one_shot);
+        if !is_one_shot {
+            mimalloc_tuning::purge_all_threads();
+        }
 
         let has_any_error = raw_diags
             .iter()
@@ -4807,7 +4883,9 @@ fn load_project_configuration(
         config.ts_options.declaration_map = Tristate::False;
     }
 
-    config.ts_options.single_threaded = if project_options.single_threaded == Some(true) {
+    config.ts_options.single_threaded = if project_options.single_threaded == Some(true)
+        || project_options.skip_typecheck == Some(true)
+    {
         Tristate::True
     } else {
         Tristate::False
@@ -4820,7 +4898,7 @@ fn load_project_configuration(
         let default_cap = if project_options.one_shot == Some(true) {
             4
         } else {
-            2
+            1
         };
         config.ts_options.checkers = Some(env_checkers.unwrap_or(default_cap));
     }
@@ -4845,8 +4923,8 @@ fn build_native_sass_resource_transform(
     track_partials: bool,
     store_compiled_styles: bool,
     overlay_fs: Arc<ProjectOverlayFileSystem>,
-    compiled_styles: Arc<Mutex<FxHashMap<String, String>>>,
-    sass_partials: Arc<Mutex<FxHashMap<String, Vec<String>>>>,
+    compiled_styles: Arc<Mutex<FxHashMap<String, Arc<str>>>>,
+    sass_partials: Arc<Mutex<FxHashMap<String, Arc<[String]>>>>,
     sass_warnings: Arc<Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>>,
     failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
 ) -> Option<Arc<ngrs_ngtsc::core::ResourceTransformFn>> {
@@ -4949,25 +5027,28 @@ fn build_native_sass_resource_transform(
                             }
                         }
                         if track_partials {
+                            let css_arc: Arc<str> = Arc::from(css.as_str());
+                            let partials_arc: Arc<[String]> = Arc::from(partials);
                             {
                                 let mut styles_guard = compiled_styles.lock().unwrap();
-                                styles_guard.insert(norm_style.clone(), css.clone());
+                                styles_guard.insert(norm_style.clone(), Arc::clone(&css_arc));
                                 if canon_style != norm_style {
-                                    styles_guard.insert(canon_style.clone(), css.clone());
+                                    styles_guard.insert(canon_style.clone(), css_arc);
                                 }
                             }
                             {
                                 let mut partials_guard = sass_partials.lock().unwrap();
-                                partials_guard.insert(norm_style.clone(), partials.clone());
+                                partials_guard
+                                    .insert(norm_style.clone(), Arc::clone(&partials_arc));
                                 if canon_style != norm_style {
-                                    partials_guard.insert(canon_style, partials);
+                                    partials_guard.insert(canon_style, partials_arc);
                                 }
                             }
                         } else if store_compiled_styles {
                             compiled_styles
                                 .lock()
                                 .unwrap()
-                                .insert(norm_style, css.clone());
+                                .insert(norm_style, Arc::from(css.as_str()));
                         }
                         Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css)))
                     }

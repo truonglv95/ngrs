@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "mimalloc-safe",
  "ngrs_compiler",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_compiler"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "indexmap",
  "insta",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_napi"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "codemap",
  "grass_compiler",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_ngtsc"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "indexmap",
  "insta",

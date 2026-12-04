@@ -110,6 +110,11 @@
       "type": "boolean",
       "default": true,
       "description": "Bundle application TypeScript modules into in-memory chunks via Rolldown to minimize browser HTTP requests."
+    },
+    "typeCheck": {
+      "type": "boolean",
+      "default": true,
+      "description": "Run TypeScript semantic and Angular template type-checking during dev-server (set false or NG_BUILD_TYPE_CHECK=0 / NGRS_TYPECHECK=0 to skip .ngtypecheck.ts for maximum speed and minimum RAM)."
     }
   },
   "additionalProperties": true

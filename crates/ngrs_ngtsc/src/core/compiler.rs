@@ -1722,6 +1722,10 @@ impl NgCompiler {
                 l3b.type_check_scope_registry.clear_caches();
             }
         }
+        if clear_overlays {
+            self.incremental
+                .record_type_check_shim_texts(IndexMap::new());
+        }
     }
 
     /// Active [`NgCompilerOptions`].

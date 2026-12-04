@@ -1087,6 +1087,12 @@ where
         self.completion_cache = FxHashMap::default();
         self.symbol_builder_cache = FxHashMap::default();
         self.element_tag_cache = FxHashMap::default();
+        self.scope_cache = FxHashMap::default();
+        if clear_overlays {
+            self.had_any_inlines_cached = self.has_any_inline_type_check_blocks();
+            self.state = IndexMap::new();
+            self.is_complete = false;
+        }
         self.program_driver.release_type_check_program(clear_overlays);
     }
 

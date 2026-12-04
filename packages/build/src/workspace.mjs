@@ -957,6 +957,10 @@ export function normalizeDevServerOptions(
     define: rawServeOptions.define ? { ...rawServeOptions.define } : undefined,
     prebundle: rawServeOptions.prebundle ?? true,
     bundle: Boolean(rawServeOptions.bundle ?? true),
+    typeCheck:
+      rawServeOptions.typeCheck !== undefined
+        ? Boolean(rawServeOptions.typeCheck)
+        : process.env.NG_BUILD_TYPE_CHECK !== '0' && process.env.NGRS_TYPECHECK !== '0',
     watch: rawServeOptions.watch ?? true,
     poll: rawServeOptions.poll,
     verbose: Boolean(rawServeOptions.verbose ?? false),

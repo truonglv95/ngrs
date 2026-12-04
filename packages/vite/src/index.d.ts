@@ -121,9 +121,20 @@ export interface AngularVitePluginOptions {
   emitDts?: boolean;
   /**
    * Overlap Angular template type-checking on a background Rust OS thread concurrently with
-   * Rolldown bundling during one-shot `vite build` (defaults to `true`).
+   * Rolldown bundling (defaults to `true` for builds; opt-in for dev-server).
    */
   deferTypecheck?: boolean;
+  /**
+   * Run TypeScript semantic & Angular template type-checking (defaults to `true`).
+   * Set to `false` (or `NG_BUILD_TYPE_CHECK=0` / `NGRS_TYPECHECK=0`) in dev-server to skip
+   * `.ngtypecheck.ts` generation and full semantic checking for maximum speed and lowest RAM.
+   */
+  typeCheck?: boolean;
+  /**
+   * Emit source maps for third-party `node_modules` packages linked by `ngrs:ivy-linker`
+   * (defaults to `false` in dev-server to match `@angular/build` `sourceMap.vendor: false`).
+   */
+  vendorSourceMap?: boolean;
   /**
    * Enable pure-class IIFE wrapping + metadata elision on linked `node_modules` packages during
    * production builds so Rolldown tree-shakes unused framework classes.

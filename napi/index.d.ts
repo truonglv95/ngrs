@@ -325,6 +325,7 @@ export interface NgrsProgramOptions {
   emitOnError?: boolean
   silenceSassDeprecations?: Array<string>
   enableCssVarNamespacing?: boolean
+  skipTypecheck?: boolean
 }
 
 /** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */
@@ -345,6 +346,12 @@ export interface ProjectI18nResult {
   diagnostics: Array<NgrsDiagnostic>
   exitCode: number
 }
+
+/**
+ * Immediately purges unused native allocator pages across the calling thread and Rayon worker pool
+ * back to the operating system (`MADV_FREE_REUSABLE` / `MADV_DONTNEED` / `MEM_DECOMMIT`).
+ */
+export declare function purgeMemory(): void
 
 /** Output returned by [`NgrsProgram::rebuild`]. */
 export interface RebuildResult {

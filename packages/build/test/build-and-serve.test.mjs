@@ -2473,6 +2473,20 @@ export class AppComponent {
       /from\s+["']\/src\//,
       'Bundled /@ngrs/entry.js must not emit individual /src/*.ts imports',
     );
+    assert.doesNotMatch(
+      entryJs,
+      /sourceMappingURL=data:application\/json/,
+      'Bundled /@ngrs/entry.js must serve external .js.map rather than base64-inlining megabytes of sourcemaps',
+    );
+    assert.match(entryJs, /\/\/# sourceMappingURL=entry\.js\.map/);
+    const entryMapRes = await fetch(`${srv.baseUrl}@ngrs/entry.js.map`);
+    assert.equal(entryMapRes.status, 200);
+    const entryMapJson = await entryMapRes.json();
+    assert.equal(entryMapJson.version, 3);
+    assert.ok(
+      entryMapJson.sources.some((s) => s.endsWith('app.component.ts')),
+      `Expected app.component.ts in external entry.js.map sources: ${JSON.stringify(entryMapJson.sources)}`,
+    );
 
     const chunkMatch = entryJs.match(/import\(\s*["']([^"']*\/@ngrs\/chunk-[^"']+\.js)["']\s*\)/);
     assert.ok(chunkMatch, `Expected dynamic /@ngrs/chunk-*.js import in entry.js:\n${entryJs}`);
@@ -2545,6 +2559,50 @@ export class AppComponent {
     assert.equal(entryResAfterHmr.status, 200);
     assert.match(await entryResAfterHmr.text(), /Bundled HMR Updated:/);
 
+    break;
+  }
+
+  // 7. Verify `typeCheck: false` skips semantic/.ngtypecheck.ts checking cleanly for maximum dev speed & lowest RAM
+  await writeFile(
+    path.join(appDir, 'src', 'app', 'app.component.ts'),
+    `import { Component } from '@angular/core';
+import ClassicEditor from 'custom-ckeditor';
+import { LibBannerComponent, LibTooltipDirective } from 'my-ng-lib';
+import { envName } from '../environments/environment';
+import { FeatureListComponent } from './feature-list.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [FeatureListComponent, LibBannerComponent, LibTooltipDirective],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env: string = 12345 as unknown as string;
+  semanticErr: string = 99999;
+  brand = envName + ':' + ClassicEditor.editorBrand;
+}
+`,
+  );
+  for await (const srv of serveApplication(
+    {
+      port: 0,
+      watch: false,
+      prebundle: false,
+      typeCheck: false,
+      colors: false,
+    },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'serve', configuration: 'development' },
+      logger: silentLogger,
+    },
+  )) {
+    assert.equal(srv.success, true, 'typeCheck:false must succeed despite TS2322 semantic error');
+    const res = await fetch(`${srv.baseUrl}@ngrs/entry.js`);
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /99999/);
     break;
   }
 });

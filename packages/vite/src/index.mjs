@@ -23,6 +23,9 @@ const {
 
 const COMPILER_CACHE_VERSION =
   typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.2.0';
+// Format-stable Ivy Linker cache version so patch releases do not wipe `.angular/cache/ngrs-linker`
+// or Vite's `optimizeDeps` pre-bundle cache unless the linker output format itself changes.
+const LINKER_CACHE_FORMAT_VERSION = 'ngrs-ivy-v1';
 
 /** @type {Map<string, boolean>} */
 const cssVarNamespacingSupportCache = new Map();
@@ -869,7 +872,7 @@ const fastSha1Hex =
     : (prefix, source) => crypto.createHash('sha1').update(prefix).update(source).digest('hex');
 
 function computeLinkerCacheKey(source, { sourceMapping, linkerJitMode, unknownDeclarationVersionHandling, optimizeForBundling, enableCssVarNamespacing }) {
-  const prefix = `${COMPILER_CACHE_VERSION}|${sourceMapping ? 1 : 0}|${linkerJitMode ? 1 : 0}|${unknownDeclarationVersionHandling || 'error'}|${optimizeForBundling ? 1 : 0}|${enableCssVarNamespacing ? 1 : 0}|`;
+  const prefix = `${LINKER_CACHE_FORMAT_VERSION}|${sourceMapping ? 1 : 0}|${linkerJitMode ? 1 : 0}|${unknownDeclarationVersionHandling || 'error'}|${optimizeForBundling ? 1 : 0}|${enableCssVarNamespacing ? 1 : 0}|`;
   return fastSha1Hex(prefix, source);
 }
 
@@ -1560,80 +1563,162 @@ export function createRolldownLinkerPlugin(options = {}) {
     options.unknownDeclarationVersionHandling ?? 'ignore';
   const enableCssVarNamespacing = options.enableCssVarNamespacing;
   const cacheDir = options.cacheDir ?? '';
+  const useAsyncRayon = Boolean(options.async) && typeof linkFileAsyncFn === 'function';
+  const linkedJsRealDirs = Array.isArray(options.linkedJsRealDirs) ? options.linkedJsRealDirs : [];
   let cacheDirExists = Boolean(cacheDir && fs.existsSync(cacheDir));
+
+  const syncTransform = (code, id) => {
+    if (!id || id.startsWith('\0')) {
+      return null;
+    }
+    const cleanId = stripQueryAndHash(id);
+    const normalizedPath = toPosixPath(cleanId);
+    if (!JS_MODULE_RE.test(normalizedPath)) {
+      return null;
+    }
+    if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
+      return null;
+    }
+    const linkOpts = {
+      sourceMapping,
+      linkerJitMode,
+      unknownDeclarationVersionHandling,
+      optimizeForBundling: false,
+      enableCssVarNamespacing,
+    };
+    const isNodeModules =
+      normalizedPath.includes('/node_modules/') ||
+      isInsideRealDirPrefixes(normalizedPath, linkedJsRealDirs);
+    const cacheKey = isNodeModules && cacheDir ? computeLinkerCacheKey(code, linkOpts) : '';
+    if (cacheKey) {
+      const cached = readLinkerCacheSync(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+      if (cached) {
+        let map = null;
+        if (sourceMapping && cached.sourceMap) {
+          try {
+            map = JSON.parse(cached.sourceMap);
+          } catch {
+            map = null;
+          }
+        }
+        return { code: cached.code, map };
+      }
+    }
+    const linked = linkFile(cleanId, code, {
+      sourceMapping,
+      linkerJitMode,
+      unknownDeclarationVersionHandling,
+      ...(enableCssVarNamespacing !== undefined ? { enableCssVarNamespacing } : {}),
+    });
+    if (!linked.linked) {
+      return null;
+    }
+    if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
+      cacheDirExists = true;
+      flushLinkerCacheWrites(cacheDir, [
+        {
+          key: cacheKey,
+          entry: {
+            code: linked.code,
+            sourceMap: sourceMapping ? (linked.sourceMap ?? null) : null,
+          },
+          sourceMapping,
+        },
+      ]);
+    }
+    let map = null;
+    if (sourceMapping && linked.sourceMap) {
+      try {
+        map = JSON.parse(linked.sourceMap);
+      } catch {
+        map = null;
+      }
+    }
+    return {
+      code: linked.code,
+      map,
+    };
+  };
+
+  if (!useAsyncRayon) {
+    return {
+      name: 'ngrs:rolldown-ivy-linker',
+      version: `${LINKER_CACHE_FORMAT_VERSION}:${enableCssVarNamespacing ? 1 : 0}`,
+      transform: syncTransform,
+    };
+  }
 
   return {
     name: 'ngrs:rolldown-ivy-linker',
-    version: `${COMPILER_CACHE_VERSION}:${enableCssVarNamespacing ? 1 : 0}`,
-    transform(code, id) {
-      if (!id || id.startsWith('\0')) {
-        return null;
-      }
-      const cleanId = stripQueryAndHash(id);
-      const normalizedPath = toPosixPath(cleanId);
-      if (!JS_MODULE_RE.test(normalizedPath)) {
-        return null;
-      }
-      if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
-        return null;
-      }
-      const linkOpts = {
-        sourceMapping,
-        linkerJitMode,
-        unknownDeclarationVersionHandling,
-        optimizeForBundling: false,
-        enableCssVarNamespacing,
-      };
-      const isNodeModules = normalizedPath.includes('/node_modules/');
-      const cacheKey = isNodeModules && cacheDir ? computeLinkerCacheKey(code, linkOpts) : '';
-      if (cacheKey) {
-        const cached = readLinkerCacheSync(cacheDir, cacheDirExists, cacheKey, sourceMapping);
-        if (cached) {
-          let map = null;
-          if (sourceMapping && cached.sourceMap) {
-            try {
-              map = JSON.parse(cached.sourceMap);
-            } catch {
-              map = null;
+    version: `${LINKER_CACHE_FORMAT_VERSION}:${enableCssVarNamespacing ? 1 : 0}`,
+    transform: {
+      filter: {
+        id: /\.[cm]?js(?:$|\?)/,
+        code: /(?:ngDeclare|\\u0275)/,
+      },
+      async handler(code, id) {
+        if (!id || id.startsWith('\0')) {
+          return null;
+        }
+        const cleanId = stripQueryAndHash(id);
+        const normalizedPath = toPosixPath(cleanId);
+        if (!JS_MODULE_RE.test(normalizedPath)) {
+          return null;
+        }
+        if (!needsLinking(cleanId, code) && !code.includes('\\u0275')) {
+          return null;
+        }
+        const linkOpts = {
+          sourceMapping,
+          linkerJitMode,
+          unknownDeclarationVersionHandling,
+          optimizeForBundling: false,
+          enableCssVarNamespacing,
+        };
+        const isNodeModules =
+          normalizedPath.includes('/node_modules/') ||
+          isInsideRealDirPrefixes(normalizedPath, linkedJsRealDirs);
+        const cacheKey = isNodeModules && cacheDir ? computeLinkerCacheKey(code, linkOpts) : '';
+        if (cacheKey) {
+          const cached = await readLinkerCache(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+          if (cached) {
+            let map = null;
+            if (sourceMapping && cached.sourceMap) {
+              try {
+                map = JSON.parse(cached.sourceMap);
+              } catch {
+                map = null;
+              }
             }
+            return { code: cached.code, map };
           }
-          return { code: cached.code, map };
         }
-      }
-      const linked = linkFile(cleanId, code, {
-        sourceMapping,
-        linkerJitMode,
-        unknownDeclarationVersionHandling,
-        ...(enableCssVarNamespacing !== undefined ? { enableCssVarNamespacing } : {}),
-      });
-      if (!linked.linked) {
-        return null;
-      }
-      if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
-        cacheDirExists = true;
-        flushLinkerCacheWrites(cacheDir, [
-          {
-            key: cacheKey,
-            entry: {
-              code: linked.code,
-              sourceMap: sourceMapping ? (linked.sourceMap ?? null) : null,
-            },
-            sourceMapping,
-          },
-        ]);
-      }
-      let map = null;
-      if (sourceMapping && linked.sourceMap) {
-        try {
-          map = JSON.parse(linked.sourceMap);
-        } catch {
-          map = null;
+        const linked = await linkFileAsyncFn(cleanId, code, linkOpts);
+        if (!linked.linked) {
+          return null;
         }
-      }
-      return {
-        code: linked.code,
-        map,
-      };
+        if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
+          cacheDirExists = true;
+          const entry = {
+            code: linked.code,
+            sourceMap: sourceMapping ? (linked.sourceMap ?? null) : null,
+          };
+          linkerMemoryCache.set(cacheKey, entry);
+          flushLinkerCacheWrites(cacheDir, [{ key: cacheKey, entry, sourceMapping }]);
+        }
+        let map = null;
+        if (sourceMapping && linked.sourceMap) {
+          try {
+            map = JSON.parse(linked.sourceMap);
+          } catch {
+            map = null;
+          }
+        }
+        return {
+          code: linked.code,
+          map,
+        };
+      },
     },
   };
 }
@@ -2469,10 +2554,11 @@ export function angularCompilerPlugin(options = {}) {
       const isTestMode = isTestEnvironment();
       const modeName = options.compilationMode ?? 'full';
       const isProdOptimized = oneShot && !isTestMode && resolvedConfig?.define?.ngDevMode === 'false';
+      const skipTypecheck = options.typeCheck === false;
       const useDeferredTypecheck =
-        oneShotExec &&
+        !skipTypecheck &&
+        (oneShotExec ? (options.deferTypecheck ?? true) : Boolean(options.deferTypecheck)) &&
         modeName !== 'experimental-local' &&
-        (options.deferTypecheck ?? true) &&
         typeof NgrsProgram.prototype.finishDeferredTypecheckAsync === 'function';
 
       const hasCustomJsSass = Boolean(
@@ -2497,6 +2583,7 @@ export function angularCompilerPlugin(options = {}) {
         compilationMode: modeName,
         emitDts: options.emitDts ?? false,
         deferTypecheck: useDeferredTypecheck,
+        ...(skipTypecheck ? { skipTypecheck: true } : {}),
         oneShot: oneShotExec && !isTestMode,
         trackResources: !oneShotExec || isTestMode || needCollectedComponentStyles || hasCustomJsSass,
         inlineStyleLanguage: options.inlineStyleLanguage,
@@ -3335,8 +3422,8 @@ export function angularLinkerPlugin(options = {}) {
       const resolvedPrebundleNs =
         options.enableCssVarNamespacing ?? detectWorkspaceCssVarNamespacing(configRoot);
       const prebundleSourceMap =
-        options.sourceMap ??
-        (env.command === 'serve' ? false : Boolean(userConfig.build?.sourcemap));
+        options.vendorSourceMap ??
+        (env.command === 'serve' ? false : (options.sourceMap ?? Boolean(userConfig.build?.sourcemap)));
       const hasPluginMeta =
         Boolean(this?.meta) &&
         ('rolldownVersion' in this.meta || 'rollupVersion' in this.meta || 'viteVersion' in this.meta);
@@ -3350,6 +3437,8 @@ export function angularLinkerPlugin(options = {}) {
           unknownDeclarationVersionHandling: 'ignore',
           enableCssVarNamespacing: resolvedPrebundleNs,
           cacheDir: prebundleCacheDir,
+          async: true,
+          linkedJsRealDirs: linkedPkgs.jsRealDirs,
         });
         const existingPlugins = userConfig.optimizeDeps?.rolldownOptions?.plugins;
         const normalizedExisting = Array.isArray(existingPlugins)
@@ -3388,8 +3477,8 @@ export function angularLinkerPlugin(options = {}) {
     configResolved(config) {
       resolvedConfig = config;
       sourceMapping =
-        options.sourceMap ??
-        (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
+        options.vendorSourceMap ??
+        (config.command === 'serve' ? false : (options.sourceMap ?? Boolean(config.build?.sourcemap)));
       const rootDir = path.resolve(options.workspaceRoot || config.root || process.cwd());
       if (linkedJsRealDirs.length === 0) {
         linkedJsRealDirs = discoverLocalLinkedPackages([rootDir, process.cwd()]).jsRealDirs;
