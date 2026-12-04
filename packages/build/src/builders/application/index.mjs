@@ -174,7 +174,7 @@ function formatCompilerDiagnostics(diagnostics, rootDir = process.cwd(), colors 
 }
 
 let cachedDirectRolldownPromise = null;
-function loadDirectRolldown() {
+export function loadDirectRolldown() {
   if (cachedDirectRolldownPromise !== null) {
     return cachedDirectRolldownPromise;
   }

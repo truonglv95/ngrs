@@ -1014,3 +1014,96 @@ export class DirectB {}
     }
   }
 });
+
+test('angularTesting defaults test.isolate to true for TestBed isolation and discoverLocalLinkedPackages detects folder-linked CJS packages', async (t) => {
+  const { angularTesting } = await import('../src/testing.mjs');
+  const { angular, discoverLocalLinkedPackages } = await import('../src/index.mjs');
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-linked-pkg-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Default `isolate` is `true`, while explicit `isolate: false` (via options or user vite config) is respected
+  const defaultPlugins = angularTesting({ workspaceRoot: dir, projectRoot: '.' });
+  const defaultSetup = defaultPlugins.find((p) => p.name === 'ngrs:vitest-setup');
+  assert.equal(defaultSetup.config({}).test.isolate, true);
+  assert.equal(defaultSetup.config({ test: { isolate: false } }).test.isolate, false);
+
+  const explicitFalsePlugins = angularTesting({
+    workspaceRoot: dir,
+    projectRoot: '.',
+    isolate: false,
+  });
+  const explicitFalseSetup = explicitFalsePlugins.find((p) => p.name === 'ngrs:vitest-setup');
+  assert.equal(explicitFalseSetup.config({}).test.isolate, false);
+
+  // 2. Folder-linked CJS package `"custom-ckeditor": "packages/ckeditor"` + raw TS lib `"@local/ts-lib": "file:libs/ts-lib"`
+  const ckDir = path.join(dir, 'packages', 'ckeditor');
+  await mkdir(ckDir, { recursive: true });
+  await writeFile(
+    path.join(ckDir, 'package.json'),
+    JSON.stringify({
+      name: 'custom-ckeditor',
+      version: '1.0.0',
+      main: './build/ckeditor.js',
+      exports: {
+        '.': './build/ckeditor.js',
+        './plugins': './build/plugins.js',
+      },
+    }),
+  );
+  await mkdir(path.join(ckDir, 'build'), { recursive: true });
+  await writeFile(path.join(ckDir, 'build', 'ckeditor.js'), 'module.exports = class ClassicEditor {};\n');
+  await writeFile(path.join(ckDir, 'build', 'plugins.js'), 'exports.Bold = true;\n');
+
+  const tsLibDir = path.join(dir, 'libs', 'ts-lib');
+  await mkdir(path.join(tsLibDir, 'src'), { recursive: true });
+  await writeFile(
+    path.join(tsLibDir, 'package.json'),
+    JSON.stringify({
+      name: '@local/ts-lib',
+      version: '0.0.1',
+      main: './src/index.ts',
+    }),
+  );
+  await writeFile(path.join(tsLibDir, 'src', 'index.ts'), 'export const LIB = 1;\n');
+
+  await writeFile(
+    path.join(dir, 'package.json'),
+    JSON.stringify({
+      name: 'host-app',
+      dependencies: {
+        'custom-ckeditor': 'packages/ckeditor',
+        '@local/ts-lib': 'file:libs/ts-lib',
+      },
+    }),
+  );
+
+  const discovered = discoverLocalLinkedPackages([dir]);
+  assert.ok(discovered.jsPackageNames.includes('custom-ckeditor'));
+  assert.ok(discovered.jsPackageNames.includes('custom-ckeditor/plugins'));
+  assert.ok(
+    !discovered.jsPackageNames.includes('@local/ts-lib'),
+    'Raw .ts source library must not be forced into JS CJS optimizeDeps.include',
+  );
+  assert.ok(discovered.allowDirs.some((d) => d.endsWith(path.join('packages', 'ckeditor'))));
+  assert.ok(discovered.missingNodeModulesAliases.some((a) => a.pkgName === 'custom-ckeditor'));
+
+  const ngPlugins = angular({ workspaceRoot: dir });
+  const compPlugin = ngPlugins.find((p) => p.name === 'ngrs:angular-compiler');
+  const linkerPlugin = ngPlugins.find((p) => p.name === 'ngrs:ivy-linker');
+  const compPatch = compPlugin.config.call({ meta: { rolldownVersion: '1.0.0' } }, { root: dir }, { command: 'serve' });
+  const linkerPatch = linkerPlugin.config.call({ meta: { rolldownVersion: '1.0.0' } }, { root: dir }, { command: 'serve' });
+
+  assert.ok(
+    compPatch.server?.fs?.allow?.some((d) => d.includes(path.join('packages', 'ckeditor'))),
+    'angularCompilerPlugin must add linked package directory to server.fs.allow',
+  );
+  assert.ok(
+    compPatch.resolve?.alias?.some((a) => a.find === 'custom-ckeditor'),
+    'angularCompilerPlugin must alias missing node_modules entry for bare folder spec',
+  );
+  assert.ok(
+    linkerPatch.optimizeDeps?.include?.includes('custom-ckeditor'),
+    'angularLinkerPlugin must auto-include folder-linked JS/CJS package in optimizeDeps.include',
+  );
+});

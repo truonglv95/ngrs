@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/win32-x64",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "Prebuilt native Rust Angular compiler binary for ngrs (win32-x64)",
   "os": [
     "win32"

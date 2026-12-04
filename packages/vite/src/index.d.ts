@@ -178,6 +178,13 @@ export declare function createEsbuildLinkerPlugin(options?: AngularLinkerOptions
   setup(build: unknown): void;
 };
 
+export declare function discoverLocalLinkedPackages(searchDirs?: string[]): {
+  allowDirs: string[];
+  jsPackageNames: string[];
+  jsRealDirs: string[];
+  missingNodeModulesAliases: Array<{ pkgName: string; targetDir: string }>;
+};
+
 export declare function angularCompilerPlugin(options?: AngularVitePluginOptions): Plugin;
 export declare function angularLinkerPlugin(options?: AngularVitePluginOptions): Plugin;
 export declare function angular(options?: AngularVitePluginOptions): Plugin[];

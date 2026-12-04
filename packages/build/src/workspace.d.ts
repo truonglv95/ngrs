@@ -151,7 +151,8 @@ export interface NormalizedDevServerOptions {
   allowedHosts: string[] | boolean;
   servePath?: string;
   define?: Record<string, string>;
-  prebundle: boolean | { exclude: string[] };
+  prebundle: boolean | { include?: string[]; exclude?: string[] };
+  bundle?: boolean;
   watch: boolean;
   poll?: number;
   verbose: boolean;

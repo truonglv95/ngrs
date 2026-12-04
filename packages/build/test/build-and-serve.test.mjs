@@ -2352,3 +2352,199 @@ export class AppComponent {
   assert.match(combinedJs, /--app-accent/);
   assert.match(combinedJs, /--app-shell-gap/);
 });
+
+test('Dev-server bundles eager app TS into /@ngrs/entry.js, splits lazy routes into /@ngrs/chunk-*.js, supports prebundle.include, and pre-bundles folder-linked CJS packages ("packages/ckeditor")', async (t) => {
+  const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-dev-bundled-'));
+  t.after(() => rm(appDir, { recursive: true, force: true }));
+
+  await createAngularWorkspaceFixture(appDir);
+
+  // 1. Create a local folder-linked CJS package (`"custom-ckeditor": "packages/ckeditor"`)
+  //    symlinked from `node_modules/custom-ckeditor` -> `packages/ckeditor` (whose realpath is
+  //    outside `node_modules/`, previously bypassing Vite CJS-to-ESM pre-bundling & `fs.allow`).
+  const ckPkgDir = path.join(appDir, 'packages', 'ckeditor');
+  await mkdir(ckPkgDir, { recursive: true });
+  await writeFile(
+    path.join(ckPkgDir, 'package.json'),
+    JSON.stringify({
+      name: 'custom-ckeditor',
+      version: '41.0.0',
+      main: './index.js',
+      types: './index.d.ts',
+    }),
+  );
+  await writeFile(
+    path.join(ckPkgDir, 'index.d.ts'),
+    `export default class ClassicEditor {\n  static readonly editorBrand: string;\n}\n`,
+  );
+  await writeFile(
+    path.join(ckPkgDir, 'index.js'),
+    `'use strict';\nclass ClassicEditor {}\nClassicEditor.editorBrand = 'CKEditorFolderLinked';\nmodule.exports = ClassicEditor;\n`,
+  );
+  await fs.promises.symlink(
+    ckPkgDir,
+    path.join(appDir, 'node_modules', 'custom-ckeditor'),
+    'dir',
+  );
+
+  await writeFile(
+    path.join(appDir, 'package.json'),
+    JSON.stringify({
+      name: 'modern-app-workspace',
+      private: true,
+      dependencies: {
+        '@angular/core': '21.0.0',
+        'my-ng-lib': '2.0.0',
+        'custom-ckeditor': 'packages/ckeditor',
+        'zone.js': '0.15.0',
+      },
+    }),
+  );
+
+  // 2. Add a lazy-loaded component (`import('./lazy-admin.component')`) alongside eager `FeatureListComponent`
+  await writeFile(
+    path.join(appDir, 'src', 'app', 'lazy-admin.component.ts'),
+    `import { Component } from '@angular/core';\n@Component({\n  selector: 'app-lazy-admin',\n  standalone: true,\n  template: '<section class="lazy-admin">Lazy Admin Panel Ready</section>',\n})\nexport class LazyAdminComponent {}\n`,
+  );
+  await writeFile(
+    path.join(appDir, 'src', 'app', 'app.component.ts'),
+    `import { Component } from '@angular/core';
+import ClassicEditor from 'custom-ckeditor';
+import { LibBannerComponent, LibTooltipDirective } from 'my-ng-lib';
+import { envName } from '../environments/environment';
+import { FeatureListComponent } from './feature-list.component';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [FeatureListComponent, LibBannerComponent, LibTooltipDirective],
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {
+  env = envName + ':' + ClassicEditor.editorBrand;
+  loadAdmin = () => import('./lazy-admin.component');
+}
+`,
+  );
+
+  const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+  for await (const srv of serveApplication(
+    {
+      port: 0,
+      watch: true,
+      prebundle: { include: ['my-ng-lib'] },
+      colors: false,
+    },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'serve', configuration: 'development' },
+      logger: silentLogger,
+    },
+  )) {
+    assert.equal(srv.success, true);
+
+    // 3. `index.html` injects `/@ngrs/polyfills.js` before `/@ngrs/entry.js`
+    const htmlRes = await fetch(srv.baseUrl);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    const polyIdx = htmlText.indexOf('/@ngrs/polyfills.js');
+    const entryIdx = htmlText.indexOf('/@ngrs/entry.js');
+    assert.ok(polyIdx !== -1 && entryIdx !== -1 && polyIdx < entryIdx, htmlText);
+
+    // 4. `/@ngrs/entry.js` bundles all eager app TS (`AppComponent` + `FeatureListComponent` + `environment.ts`)
+    //    with ZERO `/src/**/*.ts` module requests, while splitting `LazyAdminComponent` into `/@ngrs/chunk-*.js`!
+    const entryRes = await fetch(`${srv.baseUrl}@ngrs/entry.js`);
+    assert.equal(entryRes.status, 200);
+    const entryJs = await entryRes.text();
+    assert.match(entryJs, /app-root/, 'Expected AppComponent bundled inside /@ngrs/entry.js');
+    assert.match(
+      entryJs,
+      /app-feature-list/,
+      'Expected eager FeatureListComponent bundled inside /@ngrs/entry.js',
+    );
+    assert.doesNotMatch(
+      entryJs,
+      /Lazy Admin Panel Ready/,
+      'LazyAdminComponent must remain code-split out of /@ngrs/entry.js',
+    );
+    assert.doesNotMatch(
+      entryJs,
+      /from\s+["']\/src\//,
+      'Bundled /@ngrs/entry.js must not emit individual /src/*.ts imports',
+    );
+
+    const chunkMatch = entryJs.match(/import\(\s*["']([^"']*\/@ngrs\/chunk-[^"']+\.js)["']\s*\)/);
+    assert.ok(chunkMatch, `Expected dynamic /@ngrs/chunk-*.js import in entry.js:\n${entryJs}`);
+    const chunkRes = await fetch(new URL(chunkMatch[1], srv.baseUrl).href);
+    assert.equal(chunkRes.status, 200);
+    const chunkJs = await chunkRes.text();
+    assert.match(chunkJs, /Lazy Admin Panel Ready/);
+
+    // 5. Folder-linked CJS package `custom-ckeditor` (`packages/ckeditor`) is pre-bundled into ESM `.../deps/custom-ckeditor.js`!
+    const ckImportMatch = entryJs.match(/from\s+["']([^"']*custom-ckeditor[^"']*)["']/);
+    assert.ok(ckImportMatch, `Expected custom-ckeditor import in entry.js:\n${entryJs}`);
+    assert.match(
+      ckImportMatch[1],
+      /\/deps\/custom-ckeditor\.js\?v=/,
+      `Expected custom-ckeditor to be rewritten to pre-bundled deps/, got: ${ckImportMatch[1]}`,
+    );
+    const ckDepRes = await fetch(new URL(ckImportMatch[1], srv.baseUrl).href);
+    assert.equal(ckDepRes.status, 200);
+    const ckDepJs = await ckDepRes.text();
+    assert.match(ckDepJs, /CKEditorFolderLinked/);
+    assert.match(ckDepJs, /export\s+default/);
+
+    // 6. Live `.html` edit triggers `angular:component-update` without `full-reload`, and lazy-updates `/@ngrs/entry.js`!
+    const hmrEvents = [];
+    const origSend = srv.server.ws.send.bind(srv.server.ws);
+    srv.server.ws.send = (...args) => {
+      hmrEvents.push(args[0]);
+      return origSend(...args);
+    };
+    if (srv.server.environments?.client?.hot) {
+      const origHot = srv.server.environments.client.hot.send.bind(
+        srv.server.environments.client.hot,
+      );
+      srv.server.environments.client.hot.send = (...args) => {
+        hmrEvents.push(args[0]);
+        return origHot(...args);
+      };
+    }
+
+    await writeFile(
+      path.join(appDir, 'src', 'app', 'app.component.html'),
+      `<main libTooltip>Bundled HMR Updated: {{ env }}</main><lib-banner></lib-banner><app-feature-list></app-feature-list>\n`,
+    );
+
+    const deadline = Date.now() + 5000;
+    let compUpd = null;
+    while (Date.now() < deadline) {
+      compUpd = hmrEvents.find(
+        (e) => e?.type === 'custom' && e?.event === 'angular:component-update',
+      );
+      if (compUpd) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(compUpd, `Expected angular:component-update HMR event, got: ${JSON.stringify(hmrEvents)}`);
+    assert.equal(
+      hmrEvents.filter((e) => e?.type === 'full-reload').length,
+      0,
+      'Template HMR must not trigger full-reload',
+    );
+
+    // Fetch HMR update relative to `/@ngrs/entry.js` (`/@ngrs/@ng/component?c=...`)
+    const hmrFetchRes = await fetch(
+      `${srv.baseUrl}@ngrs/@ng/component?c=${compUpd.data.id}&t=${compUpd.data.timestamp}`,
+    );
+    assert.equal(hmrFetchRes.status, 200);
+    assert.match(await hmrFetchRes.text(), /Bundled HMR Updated:/);
+
+    // Subsequent browser reload of `/@ngrs/entry.js` lazily rebuilds the bundle with the updated template
+    const entryResAfterHmr = await fetch(`${srv.baseUrl}@ngrs/entry.js`);
+    assert.equal(entryResAfterHmr.status, 200);
+    assert.match(await entryResAfterHmr.text(), /Bundled HMR Updated:/);
+
+    break;
+  }
+});

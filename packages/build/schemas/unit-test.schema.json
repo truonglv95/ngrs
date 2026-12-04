@@ -105,7 +105,8 @@
       "type": "boolean"
     },
     "isolate": {
-      "type": "boolean"
+      "type": "boolean",
+      "default": true
     },
     "providersFile": {
       "type": "string"

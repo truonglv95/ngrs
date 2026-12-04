@@ -93,15 +93,23 @@
         {
           "type": "object",
           "properties": {
+            "include": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
             "exclude": {
               "type": "array",
               "items": { "type": "string" }
             }
           },
-          "required": ["exclude"],
           "additionalProperties": false
         }
       ]
+    },
+    "bundle": {
+      "type": "boolean",
+      "default": true,
+      "description": "Bundle application TypeScript modules into in-memory chunks via Rolldown to minimize browser HTTP requests."
     }
   },
   "additionalProperties": true

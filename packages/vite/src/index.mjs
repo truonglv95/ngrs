@@ -510,6 +510,190 @@ function resolveViaTsconfigPaths(source, mappings) {
   return null;
 }
 
+const REMOTE_DEP_SPEC_RE = /^(?:npm|git(?:\+https?|\+ssh)?|https?|github|gitlab|bitbucket|workspace|jsr):/i;
+
+function isJsLinkedPackageDir(absDir) {
+  const pkgJsonPath = path.join(absDir, 'package.json');
+  if (fs.existsSync(pkgJsonPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+      const candidates = [];
+      for (const field of ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main']) {
+        if (typeof pkg[field] === 'string') {
+          candidates.push(pkg[field]);
+        }
+      }
+      if (typeof pkg.exports === 'string') {
+        candidates.push(pkg.exports);
+      } else if (pkg.exports && typeof pkg.exports === 'object') {
+        const rootExp = pkg.exports['.'] ?? pkg.exports;
+        if (typeof rootExp === 'string') {
+          candidates.push(rootExp);
+        } else if (rootExp && typeof rootExp === 'object') {
+          for (const key of ['es2022', 'es2020', 'import', 'module', 'browser', 'default', 'require']) {
+            if (typeof rootExp[key] === 'string') {
+              candidates.push(rootExp[key]);
+            }
+          }
+        }
+      }
+      if (candidates.length > 0) {
+        return candidates.some((c) => /\.[cm]?js$/i.test(c)) && !candidates.every((c) => /\.[cm]?tsx?$/i.test(c));
+      }
+    } catch {
+      // Fall through to directory check
+    }
+  }
+  return (
+    fs.existsSync(path.join(absDir, 'index.js')) ||
+    fs.existsSync(path.join(absDir, 'index.mjs')) ||
+    fs.existsSync(path.join(absDir, 'index.cjs')) ||
+    fs.existsSync(path.join(absDir, 'build'))
+  );
+}
+
+function collectExportedJsSubpaths(pkgName, absDir) {
+  const out = [];
+  const pkgJsonPath = path.join(absDir, 'package.json');
+  if (!fs.existsSync(pkgJsonPath)) return out;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
+      for (const key of Object.keys(pkg.exports)) {
+        if (key === '.' || key === './package.json' || key.includes('*')) continue;
+        if (key.startsWith('./')) {
+          out.push(`${pkgName}/${key.slice(2)}`);
+        }
+      }
+    }
+  } catch {
+    // Ignore invalid package.json
+  }
+  return out;
+}
+
+/**
+ * Discovers local folder-linked packages declared in `package.json` (`"pkg": "packages/ckeditor"`,
+ * `"file:..."`, `"link:..."`, `"portal:..."`) or symlinked inside `node_modules/` to directories
+ * outside `node_modules/`.
+ *
+ * @param {string[]} searchDirs
+ */
+export function discoverLocalLinkedPackages(searchDirs = []) {
+  const allowDirs = new Set();
+  const jsPackageNames = new Set();
+  const jsRealDirs = new Set();
+  /** @type {Array<{ pkgName: string, targetDir: string }>} */
+  const missingNodeModulesAliases = [];
+  const seenBaseDirs = new Set();
+
+  const registerLinkedDir = (pkgName, rawDir, checkMissingNmFromDir) => {
+    let stat;
+    try {
+      stat = fs.statSync(rawDir);
+    } catch {
+      return;
+    }
+    if (!stat.isDirectory()) return;
+    allowDirs.add(rawDir);
+    let realDir = rawDir;
+    try {
+      realDir = fs.realpathSync(rawDir);
+      allowDirs.add(realDir);
+    } catch {
+      // Keep rawDir
+    }
+    const posixReal = toPosixPath(realDir).replace(/\/+$/, '');
+    if (checkMissingNmFromDir) {
+      const nmCandidate = path.join(checkMissingNmFromDir, 'node_modules', ...pkgName.split('/'));
+      if (!fs.existsSync(nmCandidate)) {
+        missingNodeModulesAliases.push({ pkgName, targetDir: realDir });
+      }
+    }
+    if (!posixReal.includes('/node_modules/') && isJsLinkedPackageDir(realDir)) {
+      jsPackageNames.add(pkgName);
+      jsRealDirs.add(posixReal);
+      for (const sub of collectExportedJsSubpaths(pkgName, realDir)) {
+        jsPackageNames.add(sub);
+      }
+    }
+  };
+
+  for (const rawBase of searchDirs) {
+    if (!rawBase) continue;
+    const baseDir = path.resolve(rawBase);
+    if (seenBaseDirs.has(baseDir)) continue;
+    seenBaseDirs.add(baseDir);
+
+    const pkgJsonPath = path.join(baseDir, 'package.json');
+    if (fs.existsSync(pkgJsonPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+        for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+          const deps = pkg?.[section];
+          if (!deps || typeof deps !== 'object') continue;
+          for (const [pkgName, spec] of Object.entries(deps)) {
+            if (typeof spec !== 'string') continue;
+            const trimmed = spec.trim();
+            if (!trimmed || REMOTE_DEP_SPEC_RE.test(trimmed)) continue;
+            const hasLocalPrefix = /^(?:file|link|portal):/i.test(trimmed);
+            const looksLikePath =
+              hasLocalPrefix ||
+              trimmed.startsWith('./') ||
+              trimmed.startsWith('../') ||
+              trimmed.startsWith('/') ||
+              trimmed.includes('/');
+            if (!looksLikePath) continue;
+            const relPath = trimmed.replace(/^(?:file|link|portal):/i, '');
+            if (!relPath || /\.(?:tgz|tar\.gz)$/i.test(relPath)) continue;
+            registerLinkedDir(pkgName, path.resolve(baseDir, relPath), baseDir);
+          }
+        }
+      } catch {
+        // Ignore unreadable package.json
+      }
+    }
+
+    const nmDir = path.join(baseDir, 'node_modules');
+    if (fs.existsSync(nmDir)) {
+      try {
+        for (const entry of fs.readdirSync(nmDir, { withFileTypes: true })) {
+          if (entry.name.startsWith('.')) continue;
+          const entryPath = path.join(nmDir, entry.name);
+          if (entry.isSymbolicLink()) {
+            registerLinkedDir(entry.name, entryPath, null);
+          } else if (entry.name.startsWith('@') && entry.isDirectory()) {
+            for (const scoped of fs.readdirSync(entryPath, { withFileTypes: true })) {
+              if (scoped.isSymbolicLink()) {
+                registerLinkedDir(`${entry.name}/${scoped.name}`, path.join(entryPath, scoped.name), null);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable node_modules
+      }
+    }
+  }
+
+  return {
+    allowDirs: [...allowDirs],
+    jsPackageNames: [...jsPackageNames],
+    jsRealDirs: [...jsRealDirs],
+    missingNodeModulesAliases,
+  };
+}
+
+function isInsideRealDirPrefixes(posixFilePath, dirPrefixes) {
+  for (let i = 0; i < dirPrefixes.length; i++) {
+    const p = dirPrefixes[i];
+    if (posixFilePath === p || posixFilePath.startsWith(p + '/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function compileUnimportedTsForCoverage(cleanId, wantSourceMap, includePaths = []) {
   if (typeof transformAngularFiles !== 'function' || !fs.existsSync(cleanId)) {
     return null;
@@ -2096,17 +2280,23 @@ export function angularCompilerPlugin(options = {}) {
       );
       const resolvedIncPaths = resolveIncludePaths(rootDir);
       const resolvedReplacements = resolveFileReplacements(rootDir);
+      const linkedPkgs = discoverLocalLinkedPackages([rootDir, process.cwd()]);
 
       /** @type {import('vite').UserConfig} */
       const patch = {};
 
-      if (resolvedReplacements.length > 0) {
-        patch.resolve = {
-          alias: resolvedReplacements.map((r) => ({
-            find: r.replace,
-            replacement: r.with,
-          })),
-        };
+      const aliases = [
+        ...resolvedReplacements.map((r) => ({
+          find: r.replace,
+          replacement: r.with,
+        })),
+        ...linkedPkgs.missingNodeModulesAliases.map((a) => ({
+          find: a.pkgName,
+          replacement: a.targetDir,
+        })),
+      ];
+      if (aliases.length > 0) {
+        patch.resolve = { alias: aliases };
       }
 
       if (resolvedIncPaths.length > 0) {
@@ -2123,7 +2313,7 @@ export function angularCompilerPlugin(options = {}) {
       }
 
       if (env.command === 'serve') {
-        const allowDirs = new Set([rootDir, process.cwd()]);
+        const allowDirs = new Set([rootDir, process.cwd(), ...linkedPkgs.allowDirs]);
         for (const d of [...allowDirs]) {
           try {
             allowDirs.add(fs.realpathSync(d));
@@ -3118,6 +3308,7 @@ export function angularLinkerPlugin(options = {}) {
   let enableCssVarNamespacing = options.enableCssVarNamespacing ?? false;
   /** @type {Array<{ key: string, entry: { code: string, sourceMap: string | null }, sourceMapping: boolean }>} */
   let pendingLinkerCacheWrites = [];
+  let linkedJsRealDirs = [];
   const linkerJitMode = options.jit ?? false;
   const unknownDeclarationVersionHandling =
     options.unknownDeclarationVersionHandling ?? 'error';
@@ -3128,6 +3319,15 @@ export function angularLinkerPlugin(options = {}) {
 
     config(userConfig, env) {
       const configRoot = path.resolve(options.workspaceRoot || userConfig.root || process.cwd());
+      const linkedPkgs = discoverLocalLinkedPackages([configRoot, process.cwd()]);
+      linkedJsRealDirs = linkedPkgs.jsRealDirs;
+      const existingExclude = new Set(
+        Array.isArray(userConfig.optimizeDeps?.exclude) ? userConfig.optimizeDeps.exclude : [],
+      );
+      const autoLinkedIncludes =
+        options.test || userConfig.optimizeDeps?.noDiscovery
+          ? []
+          : linkedPkgs.jsPackageNames.filter((name) => !existingExclude.has(name));
       const prebundleCacheDir =
         options.linkerCache === false
           ? ''
@@ -3159,6 +3359,7 @@ export function angularLinkerPlugin(options = {}) {
             : [];
         return {
           optimizeDeps: {
+            ...(autoLinkedIncludes.length > 0 ? { include: autoLinkedIncludes } : {}),
             rolldownOptions: {
               plugins: [...normalizedExisting, rolldownLinker],
             },
@@ -3176,6 +3377,7 @@ export function angularLinkerPlugin(options = {}) {
       const existingPlugins = userConfig.optimizeDeps?.esbuildOptions?.plugins || [];
       return {
         optimizeDeps: {
+          ...(autoLinkedIncludes.length > 0 ? { include: autoLinkedIncludes } : {}),
           esbuildOptions: {
             plugins: [...existingPlugins, esbuildLinker],
           },
@@ -3189,6 +3391,9 @@ export function angularLinkerPlugin(options = {}) {
         options.sourceMap ??
         (config.command === 'serve' ? true : Boolean(config.build?.sourcemap));
       const rootDir = path.resolve(options.workspaceRoot || config.root || process.cwd());
+      if (linkedJsRealDirs.length === 0) {
+        linkedJsRealDirs = discoverLocalLinkedPackages([rootDir, process.cwd()]).jsRealDirs;
+      }
       enableCssVarNamespacing =
         options.enableCssVarNamespacing ?? detectWorkspaceCssVarNamespacing(rootDir);
       linkerCacheDir =
@@ -3220,7 +3425,9 @@ export function angularLinkerPlugin(options = {}) {
         if (!JS_MODULE_RE.test(posixId)) {
           return null;
         }
-        const isNodeModules = posixId.includes('/node_modules/');
+        const isNodeModules =
+          posixId.includes('/node_modules/') ||
+          isInsideRealDirPrefixes(posixId, linkedJsRealDirs);
         const isOneShot = resolvedConfig?.command === 'build' && !resolvedConfig?.build?.watch;
 
         const optimizeForBundling =

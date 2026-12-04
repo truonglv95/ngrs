@@ -956,6 +956,7 @@ export function normalizeDevServerOptions(
     servePath: rawServeOptions.servePath,
     define: rawServeOptions.define ? { ...rawServeOptions.define } : undefined,
     prebundle: rawServeOptions.prebundle ?? true,
+    bundle: Boolean(rawServeOptions.bundle ?? true),
     watch: rawServeOptions.watch ?? true,
     poll: rawServeOptions.poll,
     verbose: Boolean(rawServeOptions.verbose ?? false),

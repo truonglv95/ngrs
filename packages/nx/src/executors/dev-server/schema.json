@@ -21,8 +21,19 @@
     },
     "servePath": { "type": "string" },
     "prebundle": {
-      "oneOf": [{ "type": "boolean" }, { "type": "object" }]
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "include": { "type": "array", "items": { "type": "string" } },
+            "exclude": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
+    "bundle": { "type": "boolean", "default": true },
     "watch": { "type": "boolean" },
     "poll": { "type": "number" },
     "verbose": { "type": "boolean" },

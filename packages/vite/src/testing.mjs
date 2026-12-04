@@ -332,7 +332,7 @@ export function angularTesting(options = {}) {
         },
         test: {
           globals: existingTest.globals ?? true,
-          isolate: existingTest.isolate ?? options.isolate ?? false,
+          isolate: existingTest.isolate ?? options.isolate ?? true,
           environment:
             existingTest.environment ??
             options.environment ??

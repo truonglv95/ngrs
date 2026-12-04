@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { angular, formatEsbuildDiagnostics } from '@ngrs/vite';
+import { NgrsProgram } from '@ngrs/compiler';
+import {
+  angular,
+  discoverLocalLinkedPackages,
+  formatEsbuildDiagnostics,
+} from '@ngrs/vite';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { lookup as lookupMimeType } from 'mrmime';
 import * as viteNamespace from 'vite';
@@ -34,6 +39,7 @@ import {
 import {
   COMPILER_CACHE_VERSION,
   compileGlobalStyleBundle,
+  loadDirectRolldown,
   resolvePolyfillImportSpecifier,
 } from '../application/index.mjs';
 
@@ -48,6 +54,94 @@ const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 const INLINE_MAP_TAIL_RE =
   /\n?\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,[A-Za-z0-9+/=]+\s*$/;
 const IGNORED_BASEURL_DIRS = new Set(['node_modules', 'dist', 'out-tsc', 'coverage', '.git']);
+const DEV_VITE_SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|raw|url|inline)\b/;
+const DEV_ASSET_OR_STYLE_EXT_RE =
+  /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|wasm|mp3|mp4|webm|ogg|wav|pdf|txt|html?)$/i;
+
+function stripDevQueryAndHash(id) {
+  const qIdx = id.search(/[?#]/);
+  return qIdx === -1 ? id : id.slice(0, qIdx);
+}
+
+function getDevQueryAndHash(id) {
+  const qIdx = id.search(/[?#]/);
+  return qIdx === -1 ? '' : id.slice(qIdx);
+}
+
+function isInsideDirPrefixes(posixPath, dirPrefixes) {
+  for (let i = 0; i < dirPrefixes.length; i++) {
+    const p = dirPrefixes[i];
+    if (posixPath === p || posixPath.startsWith(p + '/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveDevPolyfillSpecifier(specifier, workspaceRoot, projectRoot) {
+  const candidateWorkspace = path.resolve(workspaceRoot, specifier);
+  if (
+    !/[\\/]node_modules[\\/]/.test(candidateWorkspace) &&
+    fs.existsSync(candidateWorkspace) &&
+    fs.statSync(candidateWorkspace).isFile()
+  ) {
+    return toPosixPath(candidateWorkspace);
+  }
+  if (projectRoot) {
+    const candidateProject = path.resolve(projectRoot, specifier);
+    if (
+      !/[\\/]node_modules[\\/]/.test(candidateProject) &&
+      fs.existsSync(candidateProject) &&
+      fs.statSync(candidateProject).isFile()
+    ) {
+      return toPosixPath(candidateProject);
+    }
+  }
+  return specifier;
+}
+
+function isSpecExcludedFromPrebundle(specifier, excludeList) {
+  for (let i = 0; i < excludeList.length; i++) {
+    const ex = excludeList[i];
+    if (specifier === ex || specifier.startsWith(`${ex}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canResolveBareSpecifier(specifier, searchDirs, aliasPrefixes = []) {
+  if (!specifier || specifier.startsWith('node:') || /^(?:https?:|data:|blob:)/i.test(specifier)) {
+    return false;
+  }
+  for (let i = 0; i < aliasPrefixes.length; i++) {
+    const p = aliasPrefixes[i];
+    if (specifier === p || specifier.startsWith(`${p}/`)) {
+      return true;
+    }
+  }
+  for (let i = 0; i < searchDirs.length; i++) {
+    const dir = searchDirs[i];
+    if (!dir) continue;
+    try {
+      const req = createRequire(path.join(dir, 'package.json'));
+      req.resolve(specifier);
+      return true;
+    } catch {
+      // Try next base directory
+    }
+  }
+  return false;
+}
+
+function toViteRootOrFsUrl(absFile, workspaceRoot, suffix = '') {
+  const posixAbs = toPosixPath(path.resolve(absFile));
+  const posixRoot = toPosixPath(path.resolve(workspaceRoot)).replace(/\/+$/, '');
+  if (posixAbs.startsWith(`${posixRoot}/`) && !posixAbs.includes('/node_modules/')) {
+    return posixAbs.slice(posixRoot.length) + suffix;
+  }
+  return `/@fs/${posixAbs.replace(/^\/+/, '')}${suffix}`;
+}
 
 function shortHash(text) {
   return createHash('sha256').update(text).digest('hex').slice(0, 8).toUpperCase();
@@ -167,8 +261,9 @@ function resolveCandidateTargetFile(absCandidate, replacementMap) {
     );
   }
   for (const cand of candidates) {
+    if (/\.d\.[cm]?ts$/i.test(cand)) continue;
     const replaced = replacementMap.get(cand) ?? cand;
-    if (fs.existsSync(replaced) && fs.statSync(replaced).isFile()) {
+    if (!/\.d\.[cm]?ts$/i.test(replaced) && fs.existsSync(replaced) && fs.statSync(replaced).isFile()) {
       return replaced;
     }
   }
@@ -277,8 +372,9 @@ function resolveLocalModulePath(fromFile, specifier, replacementMap) {
   }
 
   for (const cand of candidates) {
+    if (/\.d\.[cm]?ts$/i.test(cand)) continue;
     const replaced = replacementMap.get(cand) ?? cand;
-    if (fs.existsSync(replaced) && fs.statSync(replaced).isFile()) {
+    if (!/\.d\.[cm]?ts$/i.test(replaced) && fs.existsSync(replaced) && fs.statSync(replaced).isFile()) {
       return replaced;
     }
   }
@@ -666,22 +762,434 @@ function createAngularViteCustomLogger(logger, verbose = false, clearScreen = fa
   };
 }
 
+function createDevServerAppBundler({
+  appOptions,
+  serveOptions,
+  defineMap,
+  getTsconfigMappings,
+  linkedPkgs,
+}) {
+  const enabled = Boolean(serveOptions.bundle ?? true) && isRolldownVite;
+  const emptyReplacementMap = new Map();
+  const nonTsReplacementMap = new Map();
+  const aliasRecord = {};
+  let hasAliasEntries = false;
+  for (const r of appOptions.fileReplacements || []) {
+    const repAbs = path.resolve(appOptions.workspaceRoot, r.replace);
+    if (/\.[cm]?tsx?$/i.test(repAbs) && !/\.d\.[cm]?ts$/i.test(repAbs)) {
+      // `.ts` `fileReplacements` are overlaid inside `NgrsProgram` under `repAbs`.
+      continue;
+    }
+    const withAbs = path.resolve(appOptions.workspaceRoot, r.with);
+    nonTsReplacementMap.set(repAbs, withAbs);
+    aliasRecord[repAbs] = [withAbs];
+    hasAliasEntries = true;
+  }
+
+  const devPolyfillImports = appOptions.polyfills.map((spec) =>
+    resolveDevPolyfillSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
+  );
+  const jitImport = appOptions.aot === false ? `import '@angular/compiler';\n` : '';
+  const polyfillCode =
+    jitImport +
+    devPolyfillImports.map((imp) => `import ${JSON.stringify(imp)};`).join('\n') +
+    '\n';
+  const mainEntryCode =
+    (devPolyfillImports.length === 0 ? jitImport : '') +
+    `import ${JSON.stringify(toPosixPath(appOptions.browserEntry))};\n`;
+
+  const entryInputs = {
+    ...(devPolyfillImports.length > 0 ? { polyfills: VIRTUAL_POLYFILLS_ID } : {}),
+    entry: VIRTUAL_ENTRY_ID,
+  };
+  const wantSourceMap = Boolean(appOptions.sourceMap.scripts ?? true);
+  const resolvedTsconfig = path.resolve(
+    appOptions.workspaceRoot,
+    appOptions.tsconfigPath || 'tsconfig.app.json',
+  );
+  const linkedJsRealDirs = linkedPkgs?.jsRealDirs || [];
+
+  /** @type {Map<string, { code: string, map: object | null }>} */
+  let chunks = new Map();
+  /** @type {Set<string>} */
+  let discoveredBareImports = new Set();
+  let dirty = false;
+  let activeRebuildPromise = null;
+
+  function canBundleLocalJsFile(absJsPath) {
+    try {
+      const text = fs.readFileSync(absJsPath, 'utf8');
+      return !text.includes('ɵɵngDeclare') && !text.includes('\\u0275\\u0275ngDeclare');
+    } catch {
+      return false;
+    }
+  }
+
+  async function runRebuild(compiler) {
+    if (!enabled || !compiler) {
+      return false;
+    }
+    const rolldownMod = await loadDirectRolldown();
+    if (!rolldownMod || typeof rolldownMod.rolldown !== 'function') {
+      return false;
+    }
+
+    const tsconfigMappings = getTsconfigMappings() || [];
+    const nextBareImports = new Set();
+    const recordBareImport = (spec) => {
+      const clean = stripDevQueryAndHash(spec);
+      if (
+        clean &&
+        !clean.startsWith('.') &&
+        !clean.startsWith('/') &&
+        !clean.startsWith('\0') &&
+        !clean.startsWith('node:') &&
+        !/^(?:https?:|data:|blob:)/i.test(clean)
+      ) {
+        nextBareImports.add(clean);
+      }
+    };
+
+    const defaultConditions = [
+      'es2022',
+      'es2015',
+      'module',
+      'import',
+      'browser',
+      'development',
+      'default',
+    ];
+
+    let bundle = null;
+    try {
+      bundle = await rolldownMod.rolldown({
+        cwd: appOptions.workspaceRoot,
+        input: entryInputs,
+        platform: 'browser',
+        treeshake: false,
+        onLog(level, log, defaultHandler) {
+          if (level === 'error') {
+            defaultHandler(level, log);
+          }
+        },
+        resolve: {
+          symlinks: !appOptions.preserveSymlinks,
+          tsconfigFilename: fs.existsSync(resolvedTsconfig) ? resolvedTsconfig : undefined,
+          alias: hasAliasEntries ? aliasRecord : undefined,
+          conditionNames: appOptions.conditions?.length ? appOptions.conditions : defaultConditions,
+          mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
+        },
+        transform: {
+          target: 'es2022',
+          define: {
+            ...defineMap,
+            'process.env.NODE_ENV': '"development"',
+          },
+        },
+        plugins: [
+          {
+            name: 'ngrs:dev-app-bundler',
+            resolveId(source, importer) {
+              if (!source) return null;
+              if (source === VIRTUAL_POLYFILLS_ID || source === VIRTUAL_ENTRY_ID) {
+                return source;
+              }
+              if (source.startsWith('\0') || /^(?:https?:|data:|blob:|node:)/i.test(source)) {
+                return { id: source, external: true };
+              }
+
+              const cleanSource = stripDevQueryAndHash(source);
+              const querySuffix = getDevQueryAndHash(source);
+              const fromFile =
+                importer && !importer.startsWith('/@ngrs/') && !importer.startsWith('\0')
+                  ? stripDevQueryAndHash(importer)
+                  : appOptions.browserEntry;
+
+              // Delegate Vite special queries (`?worker`, `?raw`, `?url`, `?inline`) and static/CSS
+              // imports as root/fs external URLs so Vite's native pipeline handles them on demand.
+              if (
+                (querySuffix && DEV_VITE_SPECIAL_QUERY_RE.test(querySuffix)) ||
+                DEV_ASSET_OR_STYLE_EXT_RE.test(cleanSource)
+              ) {
+                if (cleanSource.startsWith('.')) {
+                  const absTarget = path.resolve(path.dirname(fromFile), cleanSource);
+                  return {
+                    id: toViteRootOrFsUrl(absTarget, appOptions.workspaceRoot, querySuffix),
+                    external: true,
+                  };
+                }
+                if (path.isAbsolute(cleanSource)) {
+                  return {
+                    id: toViteRootOrFsUrl(cleanSource, appOptions.workspaceRoot, querySuffix),
+                    external: true,
+                  };
+                }
+                const mappedAsset = resolveProjectImportSpecifier(
+                  fromFile,
+                  cleanSource,
+                  nonTsReplacementMap,
+                  tsconfigMappings,
+                );
+                if (mappedAsset) {
+                  return {
+                    id: toViteRootOrFsUrl(mappedAsset, appOptions.workspaceRoot, querySuffix),
+                    external: true,
+                  };
+                }
+                return { id: source, external: true };
+              }
+
+              const isRelativeOrAbs =
+                cleanSource.startsWith('.') ||
+                cleanSource.startsWith('/') ||
+                path.isAbsolute(cleanSource);
+
+              if (!isRelativeOrAbs) {
+                // Check `tsconfig.paths` / `baseUrl` workspace TS/JSON/JS source files first.
+                const mapped = resolveProjectImportSpecifier(
+                  fromFile,
+                  cleanSource,
+                  emptyReplacementMap,
+                  tsconfigMappings,
+                );
+                if (mapped) {
+                  const posixMapped = toPosixPath(mapped);
+                  let realMapped = posixMapped;
+                  try {
+                    realMapped = toPosixPath(fs.realpathSync(mapped));
+                  } catch {
+                    // Ignore missing realpath
+                  }
+                  if (
+                    !posixMapped.includes('/node_modules/') &&
+                    !realMapped.includes('/node_modules/') &&
+                    !isInsideDirPrefixes(realMapped, linkedJsRealDirs)
+                  ) {
+                    if (/\.[cm]?tsx?$/i.test(mapped)) {
+                      if (compiler.getEmittedModule?.(mapped)) {
+                        return mapped;
+                      }
+                    } else if (/\.json$/i.test(mapped)) {
+                      return nonTsReplacementMap.get(mapped) ?? mapped;
+                    } else if (/\.[cm]?js$/i.test(mapped)) {
+                      const effectiveJs = nonTsReplacementMap.get(mapped) ?? mapped;
+                      if (canBundleLocalJsFile(effectiveJs)) {
+                        return effectiveJs;
+                      }
+                    }
+                  }
+                }
+                recordBareImport(cleanSource);
+                return { id: source, external: true };
+              }
+
+              const candidateAbs = cleanSource.startsWith('.')
+                ? resolveProjectImportSpecifier(
+                    fromFile,
+                    cleanSource,
+                    emptyReplacementMap,
+                    tsconfigMappings,
+                  ) ?? path.resolve(path.dirname(fromFile), cleanSource)
+                : path.resolve(cleanSource);
+
+              const posixCand = toPosixPath(candidateAbs);
+              let realCand = posixCand;
+              try {
+                if (fs.existsSync(candidateAbs)) {
+                  realCand = toPosixPath(fs.realpathSync(candidateAbs));
+                }
+              } catch {
+                // Ignore missing realpath
+              }
+
+              if (
+                posixCand.includes('/node_modules/') ||
+                realCand.includes('/node_modules/') ||
+                isInsideDirPrefixes(realCand, linkedJsRealDirs)
+              ) {
+                return {
+                  id: `/@fs/${posixCand.replace(/^\/+/, '')}${querySuffix}`,
+                  external: true,
+                };
+              }
+
+              if (/\.[cm]?tsx?$/i.test(candidateAbs) && compiler.getEmittedModule?.(candidateAbs)) {
+                return candidateAbs;
+              }
+              if (/\.[cm]?js$/i.test(candidateAbs) && fs.existsSync(candidateAbs)) {
+                const effectiveJs = nonTsReplacementMap.get(candidateAbs) ?? candidateAbs;
+                if (!canBundleLocalJsFile(effectiveJs)) {
+                  return {
+                    id: toViteRootOrFsUrl(effectiveJs, appOptions.workspaceRoot, querySuffix),
+                    external: true,
+                  };
+                }
+                return effectiveJs;
+              }
+              return null;
+            },
+            load(id) {
+              if (id === VIRTUAL_POLYFILLS_ID) {
+                return { code: polyfillCode, moduleType: 'js' };
+              }
+              if (id === VIRTUAL_ENTRY_ID) {
+                return { code: mainEntryCode, moduleType: 'js' };
+              }
+              if (id.startsWith('\0')) {
+                return null;
+              }
+              const cleanId = stripDevQueryAndHash(id);
+              const posixId = toPosixPath(cleanId);
+              if (posixId.includes('/node_modules/') || /\.d\.[cm]?ts$/i.test(posixId)) {
+                return null;
+              }
+              if (!/\.[cm]?tsx?$/i.test(posixId)) {
+                return null;
+              }
+              const mod = compiler.getEmittedModule?.(cleanId);
+              if (!mod) {
+                return null;
+              }
+              return {
+                code: mod.code,
+                map: wantSourceMap && mod.map ? mod.map : null,
+              };
+            },
+          },
+        ],
+      });
+
+      const generated = await bundle.generate({
+        format: 'es',
+        sourcemap: wantSourceMap ? 'hidden' : false,
+        sourcemapPathTransform(relSourcePath, sourcemapPath) {
+          return toPosixPath(path.resolve(path.dirname(sourcemapPath), relSourcePath));
+        },
+        entryFileNames: '[name].js',
+        chunkFileNames: 'chunk-[hash].js',
+      });
+
+      const nextChunks = new Map();
+      for (const item of generated.output || []) {
+        if (item.type !== 'chunk') continue;
+        let parsedMap = null;
+        if (wantSourceMap && item.map) {
+          try {
+            parsedMap =
+              typeof item.map === 'string'
+                ? JSON.parse(item.map)
+                : JSON.parse(item.map.toString());
+          } catch {
+            parsedMap = null;
+          }
+        }
+        nextChunks.set(`/@ngrs/${item.fileName}`, {
+          code: item.code,
+          map: parsedMap,
+        });
+      }
+
+      if (nextChunks.size > 0) {
+        chunks = nextChunks;
+        discoveredBareImports = nextBareImports;
+        dirty = false;
+        return true;
+      }
+      return false;
+    } catch (err) {
+      if (process.env.NGRS_DEBUG_DEV_BUNDLE) {
+        console.error('[ngrs:dev-app-bundler]', err);
+      }
+      // Keep serving previous chunks (or unbundled fallback on initial broken compile)
+      return false;
+    } finally {
+      if (bundle) {
+        await bundle.close().catch(() => {});
+      }
+    }
+  }
+
+  function invalidateGraph(graph) {
+    if (!graph) return;
+    const seen = new Set();
+    const visitNode = (mod) => {
+      if (!mod || seen.has(mod)) return;
+      const idOrUrl = String(mod.id || mod.url || '');
+      if (idOrUrl.startsWith('/@ngrs/') && !idOrUrl.startsWith('/@ngrs/scripts/')) {
+        seen.add(mod);
+        try {
+          graph.invalidateModule(mod);
+        } catch {
+          // Ignore cross-environment ModuleNode mismatch
+        }
+      }
+    };
+    if (graph.idToModuleMap instanceof Map) {
+      for (const mod of graph.idToModuleMap.values()) visitNode(mod);
+    }
+    if (graph.urlToModuleMap instanceof Map) {
+      for (const mod of graph.urlToModuleMap.values()) visitNode(mod);
+    }
+  }
+
+  return {
+    enabled,
+    get hasChunks() {
+      return enabled && chunks.size > 0;
+    },
+    get chunks() {
+      return chunks;
+    },
+    get discoveredBareImports() {
+      return discoveredBareImports;
+    },
+    get dirty() {
+      return dirty;
+    },
+    set dirty(val) {
+      dirty = Boolean(val);
+    },
+    async rebuild(compiler) {
+      if (!enabled || !compiler) return false;
+      if (activeRebuildPromise) {
+        await activeRebuildPromise;
+      }
+      const p = runRebuild(compiler);
+      activeRebuildPromise = p;
+      try {
+        return await p;
+      } finally {
+        if (activeRebuildPromise === p) {
+          activeRebuildPromise = null;
+        }
+      }
+    },
+    invalidateInVite(viteServer) {
+      if (!viteServer) return;
+      invalidateGraph(viteServer.moduleGraph);
+      invalidateGraph(viteServer.environments?.client?.moduleGraph);
+    },
+  };
+}
+
 function createDevServerPlugin(
   serveOptions,
   appOptions,
   extensions = {},
   globalStyleState = null,
+  devBundleState = null,
+  getActiveCompiler = () => null,
 ) {
   const polyfillImports = appOptions.polyfills.map((spec) =>
-    resolvePolyfillImportSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
+    resolveDevPolyfillSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
   );
   const jitImport = appOptions.aot === false ? `import '@angular/compiler';\n` : '';
   const polyfillCode =
     jitImport +
     polyfillImports.map((imp) => `import ${JSON.stringify(imp)};`).join('\n') +
     '\n';
-  const entryCode =
-    polyfillCode +
+  const mainEntryCode =
+    (polyfillImports.length === 0 ? jitImport : '') +
     `import ${JSON.stringify(toPosixPath(appOptions.browserEntry))};\n`;
 
   /** @type {Map<string, string>} urlPathname -> sourceAbsPath */
@@ -710,22 +1218,57 @@ function createDevServerPlugin(
       await refreshAssetRoutes();
     },
 
-    resolveId(source) {
-      if (source === VIRTUAL_POLYFILLS_ID) {
+    resolveId(source, importer) {
+      if (!source) return null;
+      const cleanSource = stripDevQueryAndHash(source);
+      if (devBundleState?.hasChunks) {
+        if (
+          cleanSource === VIRTUAL_POLYFILLS_ID ||
+          cleanSource === VIRTUAL_ENTRY_ID ||
+          cleanSource.startsWith('/@ngrs/chunk-')
+        ) {
+          return cleanSource;
+        }
+        if (importer && cleanSource.startsWith('./')) {
+          const cleanImporter = stripDevQueryAndHash(importer);
+          if (cleanImporter.startsWith('/@ngrs/')) {
+            return `/@ngrs/${cleanSource.slice(2)}`;
+          }
+        }
+      }
+      if (cleanSource === VIRTUAL_POLYFILLS_ID) {
         return RESOLVED_POLYFILLS_ID;
       }
-      if (source === VIRTUAL_ENTRY_ID) {
+      if (cleanSource === VIRTUAL_ENTRY_ID) {
         return RESOLVED_ENTRY_ID;
       }
       return null;
     },
 
-    load(id) {
+    async load(id) {
+      if (!id) return null;
+      const cleanId = stripDevQueryAndHash(id);
+      if (
+        devBundleState?.enabled &&
+        cleanId.startsWith('/@ngrs/') &&
+        !cleanId.startsWith('/@ngrs/scripts/')
+      ) {
+        if (devBundleState.dirty) {
+          const comp = getActiveCompiler();
+          if (comp) {
+            await devBundleState.rebuild(comp);
+          }
+        }
+        const chunk = devBundleState.chunks.get(cleanId);
+        if (chunk) {
+          return { code: chunk.code, map: chunk.map };
+        }
+      }
       if (id === RESOLVED_POLYFILLS_ID) {
         return polyfillCode;
       }
       if (id === RESOLVED_ENTRY_ID) {
-        return entryCode;
+        return mainEntryCode;
       }
       return null;
     },
@@ -947,6 +1490,12 @@ function createDevServerPlugin(
                 src: `${basePrefix}/@ngrs/scripts/${scriptBundle.name}.js`,
                 isModule: false,
                 defer: true,
+              });
+            }
+            if (appOptions.polyfills.length > 0) {
+              scriptTags.push({
+                src: `${basePrefix}${VIRTUAL_POLYFILLS_ID}`,
+                isModule: true,
               });
             }
             scriptTags.push({
@@ -1216,6 +1765,10 @@ export async function startDevServer(
       }
 
       const prebundleDisabled = serveOptions.prebundle === false;
+      const prebundleInclude =
+        typeof serveOptions.prebundle === 'object' && Array.isArray(serveOptions.prebundle.include)
+          ? serveOptions.prebundle.include.filter((s) => typeof s === 'string' && s.length > 0)
+          : [];
       const prebundleExclude = [
         ...appOptions.externalDependencies,
         ...(typeof serveOptions.prebundle === 'object' &&
@@ -1232,10 +1785,17 @@ export async function startDevServer(
       const baseServePath = serveOptions.servePath || appOptions.baseHref || '/';
       const normalizedBase = baseServePath.startsWith('/') ? baseServePath : `/${baseServePath}`;
 
+      const linkedPkgs = discoverLocalLinkedPackages([
+        appOptions.projectRoot,
+        appOptions.workspaceRoot,
+        process.cwd(),
+      ]);
+
       const allowDirs = new Set([
         appOptions.workspaceRoot,
         appOptions.projectRoot,
         process.cwd(),
+        ...linkedPkgs.allowDirs,
       ]);
       for (const d of [...allowDirs]) {
         try {
@@ -1244,6 +1804,117 @@ export async function startDevServer(
           // Ignore missing realpath
         }
       }
+
+      const devBundleState = createDevServerAppBundler({
+        appOptions,
+        serveOptions,
+        defineMap,
+        getTsconfigMappings: () => {
+          cachedTsconfigMappings ??= loadDevServerTsconfigPathMappings(
+            appOptions.tsconfigPath || path.join(appOptions.workspaceRoot, 'tsconfig.app.json'),
+          );
+          return cachedTsconfigMappings;
+        },
+        linkedPkgs,
+      });
+
+      const hasCustomJsSass = Boolean(
+        appOptions.stylePreprocessorOptions?.sass?.functions !== undefined ||
+          appOptions.stylePreprocessorOptions?.sass?.importers !== undefined,
+      );
+      const resolvedDevTsconfig = path.resolve(
+        appOptions.workspaceRoot,
+        appOptions.tsconfigPath || 'tsconfig.app.json',
+      );
+      const silenceSassDeprecations = Array.isArray(
+        appOptions.stylePreprocessorOptions?.sass?.silenceDeprecations,
+      )
+        ? appOptions.stylePreprocessorOptions.sass.silenceDeprecations.map(String)
+        : undefined;
+
+      let prewarmedCompilerPromise = null;
+      let needsPostBuildStartRebundle = false;
+      if (
+        devBundleState.enabled &&
+        !hasCustomJsSass &&
+        typeof NgrsProgram?.openAsync === 'function' &&
+        fs.existsSync(resolvedDevTsconfig)
+      ) {
+        const prewarmProgramOptions = {
+          fileReplacements: (appOptions.fileReplacements || []).map((entry) => ({
+            replace: path.resolve(appOptions.workspaceRoot, entry.replace),
+            with: path.resolve(appOptions.workspaceRoot, entry.with),
+          })),
+          hmr: serveOptions.hmr !== false,
+          sourceMap: Boolean(appOptions.sourceMap.scripts ?? true),
+          compilationMode: 'full',
+          emitDts: false,
+          deferTypecheck: false,
+          oneShot: false,
+          trackResources: true,
+          inlineStyleLanguage: appOptions.inlineStyleLanguage,
+          styleIncludePaths: (appOptions.stylePreprocessorOptions?.includePaths || []).map((p) =>
+            path.resolve(appOptions.workspaceRoot, p),
+          ),
+          disableNativeExternalSass: false,
+          emitOnError: true,
+          ...(silenceSassDeprecations ? { silenceSassDeprecations } : {}),
+        };
+        prewarmedCompilerPromise = NgrsProgram.openAsync(
+          resolvedDevTsconfig,
+          prewarmProgramOptions,
+        );
+        prewarmedCompilerPromise.catch(() => {});
+        loadDirectRolldown().catch(() => {});
+        try {
+          const prewarmedOpened = await prewarmedCompilerPromise;
+          const prewarmDiags = prewarmedOpened?.getDiagnostics?.() || [];
+          const prewarmHasErr = prewarmDiags.some((d) => d.category === 'error');
+          const uncompiledFallbackScss =
+            prewarmedOpened?.getUncompiledExternalSassFiles?.() || [];
+          needsPostBuildStartRebundle = uncompiledFallbackScss.length > 0;
+          if (prewarmedOpened && !prewarmHasErr) {
+            await devBundleState.rebuild(prewarmedOpened);
+          }
+        } catch {
+          prewarmedCompilerPromise = null;
+        }
+      }
+
+      const bareSearchDirs = [appOptions.projectRoot, appOptions.workspaceRoot, process.cwd()];
+      const aliasNames = linkedPkgs.missingNodeModulesAliases.map((a) => a.pkgName);
+      const optimizeDepsIncludeSet = new Set();
+      if (!prebundleDisabled) {
+        for (const p of appOptions.polyfills) {
+          if (
+            !p.startsWith('.') &&
+            !path.isAbsolute(p) &&
+            !isSpecExcludedFromPrebundle(p, prebundleExclude) &&
+            canResolveBareSpecifier(p, bareSearchDirs, aliasNames)
+          ) {
+            optimizeDepsIncludeSet.add(p);
+          }
+        }
+        for (const inc of prebundleInclude) {
+          if (!isSpecExcludedFromPrebundle(inc, prebundleExclude)) {
+            optimizeDepsIncludeSet.add(inc);
+          }
+        }
+        for (const pkg of linkedPkgs.jsPackageNames) {
+          if (!isSpecExcludedFromPrebundle(pkg, prebundleExclude)) {
+            optimizeDepsIncludeSet.add(pkg);
+          }
+        }
+        for (const bareSpec of devBundleState.discoveredBareImports) {
+          if (
+            !isSpecExcludedFromPrebundle(bareSpec, prebundleExclude) &&
+            canResolveBareSpecifier(bareSpec, bareSearchDirs, aliasNames)
+          ) {
+            optimizeDepsIncludeSet.add(bareSpec);
+          }
+        }
+      }
+      const optimizeDepsInclude = [...optimizeDepsIncludeSet];
 
       const customLogger = createAngularViteCustomLogger(
         logger,
@@ -1272,10 +1943,16 @@ export async function startDevServer(
         define: Object.keys(defineMap).length > 0 ? defineMap : undefined,
         resolve: {
           preserveSymlinks: appOptions.preserveSymlinks,
-          alias: appOptions.fileReplacements.map((r) => ({
-            find: r.replace,
-            replacement: r.with,
-          })),
+          alias: [
+            ...appOptions.fileReplacements.map((r) => ({
+              find: r.replace,
+              replacement: r.with,
+            })),
+            ...linkedPkgs.missingNodeModulesAliases.map((a) => ({
+              find: a.pkgName,
+              replacement: a.targetDir,
+            })),
+          ],
           ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
         },
         ...(isRolldownVite
@@ -1298,14 +1975,26 @@ export async function startDevServer(
         },
         optimizeDeps: {
           noDiscovery: prebundleDisabled,
-          entries: prebundleDisabled ? undefined : [toPosixPath(appOptions.browserEntry)],
-          include: prebundleDisabled
+          entries: prebundleDisabled
             ? undefined
-            : appOptions.polyfills.filter((p) => !p.startsWith('.') && !path.isAbsolute(p)),
+            : devBundleState.hasChunks
+              ? []
+              : [toPosixPath(appOptions.browserEntry)],
+          include:
+            prebundleDisabled || optimizeDepsInclude.length === 0
+              ? undefined
+              : optimizeDepsInclude,
           exclude: prebundleExclude.length > 0 ? prebundleExclude : undefined,
         },
         plugins: [
-          createDevServerPlugin(serveOptions, appOptions, extensions, globalStyleState),
+          createDevServerPlugin(
+            serveOptions,
+            appOptions,
+            extensions,
+            globalStyleState,
+            devBundleState,
+            () => activeCompiler,
+          ),
           ...angular({
             tsconfig: appOptions.tsconfigPath,
             workspaceRoot: appOptions.workspaceRoot,
@@ -1318,6 +2007,9 @@ export async function startDevServer(
             useRolldown: isRolldownVite,
             suppressViteDiagnosticsLog: true,
             devServerControlsReload: true,
+            ...(prewarmedCompilerPromise
+              ? { _prewarmedCompilerPromise: prewarmedCompilerPromise }
+              : {}),
             onCompilerReady(compiler) {
               activeCompiler = compiler;
             },
@@ -1389,6 +2081,10 @@ export async function startDevServer(
                   };
                 }
                 if (!serverAnnounced) {
+                  if (devBundleState.enabled) {
+                    await devBundleState.rebuild(activeCompiler);
+                    devBundleState.invalidateInVite(activeViteServer);
+                  }
                   updateBaselineStats(freshStats);
                   return { hasErrors: false, freshStats, compilerDiags };
                 }
@@ -1401,6 +2097,12 @@ export async function startDevServer(
 
               if (event.hasErrors) {
                 return null;
+              }
+
+              if (event.kind === 'component-update') {
+                // Lazy rebundle on next browser request; drop Vite's cached transform so `load()` runs again.
+                devBundleState.dirty = true;
+                devBundleState.invalidateInVite(activeViteServer);
               }
 
               const touchesGlobalStyles =
@@ -1425,10 +2127,26 @@ export async function startDevServer(
                 },
               );
               if (!serverAnnounced) {
+                if (devBundleState.enabled) {
+                  await devBundleState.rebuild(activeCompiler);
+                  devBundleState.invalidateInVite(activeViteServer);
+                }
                 updateBaselineStats(freshStats);
                 return { freshStats };
               }
-              return diffStatsAgainstBaseline(freshStats);
+              const diff = diffStatsAgainstBaseline(freshStats);
+              if (
+                devBundleState.enabled &&
+                event.kind !== 'component-update' &&
+                (hadError ||
+                  !devBundleState.hasChunks ||
+                  diff.changedStats.length > 0 ||
+                  diff.removedCount > 0)
+              ) {
+                await devBundleState.rebuild(activeCompiler);
+                devBundleState.invalidateInVite(activeViteServer);
+              }
+              return diff;
             },
             onDevServerUpdate(event, prepared) {
               if (!serverReady) return;
@@ -1687,7 +2405,51 @@ export async function startDevServer(
 
       await viteServer.listen();
       activeViteServer = viteServer;
+
+      // Ensure source/resource directories outside `workspaceRoot` (e.g. monorepo `libs/` or external
+      // `stylePreprocessorOptions.includePaths`) are watched by chokidar even when `/@ngrs/entry.js`
+      // bundles `.ts` modules without per-file Vite `transform()` requests.
+      if (serveOptions.watch !== false && typeof viteServer.watcher?.add === 'function') {
+        const posixWsRoot = toPosixPath(path.resolve(appOptions.workspaceRoot)).replace(/\/+$/, '');
+        const extraWatchDirs = new Set();
+        const maybeWatchDir = (rawPath) => {
+          if (!rawPath) return;
+          const abs = path.resolve(appOptions.workspaceRoot, rawPath);
+          const dir =
+            fs.existsSync(abs) && fs.statSync(abs).isDirectory() ? abs : path.dirname(abs);
+          const posixDir = toPosixPath(dir);
+          if (
+            !posixDir.includes('/node_modules/') &&
+            posixDir !== posixWsRoot &&
+            !posixDir.startsWith(`${posixWsRoot}/`) &&
+            fs.existsSync(dir)
+          ) {
+            extraWatchDirs.add(dir);
+          }
+        };
+        for (const incDir of appOptions.stylePreprocessorOptions?.includePaths || []) {
+          maybeWatchDir(incDir);
+        }
+        for (const resPath of activeCompiler?.getAllResources?.() || []) {
+          maybeWatchDir(resPath);
+        }
+        for (const emPath of activeCompiler?.getEmittedSourcePaths?.() || []) {
+          maybeWatchDir(emPath);
+        }
+        if (extraWatchDirs.size > 0) {
+          viteServer.watcher.add([...extraWatchDirs]);
+        }
+      }
+
       const hasInitError = (initialDiagnostics || []).some((d) => d.category === 'error');
+      if (
+        !hasInitError &&
+        devBundleState.enabled &&
+        activeCompiler &&
+        (!devBundleState.hasChunks || needsPostBuildStartRebundle || hasCustomJsSass)
+      ) {
+        await devBundleState.rebuild(activeCompiler);
+      }
       let stats = [];
       if (!hasInitError) {
         stats = await collectDevServerInitialStats(
