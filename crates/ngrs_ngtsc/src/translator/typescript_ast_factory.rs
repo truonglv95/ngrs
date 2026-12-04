@@ -85,6 +85,9 @@ pub(crate) fn apply_raw_template_overrides_list(
     mut js: String,
     overrides: &[(String, String)],
 ) -> String {
+    if overrides.is_empty() || !js.contains('`') {
+        return js;
+    }
     for (printed_cooked, expected_raw) in overrides {
         if printed_cooked != expected_raw && js.contains(printed_cooked) {
             js = js.replace(printed_cooked, expected_raw);

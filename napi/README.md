@@ -1,7 +1,94 @@
 # `@ngrs/compiler`
 
-Native Rust Angular compiler (`ngtsc`), Ivy partial linker, template type-checker, and SCSS preprocessor bindings for Node.js, powered by NAPI-RS.
+**Native Rust Angular compiler (`ngtsc`), strict template type-checker, Partial-Ivy linker, and SCSS preprocessor N-API bindings for Node.js**, powered by `tsrs` (TypeScript in Rust), `ngrs_ngtsc`, `grass_compiler`, and NAPI-RS.
 
-Prebuilt binaries are automatically installed via `optionalDependencies` (`@ngrs/darwin-arm64`, `@ngrs/darwin-x64`, `@ngrs/linux-x64-gnu`, `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-gnu`, `@ngrs/linux-arm64-musl`, `@ngrs/win32-x64`, `@ngrs/win32-arm64`) — no Rust toolchain required.
+- **Zero Rust toolchain required** — prebuilt native binaries are installed automatically via `optionalDependencies` for macOS (`arm64`, `x64`), Linux (`x64`/`arm64`, glibc & musl), and Windows (`x64`, `arm64`).
+- Most Angular CLI, Nx, and Vite users should install one of the high-level integrations:
+  - **Angular CLI**: [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) (`ng add @ngrs/build`)
+  - **Nx Monorepo**: [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) (`npx nx add @ngrs/nx`)
+  - **Vite 8 / Vitest**: [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite)
 
-Most users should install [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build), [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx), or [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite).
+---
+
+## Install
+
+```bash
+npm install -D @ngrs/compiler
+```
+
+---
+
+## Programmatic Node.js API
+
+### 1. Stateful Incremental Angular Compiler (`NgrsProgram`)
+
+```ts
+import { NgrsProgram } from '@ngrs/compiler';
+
+const program = await NgrsProgram.openAsync('./tsconfig.app.json', {
+  hmr: true,
+  sourceMap: true,
+  compilationMode: 'full',
+  deferTypecheck: true,
+  fast: false, // true enables tsrs lazy .d.ts + FENNEL locality
+});
+
+// Read emitted Ivy JavaScript & sourcemap directly from memory
+const mod = program.getEmittedModule('/abs/path/to/src/app/app.component.ts');
+console.log(mod?.code);
+
+// Run background TypeScript + Angular template diagnostics
+program.startDeferredTypecheck();
+const diagnostics = await program.finishDeferredTypecheckAsync();
+
+// Fast incremental rebuild on file change
+const rebuilt = await program.rebuildAsync(['/abs/path/to/src/app/app.component.html']);
+```
+
+### 2. Multi-Core Rust Partial-Ivy Linker (`linkFile` / `linkFilesAsync`)
+
+Replaces `@babel/core` + `@angular/compiler-cli/linker/babel` with **100×+ faster** native Rust linking:
+
+```ts
+import { needsLinking, linkFile, linkFilesAsync } from '@ngrs/compiler';
+
+if (needsLinking(filePath, sourceCode)) {
+  const result = linkFile(filePath, sourceCode, {
+    sourceMapping: true,
+    optimizeForBundling: true,
+  });
+  console.log(result.code);
+}
+
+// Multi-core Rayon batch linking across all CPU cores
+const batch = await linkFilesAsync(
+  [{ path: filePath, content: sourceCode }],
+  { sourceMapping: false, optimizeForBundling: true },
+);
+```
+
+### 3. Native Rust SCSS Preprocessor (`compileSassWithDeps`)
+
+```ts
+import { compileSassWithDeps } from '@ngrs/compiler';
+
+const { css, loadedFiles, warnings } = compileSassWithDeps(
+  '/abs/path/to/src/styles.scss',
+  ['/abs/path/to/src/styles'],
+  true, // minify
+);
+```
+
+---
+
+## Supported Platforms (Prebuilt Binaries)
+
+| Platform | Architecture | Package |
+|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `@ngrs/darwin-arm64` |
+| macOS | Intel (`x64`) | `@ngrs/darwin-x64` |
+| Linux (glibc) | `x64`, `arm64` | `@ngrs/linux-x64-gnu`, `@ngrs/linux-arm64-gnu` |
+| Linux (musl / Alpine) | `x64`, `arm64` | `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-musl` |
+| Windows (MSVC) | `x64`, `arm64` | `@ngrs/win32-x64`, `@ngrs/win32-arm64` |
+
+Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)

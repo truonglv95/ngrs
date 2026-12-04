@@ -1,6 +1,14 @@
 # `@ngrs/nx`
 
-First-class **Nx Monorepo** plugin (`createNodesV2`), executors (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`), `init` generator, and `ngrs-nx` CLI powered by 100% Rust `@ngrs/compiler` and Vite 8 (Rolldown).
+**First-class Nx Monorepo plugin, executors, and generators for Angular**, powered by 100% Rust [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) (`tsrs` + Rust `ngtsc` + Rust Ivy Linker + native `grass` SCSS) and **Vite 8 (Rolldown + Oxc + LightningCSS)**.
+
+- **11×–20.6× faster** Angular app & library builds (`nx build`, `nx affected -t build`)
+- **6×–12× faster** `nx serve` startup with **30–180ms** Component HMR
+- **40%–73% lower Peak RSS memory** — ideal for large Nx monorepos and CI runners
+- Full **APF library packaging** (`@ngrs/nx:package`) with secondary entry points
+- Native **Nx `createNodesV2` plugin** for automatic `cache: true` and `outputs` inference
+
+---
 
 ## Quick Setup (1 Command)
 
@@ -9,17 +17,67 @@ First-class **Nx Monorepo** plugin (`createNodesV2`), executors (`application`, 
 npx nx add @ngrs/nx
 
 # Option B: Direct zero-prompt CLI (works offline / behind corporate proxies)
-npm i -D @ngrs/nx vite@^8.3.8
+npm install -D @ngrs/nx vite@^8.3.8
 npx ngrs-nx init
 ```
 
-What `init` configures automatically (while preserving JSONC comments and existing `jsdom` or `happy-dom` test setups):
-- Pins `@ngrs/nx` in `devDependencies` and ensures `vite` (`^8.3.8`) is installed at workspace root.
-- Registers `@ngrs/nx/plugin` (`createNodesV2`) in `nx.json` for automatic `cache: true` and `outputs` inference (`nx affected`).
-- Migrates `nx.json` `targetDefaults` and all Angular `apps/**/project.json` + `libs/**/project.json` targets (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`), supporting `{projectRoot}`, `{workspaceRoot}`, `{projectName}` tokens and APF secondary entry points out of the box.
+Then run your standard Nx commands as usual:
 
-Optional flags for `npx nx g @ngrs/nx:init` / `npx ngrs-nx init`:
-- `--project <name>`: Migrate only a single Nx project.
-- `--migrate-karma`: Also migrate `@angular-devkit/build-angular:karma` targets to `@ngrs/nx:unit-test`.
-- `--migrate-jest`: Also migrate `@nx/jest:jest` targets on Angular projects to `@ngrs/nx:unit-test`.
-- `--no-plugin`: Skip adding `@ngrs/nx/plugin` to `nx.json`.
+```bash
+npx nx build my-app
+npx nx serve my-app
+npx nx test my-app
+npx nx affected -t build,test
+```
+
+---
+
+## What `init` Configures Automatically
+
+While preserving JSONC comments and existing `jsdom` or `happy-dom` setups:
+
+- Installs `@ngrs/nx` and `vite@^8.3.8` in workspace `devDependencies`.
+- Registers `@ngrs/nx/plugin` (`createNodesV2`) in `nx.json` for automatic `cache: true` and `outputs` inference.
+- Migrates `nx.json` `targetDefaults` and all Angular `apps/**/project.json` + `libs/**/project.json` targets (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`) with `{projectRoot}`, `{workspaceRoot}`, and `{projectName}` token support.
+
+### Optional Generator Flags
+
+```bash
+npx nx g @ngrs/nx:init --project my-app      # Migrate a single Nx project
+npx nx g @ngrs/nx:init --migrate-karma       # Migrate Karma targets to @ngrs/nx:unit-test (Vitest)
+npx nx g @ngrs/nx:init --migrate-jest        # Migrate Jest targets to @ngrs/nx:unit-test (Vitest)
+npx nx g @ngrs/nx:init --no-plugin           # Skip adding @ngrs/nx/plugin to nx.json
+```
+
+---
+
+## Available Executors
+
+| Executor | Replaces | Description |
+|---|---|---|
+| `@ngrs/nx:application` | `@angular/build:application`, `@nx/angular:application` | Direct native Rust Rolldown + `ngrs` AOT production & dev builds |
+| `@ngrs/nx:dev-server` | `@angular/build:dev-server`, `@nx/angular:dev-server` | Vite 8 dev-server with in-memory Rolldown bundling & Component HMR |
+| `@ngrs/nx:unit-test` | `@angular/build:unit-test`, `@nx/jest:jest` | Vitest + `happy-dom` / `jsdom` with V8 coverage |
+| `@ngrs/nx:package` | `@nx/angular:package`, `@nx/angular:ng-packagr-lite` | Fast Rust APF library builds with secondary entry points |
+| `@ngrs/nx:extract-i18n` | `@angular/build:extract-i18n` | Native Rust i18n message extraction |
+| `@ngrs/nx:browser` / `browser-esbuild` | Legacy browser builders | Drop-in compatibility aliases |
+
+---
+
+## Real-World Benchmarks (`@ngrs` vs `@angular/build`)
+
+| Benchmark Project | `@angular/build` (Warm) | **`@ngrs` (Warm)** | Speedup | Peak RSS (`ng` → **`ngrs`**) |
+|---|---:|---:|---:|---:|
+| **NgModule Enterprise** (620 comps, `SharedModule`, `ReactiveForms`, `RxJS`, SCSS) | 9.42s | **0.46s** | **20.6×** | 2,023 → **563 MiB** *(-72%)* |
+| **Standalone Mega-Enterprise** (2,000 comps, 200 lazy routes) | 16.97s | **0.86s** | **19.8×** | 1,736 → **1,046 MiB** *(-40%)* |
+| **Angular Material Enterprise** (600 comps, 19 Material modules, M3 SCSS, `moment`, `lodash`) | 15.46s | **1.13s** | **13.7×** | 2,690 → **915 MiB** *(-66%)* |
+
+---
+
+## Ecosystem
+
+- [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Angular CLI builders (`ng add @ngrs/build`)
+- [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Vite 8 & Vitest plugins
+- [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
+
+Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)

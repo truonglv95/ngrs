@@ -2790,9 +2790,23 @@ impl NgrsProgram {
                     mimalloc_tuning::purge_all_threads();
                 }
                 let mut diags = deduplicate_napi_diagnostics(&raw_diags, &*fs_dyn);
-                for pre in pre_emit_diags {
-                    if !diags.contains(&pre) {
-                        diags.push(pre);
+                if !pre_emit_diags.is_empty() {
+                    let mut seen: FxHashSet<(i32, String, Option<String>, Option<u32>, Option<u32>)> =
+                        diags
+                            .iter()
+                            .map(|d| (d.code, d.message.clone(), d.file.clone(), d.line, d.column))
+                            .collect();
+                    for pre in pre_emit_diags {
+                        let key = (
+                            pre.code,
+                            pre.message.clone(),
+                            pre.file.clone(),
+                            pre.line,
+                            pre.column,
+                        );
+                        if seen.insert(key) {
+                            diags.push(pre);
+                        }
                     }
                 }
                 let has_any_error = diags.iter().any(|d| d.category == "error");
@@ -3743,10 +3757,27 @@ impl NgrsProgram {
                 outputs
             };
             let mut diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
-            for sw in self.sass_warnings.lock().unwrap().values() {
-                for w in sw {
-                    if !diagnostics.contains(w) {
-                        diagnostics.push(w.clone());
+            {
+                let sw_guard = self.sass_warnings.lock().unwrap();
+                if !sw_guard.is_empty() {
+                    let mut seen: FxHashSet<(i32, String, Option<String>, Option<u32>, Option<u32>)> =
+                        diagnostics
+                            .iter()
+                            .map(|d| (d.code, d.message.clone(), d.file.clone(), d.line, d.column))
+                            .collect();
+                    for sw in sw_guard.values() {
+                        for w in sw {
+                            let key = (
+                                w.code,
+                                w.message.clone(),
+                                w.file.clone(),
+                                w.line,
+                                w.column,
+                            );
+                            if seen.insert(key) {
+                                diagnostics.push(w.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -3834,10 +3865,27 @@ impl NgrsProgram {
             .any(|d| d.category == NgDiagnosticCategory::Error);
         let exit_code = i32::from(has_any_error);
         let mut diagnostics = deduplicate_napi_diagnostics(&raw_diags, &*self.fs_dyn);
-        for sw in self.sass_warnings.lock().unwrap().values() {
-            for w in sw {
-                if !diagnostics.contains(w) {
-                    diagnostics.push(w.clone());
+        {
+            let sw_guard = self.sass_warnings.lock().unwrap();
+            if !sw_guard.is_empty() {
+                let mut seen: FxHashSet<(i32, String, Option<String>, Option<u32>, Option<u32>)> =
+                    diagnostics
+                        .iter()
+                        .map(|d| (d.code, d.message.clone(), d.file.clone(), d.line, d.column))
+                        .collect();
+                for sw in sw_guard.values() {
+                    for w in sw {
+                        let key = (
+                            w.code,
+                            w.message.clone(),
+                            w.file.clone(),
+                            w.line,
+                            w.column,
+                        );
+                        if seen.insert(key) {
+                            diagnostics.push(w.clone());
+                        }
+                    }
                 }
             }
         }

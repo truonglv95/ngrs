@@ -2,7 +2,7 @@
 //!
 //! Reference: `_submodules/angular/packages/compiler/src/render3/view/template.ts`
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::expression_parser::lexer::Lexer;
 use crate::expression_parser::parser::Parser;
@@ -14,7 +14,7 @@ use crate::render3::r3_template_transform::{Render3ParseOptions, html_ast_to_ren
 use crate::render3::view::i18n::meta::I18nMetaVisitor;
 use crate::schema::DomElementSchemaRegistry;
 use crate::template_parser::binding_parser::BindingParser;
-use crate::util::ParseError;
+use crate::util::{ParseError, ParseSourceFile};
 
 /// Default leading trivia characters stripped from source-map segments.
 pub const LEADING_TRIVIA_CHARS: &[char] = &[' ', '\n', '\r', '\t'];
@@ -34,6 +34,8 @@ pub struct ParseTemplateOptions {
     pub preserve_significant_whitespace: Option<bool>,
     /// Start and end point of the text to parse within the `source` string.
     pub range: Option<LexerRange>,
+    /// Optional pre-allocated shared [`ParseSourceFile`] (avoids cloning large host files per template).
+    pub source_file: Option<Arc<ParseSourceFile>>,
     /// Whether this text is stored in a JavaScript string with escape sequences.
     pub escaped_string: Option<bool>,
     /// Characters that should be considered as leading trivia.
@@ -98,6 +100,7 @@ pub fn parse_template(
     let tokenize_options = TokenizeOptions {
         tokenize_expansion_forms: Some(true),
         range: options.range,
+        source_file: options.source_file.clone(),
         escaped_string: options.escaped_string,
         i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus,
         leading_trivia_chars: Some(

@@ -20,7 +20,21 @@
 
 ## Performance Benchmarks (Apple M2, 16 GiB RAM — Angular `21.2.26`)
 
-Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmarks/run-benchmarks.mjs), raw data in [`benchmarks/results.json`](./benchmarks/results.json)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `mimalloc-safe` v3, `tsrs 7.1.0-beta.tsrs5`, `grass_compiler`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
+Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmarks/run-benchmarks.mjs), [`benchmarks/bench-dev-and-build.mjs`](./benchmarks/bench-dev-and-build.mjs), [`benchmarks/bench-ngmodule.mjs`](./benchmarks/bench-ngmodule.mjs), [`benchmarks/bench-material-enterprise.mjs`](./benchmarks/bench-material-enterprise.mjs)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `mimalloc-safe` v3, `tsrs 7.1.0-beta.tsrs9`, `grass_compiler`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
+
+### Enterprise CLI Production Build, Dev-Server & Component HMR (`@ngrs/build` vs `@angular/build`)
+
+| Enterprise Benchmark Workload | `@ngrs/build` (Rust + Vite 8) | `@angular/build` (Official) | Speedup | Peak RSS (`ngrs` vs Official) |
+| :--- | ---: | ---: | ---: | ---: |
+| **NgModule Prod Build** — 620 comps (`SharedModule`, `ReactiveForms`, `RxJS`, SCSS) | **0.46s** (`0.56s` cold) | 9.42s (`9.01s` cold) | **`20.63x`** (`16.10x` cold) | **563 MiB** vs 2,023 MiB (**`3.59x` lower**) |
+| **Standalone Prod Build** — 2,000 comps (200 lazy routes, ~260k LOC, SCSS) | **0.86s** (`1.21s` cold) | 16.97s (`18.16s` cold) | **`19.78x`** (`15.00x` cold) | **1,046 MiB** vs 1,736 MiB (**`1.66x` lower**) |
+| **Angular Material Prod Build** — 600 comps (19 `@angular/material` modules, M3 SCSS, `moment`, `lodash`) | **1.13s** (`1.41s` cold) | 15.46s (`15.31s` cold) | **`13.72x`** (`10.88x` cold) | **915 MiB** vs 2,690 MiB (**`2.94x` lower**) |
+| **NgModule Dev-Server Ready** — 620 comps (`ng serve`) | **1.33s–1.81s** | 9.36s | **`5.2x–7.0x`** | **1,109 MiB** vs 1,907 MiB (**`1.72x` lower**) |
+| **Standalone Dev-Server Ready** — 2,000 comps (`ng serve`) | **1.63s–1.87s** | 19.89s | **`10.6x–12.2x`** | **1,815 MiB** vs 2,649 MiB (**`1.46x` lower**) |
+| **Angular Material Dev-Server Ready** — 600 comps (`ng serve`) | **1.70s–1.98s** | 13.79s | **`7.0x–8.1x`** | **1,605 MiB** vs 2,671 MiB (**`1.66x` lower**) |
+| **Dev-Server Component HMR** (`.html` template edit across all 3 enterprise apps) | **31 ms – 180 ms** | 6.65s – 13.55s | **`75x–347x`** | Flat steady RSS (no spikes) |
+
+### Core Compiler, Linker & Incremental Rebuild Microbenchmarks
 
 | Benchmark Workload | `ngrs` (Rust, Multi-Core) | Official Angular (TS) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |

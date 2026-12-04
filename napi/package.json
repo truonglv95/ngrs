@@ -1,17 +1,24 @@
 {
   "name": "@ngrs/compiler",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "Native Rust Angular compiler, template type-checker, Sass preprocessor & Ivy linker N-API bindings",
   "main": "index.js",
   "types": "index.d.ts",
   "license": "MIT",
   "keywords": [
     "angular",
+    "angular-compiler",
+    "angular-rust",
     "compiler",
     "ngtsc",
     "ivy",
+    "ivy-linker",
+    "sass",
+    "scss",
     "rust",
-    "napi"
+    "napi",
+    "napi-rs",
+    "tsrs"
   ],
   "files": [
     "index.js",
@@ -32,14 +39,14 @@
     ]
   },
   "optionalDependencies": {
-    "@ngrs/darwin-arm64": "0.3.17",
-    "@ngrs/darwin-x64": "0.3.17",
-    "@ngrs/linux-arm64-gnu": "0.3.17",
-    "@ngrs/linux-arm64-musl": "0.3.17",
-    "@ngrs/linux-x64-gnu": "0.3.17",
-    "@ngrs/linux-x64-musl": "0.3.17",
-    "@ngrs/win32-arm64": "0.3.17",
-    "@ngrs/win32-x64": "0.3.17"
+    "@ngrs/darwin-arm64": "0.3.18",
+    "@ngrs/darwin-x64": "0.3.18",
+    "@ngrs/linux-arm64-gnu": "0.3.18",
+    "@ngrs/linux-arm64-musl": "0.3.18",
+    "@ngrs/linux-x64-gnu": "0.3.18",
+    "@ngrs/linux-x64-musl": "0.3.18",
+    "@ngrs/win32-arm64": "0.3.18",
+    "@ngrs/win32-x64": "0.3.18"
   },
   "scripts": {
     "build": "node ../scripts/build-napi.mjs --release",

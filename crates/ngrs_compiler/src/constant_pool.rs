@@ -168,6 +168,7 @@ pub struct ConstantPool {
     pub statements: Vec<Statement>,
     literals: IndexMap<String, FixupExpr>,
     shared_constants: IndexMap<String, Expression>,
+    shared_fn_buckets: FxHashMap<(bool, usize, u64), Vec<usize>>,
     claimed_names: FxHashMap<String, usize>,
     is_closure_compiler_enabled: bool,
 }
@@ -178,6 +179,7 @@ impl ConstantPool {
             statements: Vec::new(),
             literals: IndexMap::new(),
             shared_constants: IndexMap::new(),
+            shared_fn_buckets: FxHashMap::default(),
             claimed_names: FxHashMap::default(),
             is_closure_compiler_enabled,
         }
@@ -264,25 +266,66 @@ impl ConstantPool {
         prefix: &str,
         use_unique_name: bool,
     ) -> ReadVarExpr {
+        use std::hash::{Hash as _, Hasher as _};
         let is_arrow = matches!(&fn_expr, Expression::ArrowFunction(_));
-
-        for current in &self.statements {
-            if is_arrow
-                && let Statement::DeclareVar(decl) = current
-                && decl
-                    .value
-                    .as_ref()
-                    .is_some_and(|v| v.is_equivalent(&fn_expr))
-            {
-                return ReadVarExpr::new(&decl.name);
+        let (param_count, sig_hash) = match &fn_expr {
+            Expression::ArrowFunction(a) => {
+                let mut h = rustc_hash::FxHasher::default();
+                for p in &a.params {
+                    p.name.hash(&mut h);
+                }
+                match &a.body {
+                    crate::output::output_ast::ArrowFunctionBody::Expr(e) => {
+                        0u8.hash(&mut h);
+                        std::mem::discriminant(e.as_ref()).hash(&mut h);
+                    }
+                    crate::output::output_ast::ArrowFunctionBody::Statements(stmts) => {
+                        1u8.hash(&mut h);
+                        stmts.len().hash(&mut h);
+                        for s in stmts.iter().take(4) {
+                            std::mem::discriminant(s).hash(&mut h);
+                        }
+                    }
+                }
+                (a.params.len(), h.finish())
             }
+            Expression::Function(f) => {
+                let mut h = rustc_hash::FxHasher::default();
+                for p in &f.params {
+                    p.name.hash(&mut h);
+                }
+                f.statements.len().hash(&mut h);
+                for s in f.statements.iter().take(4) {
+                    std::mem::discriminant(s).hash(&mut h);
+                }
+                (f.params.len(), h.finish())
+            }
+            _ => (0, 0),
+        };
+        let bucket_key = (is_arrow, param_count, sig_hash);
 
-            if !is_arrow
-                && let Statement::DeclareFunction(decl) = current
-                && let Expression::Function(f) = &fn_expr
-                && f.is_equivalent_to_stmt(decl)
-            {
-                return ReadVarExpr::new(&decl.name);
+        if let Some(indices) = self.shared_fn_buckets.get(&bucket_key) {
+            for &idx in indices {
+                let Some(current) = self.statements.get(idx) else {
+                    continue;
+                };
+                if is_arrow
+                    && let Statement::DeclareVar(decl) = current
+                    && decl
+                        .value
+                        .as_ref()
+                        .is_some_and(|v| v.is_equivalent(&fn_expr))
+                {
+                    return ReadVarExpr::new(&decl.name);
+                }
+
+                if !is_arrow
+                    && let Statement::DeclareFunction(decl) = current
+                    && let Expression::Function(f) = &fn_expr
+                    && f.is_equivalent_to_stmt(decl)
+                {
+                    return ReadVarExpr::new(&decl.name);
+                }
             }
         }
 
@@ -298,7 +341,12 @@ impl ConstantPool {
             let span = fn_expr.source_span().cloned();
             Statement::DeclareVar(self.get_variable_declaration(&name, fn_expr, span))
         };
+        let stmt_idx = self.statements.len();
         self.statements.push(stmt);
+        self.shared_fn_buckets
+            .entry(bucket_key)
+            .or_default()
+            .push(stmt_idx);
         ReadVarExpr::new(name)
     }
 

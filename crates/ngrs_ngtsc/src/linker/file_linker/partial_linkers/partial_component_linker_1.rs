@@ -3,7 +3,10 @@
 //! 1:1 port of
 //! `@angular/compiler-cli/linker/src/file_linker/partial_linkers/partial_component_linker_1.ts`.
 
+use std::sync::Arc;
+
 use ngrs_compiler::ConstantPool;
+use ngrs_compiler::util::ParseSourceFile;
 use ngrs_compiler::core::{ChangeDetectionStrategy, ViewEncapsulation};
 use ngrs_compiler::ml_parser::lexer::LexerRange;
 use ngrs_compiler::output::output_ast::Expression;
@@ -29,8 +32,7 @@ use crate::file_system::AbsoluteFsPath;
 use crate::sourcemaps::SourceFile;
 
 struct TemplateInfo {
-    code: String,
-    source_url: String,
+    source_file: Arc<ParseSourceFile>,
     range: Range,
     is_escaped: bool,
 }
@@ -97,7 +99,7 @@ fn make_directive_metadata(
 pub struct PartialComponentLinkerVersion1 {
     get_source_file: GetSourceFileFn,
     source_url: AbsoluteFsPath,
-    code: String,
+    source_file: Arc<ParseSourceFile>,
     enable_css_var_namespacing: bool,
 }
 
@@ -107,10 +109,12 @@ impl PartialComponentLinkerVersion1 {
         source_url: AbsoluteFsPath,
         code: impl Into<String>,
     ) -> Self {
+        let code_str = code.into();
+        let source_file = Arc::new(ParseSourceFile::new(code_str, source_url.as_str().to_owned()));
         Self {
             get_source_file,
             source_url,
-            code: code.into(),
+            source_file,
             enable_css_var_namespacing: false,
         }
     }
@@ -151,8 +155,8 @@ impl PartialComponentLinkerVersion1 {
         };
 
         let template = parse_template(
-            &template_info.code,
-            &template_info.source_url,
+            &template_info.source_file.content,
+            &template_info.source_file.url,
             ParseTemplateOptions {
                 escaped_string: Some(template_info.is_escaped),
                 range: Some(LexerRange {
@@ -161,6 +165,7 @@ impl PartialComponentLinkerVersion1 {
                     start_col: template_info.range.start_col,
                     end_pos: template_info.range.end_pos,
                 }),
+                source_file: Some(Arc::clone(&template_info.source_file)),
                 enable_i18n_legacy_message_id_format: Some(false),
                 preserve_whitespaces: Some(preserve_whitespaces),
                 i18n_normalize_line_endings_in_icus: Some(is_inline),
@@ -227,7 +232,8 @@ impl PartialComponentLinkerVersion1 {
             }
         }
 
-        let mut base_meta = to_r3_directive_meta(meta_obj, &self.code, &self.source_url, version)?;
+        let mut base_meta =
+            to_r3_directive_meta(meta_obj, &self.source_file.content, &self.source_url, version)?;
         base_meta.legacy_optional_chaining = major < 22 && version != PLACEHOLDER_VERSION;
         base_meta.enable_css_var_namespacing = self.enable_css_var_namespacing;
 
@@ -375,8 +381,7 @@ impl PartialComponentLinkerVersion1 {
         let end_pos = template_contents.len();
 
         Some(TemplateInfo {
-            code: template_contents,
-            source_url: pos.file.into_string(),
+            source_file: Arc::new(ParseSourceFile::new(template_contents, pos.file.into_string())),
             range: Range {
                 start_pos: 0,
                 start_line: 0,
@@ -398,7 +403,8 @@ impl PartialComponentLinkerVersion1 {
             start_line,
             start_col,
         } = range;
-        let bytes = self.code.as_bytes();
+        let code = self.source_file.content.as_str();
+        let bytes = code.as_bytes();
         let valid_quotes = start_pos < bytes.len()
             && end_pos > start_pos
             && end_pos <= bytes.len()
@@ -406,9 +412,9 @@ impl PartialComponentLinkerVersion1 {
             && bytes[start_pos] == bytes[end_pos - 1];
 
         if !valid_quotes {
-            let clamped_end = end_pos.min(self.code.len());
+            let clamped_end = end_pos.min(code.len());
             let clamped_start = start_pos.min(clamped_end);
-            let snippet = &self.code[clamped_start..clamped_end];
+            let snippet = &code[clamped_start..clamped_end];
             return Err(FatalLinkerError::with_node(
                 template_node.expression,
                 format!("Expected the template string to be wrapped in quotes but got: {snippet}"),
@@ -416,8 +422,7 @@ impl PartialComponentLinkerVersion1 {
         }
 
         Ok(TemplateInfo {
-            code: self.code.clone(),
-            source_url: self.source_url.as_str().to_owned(),
+            source_file: Arc::clone(&self.source_file),
             range: Range {
                 start_pos: start_pos + 1,
                 end_pos: end_pos - 1,

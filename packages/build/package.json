@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/build",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/compiler and @ngrs/vite",
   "type": "module",
   "builders": "./builders.json",
@@ -52,8 +52,8 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/compiler": "0.3.17",
-    "@ngrs/vite": "0.3.17",
+    "@ngrs/compiler": "0.3.18",
+    "@ngrs/vite": "0.3.18",
     "jsonc-parser": "^3.3.1",
     "mrmime": "^2.0.1",
     "picomatch": "^4.0.2"
@@ -77,12 +77,23 @@
   "keywords": [
     "angular",
     "angular-cli",
+    "angular-build",
+    "angular-compiler",
+    "angular-rust",
+    "angular-vite",
+    "angular-hmr",
+    "angular-vitest",
     "builder",
+    "ngtsc",
+    "ivy",
     "vite",
     "rolldown",
+    "oxc",
     "vitest",
     "happy-dom",
-    "rust"
+    "jsdom",
+    "rust",
+    "tsrs"
   ],
   "publishConfig": {
     "access": "public"

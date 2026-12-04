@@ -610,6 +610,7 @@ export async function compileGlobalStyleBundle(
   }
 
   const parts = [];
+  let allInputsAlreadyMinified = bundle.files.length > 0 && Boolean(appOptions.optimization.styles.minify);
   for (const rawFile of bundle.files) {
     const absFile = resolvePolyfillImportSpecifier(
       rawFile,
@@ -892,12 +893,13 @@ export async function compileGlobalStyleBundle(
       }
       parts.push(compiledCss);
     } else {
+      allInputsAlreadyMinified = false;
       parts.push(await bundlePlainCssFile(absFile, appOptions, localLoadedFiles));
     }
   }
 
   let css = parts.join('\n');
-  if (appOptions.optimization.styles.minify && css.trim().length > 0) {
+  if (appOptions.optimization.styles.minify && !allInputsAlreadyMinified && css.trim().length > 0) {
     try {
       const lcss = loadLightningCss();
       if (lcss && typeof lcss.transform === 'function') {
@@ -907,16 +909,14 @@ export async function compileGlobalStyleBundle(
           minify: true,
         });
         css = Buffer.from(out.code).toString('utf8');
+      } else if (typeof nativeCompileSassString === 'function') {
+        css = nativeCompileSassString(css, null, true, false);
       } else {
         const { vite, isRolldownVite } = await loadViteAndPlugin();
         if (isRolldownVite) {
-          if (typeof nativeCompileSassString === 'function') {
-            css = nativeCompileSassString(css, null, true, false);
-          } else {
-            const sass = await loadDartSassFallback(appOptions.workspaceRoot);
-            if (sass) {
-              css = sass.compileString(css, { style: 'compressed' }).css;
-            }
+          const sass = await loadDartSassFallback(appOptions.workspaceRoot);
+          if (sass) {
+            css = sass.compileString(css, { style: 'compressed' }).css;
           }
         } else if (typeof vite.transformWithEsbuild === 'function') {
           const minified = await vite.transformWithEsbuild(css, `${bundle.name}.css`, {

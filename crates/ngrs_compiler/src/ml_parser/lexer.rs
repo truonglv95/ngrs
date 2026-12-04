@@ -86,6 +86,8 @@ pub struct TokenizeOptions {
     pub tokenize_let: Option<bool>,
     /// Custom interpolation delimiters (defaults to `{{` / `}}`).
     pub interpolation_config: Option<InterpolationConfig>,
+    /// Optional pre-allocated shared [`ParseSourceFile`] (avoids cloning large host files per template).
+    pub source_file: Option<Arc<ParseSourceFile>>,
 }
 
 /// Tokenize the given source text using the provided tag definition resolver.
@@ -95,7 +97,10 @@ pub fn tokenize(
     get_tag_definition: &dyn Fn(&str) -> &dyn TagDefinition,
     options: &TokenizeOptions,
 ) -> TokenizeResult {
-    let file = Arc::new(ParseSourceFile::new(source.to_string(), url.to_string()));
+    let file = options
+        .source_file
+        .clone()
+        .unwrap_or_else(|| Arc::new(ParseSourceFile::new(source.to_string(), url.to_string())));
     let mut tokenizer = Tokenizer::new(&file, get_tag_definition, options);
     tokenizer.tokenize();
     TokenizeResult::new(

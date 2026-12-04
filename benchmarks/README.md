@@ -37,6 +37,12 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
      - **`@angular/build`**: TypeScript `ngtsc` AOT + `sass` + `@babel/core` Linker + `esbuild`
    - Measures clean subprocess wall-clock build time (ms), Peak RSS memory (MiB), and emitted `dist/.../browser` JS/CSS raw & gzipped bundle sizes (kB).
 
+5. **Suite 5 — Enterprise Standalone, NgModule & Angular Material Dev-Server + Prod Build Suites**
+   - [`bench-dev-and-build.mjs`](./bench-dev-and-build.mjs) (`BENCH_COMPONENTS=500` or `2000`): Standalone SCSS apps up to 2,000 components / 200 lazy routes (~260k LOC).
+   - [`bench-ngmodule.mjs`](./bench-ngmodule.mjs): Legacy/Enterprise NgModule app with `SharedModule` (120 shared UI declarations/exports + `CommonModule`, `FormsModule`, `ReactiveFormsModule`, `RouterModule`) imported by 50 lazy Feature NgModules (620 components + `RxJS`).
+   - [`bench-material-enterprise.mjs`](./bench-material-enterprise.mjs): Heavy Angular Material Enterprise app with 19 `@angular/material` modules, `@angular/cdk`, Material M3 SCSS theme (`@use '@angular/material' as mat`), `moment`, `lodash`, `SharedModule`, and 50 lazy Feature NgModules (600 components).
+   - Measures Cold & Warm Production Build time, Dev-Server Ready time (`typeCheck=true`, `typeCheck=async`, `typeCheck=false`), OS Kernel Peak RSS (`/usr/bin/time -l`), Steady-State RSS, and Component HMR edit latency.
+
 ---
 
 ## Reproducing the Benchmarks
@@ -57,14 +63,19 @@ npm run build:napi
 npm --prefix benchmarks install --no-package-lock
 ```
 
-### 3. Run the Suite
+### 3. Run the Suites
 
 ```bash
-# Fast 1-iteration smoke/verification run across all 4 suites
+# Fast 1-iteration smoke/verification run across Suites 1–4
 node benchmarks/run-benchmarks.mjs --quick
 
-# Full benchmark run (warmup + 5–10 measured iterations; writes benchmarks/results.json)
+# Full Suites 1–4 run (warmup + 5–10 measured iterations; writes benchmarks/results.json)
 node benchmarks/run-benchmarks.mjs
+
+# Suite 5: Enterprise Dev-Server + Prod Build head-to-head benchmarks
+BENCH_COMPONENTS=2000 node benchmarks/bench-dev-and-build.mjs
+node benchmarks/bench-ngmodule.mjs
+node benchmarks/bench-material-enterprise.mjs
 ```
 
 Machine-readable results (system specs, tool versions, per-iteration samples, median/min/max latencies, Peak RSS MiB, and bundle sizes) are written to [`results.json`](./results.json).
