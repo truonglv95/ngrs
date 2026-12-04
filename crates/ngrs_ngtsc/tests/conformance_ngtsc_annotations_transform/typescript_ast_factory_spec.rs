@@ -1041,20 +1041,20 @@ fn set_source_map_range_should_attach_the_source_map_range_to_the_given_node() {
 
     factory.set_source_map_range(
         expr,
-        Some(SourceMapRange {
-            start: SourceMapLocation {
+        Some(SourceMapRange::new(
+            "original.ts",
+            "-****\n*****\n****",
+            SourceMapLocation {
                 line: 0,
                 column: 1,
                 offset: 1,
             },
-            end: SourceMapLocation {
+            SourceMapLocation {
                 line: 2,
                 column: 3,
                 offset: 15,
             },
-            content: "-****\n*****\n****".to_owned(),
-            url: "original.ts".to_owned(),
-        }),
+        )),
     );
 
     let range = factory

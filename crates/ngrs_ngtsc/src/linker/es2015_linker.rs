@@ -454,10 +454,10 @@ fn link_file_internal(
     let sf = parse_source_file(parse_opts, code, script_kind);
 
     let emit_context = new_emit_context();
-    let ast_factory = Rc::new(RefCell::new(TypeScriptAstFactory::with_emit_context(
-        options.annotate_for_closure_compiler,
-        emit_context,
-    )));
+    let ast_factory = Rc::new(RefCell::new(
+        TypeScriptAstFactory::with_emit_context(options.annotate_for_closure_compiler, emit_context)
+            .with_record_source_maps(options.source_mapping.unwrap_or(true)),
+    ));
     let ast_host = Rc::new(TypeScriptAstHost::with_source_text(code));
 
     let mut partial_opts = options.partial_linker_options();
@@ -569,11 +569,14 @@ fn link_file_internal(
         .borrow()
         .external_source_ranges()
         .iter()
-        .filter(|(_, r)| r.url != source_url.as_str())
+        .filter(|(_, r)| r.url() != source_url.as_str())
         .map(|(&node, r)| {
             (
                 node,
-                P::new(ExternalSourceMapSource::new(r.url.clone(), r.content.clone())),
+                P::new(ExternalSourceMapSource::new(
+                    r.url().to_owned(),
+                    r.content().to_owned(),
+                )),
             )
         })
         .collect();

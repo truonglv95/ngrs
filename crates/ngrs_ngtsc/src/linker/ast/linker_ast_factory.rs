@@ -222,7 +222,7 @@ impl LinkerAstFactory {
         let Some(r) = range else {
             return node;
         };
-        let filename = (r.url != self.source_path).then(|| r.url.clone());
+        let filename = (r.url() != self.source_path).then(|| r.url().to_owned());
         self.locations.insert(
             node,
             LinkerSourceMapLocation {

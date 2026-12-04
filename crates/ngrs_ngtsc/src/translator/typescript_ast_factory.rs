@@ -521,6 +521,7 @@ pub struct AttachedSourceMapRange {
 /// `@angular/compiler-cli/src/ngtsc/translator/src/typescript_ast_factory.ts`.
 pub struct TypeScriptAstFactory {
     annotate_for_closure_compiler: bool,
+    record_source_maps: bool,
     emit_context: P<EmitContext>,
     external_source_ranges: FxHashMap<P<Node>, SourceMapRange>,
     external_source_files: FxHashMap<String, Arc<ExternalSourceMapSource>>,
@@ -549,11 +550,20 @@ impl TypeScriptAstFactory {
     ) -> Self {
         Self {
             annotate_for_closure_compiler,
+            record_source_maps: true,
             emit_context,
             external_source_ranges: FxHashMap::default(),
             external_source_files: FxHashMap::default(),
             attached_source_map_ranges: FxHashMap::default(),
         }
+    }
+
+    /// Controls whether `set_source_map_range` records per-node source-map metadata (can be
+    /// disabled when `sourceMapping: false` to avoid unnecessary map allocations).
+    #[must_use]
+    pub const fn with_record_source_maps(mut self, enabled: bool) -> Self {
+        self.record_source_maps = enabled;
+        self
     }
 
     /// Returns the [`EmitContext`] used by this factory.
@@ -608,20 +618,25 @@ impl TypeScriptAstFactory {
         node: P<Node>,
         source_map_range: Option<SourceMapRange>,
     ) -> P<Node> {
+        if !self.record_source_maps {
+            return node;
+        }
         let Some(range) = source_map_range else {
             return node;
         };
-        let source = self
-            .external_source_files
-            .entry(range.url.clone())
-            .or_insert_with(|| {
-                Arc::new(ExternalSourceMapSource::new(
-                    range.url.clone(),
-                    range.content.clone(),
-                ))
-            })
-            .clone();
-        if !range.url.is_empty() {
+        let url = range.url();
+        let source = if let Some(existing) = self.external_source_files.get(url) {
+            Arc::clone(existing)
+        } else {
+            let created = Arc::new(ExternalSourceMapSource::new(
+                url.to_owned(),
+                range.content().to_owned(),
+            ));
+            self.external_source_files
+                .insert(url.to_owned(), Arc::clone(&created));
+            created
+        };
+        if !url.is_empty() {
             let ext_clone = Arc::clone(&source);
             RECORDED_EXTERNAL_SOURCES.with(|slot| {
                 slot.borrow_mut().insert(node, ext_clone);

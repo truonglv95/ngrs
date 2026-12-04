@@ -2,11 +2,13 @@
 //!
 //! Port of `@angular/compiler-cli/src/ngtsc/translator/src/api/ast_factory.ts`.
 
+use std::sync::Arc;
+
 use ngrs_compiler::output::output_ast::{
     BinaryOperator as OutputBinaryOperator, CookedRawString, LeadingComment, LiteralValue,
     UnaryOperator as OutputUnaryOperator,
 };
-use ngrs_compiler::util::ParseSourceSpan;
+use ngrs_compiler::util::{ParseSourceFile, ParseSourceSpan};
 
 /// Variable declaration keyword (`const`, `let`, or `var`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,13 +271,38 @@ pub struct SourceMapLocation {
 /// Original source-map range of a node created by [`AstFactory`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceMapRange {
-    pub url: String,
-    pub content: String,
+    pub file: Arc<ParseSourceFile>,
     pub start: SourceMapLocation,
     pub end: SourceMapLocation,
 }
 
 impl SourceMapRange {
+    /// Creates a [`SourceMapRange`] from owned `url` and `content` strings.
+    pub fn new(
+        url: impl Into<String>,
+        content: impl Into<String>,
+        start: SourceMapLocation,
+        end: SourceMapLocation,
+    ) -> Self {
+        Self {
+            file: Arc::new(ParseSourceFile::new(content, url)),
+            start,
+            end,
+        }
+    }
+
+    /// Original source URL.
+    #[inline]
+    pub fn url(&self) -> &str {
+        &self.file.url
+    }
+
+    /// Original source content.
+    #[inline]
+    pub fn content(&self) -> &str {
+        &self.file.content
+    }
+
     /// Converts an Output AST [`ParseSourceSpan`] into a [`SourceMapRange`], returning `None` if
     /// `span` is `None` or has an empty file URL.
     ///
@@ -286,8 +313,7 @@ impl SourceMapRange {
             return None;
         }
         Some(Self {
-            url: span.start.file.url.clone(),
-            content: span.start.file.content.clone(),
+            file: Arc::clone(&span.start.file),
             start: SourceMapLocation {
                 offset: span.start.offset,
                 line: span.start.line as usize,
