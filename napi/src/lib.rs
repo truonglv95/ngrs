@@ -1054,6 +1054,22 @@ pub fn link_file_async(
     })
 }
 
+/// Dedicated Rayon thread pool for Partial-Ivy `link_files` batches so cold-build linking NEVER
+/// contends with `tc_prog` type-checking running on `ngrs_ngtsc::worker_pool()`.
+fn linker_worker_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("ngrs-linker-{i}"))
+            .build()
+            .expect("failed to build ngrs linker thread pool")
+    })
+}
+
 /// Links a batch of `.js`/`.mjs` files in parallel across all CPU cores via Rayon using
 /// Longest-Processing-Time-First (`LPT`) work-stealing (`with_max_len(1)`) while preserving input order.
 #[napi]
@@ -1071,7 +1087,7 @@ pub fn link_files(
     }
     let mut indexed: Vec<(usize, VirtualFile)> = files.into_iter().enumerate().collect();
     indexed.sort_unstable_by(|a, b| b.1.content.len().cmp(&a.1.content.len()));
-    let mut ordered_results: Vec<(usize, LinkResult)> = ngrs_ngtsc::worker_pool().install(|| {
+    let mut ordered_results: Vec<(usize, LinkResult)> = linker_worker_pool().install(|| {
         indexed
             .into_par_iter()
             .with_max_len(1)

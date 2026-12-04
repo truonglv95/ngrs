@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/build",
-  "version": "0.3.15",
+  "version": "0.3.16",
   "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/compiler and @ngrs/vite",
   "type": "module",
   "builders": "./builders.json",
@@ -52,8 +52,8 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/compiler": "0.3.15",
-    "@ngrs/vite": "0.3.15",
+    "@ngrs/compiler": "0.3.16",
+    "@ngrs/vite": "0.3.16",
     "jsonc-parser": "^3.3.1",
     "mrmime": "^2.0.1",
     "picomatch": "^4.0.2"

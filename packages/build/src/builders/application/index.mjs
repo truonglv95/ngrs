@@ -1398,6 +1398,20 @@ async function executeDirectRolldownBrowserBuild({
 
   const linkerCacheDir = path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-linker');
   const linkerCacheDirExists = fs.existsSync(linkerCacheDir);
+  const linkerStatIndexPath = path.join(linkerCacheDir, 'stat-index.json');
+  /** @type {Record<string, { mtimeMs: number, size: number, key: string }>} */
+  let linkerStatIndex = {};
+  if (linkerCacheDirExists) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(linkerStatIndexPath, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        linkerStatIndex = parsed;
+      }
+    } catch {
+      linkerStatIndex = {};
+    }
+  }
+  let linkerStatIndexDirty = false;
   // Start background TypeScript + Angular template type-checking immediately so it overlaps
   // across BOTH `rolldown()` scanning/linking AND `bundle.write()` rendering/minifying!
   opened.startDeferredTypecheck();
@@ -1407,9 +1421,9 @@ async function executeDirectRolldownBrowserBuild({
   let linkerCacheHits = 0;
   let linkerRayonRuns = 0;
   let linkerTotalMs = 0;
-  let tBeforeRolldownScan = 0;
-  let tAfterRolldownScan = 0;
-  let tBeforeBundleWrite = 0;
+  let tBuildStart = 0;
+  let tBuildEnd = 0;
+  let tRenderStart = 0;
 
   const polyfillImports = appOptions.polyfills.map((spec) =>
     resolvePolyfillImportSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
@@ -1440,7 +1454,6 @@ async function executeDirectRolldownBrowserBuild({
 
   let bundle = null;
   try {
-    if (timingEnabled) tBeforeRolldownScan = performance.now();
     bundle = await rolldownMod.rolldown({
       cwd: appOptions.workspaceRoot,
       input: entryInputs,
@@ -1510,7 +1523,14 @@ async function executeDirectRolldownBrowserBuild({
               return { code: mod.code, map: mod.map };
             },
           },
+          buildStart() {
+            if (timingEnabled) tBuildStart = performance.now();
+          },
+          buildEnd() {
+            if (timingEnabled) tBuildEnd = performance.now();
+          },
           renderStart() {
+            if (timingEnabled) tRenderStart = performance.now();
             if (pendingDeferredTypecheck) {
               opened.startDeferredTypecheck();
             }
@@ -1523,7 +1543,7 @@ async function executeDirectRolldownBrowserBuild({
               if (timingEnabled) {
                 const tNow = performance.now();
                 console.error(
-                  `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownScan=${Math.round(tAfterRolldownScan - tBeforeRolldownScan)}ms ivyLinker=${Math.round(linkerTotalMs)}ms(calls=${linkerCalls},hits=${linkerCacheHits},linked=${linkerRayonRuns}) rolldownRenderMinify=${Math.round(tTcWaitStart - tBeforeBundleWrite)}ms typecheckTailWait=${Math.round(tNow - tTcWaitStart)}ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
+                  `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownScan=${Math.round(tBuildEnd - tBuildStart)}ms ivyLinker=${Math.round(linkerTotalMs)}ms(calls=${linkerCalls},hits=${linkerCacheHits},linked=${linkerRayonRuns}) rolldownRenderMinify=${Math.round(tTcWaitStart - tRenderStart)}ms typecheckTailWait=${Math.round(tNow - tTcWaitStart)}ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
                 );
               }
               if (typeof purgeMemory === 'function') {
@@ -1536,7 +1556,7 @@ async function executeDirectRolldownBrowserBuild({
             } else if (timingEnabled) {
               const tNow = performance.now();
               console.error(
-                `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownScan=${Math.round(tAfterRolldownScan - tBeforeRolldownScan)}ms ivyLinker=${Math.round(linkerTotalMs)}ms(calls=${linkerCalls},hits=${linkerCacheHits},linked=${linkerRayonRuns}) rolldownRenderMinify=${Math.round(tNow - tBeforeBundleWrite)}ms typecheckTailWait=0ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
+                `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownScan=${Math.round(tBuildEnd - tBuildStart)}ms ivyLinker=${Math.round(linkerTotalMs)}ms(calls=${linkerCalls},hits=${linkerCacheHits},linked=${linkerRayonRuns}) rolldownRenderMinify=${Math.round(tNow - tRenderStart)}ms typecheckTailWait=0ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
               );
             }
           },
@@ -1573,21 +1593,42 @@ async function executeDirectRolldownBrowserBuild({
                 return null;
               }
 
+              const wantLinkerSourceMap = isNodeModules
+                ? Boolean(appOptions.sourceMap.vendor)
+                : enableSourceMap;
               const linkOpts = {
-                sourceMapping: enableSourceMap,
+                sourceMapping: wantLinkerSourceMap,
                 linkerJitMode,
                 unknownDeclarationVersionHandling: 'error',
                 optimizeForBundling,
                 enableCssVarNamespacing,
               };
-              const cachePrefix = `${COMPILER_CACHE_VERSION}|${enableSourceMap ? 1 : 0}|${linkerJitMode ? 1 : 0}|error|${optimizeForBundling ? 1 : 0}|${enableCssVarNamespacing ? 1 : 0}|`;
-              const cacheKey = isNodeModules ? fastSha1Hex(cachePrefix, code) : '';
+              const cachePrefix = `${COMPILER_CACHE_VERSION}|${wantLinkerSourceMap ? 1 : 0}|${linkerJitMode ? 1 : 0}|error|${optimizeForBundling ? 1 : 0}|${enableCssVarNamespacing ? 1 : 0}|`;
+              const statIndexKey = isNodeModules ? `${cachePrefix}${cleanId}` : '';
+              let fileStat = null;
+              let cacheKey = '';
+              if (isNodeModules) {
+                const statEntry = linkerStatIndex[statIndexKey];
+                if (statEntry) {
+                  try {
+                    fileStat = fs.statSync(cleanId);
+                    if (fileStat.mtimeMs === statEntry.mtimeMs && fileStat.size === statEntry.size) {
+                      cacheKey = statEntry.key;
+                    }
+                  } catch {
+                    fileStat = null;
+                  }
+                }
+                if (!cacheKey) {
+                  cacheKey = fastSha1Hex(cachePrefix, code);
+                }
+              }
 
               if (cacheKey) {
                 let cached = directLinkerMemoryCache.get(cacheKey) ?? null;
                 if (!cached && linkerCacheDirExists) {
                   try {
-                    if (!enableSourceMap) {
+                    if (!wantLinkerSourceMap) {
                       const cachedCode = fs.readFileSync(
                         path.join(linkerCacheDir, `${cacheKey}.js`),
                         'utf8',
@@ -1617,7 +1658,7 @@ async function executeDirectRolldownBrowserBuild({
                   }
                   return {
                     code: cached.code,
-                    map: enableSourceMap && cached.sourceMap ? cached.sourceMap : null,
+                    map: wantLinkerSourceMap && cached.sourceMap ? cached.sourceMap : null,
                   };
                 }
               }
@@ -1645,18 +1686,31 @@ async function executeDirectRolldownBrowserBuild({
                 if (cacheKey && (!result.diagnostics || result.diagnostics.length === 0)) {
                   const entry = {
                     code: result.code,
-                    sourceMap: enableSourceMap ? (result.sourceMap ?? null) : null,
+                    sourceMap: wantLinkerSourceMap ? (result.sourceMap ?? null) : null,
                   };
                   directLinkerMemoryCache.set(cacheKey, entry);
                   pendingLinkerCacheWrites.push({
                     key: cacheKey,
                     entry,
-                    sourceMapping: enableSourceMap,
+                    sourceMapping: wantLinkerSourceMap,
                   });
+                  if (statIndexKey) {
+                    try {
+                      const st = fileStat || fs.statSync(cleanId);
+                      linkerStatIndex[statIndexKey] = {
+                        mtimeMs: st.mtimeMs,
+                        size: st.size,
+                        key: cacheKey,
+                      };
+                      linkerStatIndexDirty = true;
+                    } catch {
+                      // Best-effort stat index
+                    }
+                  }
                 }
                 return {
                   code: result.code,
-                  map: enableSourceMap && result.sourceMap ? result.sourceMap : null,
+                  map: wantLinkerSourceMap && result.sourceMap ? result.sourceMap : null,
                 };
               })();
             },
@@ -1665,24 +1719,10 @@ async function executeDirectRolldownBrowserBuild({
       ],
     });
 
-    if (timingEnabled) {
-      tAfterRolldownScan = performance.now();
-      tBeforeBundleWrite = tAfterRolldownScan;
-    }
-
-    const minifyEnv = process.env.NGRS_MINIFY;
-    const resolvedMinify = !appOptions.optimization.scripts
-      ? false
-      : minifyEnv === 'fast'
-        ? { compress: false, mangle: true }
-        : minifyEnv === 'dce'
-          ? 'dce-only'
-          : true;
-
     const writeOut = await bundle.write({
       dir: browserOutDir,
       format: 'es',
-      minify: resolvedMinify,
+      minify: Boolean(appOptions.optimization.scripts),
       sourcemap: appOptions.sourceMap.scripts
         ? appOptions.sourceMap.hidden
           ? 'hidden'
@@ -1693,16 +1733,19 @@ async function executeDirectRolldownBrowserBuild({
       assetFileNames: browserBundlerOptions.output.assetFileNames,
     });
 
-    if (pendingLinkerCacheWrites.length > 0) {
+    if (pendingLinkerCacheWrites.length > 0 || linkerStatIndexDirty) {
       try {
         await mkdir(linkerCacheDir, { recursive: true });
-        await Promise.all(
-          pendingLinkerCacheWrites.map(({ key, entry, sourceMapping }) =>
+        await Promise.all([
+          ...pendingLinkerCacheWrites.map(({ key, entry, sourceMapping }) =>
             sourceMapping
               ? writeFile(path.join(linkerCacheDir, `${key}.json`), JSON.stringify(entry), 'utf8')
               : writeFile(path.join(linkerCacheDir, `${key}.js`), entry.code, 'utf8'),
           ),
-        );
+          ...(linkerStatIndexDirty
+            ? [writeFile(linkerStatIndexPath, JSON.stringify(linkerStatIndex), 'utf8')]
+            : []),
+        ]);
       } catch {
         // Ignore read-only cache dir errors
       }
