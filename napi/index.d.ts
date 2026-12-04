@@ -326,6 +326,9 @@ export interface NgrsProgramOptions {
   silenceSassDeprecations?: Array<string>
   enableCssVarNamespacing?: boolean
   skipTypecheck?: boolean
+  checkers?: number
+  maxMemory?: string
+  fast?: boolean
 }
 
 /** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */

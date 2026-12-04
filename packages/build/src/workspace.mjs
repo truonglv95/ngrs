@@ -884,6 +884,18 @@ export function normalizeApplicationOptions(
     preserveSymlinks:
       rawOptions.preserveSymlinks ?? process.execArgv.includes('--preserve-symlinks'),
     extractLicenses: Boolean(rawOptions.extractLicenses ?? true),
+    fast:
+      rawOptions.fast !== undefined
+        ? Boolean(rawOptions.fast)
+        : process.env.NGRS_FAST === '1' || process.env.NGRS_FAST === 'true',
+    checkers:
+      typeof rawOptions.checkers === 'number' && rawOptions.checkers > 0
+        ? Math.floor(rawOptions.checkers)
+        : undefined,
+    maxMemory:
+      typeof rawOptions.maxMemory === 'string' && rawOptions.maxMemory.trim().length > 0
+        ? rawOptions.maxMemory.trim()
+        : undefined,
     statsJson: Boolean(rawOptions.statsJson ?? false),
     watch: Boolean(rawOptions.watch ?? false),
     poll: rawOptions.poll,
@@ -957,10 +969,30 @@ export function normalizeDevServerOptions(
     define: rawServeOptions.define ? { ...rawServeOptions.define } : undefined,
     prebundle: rawServeOptions.prebundle ?? true,
     bundle: Boolean(rawServeOptions.bundle ?? true),
-    typeCheck:
-      rawServeOptions.typeCheck !== undefined
-        ? Boolean(rawServeOptions.typeCheck)
-        : process.env.NG_BUILD_TYPE_CHECK !== '0' && process.env.NGRS_TYPECHECK !== '0',
+    typeCheck: (() => {
+      const raw = rawServeOptions.typeCheck;
+      if (raw === 'async') return 'async';
+      if (raw !== undefined) return Boolean(raw);
+      if (process.env.NG_BUILD_TYPE_CHECK === '0' || process.env.NGRS_TYPECHECK === '0') {
+        return false;
+      }
+      if (process.env.NGRS_TYPECHECK === 'async') {
+        return 'async';
+      }
+      return true;
+    })(),
+    checkers:
+      typeof rawServeOptions.checkers === 'number' && rawServeOptions.checkers > 0
+        ? Math.floor(rawServeOptions.checkers)
+        : undefined,
+    maxMemory:
+      typeof rawServeOptions.maxMemory === 'string' && rawServeOptions.maxMemory.trim().length > 0
+        ? rawServeOptions.maxMemory.trim()
+        : undefined,
+    fast:
+      rawServeOptions.fast !== undefined
+        ? Boolean(rawServeOptions.fast)
+        : process.env.NGRS_FAST === '1' || process.env.NGRS_FAST === 'true',
     watch: rawServeOptions.watch ?? true,
     poll: rawServeOptions.poll,
     verbose: Boolean(rawServeOptions.verbose ?? false),

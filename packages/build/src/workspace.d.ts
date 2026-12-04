@@ -153,7 +153,10 @@ export interface NormalizedDevServerOptions {
   define?: Record<string, string>;
   prebundle: boolean | { include?: string[]; exclude?: string[] };
   bundle?: boolean;
-  typeCheck?: boolean;
+  typeCheck?: boolean | 'async';
+  checkers?: number;
+  maxMemory?: string;
+  fast?: boolean;
   watch: boolean;
   poll?: number;
   verbose: boolean;

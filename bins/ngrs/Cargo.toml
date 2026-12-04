@@ -1,6 +1,6 @@
 [package]
 name = "ngrs"
-version = "0.3.13"
+version = "0.3.14"
 description = "Angular compiler CLI in Rust"
 authors.workspace = true
 repository.workspace = true

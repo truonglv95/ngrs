@@ -369,6 +369,8 @@ impl NgCompilerHost {
         prog_opts.single_threaded = ts_options.single_threaded;
         prog_opts.canonical_diagnostics = false;
         prog_opts.checker_regions = true;
+        prog_opts.checker_diagnostic_regions = true;
+        prog_opts.reuse_synthetic_imports = true;
         let prog = tsrs_compiler::new_program(prog_opts);
         self.clear_prior_shim_program();
         prog

@@ -37,6 +37,7 @@ const {
   compileSassString: nativeCompileSassString,
   compileSassWithDeps,
   bundleGlobalStyle: nativeBundleGlobalStyle,
+  purgeMemory,
   version: getCompilerVersion,
 } = localRequire('@ngrs/compiler');
 
@@ -646,44 +647,111 @@ export async function compileGlobalStyleBundle(
       ) {
         try {
           if (typeof compileSassWithDeps === 'function') {
-            const nativeRes = compileSassWithDeps(
-              absFile,
-              sassLoadPaths,
-              Boolean(appOptions.optimization.styles.minify),
-            );
-            compiledCss = nativeRes.css;
-            if (Array.isArray(nativeRes.loadedFiles)) {
-              for (const lf of nativeRes.loadedFiles) {
-                localLoadedFiles.add(lf);
+            const minifyFlag = Boolean(appOptions.optimization.styles.minify);
+            const globalSassCacheDir = appOptions.workspaceRoot
+              ? path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-global-sass-v1')
+              : null;
+            const globalSassCacheFile = globalSassCacheDir
+              ? path.join(
+                  globalSassCacheDir,
+                  `${createHash('sha256')
+                    .update(
+                      JSON.stringify([
+                        absFile,
+                        sassLoadPaths,
+                        minifyFlag,
+                        sassCustomOpts?.silenceDeprecations || null,
+                      ]),
+                    )
+                    .digest('hex')
+                    .slice(0, 32)}.json`,
+                )
+              : null;
+            let cacheHit = false;
+            if (globalSassCacheFile && fs.existsSync(globalSassCacheFile)) {
+              try {
+                const cached = JSON.parse(fs.readFileSync(globalSassCacheFile, 'utf8'));
+                if (
+                  cached &&
+                  typeof cached.css === 'string' &&
+                  Array.isArray(cached.deps) &&
+                  cached.deps.length > 0 &&
+                  cached.deps.every(([depPath, savedMtime, savedSize]) => {
+                    try {
+                      const st = fs.statSync(depPath);
+                      return st.mtimeMs === savedMtime && st.size === savedSize;
+                    } catch {
+                      return false;
+                    }
+                  })
+                ) {
+                  compiledCss = cached.css;
+                  for (const [depPath] of cached.deps) {
+                    localLoadedFiles.add(depPath);
+                  }
+                  cacheHit = true;
+                }
+              } catch {
+                // Fall through to live compilation on corrupted cache entry
               }
             }
-            if (Array.isArray(nativeRes.warnings) && nativeRes.warnings.length > 0) {
-              const silenced = Array.isArray(sassCustomOpts?.silenceDeprecations)
-                ? new Set(sassCustomOpts.silenceDeprecations.map(String))
-                : null;
-              const filteredWarnings = silenced
-                ? nativeRes.warnings.filter((w) => {
-                    const noteText =
-                      w.relatedInformation?.[0]?.message ||
-                      w.related_information?.[0]?.message ||
-                      '';
-                    if (
-                      (silenced.has('global-builtin') || silenced.has('import')) &&
-                      noteText.includes('Global built-in functions are deprecated')
-                    ) {
-                      return false;
-                    }
-                    if (
-                      silenced.has('color-functions') &&
-                      noteText.includes('https://sass-lang.com/d/color-functions')
-                    ) {
-                      return false;
-                    }
-                    return true;
-                  })
-                : nativeRes.warnings;
-              if (filteredWarnings.length > 0) {
-                onStyleDiagnostics?.(filteredWarnings);
+            if (!cacheHit) {
+              const nativeRes = compileSassWithDeps(absFile, sassLoadPaths, minifyFlag);
+              compiledCss = nativeRes.css;
+              const depPaths = new Set([absFile]);
+              if (Array.isArray(nativeRes.loadedFiles)) {
+                for (const lf of nativeRes.loadedFiles) {
+                  localLoadedFiles.add(lf);
+                  depPaths.add(lf);
+                }
+              }
+              let hasVisibleWarnings = false;
+              if (Array.isArray(nativeRes.warnings) && nativeRes.warnings.length > 0) {
+                const silenced = Array.isArray(sassCustomOpts?.silenceDeprecations)
+                  ? new Set(sassCustomOpts.silenceDeprecations.map(String))
+                  : null;
+                const filteredWarnings = silenced
+                  ? nativeRes.warnings.filter((w) => {
+                      const noteText =
+                        w.relatedInformation?.[0]?.message ||
+                        w.related_information?.[0]?.message ||
+                        '';
+                      if (
+                        (silenced.has('global-builtin') || silenced.has('import')) &&
+                        noteText.includes('Global built-in functions are deprecated')
+                      ) {
+                        return false;
+                      }
+                      if (
+                        silenced.has('color-functions') &&
+                        noteText.includes('https://sass-lang.com/d/color-functions')
+                      ) {
+                        return false;
+                      }
+                      return true;
+                    })
+                  : nativeRes.warnings;
+                if (filteredWarnings.length > 0) {
+                  hasVisibleWarnings = true;
+                  onStyleDiagnostics?.(filteredWarnings);
+                }
+              }
+              if (!hasVisibleWarnings && globalSassCacheFile && globalSassCacheDir) {
+                try {
+                  const deps = [];
+                  for (const dp of depPaths) {
+                    const st = fs.statSync(dp);
+                    deps.push([dp, st.mtimeMs, st.size]);
+                  }
+                  fs.mkdirSync(globalSassCacheDir, { recursive: true });
+                  fs.writeFileSync(
+                    globalSassCacheFile,
+                    JSON.stringify({ css: compiledCss, deps }),
+                    'utf8',
+                  );
+                } catch {
+                  // Best-effort persistent disk cache
+                }
               }
             }
           } else {
@@ -1257,15 +1325,19 @@ async function executeDirectRolldownBrowserBuild({
   const enableCssVarNamespacing = detectWorkspaceCssVarNamespacing(appOptions.workspaceRoot);
   const includePaths = programOpts.styleIncludePaths || [];
 
+  const timingEnabled = process.env.NGRS_TIMING === '1';
+  const t0 = timingEnabled ? performance.now() : 0;
   const opened = await (
     prewarmedCompilerPromise ??
     Promise.resolve().then(() => NgrsProgram.open(resolvedTsconfig, programOpts))
   );
+  const tOpenDone = timingEnabled ? performance.now() : 0;
 
   // Handle custom JS Sass callbacks or external `.scss` fallback if needed
   const fallbackScss = !hasCustomJsSass
     ? opened.getUncompiledExternalSassFiles?.() || []
     : (opened.getAllResources?.() || []).filter((r) => /\.(?:scss|sass)$/i.test(r));
+  let tFallbackDone = tOpenDone;
   if (fallbackScss.length > 0) {
     const sassOverrides = [];
     for (const rawStylePath of fallbackScss) {
@@ -1299,6 +1371,7 @@ async function executeDirectRolldownBrowserBuild({
       opened.setResourceOverrides(sassOverrides);
       opened.rebuild(sassOverrides.map((o) => o.path));
     }
+    if (timingEnabled) tFallbackDone = performance.now();
   }
 
   if (hasComponentStyleBudget) {
@@ -1426,11 +1499,7 @@ async function executeDirectRolldownBrowserBuild({
               if (!enableSourceMap || !mod.map) {
                 return { code: mod.code, map: null };
               }
-              try {
-                return { code: mod.code, map: JSON.parse(mod.map) };
-              } catch {
-                return { code: mod.code, map: null };
-              }
+              return { code: mod.code, map: mod.map };
             },
           },
           renderStart() {
@@ -1441,11 +1510,26 @@ async function executeDirectRolldownBrowserBuild({
           async generateBundle() {
             if (pendingDeferredTypecheck) {
               pendingDeferredTypecheck = false;
+              const tTcWaitStart = timingEnabled ? performance.now() : 0;
               const diags = await opened.finishDeferredTypecheckAsync();
+              if (timingEnabled) {
+                const tNow = performance.now();
+                console.error(
+                  `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownToGenBundle=${Math.round(tTcWaitStart - tFallbackDone)}ms typecheckTailWait=${Math.round(tNow - tTcWaitStart)}ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
+                );
+              }
+              if (typeof purgeMemory === 'function') {
+                purgeMemory();
+              }
               recordDiagnostics(diags);
               if (compilerErrors.length > 0) {
                 this.error(compilerErrors.join('\n'));
               }
+            } else if (timingEnabled) {
+              const tNow = performance.now();
+              console.error(
+                `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownToGenBundle=${Math.round(tNow - tFallbackDone)}ms typecheckTailWait=0ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
+              );
             }
           },
         },
@@ -1681,6 +1765,9 @@ export async function executeApplicationBuild(
             path.resolve(appOptions.workspaceRoot, p),
           ),
           disableNativeExternalSass: hasCustomJsSass,
+          ...(appOptions.fast ? { fast: true } : {}),
+          ...(appOptions.checkers ? { checkers: appOptions.checkers } : {}),
+          ...(appOptions.maxMemory ? { maxMemory: appOptions.maxMemory } : {}),
           ...(appOptions.optimization.scripts
             ? {
                 supportTestBed: false,

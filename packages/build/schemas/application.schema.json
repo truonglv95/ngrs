@@ -263,6 +263,20 @@
     "deleteOutputPath": { "type": "boolean", "default": true },
     "preserveSymlinks": { "type": "boolean" },
     "extractLicenses": { "type": "boolean", "default": true },
+    "fast": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable tsrs fast mode (lazy .d.ts member parsing/binding + FENNEL locality checker scheduling + full multi-core checkers). Overridable via NGRS_FAST=1."
+    },
+    "checkers": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Override the number of parallel tsrs type-checkers."
+    },
+    "maxMemory": {
+      "type": "string",
+      "description": "Optional target process memory cap for tsrs checker recycling (e.g. \"4G\", \"6G\")."
+    },
     "namedChunks": { "type": "boolean", "default": false },
     "subresourceIntegrity": { "type": "boolean", "default": false },
     "crossOrigin": {

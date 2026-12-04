@@ -2584,6 +2584,13 @@ export function angularCompilerPlugin(options = {}) {
         emitDts: options.emitDts ?? false,
         deferTypecheck: useDeferredTypecheck,
         ...(skipTypecheck ? { skipTypecheck: true } : {}),
+        ...(typeof options.checkers === 'number' && options.checkers > 0
+          ? { checkers: Math.floor(options.checkers) }
+          : {}),
+        ...(typeof options.maxMemory === 'string' && options.maxMemory.trim().length > 0
+          ? { maxMemory: options.maxMemory.trim() }
+          : {}),
+        ...(options.fast ? { fast: true } : {}),
         oneShot: oneShotExec && !isTestMode,
         trackResources: !oneShotExec || isTestMode || needCollectedComponentStyles || hasCustomJsSass,
         inlineStyleLanguage: options.inlineStyleLanguage,

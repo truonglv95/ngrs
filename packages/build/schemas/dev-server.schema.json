@@ -112,9 +112,26 @@
       "description": "Bundle application TypeScript modules into in-memory chunks via Rolldown to minimize browser HTTP requests."
     },
     "typeCheck": {
-      "type": "boolean",
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "string", "enum": ["async"] }
+      ],
       "default": true,
-      "description": "Run TypeScript semantic and Angular template type-checking during dev-server (set false or NG_BUILD_TYPE_CHECK=0 / NGRS_TYPECHECK=0 to skip .ngtypecheck.ts for maximum speed and minimum RAM)."
+      "description": "Run TypeScript semantic and Angular template type-checking during dev-server: true (blocking, @angular/build parity), \"async\" (non-blocking background check after server listen), or false (skip .ngtypecheck.ts for maximum speed and minimum RAM). Overridable via NGRS_TYPECHECK=0|1|async."
+    },
+    "checkers": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Override the number of parallel tsrs type-checkers (defaults to tsconfig compilerOptions.checkers, NGRS_CHECKERS, or 2 in dev mode to enable checker recycling)."
+    },
+    "maxMemory": {
+      "type": "string",
+      "description": "Optional target process memory cap for tsrs checker recycling (e.g. \"4G\", \"6G\"; disabled by default, also configurable via TSRS_MAX_MEMORY / NGRS_MAX_MEMORY)."
+    },
+    "fast": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable tsrs fast mode (lazy .d.ts member parsing/binding + FENNEL locality checker scheduling + higher parallel checker count). Overridable via NGRS_FAST=1."
     }
   },
   "additionalProperties": true

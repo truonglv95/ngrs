@@ -2374,8 +2374,16 @@ impl NgCompiler {
             Vec<P<tsrs_ast::Diagnostic>>,
         > = FxHashMap::default();
         let mut fused_ng_diags: Option<Vec<(P<SourceFile>, Vec<NgDiagnostic>)>> = None;
+        let uncached_ng_count = checked_files
+            .iter()
+            .filter(|sf| !self.ng_file_diagnostics_cache.contains_key(sf.file_name()))
+            .count();
+        let use_single_file_incremental =
+            !self.ng_file_diagnostics_cache.is_empty() && uncached_ng_count <= 4;
 
-        if effective_mode != CompilationMode::Local {
+        if effective_mode != CompilationMode::Local && use_single_file_incremental {
+            all.extend(self.collect_global_ts_diagnostics());
+        } else if effective_mode != CompilationMode::Local {
             let mut diag_t = std::time::Instant::now();
             let program = self.program;
             let options_ref = &self.options;
@@ -2829,9 +2837,14 @@ impl NgCompiler {
                             }
 
                             let ttc = &mut *pipeline.layer5.template_type_checker;
+                            let optimize_for = if use_single_file_incremental {
+                                OptimizeFor::SingleFile
+                            } else {
+                                OptimizeFor::WholeProgram
+                            };
                             for tpl_diag in ttc.get_diagnostics_for_file_with_precomputed_shims(
                                 sf,
-                                OptimizeFor::WholeProgram,
+                                optimize_for,
                                 &precomputed_shim_diags,
                             ) {
                                 let mut diag = tpl_diag.into_ng_diagnostic();

@@ -297,6 +297,9 @@ pub struct NgrsProgramOptions {
     pub silence_sass_deprecations: Option<Vec<String>>,
     pub enable_css_var_namespacing: Option<bool>,
     pub skip_typecheck: Option<bool>,
+    pub checkers: Option<u32>,
+    pub max_memory: Option<String>,
+    pub fast: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -2764,9 +2767,9 @@ impl NgrsProgram {
                 let mut comp = send_comp.take().expect("compiler present");
                 let mut raw_diags = config_errors;
                 raw_diags.extend(comp.get_diagnostics());
-                // Immediately free the derived `.ngtypecheck.ts` `Program` and all of its
-                // `CheckerPool` arena regions on the background worker thread!
-                comp.release_type_check_program(is_one_shot);
+                // Immediately free the derived `.ngtypecheck.ts` `Program`, `TemplateTypeChecker`
+                // state/overlays, and all `CheckerPool` arena regions on the background worker!
+                comp.release_type_check_program(true);
                 if !is_one_shot {
                     mimalloc_tuning::purge_all_threads();
                 }
@@ -3741,6 +3744,9 @@ impl NgrsProgram {
             self.prior_state = None;
             self.live_compiler = Some(compiler);
             self.prune_retired_programs();
+            if !is_one_shot {
+                mimalloc_tuning::purge_all_threads();
+            }
             return RebuildResult {
                 emitted_files: outputs,
                 diagnostics,
@@ -3800,9 +3806,9 @@ impl NgrsProgram {
             }
         };
 
-        // Release the derived `.ngtypecheck.ts` `Program` and all of its `CheckerPool` arena
-        // regions now that both diagnostics and any `.d.ts` emission have completed!
-        compiler.release_type_check_program(is_one_shot);
+        // Release the derived `.ngtypecheck.ts` `Program`, `TemplateTypeChecker` state/overlays,
+        // and all `CheckerPool` arena regions now that diagnostics and emit have completed!
+        compiler.release_type_check_program(true);
         if !is_one_shot {
             mimalloc_tuning::purge_all_threads();
         }
@@ -4019,8 +4025,32 @@ impl NgrsProgram {
             self.file_to_hmr_ids.clear();
         }
 
+        let has_base_alias = self.base_norm != self.canon_base_norm;
         for (sf_name, classes) in sf_classes {
-            let sf_keys = self.lookup_keys_for_path(&sf_name);
+            let norm_sf = normalize_forward_slashes(&sf_name);
+            let sf_keys: Vec<String> = if let Some(rest) = norm_sf
+                .strip_prefix(self.base_norm.as_str())
+                .filter(|r| r.is_empty() || r.starts_with('/'))
+            {
+                if has_base_alias && rest.starts_with('/') {
+                    let alt = format!("{}{rest}", self.canon_base_norm);
+                    vec![norm_sf, alt]
+                } else {
+                    vec![norm_sf]
+                }
+            } else if let Some(rest) = norm_sf
+                .strip_prefix(self.canon_base_norm.as_str())
+                .filter(|r| r.is_empty() || r.starts_with('/'))
+            {
+                if has_base_alias && rest.starts_with('/') {
+                    let alt = format!("{}{rest}", self.base_norm);
+                    vec![norm_sf, alt]
+                } else {
+                    vec![norm_sf]
+                }
+            } else {
+                self.lookup_keys_for_path(&sf_name)
+            };
             if filter_sf_names.is_some() {
                 for key in &sf_keys {
                     if let Some(old_ids) = self.file_to_hmr_ids.remove(key) {
@@ -4260,18 +4290,63 @@ impl NgrsProgram {
                     );
                 }
 
-                let stem_js = default_stem_js_path(sf_name);
-                for key in self
-                    .lookup_keys_for_path(sf_name)
-                    .into_iter()
-                    .chain(self.lookup_keys_for_path(&js_out_path))
-                    .chain(self.lookup_keys_for_path(&stem_js))
-                {
-                    self.cached_js.insert(key.clone(), Arc::clone(&clean_js_arc));
-                    if let Some(ref map_arc) = map_json_arc {
-                        self.cached_maps.insert(key, Arc::clone(map_arc));
-                    } else {
-                        self.cached_maps.remove(&key);
+                let norm_sf = normalize_forward_slashes(sf_name);
+                let norm_out = normalize_forward_slashes(&js_out_path);
+                let has_base_alias = self.base_norm != self.canon_base_norm;
+                let inside_base = norm_sf
+                    .strip_prefix(self.base_norm.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    || norm_sf
+                        .strip_prefix(self.canon_base_norm.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+
+                if inside_base {
+                    let base_norm = self.base_norm.as_str();
+                    let canon_base_norm = self.canon_base_norm.as_str();
+                    let cached_js = &mut self.cached_js;
+                    let cached_maps = &mut self.cached_maps;
+                    let mut insert_key = |key: String| {
+                        cached_js.insert(key.clone(), Arc::clone(&clean_js_arc));
+                        if let Some(ref map_arc) = map_json_arc {
+                            cached_maps.insert(key, Arc::clone(map_arc));
+                        } else {
+                            cached_maps.remove(&key);
+                        }
+                    };
+                    insert_key(norm_sf.clone());
+                    if norm_out != norm_sf {
+                        insert_key(norm_out.clone());
+                    }
+                    if has_base_alias {
+                        for p in [&norm_sf, &norm_out] {
+                            if let Some(rest) = p
+                                .strip_prefix(base_norm)
+                                .filter(|r| r.starts_with('/'))
+                            {
+                                insert_key(format!("{canon_base_norm}{rest}"));
+                            } else if let Some(rest) = p
+                                .strip_prefix(canon_base_norm)
+                                .filter(|r| r.starts_with('/'))
+                            {
+                                insert_key(format!("{base_norm}{rest}"));
+                            }
+                        }
+                    }
+                } else {
+                    let stem_js = default_stem_js_path(sf_name);
+                    let keys: Vec<String> = self
+                        .lookup_keys_for_path(sf_name)
+                        .into_iter()
+                        .chain(self.lookup_keys_for_path(&js_out_path))
+                        .chain(self.lookup_keys_for_path(&stem_js))
+                        .collect();
+                    for key in keys {
+                        self.cached_js.insert(key.clone(), Arc::clone(&clean_js_arc));
+                        if let Some(ref map_arc) = map_json_arc {
+                            self.cached_maps.insert(key, Arc::clone(map_arc));
+                        } else {
+                            self.cached_maps.remove(&key);
+                        }
                     }
                 }
             }
@@ -4883,24 +4958,70 @@ fn load_project_configuration(
         config.ts_options.declaration_map = Tristate::False;
     }
 
-    config.ts_options.single_threaded = if project_options.single_threaded == Some(true)
-        || project_options.skip_typecheck == Some(true)
-    {
+    let fast_mode = project_options.fast.unwrap_or_else(|| {
+        std::env::var("NGRS_FAST")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    });
+    if fast_mode {
+        tsrs_core::fast::set_enabled(true);
+        tsrs_compiler::enable_lazy_dts();
+    }
+
+    // Keep `single_threaded = False` even when `skip_typecheck == Some(true)` so `tsrs` parsing,
+    // binding, Angular 75-phase template IR compilation, `ShadowCss`, and JS emit stay multi-core.
+    // Default `checkers`: `2` in dev/watch mode (`4` when `fast` is enabled), `4` in one-shot prod
+    // builds (or `tsrs` auto-scaled fast multi-core count when `fast` is enabled), `1` when
+    // `skip_typecheck` is enabled. Configurable via `project_options.checkers`, `tsconfig.json`,
+    // or `NGRS_CHECKERS`.
+    config.ts_options.single_threaded = if project_options.single_threaded == Some(true) {
         Tristate::True
     } else {
         Tristate::False
     };
-    if config.ts_options.single_threaded != Tristate::True && config.ts_options.checkers.is_none() {
-        let env_checkers = std::env::var("NGRS_CHECKERS")
-            .ok()
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|&n| n > 0);
-        let default_cap = if project_options.one_shot == Some(true) {
-            4
-        } else {
-            1
-        };
-        config.ts_options.checkers = Some(env_checkers.unwrap_or(default_cap));
+    if config.ts_options.single_threaded != Tristate::True {
+        let explicit_opt_checkers = project_options
+            .checkers
+            .filter(|&n| n > 0)
+            .map(i64::from);
+        if let Some(n) = explicit_opt_checkers {
+            config.ts_options.checkers = Some(n);
+        } else if config.ts_options.checkers.is_none() {
+            let env_checkers = std::env::var("NGRS_CHECKERS")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&n| n > 0);
+            if let Some(n) = env_checkers {
+                config.ts_options.checkers = Some(n);
+            } else if project_options.skip_typecheck == Some(true) {
+                config.ts_options.checkers = Some(1);
+            } else if fast_mode && project_options.one_shot == Some(true) {
+                // Leave `None` so `tsrs` `--fast` uses its full multi-core `default_checker_count`
+                // with FENNEL locality assignment!
+                config.ts_options.checkers = None;
+            } else if project_options.one_shot == Some(true) || fast_mode {
+                config.ts_options.checkers = Some(4);
+            } else {
+                config.ts_options.checkers = Some(2);
+            }
+        }
+    }
+    // Configure optional `tsrs` checker-recycling memory target (`checkerpool.rs`) ONLY when
+    // explicitly requested via `TSRS_MAX_MEMORY`, `project_options.max_memory`, or `NGRS_MAX_MEMORY`
+    // (disabled by default, matching upstream `tsrs`).
+    if std::env::var_os("TSRS_MAX_MEMORY").is_none() {
+        let configured_bytes = project_options
+            .max_memory
+            .as_deref()
+            .and_then(tsrs_compiler::parse_memory_size)
+            .or_else(|| {
+                std::env::var("NGRS_MAX_MEMORY")
+                    .ok()
+                    .and_then(|v| tsrs_compiler::parse_memory_size(&v))
+            });
+        if let Some(bytes) = configured_bytes {
+            tsrs_compiler::set_max_memory_from_cli(bytes);
+        }
     }
     // Ensure in-memory JS emission is never suppressed by `"noEmit": true` or remapped by
     // `"outDir": "./out-tsc/app"` in Angular CLI Vite/bundler tsconfigs.
@@ -4911,6 +5032,40 @@ fn load_project_configuration(
     }
     config.ng_options.ts_options = P::new(config.ts_options.clone());
     config
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiskSassCacheEntry {
+    css: String,
+    partials: Vec<(String, u128, u64)>,
+}
+
+fn fnv1a_128_hex(parts: &[&str]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for part in parts {
+        for &b in part.as_bytes() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 ^= u64::from(b).rotate_left(3);
+            h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= 0xfe;
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn stat_mtime_and_size(path_str: &str) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path_str).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((mtime, meta.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4958,6 +5113,25 @@ fn build_native_sass_resource_transform(
     }
 
     let shared_sass_cache = Arc::new(SharedSassFsCache::default());
+    // Cap concurrent `grass_compiler` invocations (default 4, overridable via
+    // `NGRS_SASS_CONCURRENCY`) so 12-16 Rayon threads do not parse 16 full `@use` graphs into RAM
+    // simultaneously on cold starts.
+    let sass_max_concurrency = std::env::var("NGRS_SASS_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(4);
+    let sass_semaphore = Arc::new((Mutex::new(sass_max_concurrency), std::sync::Condvar::new()));
+    let disk_sass_cache_dir = base_pb.join(".angular").join("cache").join("ngrs-sass-v1");
+    let disk_sass_cache_dir_created = Arc::new(std::sync::atomic::AtomicBool::new(
+        disk_sass_cache_dir.is_dir(),
+    ));
+    let extra_paths_key: String = extra_paths
+        .iter()
+        .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let silence_key: String = silence_owned.join("|");
 
     Some(Arc::new(
         move |data: &str, ctx: &ngrs_ngtsc::resource::ResourceHostContext| {
@@ -4976,6 +5150,59 @@ fn build_native_sass_resource_transform(
                 let is_scss = matches!(ext_opt.as_deref(), Some("scss" | "sass"));
                 if !is_scss {
                     return Ok(None);
+                }
+
+                let norm_style = normalize_forward_slashes(res_file);
+                let canon_style = shared_sass_cache
+                    .canonicalize_cached(Path::new(res_file))
+                    .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
+                    .unwrap_or_else(|_| norm_style.clone());
+
+                let cache_key = fnv1a_128_hex(&[
+                    "ngrs-sass-v1",
+                    &canon_style,
+                    data,
+                    &extra_paths_key,
+                    &silence_key,
+                ]);
+                let cache_file = disk_sass_cache_dir.join(format!("{cache_key}.json"));
+                if disk_sass_cache_dir_created.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Ok(raw_entry) = std::fs::read_to_string(&cache_file)
+                    && let Ok(cached) = serde_json::from_str::<DiskSassCacheEntry>(&raw_entry)
+                    && cached.partials.iter().all(|(p, saved_mtime, saved_size)| {
+                        stat_mtime_and_size(p)
+                            .is_some_and(|(m, s)| m == *saved_mtime && s == *saved_size)
+                    })
+                {
+                    let partials: Vec<String> =
+                        cached.partials.into_iter().map(|(p, _, _)| p).collect();
+                    sass_warnings.lock().unwrap().shift_remove(&canon_style);
+                    if track_partials {
+                        let css_arc: Arc<str> = Arc::from(cached.css.as_str());
+                        let partials_arc: Arc<[String]> = Arc::from(partials);
+                        {
+                            let mut styles_guard = compiled_styles.lock().unwrap();
+                            styles_guard.insert(norm_style.clone(), Arc::clone(&css_arc));
+                            if canon_style != norm_style {
+                                styles_guard.insert(canon_style.clone(), css_arc);
+                            }
+                        }
+                        {
+                            let mut partials_guard = sass_partials.lock().unwrap();
+                            partials_guard.insert(norm_style.clone(), Arc::clone(&partials_arc));
+                            if canon_style != norm_style {
+                                partials_guard.insert(canon_style, partials_arc);
+                            }
+                        }
+                    } else if store_compiled_styles {
+                        compiled_styles
+                            .lock()
+                            .unwrap()
+                            .insert(norm_style, Arc::from(cached.css.as_str()));
+                    }
+                    return Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(
+                        cached.css,
+                    )));
                 }
 
                 let mut file_load_paths = Vec::with_capacity(extra_paths.len() + 1);
@@ -4997,13 +5224,30 @@ fn build_native_sass_resource_transform(
                     .logger(&sass_logger)
                     .load_paths(file_load_paths.as_slice());
 
-                match grass_compiler::from_path(res_file, &opts) {
+                let sass_result = {
+                    let (lock, cvar) = &*sass_semaphore;
+                    {
+                        let mut permits = lock.lock().unwrap();
+                        while *permits == 0 {
+                            permits = cvar.wait(permits).unwrap();
+                        }
+                        *permits -= 1;
+                    }
+                    struct PermitGuard<'a>(&'a (Mutex<usize>, std::sync::Condvar));
+                    impl Drop for PermitGuard<'_> {
+                        fn drop(&mut self) {
+                            let (lock, cvar) = self.0;
+                            let mut permits = lock.lock().unwrap();
+                            *permits += 1;
+                            cvar.notify_one();
+                        }
+                    }
+                    let _permit = PermitGuard(&sass_semaphore);
+                    grass_compiler::from_path(res_file, &opts)
+                };
+
+                match sass_result {
                     Ok(css) => {
-                        let norm_style = normalize_forward_slashes(res_file);
-                        let canon_style = shared_sass_cache
-                            .canonicalize_cached(Path::new(res_file))
-                            .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
-                            .unwrap_or_else(|_| norm_style.clone());
                         let partials: Vec<String> = tracking_fs
                             .loaded
                             .into_inner()
@@ -5018,12 +5262,37 @@ fn build_native_sass_resource_transform(
                             sass_logger.warnings.into_inner().unwrap(),
                             &silence_owned,
                         );
+                        let has_warnings = !style_warnings.is_empty();
                         {
                             let mut warn_guard = sass_warnings.lock().unwrap();
-                            if style_warnings.is_empty() {
+                            if !has_warnings {
                                 warn_guard.shift_remove(&canon_style);
                             } else {
                                 warn_guard.insert(canon_style.clone(), style_warnings);
+                            }
+                        }
+                        if !has_warnings {
+                            let partial_stats: Vec<(String, u128, u64)> = partials
+                                .iter()
+                                .filter_map(|p| {
+                                    stat_mtime_and_size(p).map(|(m, s)| (p.clone(), m, s))
+                                })
+                                .collect();
+                            if partial_stats.len() == partials.len() {
+                                if !disk_sass_cache_dir_created
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    && std::fs::create_dir_all(&disk_sass_cache_dir).is_ok()
+                                {
+                                    disk_sass_cache_dir_created
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                let disk_entry = DiskSassCacheEntry {
+                                    css: css.clone(),
+                                    partials: partial_stats,
+                                };
+                                if let Ok(json) = serde_json::to_string(&disk_entry) {
+                                    let _ = std::fs::write(&cache_file, json);
+                                }
                             }
                         }
                         if track_partials {
