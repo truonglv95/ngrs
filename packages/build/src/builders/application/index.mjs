@@ -1398,11 +1398,18 @@ async function executeDirectRolldownBrowserBuild({
 
   const linkerCacheDir = path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-linker');
   const linkerCacheDirExists = fs.existsSync(linkerCacheDir);
-  if (linkerCacheDirExists) {
-    opened.startDeferredTypecheck();
-  }
+  // Start background TypeScript + Angular template type-checking immediately so it overlaps
+  // across BOTH `rolldown()` scanning/linking AND `bundle.write()` rendering/minifying!
+  opened.startDeferredTypecheck();
   let pendingDeferredTypecheck = true;
   const pendingLinkerCacheWrites = [];
+  let linkerCalls = 0;
+  let linkerCacheHits = 0;
+  let linkerRayonRuns = 0;
+  let linkerTotalMs = 0;
+  let tBeforeRolldownScan = 0;
+  let tAfterRolldownScan = 0;
+  let tBeforeBundleWrite = 0;
 
   const polyfillImports = appOptions.polyfills.map((spec) =>
     resolvePolyfillImportSpecifier(spec, appOptions.workspaceRoot, appOptions.projectRoot),
@@ -1433,6 +1440,7 @@ async function executeDirectRolldownBrowserBuild({
 
   let bundle = null;
   try {
+    if (timingEnabled) tBeforeRolldownScan = performance.now();
     bundle = await rolldownMod.rolldown({
       cwd: appOptions.workspaceRoot,
       input: entryInputs,
@@ -1515,7 +1523,7 @@ async function executeDirectRolldownBrowserBuild({
               if (timingEnabled) {
                 const tNow = performance.now();
                 console.error(
-                  `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownToGenBundle=${Math.round(tTcWaitStart - tFallbackDone)}ms typecheckTailWait=${Math.round(tNow - tTcWaitStart)}ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
+                  `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownScan=${Math.round(tAfterRolldownScan - tBeforeRolldownScan)}ms ivyLinker=${Math.round(linkerTotalMs)}ms(calls=${linkerCalls},hits=${linkerCacheHits},linked=${linkerRayonRuns}) rolldownRenderMinify=${Math.round(tTcWaitStart - tBeforeBundleWrite)}ms typecheckTailWait=${Math.round(tNow - tTcWaitStart)}ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
                 );
               }
               if (typeof purgeMemory === 'function') {
@@ -1528,7 +1536,7 @@ async function executeDirectRolldownBrowserBuild({
             } else if (timingEnabled) {
               const tNow = performance.now();
               console.error(
-                `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownToGenBundle=${Math.round(tNow - tFallbackDone)}ms typecheckTailWait=0ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
+                `[ngrs:timing:build] open=${Math.round(tOpenDone - t0)}ms fallbackSass=${Math.round(tFallbackDone - tOpenDone)}ms(${fallbackScss.length}) rolldownScan=${Math.round(tAfterRolldownScan - tBeforeRolldownScan)}ms ivyLinker=${Math.round(linkerTotalMs)}ms(calls=${linkerCalls},hits=${linkerCacheHits},linked=${linkerRayonRuns}) rolldownRenderMinify=${Math.round(tNow - tBeforeBundleWrite)}ms typecheckTailWait=0ms rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`,
               );
             }
           },
@@ -1542,6 +1550,7 @@ async function executeDirectRolldownBrowserBuild({
             },
             handler(code, id) {
               if (id.startsWith('\0')) return null;
+              const tLinkStart = timingEnabled ? performance.now() : 0;
               const cleanId = stripQueryAndHash(id);
               const posixId = toPosixPath(cleanId);
               if (!/\.[cm]?js$/.test(posixId)) return null;
@@ -1601,21 +1610,28 @@ async function executeDirectRolldownBrowserBuild({
                   }
                 }
                 if (cached) {
-                  let map = null;
-                  if (enableSourceMap && cached.sourceMap) {
-                    try {
-                      map = JSON.parse(cached.sourceMap);
-                    } catch {
-                      map = null;
-                    }
+                  if (timingEnabled) {
+                    linkerCalls += 1;
+                    linkerCacheHits += 1;
+                    linkerTotalMs += performance.now() - tLinkStart;
                   }
-                  return { code: cached.code, map };
+                  return {
+                    code: cached.code,
+                    map: enableSourceMap && cached.sourceMap ? cached.sourceMap : null,
+                  };
                 }
               }
 
               const pluginCtx = this;
               return (async () => {
+                if (timingEnabled) {
+                  linkerCalls += 1;
+                  linkerRayonRuns += 1;
+                }
                 const result = await enqueueDirectLinkFileRayon(cleanId, code, linkOpts);
+                if (timingEnabled) {
+                  linkerTotalMs += performance.now() - tLinkStart;
+                }
                 if (result.diagnostics?.length) {
                   recordDiagnostics(result.diagnostics);
                   const hasErr = result.diagnostics.some((d) => d.category === 'error');
@@ -1638,15 +1654,10 @@ async function executeDirectRolldownBrowserBuild({
                     sourceMapping: enableSourceMap,
                   });
                 }
-                let map = null;
-                if (enableSourceMap && result.sourceMap) {
-                  try {
-                    map = JSON.parse(result.sourceMap);
-                  } catch {
-                    map = null;
-                  }
-                }
-                return { code: result.code, map };
+                return {
+                  code: result.code,
+                  map: enableSourceMap && result.sourceMap ? result.sourceMap : null,
+                };
               })();
             },
           },
@@ -1654,10 +1665,24 @@ async function executeDirectRolldownBrowserBuild({
       ],
     });
 
+    if (timingEnabled) {
+      tAfterRolldownScan = performance.now();
+      tBeforeBundleWrite = tAfterRolldownScan;
+    }
+
+    const minifyEnv = process.env.NGRS_MINIFY;
+    const resolvedMinify = !appOptions.optimization.scripts
+      ? false
+      : minifyEnv === 'fast'
+        ? { compress: false, mangle: true }
+        : minifyEnv === 'dce'
+          ? 'dce-only'
+          : true;
+
     const writeOut = await bundle.write({
       dir: browserOutDir,
       format: 'es',
-      minify: Boolean(appOptions.optimization.scripts),
+      minify: resolvedMinify,
       sourcemap: appOptions.sourceMap.scripts
         ? appOptions.sourceMap.hidden
           ? 'hidden'
