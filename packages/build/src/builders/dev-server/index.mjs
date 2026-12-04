@@ -149,6 +149,80 @@ function shortHash(text) {
   return createHash('sha256').update(text).digest('hex').slice(0, 8).toUpperCase();
 }
 
+function rewriteDevGlobalCssUrls(css, entryDirs, loadedFiles, appOptions, mediaRouteMap) {
+  if (!css || !css.includes('url(') || !mediaRouteMap) {
+    return css;
+  }
+  const searchDirSet = new Set();
+  const addDir = (d) => {
+    if (d && typeof d === 'string') {
+      searchDirSet.add(path.resolve(appOptions.workspaceRoot, d));
+    }
+  };
+  for (const d of entryDirs || []) addDir(d);
+  for (const f of loadedFiles || []) {
+    if (f && typeof f === 'string') {
+      addDir(path.dirname(f));
+    }
+  }
+  for (const inc of appOptions.stylePreprocessorOptions?.includePaths || []) addDir(inc);
+  addDir(appOptions.projectSourceRoot);
+  addDir(appOptions.projectRoot);
+  addDir(appOptions.workspaceRoot);
+  const searchDirs = [...searchDirSet];
+
+  const resolveMediaFile = (cleanRel) => {
+    const stripped = cleanRel.startsWith('~') ? cleanRel.slice(1) : cleanRel;
+    for (const dir of searchDirs) {
+      const candidate = path.resolve(dir, stripped);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // Ignore stat error
+      }
+    }
+    if (!stripped.startsWith('.') && !path.isAbsolute(stripped)) {
+      for (const root of [appOptions.projectRoot, appOptions.workspaceRoot]) {
+        if (!root) continue;
+        const nmCandidate = path.resolve(root, 'node_modules', stripped);
+        try {
+          if (fs.existsSync(nmCandidate) && fs.statSync(nmCandidate).isFile()) {
+            return nmCandidate;
+          }
+        } catch {
+          // Ignore stat error
+        }
+      }
+    }
+    return null;
+  };
+
+  return css.replace(
+    /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi,
+    (full, dq, sq, bare) => {
+      const rawUrl = (dq ?? sq ?? bare ?? '').trim();
+      if (
+        !rawUrl ||
+        /^(?:data:|https?:|\/\/|#|\/|var\()/i.test(rawUrl)
+      ) {
+        return full;
+      }
+      const qIdx = rawUrl.search(/[?#]/);
+      const cleanRel = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+      const suffix = qIdx === -1 ? '' : rawUrl.slice(qIdx);
+      if (!cleanRel) return full;
+      const absFile = resolveMediaFile(cleanRel);
+      if (!absFile) return full;
+      const mediaKey = `${shortHash(toPosixPath(absFile))}-${path.basename(absFile)}`;
+      mediaRouteMap.set(mediaKey, absFile);
+      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
+      return `url(${quote}/@ngrs/media/${encodeURIComponent(mediaKey)}${suffix}${quote})`;
+    },
+  );
+}
+
 function resolveExtendedTsconfigFile(fromConfigPath, extendsSpec) {
   if (!extendsSpec || typeof extendsSpec !== 'string') return null;
   const fromDir = path.dirname(fromConfigPath);
@@ -629,10 +703,12 @@ async function collectDevServerInitialStats(
           entryDirs,
           resolvedAssets,
         });
-        styleState?.storeBundle(styleBundle.name, css, loadedFiles);
+        const finalCss = styleState
+          ? styleState.storeBundle(styleBundle.name, css, loadedFiles, undefined, entryDirs)
+          : css;
         browserStats.push({
           initial: styleBundle.initial,
-          stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(css, 'utf8'), '-'],
+          stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(finalCss, 'utf8'), '-'],
           hash: createHash('sha1').update(css).digest('hex'),
           isGlobalStyle: true,
         });
@@ -1424,10 +1500,12 @@ async function collectFastDevServerStats(
           entryDirs,
           resolvedAssets,
         });
-        styleState?.storeBundle(styleBundle.name, css, loadedFiles);
+        const finalCss = styleState
+          ? styleState.storeBundle(styleBundle.name, css, loadedFiles, undefined, entryDirs)
+          : css;
         browserStats.push({
           initial: styleBundle.initial,
-          stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(css, 'utf8'), '-'],
+          stats: [`${styleBundle.name}.css`, styleBundle.name, Buffer.byteLength(finalCss, 'utf8'), '-'],
           hash: createHash('sha1').update(css).digest('hex'),
           isGlobalStyle: true,
         });
@@ -1639,6 +1717,26 @@ function createDevServerPlugin(
           return;
         }
         const pathname = pathnameWithoutBasePath(req.url, server.config.base);
+        if (pathname.startsWith('/@ngrs/media/')) {
+          const mediaKey = decodeURIComponent(pathname.slice('/@ngrs/media/'.length));
+          const absMedia = globalStyleState?.mediaRouteMap?.get(mediaKey);
+          if (absMedia && fs.existsSync(absMedia)) {
+            try {
+              const data = await readFile(absMedia);
+              res.statusCode = 200;
+              res.setHeader('Content-Type', lookupMime(absMedia) || 'application/octet-stream');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.end(req.method === 'HEAD' ? undefined : data);
+              return;
+            } catch (err) {
+              next(err);
+              return;
+            }
+          }
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
         if (pathname.startsWith('/@ngrs/scripts/') || pathname.endsWith('.js')) {
           const isExplicitVirtual = pathname.startsWith('/@ngrs/scripts/');
           const candidateScriptName = isExplicitVirtual
@@ -1704,7 +1802,14 @@ function createDevServerPlugin(
                     resolvedAssets: globalStyleState?.resolvedAssets ?? latestResolvedAssets,
                   },
                 );
-                globalStyleState?.storeBundle(styleBundle.name, css, loadedFiles, server);
+                css =
+                  globalStyleState?.storeBundle(
+                    styleBundle.name,
+                    css,
+                    loadedFiles,
+                    server,
+                    entryDirs,
+                  ) ?? css;
               }
               res.statusCode = 200;
               res.setHeader('Content-Type', 'text/css; charset=utf-8');
@@ -1963,11 +2068,20 @@ export async function startDevServer(
   const globalStyleState = {
     /** @type {Map<string, { css: string, mtimes: Map<string, number> }>} */
     bundles: new Map(),
+    /** @type {Map<string, string>} mediaKey -> absFilePath */
+    mediaRouteMap: new Map(),
     /** @type {Set<string>} */
     watchedFiles: new Set(),
     /** @type {Array<{ destination: string, source: string }>} */
     resolvedAssets: [],
-    storeBundle(bundleName, css, loadedFiles, srv = activeViteServer) {
+    storeBundle(bundleName, css, loadedFiles, srv = activeViteServer, entryDirs = []) {
+      const rewrittenCss = rewriteDevGlobalCssUrls(
+        css,
+        entryDirs,
+        loadedFiles,
+        appOptions,
+        this.mediaRouteMap,
+      );
       const mtimes = new Map();
       const filesToWatch = [];
       for (const rawPath of loadedFiles || []) {
@@ -1990,10 +2104,11 @@ export async function startDevServer(
           // Ignore missing realpath
         }
       }
-      this.bundles.set(bundleName, { css, mtimes });
+      this.bundles.set(bundleName, { css: rewrittenCss, mtimes });
       if (filesToWatch.length > 0 && typeof srv?.watcher?.add === 'function') {
         srv.watcher.add(filesToWatch);
       }
+      return rewrittenCss;
     },
     invalidateBundle(bundleName) {
       this.bundles.delete(bundleName);
@@ -2243,16 +2358,22 @@ export async function startDevServer(
                 recordGlobalStyleDiags,
                 { loadedFiles, entryDirs, resolvedAssets },
               );
-              globalStyleState.storeBundle(styleBundle.name, css, loadedFiles);
+              const rewrittenCss = globalStyleState.storeBundle(
+                styleBundle.name,
+                css,
+                loadedFiles,
+                undefined,
+                entryDirs,
+              );
               styleStats.push({
                 initial: styleBundle.initial,
                 stats: [
                   `${styleBundle.name}.css`,
                   styleBundle.name,
-                  Buffer.byteLength(css, 'utf8'),
+                  Buffer.byteLength(rewrittenCss, 'utf8'),
                   '-',
                 ],
-                hash: createHash('sha256').update(css).digest('hex'),
+                hash: createHash('sha256').update(rewrittenCss).digest('hex'),
                 isGlobalStyle: true,
               });
             } catch (err) {

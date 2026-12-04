@@ -2605,4 +2605,53 @@ export class AppComponent {
     assert.match(await res.text(), /99999/);
     break;
   }
+
+  // 8. Verify relative font `url('../assets/font/...')` inside `src/styles/style.scss` is rewritten
+  //    to `/@ngrs/media/...` and served 200 OK in dev-server even when not listed in `angular.json` `assets`.
+  const fontBytes = Buffer.from('wOF2-mock-font-payload-123456');
+  await mkdir(path.join(appDir, 'src', 'assets', 'font'), { recursive: true });
+  await mkdir(path.join(appDir, 'src', 'styles'), { recursive: true });
+  await writeFile(path.join(appDir, 'src', 'assets', 'font', 'brand.woff2'), fontBytes);
+  await writeFile(
+    path.join(appDir, 'src', 'styles', 'style.scss'),
+    `@font-face {
+  font-family: 'BrandFont';
+  src: url('../assets/font/brand.woff2?v=2#iefix') format('woff2');
+}
+body { font-family: 'BrandFont', sans-serif; }
+`,
+  );
+  const ngJsonPath = path.join(appDir, 'angular.json');
+  const ngJson = JSON.parse(await readFile(ngJsonPath, 'utf8'));
+  ngJson.projects['modern-app'].architect.build.options.styles = ['src/styles/style.scss'];
+  ngJson.projects['modern-app'].architect.build.options.assets = [];
+  await writeFile(ngJsonPath, JSON.stringify(ngJson, null, 2));
+
+  for await (const srv of serveApplication(
+    {
+      port: 0,
+      watch: false,
+      prebundle: false,
+      typeCheck: false,
+      colors: false,
+    },
+    {
+      workspaceRoot: appDir,
+      target: { project: 'modern-app', target: 'serve', configuration: 'development' },
+      logger: silentLogger,
+    },
+  )) {
+    assert.equal(srv.success, true);
+    const cssRes = await fetch(`${srv.baseUrl}styles.css`);
+    assert.equal(cssRes.status, 200);
+    const cssText = await cssRes.text();
+    const m = cssText.match(/url\(["'](\/@ngrs\/media\/[^"'?#]+)(\?v=2#iefix)?["']\)/);
+    assert.ok(m, `Expected /@ngrs/media/ rewritten font URL in styles.css, got:\n${cssText}`);
+    assert.equal(m[2], '?v=2#iefix', 'Expected query & hash suffix to be preserved');
+    const fontRes = await fetch(`${srv.baseUrl}${m[1].replace(/^\/+/, '')}`);
+    assert.equal(fontRes.status, 200);
+    assert.equal(fontRes.headers.get('content-type'), 'font/woff2');
+    assert.deepEqual(Buffer.from(await fontRes.arrayBuffer()), fontBytes);
+    break;
+  }
 });
