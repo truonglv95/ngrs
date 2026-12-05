@@ -1,0 +1,38 @@
+{
+  "fileTypes": [],
+  "injectionSelector": "L:text.html -comment -source",
+  "patterns": [
+    { "include": "#controlFlowBlocks" },
+    { "include": "#interpolation" },
+    { "include": "#angularBindings" }
+  ],
+  "repository": {
+    "controlFlowBlocks": {
+      "match": "(@(?:if|else\\s+if|else|for|empty|switch|case|default|defer|placeholder|loading|error|let))\\b",
+      "captures": {
+        "1": { "name": "keyword.control.angular" }
+      }
+    },
+    "interpolation": {
+      "begin": "\\{\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.interpolation.begin.angular" }
+      },
+      "end": "\\}\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.interpolation.end.angular" }
+      },
+      "contentName": "meta.embedded.expression.angular",
+      "patterns": [
+        { "include": "source.ts" }
+      ]
+    },
+    "angularBindings": {
+      "match": "(\\[\\([^\\]]+\\)\\]|\\[[^\\]]+\\]|\\([^)]+\\)|#[A-Za-z0-9_$]+|\\*[A-Za-z0-9_$]+)",
+      "captures": {
+        "1": { "name": "entity.other.attribute-name.angular" }
+      }
+    }
+  },
+  "scopeName": "template.blocks.ng"
+}

@@ -1,0 +1,10 @@
+{
+  "$schema": "./node_modules/@angular-devkit/architect/src/builders-schema.json",
+  "builders": {
+    "lint": {
+      "implementation": "./src/builder.cjs",
+      "schema": "./schemas/lint.schema.json",
+      "description": "Lint Angular TypeScript components and HTML templates natively in Rust."
+    }
+  }
+}

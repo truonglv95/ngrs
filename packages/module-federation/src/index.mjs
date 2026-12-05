@@ -10,7 +10,9 @@ export {
 } from './config.mjs';
 export {
   compareSemver,
+  getFederationHealth,
   getFederationState,
+  getRemoteStatus,
   initFederation,
   loadRemoteModule,
   resetFederationState,

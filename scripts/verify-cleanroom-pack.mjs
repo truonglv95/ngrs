@@ -69,6 +69,11 @@ async function main() {
       path.join(REPO_ROOT, 'packages', 'module-federation'),
       tarballsDir,
     );
+    const packedLsp = npmPackJson(
+      path.join(REPO_ROOT, 'packages', 'language-server'),
+      tarballsDir,
+    );
+    const packedLint = npmPackJson(path.join(REPO_ROOT, 'packages', 'lint'), tarballsDir);
 
     // Verify `@ngrs/compiler` tarball hygiene: tiny JS/DTS wrapper ONLY (zero `.node` binaries!)
     const napiFiles = packedNapi.files.map((f) => f.path);
@@ -97,7 +102,7 @@ async function main() {
     );
 
     // Verify zero `test/` files leaked into JS packages
-    for (const packed of [packedVite, packedBuild, packedNx, packedMf]) {
+    for (const packed of [packedVite, packedBuild, packedNx, packedMf, packedLsp, packedLint]) {
       assert.equal(
         packed.files.some((f) => f.path.startsWith('test/')),
         false,
@@ -115,6 +120,8 @@ async function main() {
     extractTarball(packedBuild.tarballPath, path.join(nmRoot, '@ngrs', 'build'));
     extractTarball(packedNx.tarballPath, path.join(nmRoot, '@ngrs', 'nx'));
     extractTarball(packedMf.tarballPath, path.join(nmRoot, '@ngrs', 'module-federation'));
+    extractTarball(packedLsp.tarballPath, path.join(nmRoot, '@ngrs', 'language-server'));
+    extractTarball(packedLint.tarballPath, path.join(nmRoot, '@ngrs', 'lint'));
 
     const extractedBuildPkg = JSON.parse(
       await readFile(path.join(nmRoot, '@ngrs', 'build', 'package.json'), 'utf8'),

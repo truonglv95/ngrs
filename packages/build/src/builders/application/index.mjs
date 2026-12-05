@@ -8,9 +8,17 @@ import { formatEsbuildDiagnostics } from '@ngrs/vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
 import { applyI18nLocalizeBuilds } from '../../i18n-localize.mjs';
-import { inlineCriticalCssInHtml, transformIndexHtmlContent } from '../../index-html.mjs';
+import {
+  inlineCriticalCssInHtml,
+  inlineExternalFontsInHtml,
+  transformIndexHtmlContent,
+} from '../../index-html.mjs';
 import { prerenderStaticRoutes } from '../../prerender.mjs';
 import { augmentAppWithServiceWorker } from '../../service-worker.mjs';
+import {
+  createAngularSsrManifestPlugin,
+  emitAngularSsrManifests,
+} from '../../ssr-manifest.mjs';
 import { createAngularWebWorkerPlugin } from '../../web-worker.mjs';
 import {
   calculateEstimatedTransferSizes,
@@ -2287,6 +2295,24 @@ export async function executeApplicationBuild(
             scripts: htmlScripts,
           });
 
+          if (Boolean(appOptions.optimization?.fonts?.inline)) {
+            try {
+              const fontRes = await inlineExternalFontsInHtml(finalHtml, {
+                cacheDir: path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-fonts'),
+                minify: Boolean(appOptions.optimization?.styles?.minify),
+                fetchImpl: extensions?.fontFetchImpl,
+              });
+              finalHtml = fontRes.content;
+              for (const warnMsg of fontRes.warnings) {
+                logger.warn(warnMsg);
+              }
+            } catch (fontErr) {
+              logger.warn(
+                `Font inlining skipped: ${fontErr instanceof Error ? fontErr.message : String(fontErr)}`,
+              );
+            }
+          }
+
           if (
             Boolean(appOptions.optimization?.styles?.inlineCritical) &&
             injectedStylesForHtml.length > 0
@@ -2302,6 +2328,7 @@ export async function executeApplicationBuild(
                 outputPath: browserOutDir,
                 deployUrl: appOptions.deployUrl,
                 minify: Boolean(appOptions.optimization?.styles?.minify),
+                autoCsp: Boolean(appOptions.security?.autoCsp),
                 stylesheets,
               });
               finalHtml = inlined.content;
@@ -2324,12 +2351,16 @@ export async function executeApplicationBuild(
           await writeFile(outHtmlPath, finalHtml, 'utf8');
         }
 
-        // Optional SSR server bundle when configured (`ssr`, `prerender`, or `outputMode: "server"`)
+        // Optional SSR server bundle when configured (`ssr`, `prerender`, `appShell`, or `outputMode: "server" | "static"`)
         const serverStats = [];
         const shouldBuildServer = Boolean(
-          (appOptions.ssr || appOptions.prerender || appOptions.outputMode === 'server') &&
-            appOptions.serverEntry &&
-            fs.existsSync(appOptions.serverEntry),
+          (appOptions.ssr ||
+            appOptions.prerender ||
+            appOptions.appShell ||
+            appOptions.outputMode === 'server' ||
+            appOptions.outputMode === 'static') &&
+            (appOptions.serverEntry || appOptions.ssrEntry) &&
+            fs.existsSync(appOptions.serverEntry || appOptions.ssrEntry),
         );
         if (shouldBuildServer) {
           await mkdir(outputOptions.serverDir, { recursive: true });
@@ -2339,6 +2370,24 @@ export async function executeApplicationBuild(
             angular: srvAngular,
           } = await loadViteAndPlugin();
           const srvBundlerKey = srvIsRolldown ? 'rolldownOptions' : 'rollupOptions';
+
+          // Build multi-entry server map (`main.server.mjs`, `server.mjs`, `app.routes.server.mjs`)
+          const serverInputs = {};
+          const primaryServer = appOptions.serverEntry || appOptions.ssrEntry;
+          const primaryStem = path.basename(primaryServer).replace(/\.[cm]?[jt]sx?$/, '');
+          serverInputs[primaryStem] = primaryServer;
+          if (
+            appOptions.ssrEntry &&
+            appOptions.ssrEntry !== primaryServer &&
+            fs.existsSync(appOptions.ssrEntry)
+          ) {
+            const ssrStem = path.basename(appOptions.ssrEntry).replace(/\.[cm]?[jt]sx?$/, '');
+            serverInputs[ssrStem] = appOptions.ssrEntry;
+          }
+          if (appOptions.serverRoutesEntry && fs.existsSync(appOptions.serverRoutesEntry)) {
+            serverInputs['app.routes.server'] = appOptions.serverRoutesEntry;
+          }
+
           const serverBuildOut = await srvViteBuild({
             configFile: false,
             envDir: false,
@@ -2358,6 +2407,7 @@ export async function executeApplicationBuild(
               })),
             },
             plugins: [
+              createAngularSsrManifestPlugin(),
               ...srvAngular({
                 tsconfig: appOptions.tsconfigPath,
                 workspaceRoot: appOptions.workspaceRoot,
@@ -2378,13 +2428,14 @@ export async function executeApplicationBuild(
               }),
             ],
             build: {
-              ssr: appOptions.serverEntry,
+              ssr: true,
               outDir: outputOptions.serverDir,
               emptyOutDir: false,
               target: 'es2022',
               minify: false,
               sourcemap: appOptions.sourceMap.scripts,
               [srvBundlerKey]: {
+                input: serverInputs,
                 output: {
                   format: 'es',
                   entryFileNames: '[name].mjs',
@@ -2406,13 +2457,52 @@ export async function executeApplicationBuild(
             }
           }
 
-          // Optional SSG static route prerendering (`prerender: true | { routes, routesFile }`)
-          if (appOptions.prerender || appOptions.outputMode === 'static') {
+          // Emit `@angular/ssr` 19-21 manifests (`angular-app-manifest.mjs`, `angular-app-engine-manifest.mjs`, `index.server.html`, `index.csr.html`)
+          const bootstrapCandidate = fs.existsSync(
+            path.join(outputOptions.serverDir, 'main.server.mjs'),
+          )
+            ? 'main.server.mjs'
+            : `${primaryStem}.mjs`;
+          const supportedLocalesMap = {};
+          if (appOptions.i18n?.locales) {
+            const srcLoc =
+              typeof appOptions.i18n.sourceLocale === 'string'
+                ? appOptions.i18n.sourceLocale
+                : appOptions.i18n.sourceLocale?.code || 'en-US';
+            supportedLocalesMap[srcLoc] = srcLoc;
+            for (const locKey of Object.keys(appOptions.i18n.locales)) {
+              supportedLocalesMap[locKey] = locKey;
+            }
+          } else {
+            supportedLocalesMap['en-US'] = '';
+          }
+          await emitAngularSsrManifests({
+            browserOutDir: outputOptions.browserDir,
+            serverOutDir: outputOptions.serverDir,
+            indexHtmlFile: appOptions.indexHtmlOptions?.output || 'index.html',
+            baseHref: appOptions.baseHref || '/',
+            inlineCriticalCss: Boolean(appOptions.optimization?.styles?.inlineCritical),
+            bootstrapChunkFile: bootstrapCandidate,
+            supportedLocales: supportedLocalesMap,
+            allowedHosts: Array.isArray(appOptions.security?.allowedHosts)
+              ? appOptions.security.allowedHosts
+              : [],
+          });
+
+          // Optional SSG static/dynamic route prerendering & App Shell (`prerender` / `outputMode: "static"` / `appShell`)
+          if (
+            appOptions.prerender ||
+            appOptions.outputMode === 'static' ||
+            appOptions.appShell
+          ) {
             await prerenderStaticRoutes({
               serverOutDir: outputOptions.serverDir,
               browserOutDir: outputOptions.browserDir,
-              prerenderOption: appOptions.prerender,
+              prerenderOption:
+                appOptions.prerender || (appOptions.outputMode === 'static' ? true : false),
+              appShellOption: appOptions.appShell,
               workspaceRoot: appOptions.workspaceRoot,
+              sourceRoot: appOptions.projectSourceRoot,
               indexHtmlFile: appOptions.indexHtmlOptions?.output || 'index.html',
               logger,
             });
@@ -2428,6 +2518,7 @@ export async function executeApplicationBuild(
             localizeOption: appOptions.localize,
             workspaceRoot: appOptions.workspaceRoot,
             missingTranslation: appOptions.i18nMissingTranslation,
+            duplicateTranslation: appOptions.i18nDuplicateTranslation,
             logger,
           });
           if (i18nRes.errors?.length) {

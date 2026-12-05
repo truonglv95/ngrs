@@ -225,7 +225,7 @@ where
     completion_cache: FxHashMap<NodeId, CompletionEngine>,
     symbol_builder_cache: FxHashMap<NodeId, SymbolBuilder>,
     scope_cache: FxHashMap<NodeId, CachedScopeData>,
-    element_tag_cache: FxHashMap<NodeId, IndexMap<String, Option<PotentialDirective>>>,
+    element_tag_cache: FxHashMap<(NodeId, bool), IndexMap<String, Option<PotentialDirective>>>,
     is_complete: bool,
     prior_results_adopted: bool,
     retain_incremental_state: bool,
@@ -1452,7 +1452,7 @@ where
     fn get_potential_template_directives(
         &mut self,
         component: &ClassDeclaration,
-        _options: GetPotentialAngularMetaOptions,
+        options: GetPotentialAngularMetaOptions,
     ) -> Vec<PotentialDirective> {
         let mut resulting: IndexMap<String, PotentialDirective> = IndexMap::new();
 
@@ -1470,7 +1470,7 @@ where
         for dir_class in self.local_meta_reader.get_known(MetaKind::Directive) {
             let dir_file = get_source_file_of_node(dir_class.node)
                 .map_or_else(|| dir_class.source_file_path.clone(), |sf| sf.file_name().to_owned());
-            if dir_file != current_file {
+            if !options.include_external_module && dir_file != current_file {
                 continue;
             }
             let ref_ = Reference::new(dir_class);
@@ -1484,6 +1484,32 @@ where
             if !resulting.contains_key(&key) {
                 pd.is_in_scope = false;
                 resulting.insert(key, pd);
+            }
+        }
+
+        if options.include_external_module {
+            for &sf in self.original_program.get_source_files() {
+                if !sf.is_declaration_file() {
+                    continue;
+                }
+                let text = sf.text();
+                if !text.contains("ɵdir") && !text.contains("ɵcmp") {
+                    continue;
+                }
+                for dir_class in collect_classes_in_source_file(sf) {
+                    let ref_ = Reference::new(dir_class);
+                    let Some(meta) = self.meta_reader.get_directive_metadata(&ref_) else {
+                        continue;
+                    };
+                    let Some(mut pd) = self.scope_data_of_directive_meta(&meta) else {
+                        continue;
+                    };
+                    let key = format!("{}#{}", pd.r#ref.file_path, pd.r#ref.position);
+                    if !resulting.contains_key(&key) {
+                        pd.is_in_scope = false;
+                        resulting.insert(key, pd);
+                    }
+                }
             }
         }
 
@@ -1514,6 +1540,24 @@ where
             }
         }
 
+        for &sf in self.original_program.get_source_files() {
+            if !sf.is_declaration_file() || !sf.text().contains("ɵpipe") {
+                continue;
+            }
+            for pipe_class in collect_classes_in_source_file(sf) {
+                let ref_ = Reference::new(pipe_class);
+                let Some(pipe_meta) = self.meta_reader.get_pipe_metadata(&ref_) else {
+                    continue;
+                };
+                let mut pp = self.scope_data_of_pipe_meta(&pipe_meta);
+                let key = format!("{}#{}", pp.r#ref.file_path, pp.r#ref.position);
+                if !resulting.contains_key(&key) {
+                    pp.is_in_scope = false;
+                    resulting.insert(key, pp);
+                }
+            }
+        }
+
         resulting.into_values().collect()
     }
 
@@ -1522,7 +1566,8 @@ where
         component: &ClassDeclaration,
         options: GetPotentialAngularMetaOptions,
     ) -> IndexMap<String, Option<PotentialDirective>> {
-        if let Some(cached) = self.element_tag_cache.get(&component.id) {
+        let cache_key = (component.id, options.include_external_module);
+        if let Some(cached) = self.element_tag_cache.get(&cache_key) {
             return cached.clone();
         }
 
@@ -1547,7 +1592,7 @@ where
             }
         }
 
-        self.element_tag_cache.insert(component.id, tag_map.clone());
+        self.element_tag_cache.insert(cache_key, tag_map.clone());
         tag_map
     }
 
@@ -1751,7 +1796,8 @@ where
         self.completion_cache.remove(&clazz.id);
         self.symbol_builder_cache.remove(&clazz.id);
         self.scope_cache.remove(&clazz.id);
-        self.element_tag_cache.remove(&clazz.id);
+        self.element_tag_cache.remove(&(clazz.id, false));
+        self.element_tag_cache.remove(&(clazz.id, true));
 
         if let Some(sf) = get_source_file_of_node(clazz.node) {
             let sf_path = source_file_to_abs_path(&sf);

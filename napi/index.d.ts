@@ -282,6 +282,61 @@ export interface LinkResult {
   diagnostics: Array<NgrsDiagnostic>
 }
 
+/** Runs the native Rust Angular Component & Template Linter (`ngrs lint`) in-process. */
+export declare function lintProject(options?: NapiLintOptions | undefined | null): NapiLintReport
+
+/**
+ * Runs native Rust Angular bulk AST codemods (`signal-inputs`, `signal-queries`, `inject`,
+ * `control-flow`, `self-closing-tags`, `all`) in-process.
+ */
+export declare function migrateProject(options: NapiMigrateOptions): NapiMigrateReport
+
+export interface NapiLintDiagnostic {
+  file: string
+  line: number
+  column: number
+  severity: string
+  rule: string
+  message: string
+  fixable?: boolean
+}
+
+export interface NapiLintOptions {
+  workspaceRoot?: string
+  project?: string
+  fix?: boolean
+  maxWarnings?: number
+  rules?: Record<string, string>
+}
+
+export interface NapiLintReport {
+  diagnostics: Array<NapiLintDiagnostic>
+  errorCount: number
+  warningCount: number
+  fixedFiles: Array<string>
+  checkedFiles: number
+}
+
+export interface NapiMigratedFile {
+  file: string
+  editsApplied: number
+}
+
+export interface NapiMigrateOptions {
+  schematic: string
+  workspaceRoot?: string
+  project?: string
+  dryRun?: boolean
+  force?: boolean
+}
+
+export interface NapiMigrateReport {
+  schematic: string
+  dryRun: boolean
+  modifiedFiles: Array<NapiMigratedFile>
+  totalEdits: number
+}
+
 /**
  * Fast pre-check returning `true` if `source` contains any `ɵɵngDeclare*` Angular partial
  * declaration function names and may require Ivy linking.
@@ -362,6 +417,15 @@ export interface RebuildResult {
   diagnostics: Array<NgrsDiagnostic>
   exitCode: number
 }
+
+/**
+ * Runs the native Rust Angular Language Server (`ngrs lsp`) over JSON-RPC `stdio`.
+ *
+ * Allows `@ngrs/language-server`, `@ngrs/build` (`npx ngrs lsp --stdio`), and the VS Code
+ * extension to launch the full 1:1 Rust Angular Language Server directly from the prebuilt
+ * N-API `.node` addon without requiring a Rust toolchain or secondary binary download.
+ */
+export declare function runLspStdio(): number
 
 /** Output of [`compile_sass_with_deps`]. */
 export interface SassResult {

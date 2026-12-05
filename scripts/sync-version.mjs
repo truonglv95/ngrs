@@ -52,6 +52,9 @@ const packageJsonFiles = [
   path.join(REPO_ROOT, 'packages', 'build', 'package.json'),
   path.join(REPO_ROOT, 'packages', 'nx', 'package.json'),
   path.join(REPO_ROOT, 'packages', 'module-federation', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'language-server', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'lint', 'package.json'),
+  path.join(REPO_ROOT, 'editors', 'vscode', 'package.json'),
   ...PLATFORM_TARGETS.map((t) => path.join(REPO_ROOT, 'npm', t.npmDir, 'package.json')),
 ];
 
@@ -107,6 +110,8 @@ if (fs.existsSync(rootLockPath)) {
       '',
       'napi',
       'packages/build',
+      'packages/language-server',
+      'packages/lint',
       'packages/module-federation',
       'packages/nx',
       'packages/vite',

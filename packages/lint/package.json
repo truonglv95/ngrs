@@ -1,0 +1,54 @@
+{
+  "name": "@ngrs/lint",
+  "version": "0.3.20",
+  "description": "Ultra-fast native Rust Angular Component & Template Linter (50-100x faster than JS linters, with A11y & --fix support)",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tpt99/ngrs.git",
+    "directory": "packages/lint"
+  },
+  "bin": {
+    "ngrs-lint": "./bin/ngrs-lint.mjs"
+  },
+  "main": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "builders": "./builders.json",
+  "executors": "./executors.json",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./builders.json": "./builders.json",
+    "./executors.json": "./executors.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "builders.json",
+    "executors.json",
+    "schemas",
+    "src",
+    "types",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@ngrs/compiler": "0.3.20"
+  },
+  "keywords": [
+    "angular",
+    "linter",
+    "a11y",
+    "angular-eslint",
+    "ngrs",
+    "rust"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

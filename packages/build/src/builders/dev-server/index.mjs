@@ -1964,6 +1964,36 @@ function createDevServerPlugin(
               html = await extensions.indexHtmlTransformer(html);
             }
 
+            // Live SSR Dev-Server execution (`ssr: true | { entry }` + `server.ts` / `main.server.ts`)
+            if (appOptions.ssr && appOptions.serverEntry && fs.existsSync(appOptions.serverEntry)) {
+              try {
+                const ssrMod = await server.ssrLoadModule(appOptions.serverEntry);
+                const reqUrl = req.originalUrl || req.url || '/';
+                let ssrHtml = null;
+                if (typeof ssrMod?.renderRoute === 'function') {
+                  ssrHtml = await ssrMod.renderRoute(reqUrl, html);
+                } else if (typeof ssrMod?.default === 'function') {
+                  ssrHtml = await ssrMod.default(reqUrl, html);
+                } else if (typeof ssrMod?.angularAppEngine?.handle === 'function') {
+                  const hostHeader = req.headers?.host || 'localhost';
+                  const ssrRes = await ssrMod.angularAppEngine.handle(
+                    new Request(`http://${hostHeader}${reqUrl}`),
+                  );
+                  if (ssrRes) {
+                    ssrHtml = await ssrRes.text();
+                  }
+                }
+                if (typeof ssrHtml === 'string' && ssrHtml.length > 0) {
+                  html = ssrHtml;
+                }
+              } catch (ssrErr) {
+                server.ssrFixStacktrace?.(ssrErr);
+                console.warn(
+                  `[ngrs:ssr] Dev SSR render warning on "${req.url}": ${ssrErr?.message || ssrErr}`,
+                );
+              }
+            }
+
             res.statusCode = 200;
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
             res.setHeader('Cache-Control', 'no-cache');

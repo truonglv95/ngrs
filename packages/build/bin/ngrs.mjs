@@ -6,6 +6,8 @@ import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { generateAngularArtifact } from '../src/generate.mjs';
+import { createNewAngularWorkspace } from '../src/new-workspace.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const localRequire = createRequire(import.meta.url);
@@ -24,13 +26,18 @@ const BUILD_DELEGATE_COMMANDS = new Set([
 ]);
 
 const HELP_TEXT = `\
-ngrs v${pkgJson.version} — Native Rust Angular Compiler, Ivy Linker & Application Builder CLI
+ngrs v${pkgJson.version} — Native Rust Angular Compiler, Language Server, Linter, Codemod & Application Builder CLI
 
 USAGE:
+  ngrs new <project-name> [--ssr] [--zoneless] [--style css|scss] [--skip-install]
   ngrs init [project] [--dry-run]
   ngrs build [project] [options]
   ngrs serve [project] [options]
   ngrs test [project] [options]
+  ngrs generate|g <component|service|pipe|directive|guard|interceptor> <name> [options]
+  ngrs lint [-p <tsconfig.json>] [--fix] [--format stylish|json] [--max-warnings <n>]
+  ngrs migrate <signal-inputs|signal-queries|inject|control-flow|self-closing-tags|all> [--dry-run]
+  ngrs lsp [--stdio]
   ngrs compile [-p <tsconfig.json>]
   ngrs xi18n [-p <tsconfig.json>] [--i18nFormat xlf|xlf2|xmb] [--outFile messages.xlf]
   ngrs link <input-file-or-dir> [-o <output-file-or-dir>] [--source-map]
@@ -48,6 +55,204 @@ function delegateToNgrsBuild(argv) {
       resolve(1);
     });
   });
+}
+
+function runLspCommand() {
+  const napi = localRequire('@ngrs/compiler');
+  if (typeof napi.runLspStdio !== 'function') {
+    console.error('error: @ngrs/compiler does not expose runLspStdio(). Rebuild or update @ngrs/compiler.');
+    return 1;
+  }
+  return napi.runLspStdio();
+}
+
+function runLintCommand(argv) {
+  const napi = localRequire('@ngrs/compiler');
+  if (typeof napi.lintProject !== 'function') {
+    console.error('error: @ngrs/compiler does not expose lintProject(). Rebuild or update @ngrs/compiler.');
+    return 1;
+  }
+  const opts = {
+    workspaceRoot: process.cwd(),
+    project: undefined,
+    fix: false,
+    maxWarnings: undefined,
+    rules: {},
+  };
+  let format = 'stylish';
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      process.stdout.write(HELP_TEXT);
+      return 0;
+    } else if (a === '--fix') {
+      opts.fix = true;
+    } else if ((a === '-p' || a === '--project') && i + 1 < argv.length) {
+      opts.project = argv[++i];
+    } else if (a === '--format' && i + 1 < argv.length) {
+      format = argv[++i];
+    } else if (a === '--max-warnings' && i + 1 < argv.length) {
+      opts.maxWarnings = Number(argv[++i]);
+    } else if (a === '--rule' && i + 1 < argv.length) {
+      const raw = argv[++i];
+      const eq = raw.indexOf('=');
+      if (eq !== -1) {
+        opts.rules[raw.slice(0, eq).trim()] = raw.slice(eq + 1).trim();
+      }
+    }
+  }
+  const report = napi.lintProject(opts);
+  if (format === 'json') {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    let curFile = '';
+    for (const d of report.diagnostics || []) {
+      if (d.file !== curFile) {
+        if (curFile) process.stdout.write('\n');
+        process.stdout.write(`${d.file}\n`);
+        curFile = d.file;
+      }
+      process.stdout.write(
+        `  ${d.line}:${d.column}  ${String(d.severity).padEnd(7)}  ${d.message}  ${d.rule}\n`,
+      );
+    }
+    if (report.fixedFiles?.length) {
+      process.stdout.write(`\nFixed ${report.fixedFiles.length} file(s) automatically.\n`);
+    }
+    process.stdout.write(
+      `\nChecked ${report.checkedFiles} file(s): ${report.errorCount} error(s), ${report.warningCount} warning(s).\n`,
+    );
+  }
+  if (report.errorCount > 0) return 1;
+  if (typeof opts.maxWarnings === 'number' && report.warningCount > opts.maxWarnings) return 1;
+  return 0;
+}
+
+function runMigrateCommand(argv) {
+  const napi = localRequire('@ngrs/compiler');
+  if (typeof napi.migrateProject !== 'function') {
+    console.error('error: @ngrs/compiler does not expose migrateProject(). Rebuild or update @ngrs/compiler.');
+    return 1;
+  }
+  let schematic = '';
+  let project;
+  let dryRun = false;
+  let force = false;
+  let format = 'text';
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      process.stdout.write(HELP_TEXT);
+      return 0;
+    } else if (a === '-d' || a === '--dry-run') {
+      dryRun = true;
+    } else if (a === '--force') {
+      force = true;
+    } else if ((a === '-p' || a === '--project') && i + 1 < argv.length) {
+      project = argv[++i];
+    } else if (a === '--format' && i + 1 < argv.length) {
+      format = argv[++i];
+    } else if (!a.startsWith('-') && !schematic) {
+      schematic = a;
+    }
+  }
+
+  if (!schematic) {
+    console.error(
+      'error: Missing schematic name. Available: signal-inputs, signal-queries, inject, control-flow, self-closing-tags, all.',
+    );
+    return 1;
+  }
+
+  const report = napi.migrateProject({
+    schematic,
+    workspaceRoot: process.cwd(),
+    project,
+    dryRun,
+    force,
+  });
+
+  if (format === 'json') {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    for (const f of report.modifiedFiles || []) {
+      process.stdout.write(
+        `${report.dryRun ? 'WOULD UPDATE' : 'UPDATE'} ${f.file} (${f.editsApplied} edit(s))\n`,
+      );
+    }
+    process.stdout.write(
+      `\nMigration '${report.schematic}'${report.dryRun ? ' (dry-run)' : ''} complete: ${report.modifiedFiles.length} file(s), ${report.totalEdits} total edit(s).\n`,
+    );
+  }
+  return 0;
+}
+
+async function runGenerateCommand(argv) {
+  let schematic = '';
+  let name = '';
+  let project;
+  let prefix;
+  let style;
+  let inlineTemplate = false;
+  let inlineStyle = false;
+  let skipTests = false;
+  let flat = false;
+  let changeDetection = 'OnPush';
+  let dryRun = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      process.stdout.write(HELP_TEXT);
+      return 0;
+    } else if (a === '-d' || a === '--dry-run') {
+      dryRun = true;
+    } else if (a === '--inline-template' || a === '-t') {
+      inlineTemplate = true;
+    } else if (a === '--inline-style' || a === '-s') {
+      inlineStyle = true;
+    } else if (a === '--skip-tests') {
+      skipTests = true;
+    } else if (a === '--flat') {
+      flat = true;
+    } else if (a === '--project' && i + 1 < argv.length) {
+      project = argv[++i];
+    } else if (a === '--prefix' && i + 1 < argv.length) {
+      prefix = argv[++i];
+    } else if (a === '--style' && i + 1 < argv.length) {
+      style = argv[++i];
+    } else if ((a === '--change-detection' || a === '-c') && i + 1 < argv.length) {
+      changeDetection = argv[++i];
+    } else if (!a.startsWith('-')) {
+      if (!schematic) schematic = a;
+      else if (!name) name = a;
+    }
+  }
+
+  const res = await generateAngularArtifact({
+    schematic,
+    name,
+    workspaceRoot: process.cwd(),
+    project,
+    prefix,
+    style,
+    inlineTemplate,
+    inlineStyle,
+    skipTests,
+    flat,
+    changeDetection,
+    dryRun,
+    rawArgs: argv,
+  });
+
+  if (!res.delegated) {
+    for (const f of res.files) {
+      const rel = path.relative(process.cwd(), f);
+      process.stdout.write(`${res.dryRun ? 'WOULD CREATE' : 'CREATE'} ${rel}\n`);
+    }
+  }
+  return res.exitCode;
 }
 
 async function runLinkCommand(argv) {
@@ -184,6 +389,63 @@ async function main() {
   }
   if (BUILD_DELEGATE_COMMANDS.has(first)) {
     return delegateToNgrsBuild(argv);
+  }
+  if (first === 'new' || first === 'n') {
+    let name = '';
+    let directory;
+    let style = 'css';
+    let prefix = 'app';
+    let ssr = false;
+    let zoneless = false;
+    let skipInstall = false;
+    let skipGit = false;
+    let dryRun = false;
+    const rest = argv.slice(1);
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '-h' || a === '--help') {
+        process.stdout.write(HELP_TEXT);
+        return 0;
+      } else if (a === '--ssr') ssr = true;
+      else if (a === '--zoneless' || a === '--experimental-zoneless') zoneless = true;
+      else if (a === '--skip-install') skipInstall = true;
+      else if (a === '--skip-git' || a === '-g') skipGit = true;
+      else if (a === '-d' || a === '--dry-run') dryRun = true;
+      else if (a === '--directory' && i + 1 < rest.length) directory = rest[++i];
+      else if (a === '--style' && i + 1 < rest.length) style = rest[++i];
+      else if (a === '--prefix' && i + 1 < rest.length) prefix = rest[++i];
+      else if (!a.startsWith('-') && !name) name = a;
+    }
+    const res = await createNewAngularWorkspace({
+      name,
+      cwd: process.cwd(),
+      directory,
+      style,
+      prefix,
+      ssr,
+      zoneless,
+      skipInstall,
+      skipGit,
+      dryRun,
+    });
+    for (const f of res.files) {
+      process.stdout.write(
+        `${res.dryRun ? 'WOULD CREATE' : 'CREATE'} ${path.relative(process.cwd(), f)}\n`,
+      );
+    }
+    return 0;
+  }
+  if (first === 'lsp') {
+    return runLspCommand();
+  }
+  if (first === 'lint') {
+    return runLintCommand(argv.slice(1));
+  }
+  if (first === 'migrate') {
+    return runMigrateCommand(argv.slice(1));
+  }
+  if (first === 'generate' || first === 'g') {
+    return runGenerateCommand(argv.slice(1));
   }
   if (first === 'link') {
     return runLinkCommand(argv.slice(1));

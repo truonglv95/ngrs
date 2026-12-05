@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "ngrs Angular Linter Schema",
+  "description": "Options for @ngrs/lint:lint Angular builder and Nx executor.",
+  "type": "object",
+  "properties": {
+    "tsConfig": {
+      "type": "string",
+      "description": "Path to tsconfig.json / tsconfig.app.json / tsconfig.lib.json relative to workspace root."
+    },
+    "project": {
+      "type": "string",
+      "description": "Alias for tsConfig."
+    },
+    "fix": {
+      "type": "boolean",
+      "default": false,
+      "description": "Automatically apply safe AST fixes."
+    },
+    "format": {
+      "type": "string",
+      "enum": ["stylish", "json"],
+      "default": "stylish",
+      "description": "Output format."
+    },
+    "maxWarnings": {
+      "type": "number",
+      "description": "Maximum number of warnings allowed before exiting with non-zero status."
+    },
+    "rules": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["off", "warn", "error"]
+      },
+      "description": "Per-rule severity overrides (e.g. { \"prefer-on-push-component-change-detection\": \"error\" })."
+    }
+  },
+  "additionalProperties": false
+}

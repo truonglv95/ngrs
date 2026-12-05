@@ -1,16 +1,23 @@
 /**
- * @ngrs/module-federation — Browser-native ESM + Import Maps Federation Runtime (~2.5 KB, zero deps)
+ * @ngrs/module-federation — Browser + Node SSR Native Federation Runtime (~3.5 KB, zero deps)
  *
  * Compatible with the standard Native Federation `remoteEntry.json` manifest format:
  *   { name, shared: [{ packageName, outFileName, requiredVersion, version, singleton, strictVersion }], exposes: [{ key, outFileName }] }
+ *
+ * Enterprise capabilities:
+ * - Fault-tolerant `initFederation()` (`Promise.allSettled`): offline remotes never crash the Host Shell.
+ * - Automatic offline remote recovery + `fallback` module factory in `loadRemoteModule()`.
+ * - Universal Node.js / SSR HTTP ESM loader caching remote chunks under `node_modules/.cache/ngrs-mf-ssr`
+ *   so bare `@angular/*` imports resolve to the exact SSR Host singletons without experimental Node flags.
  */
 
-/** @type {{ initialized: boolean, importMap: { imports: Record<string, string>, scopes: Record<string, Record<string, string>> }, remotes: Map<string, { baseUrl: string, manifest: any, exposes: Map<string, string> }> }} */
 const state = {
   initialized: false,
   importMap: { imports: {}, scopes: {} },
   remotes: new Map(),
+  remoteStatuses: new Map(),
   eventSources: new Map(),
+  ssrCachePromises: new Map(),
 };
 
 function parseSemver(v) {
@@ -62,10 +69,21 @@ function getBaseUrl(entryUrl) {
 
 /**
  * Fetches `remoteEntry.json` for host + all remotes, negotiates shared singleton versions,
- * and injects a W3C `<script type="importmap">` into `document.head`.
+ * and injects a W3C `<script type="importmap">` into `document.head` (when in a browser).
+ *
+ * Fault-tolerant by default (`strictRemotes: false`): if an individual remote is unreachable,
+ * the Host Shell still boots cleanly and records the offline status in `getFederationHealth()`.
  *
  * @param {string | Record<string, string>} [manifestOrRemotes]
- * @param {{ fetchImpl?: typeof fetch, hostRemoteEntry?: string | null, injectImportMap?: boolean }} [options]
+ * @param {{
+ *   fetchImpl?: typeof fetch,
+ *   hostRemoteEntry?: string | null,
+ *   injectImportMap?: boolean,
+ *   strictRemotes?: boolean,
+ *   liveReload?: boolean,
+ *   onRemoteUpdate?: (event: any) => void,
+ *   onRemoteError?: (info: { remoteName: string, entryUrl: string, error: Error }) => void
+ * }} [options]
  */
 export async function initFederation(manifestOrRemotes = {}, options = {}) {
   const fetchFn = options.fetchImpl || globalThis.fetch;
@@ -99,23 +117,31 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
         typeof globalThis.location?.href === 'string'
           ? new URL(hostEntryUrl, globalThis.location.href).href
           : hostEntryUrl;
-      const hostRes = await fetchFn(resolvedHostUrl);
-      if (hostRes.ok) {
-        const hostManifest = await hostRes.json();
-        loadedEntries.push({
-          name: hostManifest.name || '__host__',
-          baseUrl: getBaseUrl(resolvedHostUrl),
-          manifest: hostManifest,
-          isHost: true,
-        });
+      if (
+        Boolean(options.fetchImpl) ||
+        /^https?:\/\//i.test(resolvedHostUrl) ||
+        typeof globalThis.location?.href === 'string'
+      ) {
+        const hostRes = await fetchFn(resolvedHostUrl);
+        if (hostRes.ok) {
+          const hostManifest = await hostRes.json();
+          loadedEntries.push({
+            name: hostManifest.name || '__host__',
+            baseUrl: getBaseUrl(resolvedHostUrl),
+            manifest: hostManifest,
+            isHost: true,
+          });
+        }
       }
     } catch {
-      // Host may not have its own remoteEntry.json in pure shell mode
+      // Host may not have its own remoteEntry.json in pure shell or SSR mode
     }
   }
 
   const remoteEntries = Object.entries(remotesMap);
-  const fetchedRemotes = await Promise.all(
+  const strictRemotes = options.strictRemotes === true;
+
+  const settledRemotes = await Promise.allSettled(
     remoteEntries.map(async ([remoteName, entryUrl]) => {
       const res = await fetchFn(entryUrl);
       if (!res.ok) {
@@ -126,18 +152,62 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
       const manifest = await res.json();
       return {
         name: remoteName,
+        entryUrl,
         baseUrl: getBaseUrl(entryUrl),
         manifest,
         isHost: false,
       };
     }),
   );
-  loadedEntries.push(...fetchedRemotes);
+
+  for (let i = 0; i < settledRemotes.length; i++) {
+    const outcome = settledRemotes[i];
+    const [remoteName, entryUrl] = remoteEntries[i];
+    if (outcome.status === 'fulfilled') {
+      loadedEntries.push(outcome.value);
+      state.remoteStatuses.set(remoteName, {
+        status: 'healthy',
+        entryUrl,
+        error: null,
+      });
+    } else {
+      const err =
+        outcome.reason instanceof Error ? outcome.reason : new Error(String(outcome.reason));
+      state.remoteStatuses.set(remoteName, {
+        status: 'offline',
+        entryUrl,
+        error: err.message,
+        fetchImpl: fetchFn,
+      });
+      if (strictRemotes) {
+        throw err;
+      }
+      if (typeof options.onRemoteError === 'function') {
+        options.onRemoteError({ remoteName, entryUrl, error: err });
+      } else {
+        console.warn(
+          `[@ngrs/module-federation] Remote "${remoteName}" (${entryUrl}) is unreachable; continuing Shell startup in degraded mode. (${err.message})`,
+        );
+      }
+    }
+  }
 
   /** @type {Map<string, { version: string, url: string, singleton: boolean, strictVersion: boolean, requiredVersion: string, owner: string }>} */
-  const globalImports = new Map();
+  const globalImports = new Map(
+    Object.entries(state.importMap.imports || {}).map(([pkg, url]) => [
+      pkg,
+      {
+        version: '0.0.0',
+        url,
+        singleton: true,
+        strictVersion: false,
+        requiredVersion: '*',
+        owner: '__existing__',
+      },
+    ]),
+  );
   /** @type {Record<string, Record<string, string>>} */
-  const scopes = {};
+  const scopes = { ...(state.importMap.scopes || {}) };
 
   for (const entry of loadedEntries) {
     const { baseUrl, manifest, name } = entry;
@@ -146,14 +216,19 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
       for (const exp of manifest.exposes || []) {
         exposesMap.set(exp.key, resolveUrl(baseUrl, exp.outFileName));
       }
-      state.remotes.set(name, { baseUrl, manifest, exposes: exposesMap });
+      state.remotes.set(name, {
+        baseUrl,
+        manifest,
+        exposes: exposesMap,
+        fetchImpl: fetchFn,
+      });
     }
 
     for (const sh of manifest.shared || []) {
       const pkg = sh.packageName;
       const url = resolveUrl(baseUrl, sh.outFileName);
       const existing = globalImports.get(pkg);
-      if (!existing) {
+      if (!existing || existing.owner === '__existing__') {
         globalImports.set(pkg, {
           version: sh.version || '0.0.0',
           url,
@@ -163,7 +238,6 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
           owner: name,
         });
       } else if (sh.singleton !== false || existing.singleton) {
-        // Singleton negotiation: prefer higher semver; validate strictVersion if requested
         if (compareSemver(sh.version, existing.version) > 0) {
           if (existing.strictVersion && !satisfiesRange(sh.version, existing.requiredVersion)) {
             console.warn(
@@ -185,7 +259,6 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
           );
         }
       } else if (compareSemver(sh.version, existing.version) !== 0) {
-        // Non-singleton with different version: isolate via Import Map scope!
         scopes[baseUrl] ??= {};
         scopes[baseUrl][pkg] = url;
       }
@@ -211,9 +284,7 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
     document.head.appendChild(script);
   }
 
-  // Subscribe to cross-origin dev SSE streams (`/@ngrs/mf-hmr`) exposed by remote dev-servers
   if (options.liveReload !== false && typeof globalThis.EventSource === 'function') {
-    // Initialize lightweight HMR event bus for cross-origin Angular Component HMR (`ɵɵreplaceMetadata`)
     if (!globalThis.__ngrsMfHot) {
       const listeners = new Map();
       globalThis.__ngrsMfHot = {
@@ -249,7 +320,6 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
         const sseUrl = resolveUrl(remoteInfo.baseUrl, devHmrPath);
         const es = new globalThis.EventSource(sseUrl);
 
-        // True Angular Component HMR (`.html` / `.scss` hot-swap via `ɵɵreplaceMetadata`, zero F5!)
         es.addEventListener('mfe-hmr', (ev) => {
           let payload = { type: 'mfe-hmr', remoteName, updates: [], timestamp: Date.now() };
           try {
@@ -268,7 +338,6 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
           }
         });
 
-        // Full module rebuild (`.ts` logic edits -> soft `onRemoteUpdate` or Shell auto-reload)
         es.addEventListener('mfe-update', (ev) => {
           let payload = { type: 'mfe-update', remoteName, timestamp: Date.now() };
           try {
@@ -299,16 +368,89 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
   return state.importMap;
 }
 
+const RELATIVE_IMPORT_SPEC_RE =
+  /((?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?['"]|import\s*\(\s*['"])(\.\.?\/[^'"]+)(['"])/g;
+
+async function stageHttpModuleForNodeSSR(moduleUrl, remoteName, fetchFn) {
+  if (state.ssrCachePromises.has(moduleUrl)) {
+    return state.ssrCachePromises.get(moduleUrl);
+  }
+
+  const promise = (async () => {
+    const fsMod = 'node:fs/promises';
+    const pathMod = 'node:path';
+    const urlMod = 'node:url';
+    const cryptoMod = 'node:crypto';
+    const [{ mkdir, writeFile }, path, { pathToFileURL }, { createHash }] = await Promise.all([
+      import(/* @vite-ignore */ fsMod),
+      import(/* @vite-ignore */ pathMod),
+      import(/* @vite-ignore */ urlMod),
+      import(/* @vite-ignore */ cryptoMod),
+    ]);
+
+    const res = await fetchFn(moduleUrl);
+    if (!res.ok) {
+      throw new Error(
+        `[@ngrs/module-federation] SSR fetch failed for "${moduleUrl}" (${res.status}).`,
+      );
+    }
+    let code = await res.text();
+
+    // Stage inside `<cwd>/node_modules/.cache/ngrs-mf-ssr/<remote>` so bare `@angular/*` imports
+    // resolve directly to the SSR Host's `node_modules` singleton instances!
+    const safeRemote = String(remoteName || 'remote').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cacheDir = path.join(process.cwd(), 'node_modules', '.cache', 'ngrs-mf-ssr', safeRemote);
+    await mkdir(cacheDir, { recursive: true });
+
+    const cleanUrl = moduleUrl.split(/[?#]/)[0];
+    const baseName = path.basename(cleanUrl).replace(/\.(?:js|mjs)$/i, '');
+    const hash = createHash('sha1').update(moduleUrl).digest('hex').slice(0, 10);
+    const localPath = path.join(cacheDir, `${baseName}-${hash}.mjs`);
+
+    // Recursively stage relative `./chunk.js` dependencies referenced by the remote module
+    const discoveredRel = new Set();
+    for (const m of code.matchAll(RELATIVE_IMPORT_SPEC_RE)) {
+      if (m[2]) discoveredRel.add(m[2]);
+    }
+
+    if (discoveredRel.size > 0) {
+      const replacementMap = new Map();
+      await Promise.all(
+        [...discoveredRel].map(async (relSpec) => {
+          const childUrl = new URL(relSpec, moduleUrl).href;
+          const childLocalUrl = await stageHttpModuleForNodeSSR(childUrl, remoteName, fetchFn);
+          replacementMap.set(relSpec, childLocalUrl);
+        }),
+      );
+      code = code.replace(RELATIVE_IMPORT_SPEC_RE, (full, pre, spec, post) => {
+        const mapped = replacementMap.get(spec);
+        return mapped ? `${pre}${mapped}${post}` : full;
+      });
+    }
+
+    await writeFile(localPath, code, 'utf8');
+    return pathToFileURL(localPath).href;
+  })();
+
+  state.ssrCachePromises.set(moduleUrl, promise);
+  return promise;
+}
+
 /**
- * Dynamically loads an exposed module from a registered remote (or ad-hoc `remoteEntry` URL).
+ * Dynamically loads an exposed module from a registered remote (or ad-hoc `remoteEntry` URL),
+ * supporting both Browser Import Maps and Node.js SSR, automatic recovery of offline remotes,
+ * and optional graceful `fallback` modules.
  *
- * @param {string | { remoteName?: string, remoteEntry?: string, exposedModule: string }} remoteNameOrOptions
+ * @param {string | { remoteName?: string, remoteEntry?: string, exposedModule: string, fallback?: any, fetchImpl?: typeof fetch }} remoteNameOrOptions
  * @param {string} [exposedModuleArg]
+ * @param {{ fallback?: any, fetchImpl?: typeof fetch }} [extraOptions]
  */
-export async function loadRemoteModule(remoteNameOrOptions, exposedModuleArg) {
+export async function loadRemoteModule(remoteNameOrOptions, exposedModuleArg, extraOptions = {}) {
   let remoteName = '';
   let exposedModule = '';
   let remoteEntry = '';
+  let fallback = extraOptions?.fallback;
+  let customFetch = extraOptions?.fetchImpl;
 
   if (typeof remoteNameOrOptions === 'string') {
     remoteName = remoteNameOrOptions;
@@ -317,32 +459,98 @@ export async function loadRemoteModule(remoteNameOrOptions, exposedModuleArg) {
     remoteName = remoteNameOrOptions.remoteName || '';
     exposedModule = remoteNameOrOptions.exposedModule || '';
     remoteEntry = remoteNameOrOptions.remoteEntry || '';
+    if (remoteNameOrOptions.fallback !== undefined) {
+      fallback = remoteNameOrOptions.fallback;
+    }
+    if (remoteNameOrOptions.fetchImpl) {
+      customFetch = remoteNameOrOptions.fetchImpl;
+    }
   }
 
-  if (remoteEntry && !state.remotes.has(remoteName || remoteEntry)) {
-    await initFederation({ [remoteName || remoteEntry]: remoteEntry }, { hostRemoteEntry: null });
-    if (!remoteName) remoteName = remoteEntry;
-  }
+  const resolveFallbackOrThrow = async (err) => {
+    if (fallback !== undefined) {
+      return typeof fallback === 'function' ? await fallback(err) : fallback;
+    }
+    throw err;
+  };
 
-  const remote = state.remotes.get(remoteName);
-  if (!remote) {
-    throw new Error(
-      `[@ngrs/module-federation] Unknown remote "${remoteName}". Did you call initFederation() first?`,
-    );
-  }
+  try {
+    if (remoteEntry && !state.remotes.has(remoteName || remoteEntry)) {
+      await initFederation(
+        { [remoteName || remoteEntry]: remoteEntry },
+        { hostRemoteEntry: null, strictRemotes: true, fetchImpl: customFetch },
+      );
+      if (!remoteName) remoteName = remoteEntry;
+    }
 
-  const normalizedKey = exposedModule.startsWith('./') ? exposedModule : `./${exposedModule}`;
-  const baseTargetUrl = remote.exposes.get(exposedModule) || remote.exposes.get(normalizedKey);
-  if (!baseTargetUrl) {
-    throw new Error(
-      `[@ngrs/module-federation] Remote "${remoteName}" does not expose "${exposedModule}". Available: ${[...remote.exposes.keys()].join(', ')}`,
-    );
-  }
-  const targetUrl = remote.revision
-    ? `${baseTargetUrl}${baseTargetUrl.includes('?') ? '&' : '?'}t=${remote.revision}`
-    : baseTargetUrl;
+    // Automatic recovery retry if the remote was offline at `initFederation()` startup!
+    if (!state.remotes.has(remoteName) && state.remoteStatuses.get(remoteName)?.status === 'offline') {
+      const prevStatus = state.remoteStatuses.get(remoteName);
+      await initFederation(
+        { [remoteName]: prevStatus.entryUrl },
+        {
+          hostRemoteEntry: null,
+          strictRemotes: true,
+          fetchImpl: customFetch || prevStatus.fetchImpl,
+        },
+      );
+    }
 
-  return import(/* @vite-ignore */ targetUrl);
+    const remote = state.remotes.get(remoteName);
+    if (!remote) {
+      const isOffline = state.remoteStatuses.get(remoteName)?.status === 'offline';
+      throw new Error(
+        isOffline
+          ? `[@ngrs/module-federation] Offline remote "${remoteName}".`
+          : `[@ngrs/module-federation] Unknown remote "${remoteName}". Did you call initFederation() first?`,
+      );
+    }
+
+    const normalizedKey = exposedModule.startsWith('./') ? exposedModule : `./${exposedModule}`;
+    const baseTargetUrl = remote.exposes.get(exposedModule) || remote.exposes.get(normalizedKey);
+    if (!baseTargetUrl) {
+      throw new Error(
+        `[@ngrs/module-federation] Remote "${remoteName}" does not expose "${exposedModule}". Available: ${[...remote.exposes.keys()].join(', ')}`,
+      );
+    }
+    const targetUrl = remote.revision
+      ? `${baseTargetUrl}${baseTargetUrl.includes('?') ? '&' : '?'}t=${remote.revision}`
+      : baseTargetUrl;
+
+    // Node.js SSR / Prerender execution path (no DOM `<script type="importmap">`)
+    const isNodeSSR =
+      typeof document === 'undefined' &&
+      typeof process !== 'undefined' &&
+      Boolean(process.versions?.node) &&
+      /^https?:\/\//i.test(targetUrl);
+
+    if (isNodeSSR) {
+      const fetchFn = customFetch || remote.fetchImpl || globalThis.fetch;
+      const localFileUrl = await stageHttpModuleForNodeSSR(targetUrl, remoteName, fetchFn);
+      return await import(/* @vite-ignore */ localFileUrl);
+    }
+
+    return await import(/* @vite-ignore */ targetUrl);
+  } catch (err) {
+    return resolveFallbackOrThrow(err);
+  }
+}
+
+export function getRemoteStatus(remoteName) {
+  return state.remoteStatuses.get(remoteName) || { status: 'unknown', entryUrl: null, error: null };
+}
+
+export function getFederationHealth() {
+  const healthy = [];
+  const offline = [];
+  for (const [remoteName, info] of state.remoteStatuses.entries()) {
+    if (info.status === 'healthy') {
+      healthy.push(remoteName);
+    } else {
+      offline.push({ remoteName, entryUrl: info.entryUrl, error: info.error });
+    }
+  }
+  return { healthy, offline };
 }
 
 export function getFederationState() {
@@ -353,6 +561,8 @@ export function resetFederationState() {
   state.initialized = false;
   state.importMap = { imports: {}, scopes: {} };
   state.remotes.clear();
+  state.remoteStatuses.clear();
+  state.ssrCachePromises.clear();
   for (const es of state.eventSources.values()) {
     try {
       es.close?.();

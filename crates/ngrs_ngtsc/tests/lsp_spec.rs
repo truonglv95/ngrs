@@ -1,0 +1,1134 @@
+use std::fs;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use ngrs_ngtsc::file_system::{OsFileSystem, set_global_file_system};
+use ngrs_ngtsc::lsp::{
+    AngularLanguageServer, fs_path_to_uri, read_lsp_message, write_lsp_message,
+};
+use serde_json::{Value, json};
+
+fn encode_messages(msgs: &[Value]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for m in msgs {
+        write_lsp_message(&mut buf, m).expect("encode LSP message");
+    }
+    buf
+}
+
+fn decode_all_messages(raw: &[u8]) -> Vec<Value> {
+    let mut cursor = Cursor::new(raw);
+    let mut out = Vec::new();
+    while let Ok(Some(msg)) = read_lsp_message(&mut cursor) {
+        out.push(msg);
+    }
+    out
+}
+
+#[test]
+fn lsp_full_angular_language_service_parity() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-full-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("index.d.ts"),
+        "export interface Component { selector?: string; standalone?: boolean; imports?: any[]; template?: string; templateUrl?: string; }\nexport declare function Component(m: Component): ClassDecorator;\nexport declare function Input(): PropertyDecorator;\nexport declare function Output(): PropertyDecorator;\nexport declare class EventEmitter<T = any> { emit(v?: T): void; }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true
+  },
+  "angularCompilerOptions": {
+    "strictTemplates": true
+  },
+  "files": ["src/app.component.ts", "src/user-card.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    let card_ts = src_dir.join("user-card.component.ts");
+    fs::write(
+        &card_ts,
+        "import { Component, Input, Output, EventEmitter } from '@angular/core';\n\n@Component({\n  selector: 'app-user-card',\n  standalone: true,\n  template: `<div>{{ label }}</div>`,\n})\nexport class UserCardComponent {\n  @Input() label: string = '';\n  @Output() saved = new EventEmitter<string>();\n}\n",
+    )
+    .unwrap();
+
+    let ts_path = src_dir.join("app.component.ts");
+    let html_path = src_dir.join("app.component.html");
+    fs::write(
+        &ts_path,
+        "import { Component } from '@angular/core';\n\n@Component({\n  selector: 'app-root',\n  standalone: true,\n  imports: [],\n  templateUrl: './app.component.html',\n})\nexport class AppComponent {\n  readonly title: string = 'Hello LSP';\n  readonly items: string[] = ['a', 'b'];\n  onSave(name: string, force: boolean): void {}\n}\n",
+    )
+    .unwrap();
+
+    let html_content = concat!(
+        "<h1>{{ title }}</h1>\n",
+        "@for (item of items; track item) {\n",
+        "  <app-user-card [label]=\"item\" (saved)=\"onSave(item, true)\"></app-user-card>\n",
+        "}\n",
+        "@"
+    );
+    fs::write(&html_path, html_content).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&html_path.to_string_lossy());
+    let ts_uri = fs_path_to_uri(&ts_path.to_string_lossy());
+    let card_uri = fs_path_to_uri(&card_ts.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": root_uri, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        // Open HTML (app-user-card is NOT in imports yet -> NG8001!)
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": html_content }
+            }
+        }),
+        // 2. Attribute completions inside `<app-user-card [label]` -> should include `[label]` and `(saved)`
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 18 } }
+        }),
+        // 3. Control-flow + member completions on line 4 (`@`)
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 4, "character": 1 } }
+        }),
+        // 4. Hover on `[label]` input -> resolves to UserCardComponent.label
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 18 } }
+        }),
+        // 5. Definition on `<app-user-card>` -> jumps to user-card.component.ts
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 6 } }
+        }),
+        // 6. SignatureHelp inside `onSave(item, true)` -> activeParameter: 1
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/signatureHelp",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 54 } }
+        }),
+        // 7. Cross-file References on `title` -> finds both app.component.html & app.component.ts
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/references",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 8 }, "context": { "includeDeclaration": true } }
+        }),
+        // 8. Cross-file Rename on `title` -> `pageTitle` in both .html and .ts
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 8 }, "newName": "pageTitle" }
+        }),
+        // 9. CodeAction quick fix for NG8001 -> auto-import UserCardComponent into imports: []
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 2, "character": 2 }, "end": { "line": 2, "character": 16 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "NG8001",
+                        "message": "'app-user-card' is not a known element",
+                        "range": { "start": { "line": 2, "character": 2 }, "end": { "line": 2, "character": 16 } }
+                    }]
+                }
+            }
+        }),
+        // 10. Document Symbols
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "textDocument/documentSymbol",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        // 11. Folding Ranges (multiline `@for` block)
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "textDocument/foldingRange",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        // 12. Linked Editing Range on `<app-user-card>` <-> `</app-user-card>`
+        json!({
+            "jsonrpc": "2.0", "id": 12, "method": "textDocument/linkedEditingRange",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 6 } }
+        }),
+        // 13. Semantic Tokens
+        json!({
+            "jsonrpc": "2.0", "id": 13, "method": "textDocument/semanticTokens/full",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        // 14. Inlay Hints
+        json!({
+            "jsonrpc": "2.0", "id": 14, "method": "textDocument/inlayHint",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        // 15. Inline template hover inside `user-card.component.ts` (`{{ label }}` on line 5, char 22)
+        json!({
+            "jsonrpc": "2.0", "id": 15, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": card_uri }, "position": { "line": 5, "character": 22 } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    let mut server = AngularLanguageServer::new();
+    server.run_stdio(&mut reader, &mut output_bytes).unwrap();
+
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .unwrap_or_else(|| panic!("missing response for id={req_id}"))
+    };
+
+    // 1. Capabilities
+    let caps = &by_id(1)["result"]["capabilities"];
+    assert_eq!(caps["hoverProvider"], true);
+    assert_eq!(caps["definitionProvider"], true);
+    assert_eq!(caps["referencesProvider"], true);
+    assert_eq!(caps["documentSymbolProvider"], true);
+    assert_eq!(caps["foldingRangeProvider"], true);
+    assert_eq!(caps["linkedEditingRangeProvider"], true);
+    assert_eq!(caps["inlayHintProvider"], true);
+
+    // 2. Attribute completions on `<app-user-card>`
+    let attr_labels: Vec<&str> = by_id(2)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(attr_labels.contains(&"[label]"), "missing [label]: {attr_labels:?}");
+    assert!(attr_labels.contains(&"(saved)"), "missing (saved): {attr_labels:?}");
+
+    // 3. Control flow completions
+    let cf_labels: Vec<&str> = by_id(3)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(cf_labels.contains(&"@if"));
+    assert!(cf_labels.contains(&"@for"));
+
+    // 4. Hover on `[label]`
+    let hover_txt = by_id(4)["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(hover_txt.contains("UserCardComponent.label"), "hover={hover_txt}");
+
+    // 5. Definition on `<app-user-card>`
+    assert_eq!(by_id(5)["result"]["uri"], card_uri);
+
+    // 6. SignatureHelp on `onSave(item, true)`
+    let sig = &by_id(6)["result"];
+    assert_eq!(sig["activeParameter"], 1);
+    assert!(
+        sig["signatures"][0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("name: string, force: boolean")
+    );
+
+    // 7. Cross-file References on `title`
+    let refs = by_id(7)["result"].as_array().unwrap();
+    assert!(refs.iter().any(|r| r["uri"] == html_uri));
+    assert!(refs.iter().any(|r| r["uri"] == ts_uri));
+
+    // 8. Cross-file Rename on `title` -> `pageTitle`
+    let rename_changes = by_id(8)["result"]["changes"].as_object().unwrap();
+    assert!(rename_changes.contains_key(&html_uri));
+    assert!(rename_changes.contains_key(&ts_uri));
+
+    // 9. Auto-import Quick Fix for NG8001
+    let actions = by_id(9)["result"].as_array().unwrap();
+    assert!(!actions.is_empty(), "expected NG8001 auto-import quick fix");
+    assert!(actions[0]["title"].as_str().unwrap().contains("UserCardComponent"));
+    let action_edits = actions[0]["edit"]["changes"][&ts_uri].as_array().unwrap();
+    assert!(action_edits.len() >= 2, "should insert ES import + imports[] entry");
+
+    // 10-14. Rich Editor Features
+    assert!(!by_id(10)["result"].as_array().unwrap().is_empty(), "documentSymbol");
+    assert!(!by_id(11)["result"].as_array().unwrap().is_empty(), "foldingRange");
+    assert_eq!(by_id(12)["result"]["ranges"].as_array().unwrap().len(), 2, "linkedEditingRange");
+    assert!(!by_id(13)["result"]["data"].as_array().unwrap().is_empty(), "semanticTokens");
+    assert!(!by_id(14)["result"].as_array().unwrap().is_empty(), "inlayHint");
+
+    // 15. Inline template hover in `user-card.component.ts`
+    let inline_hover = by_id(15)["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(inline_hover.contains("label: string"), "inline_hover={inline_hover}");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn lsp_node_modules_dts_dotted_completions_ng8002_ng8004_and_workspace_symbols() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-enterprise-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    let router_dir = tmp_dir.join("node_modules/@angular/router");
+    let common_dir = tmp_dir.join("node_modules/@angular/common");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::create_dir_all(&router_dir).unwrap();
+    fs::create_dir_all(&common_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("index.d.ts"),
+        "export interface Component { selector?: string; standalone?: boolean; imports?: any[]; templateUrl?: string; }\nexport declare function Component(m: Component): ClassDecorator;\n",
+    )
+    .unwrap();
+
+    // Real Ivy `.d.ts` declarations in `node_modules` for RouterLink & DatePipe!
+    fs::write(
+        router_dir.join("index.d.ts"),
+        "export declare class RouterLink {\n  static ɵdir: i0.ɵɵDirectiveDeclaration<RouterLink, \"[routerLink]\", never, { \"routerLink\": { \"alias\": \"routerLink\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        common_dir.join("index.d.ts"),
+        "export declare class DatePipe {\n  static ɵpipe: i0.ɵɵPipeDeclaration<DatePipe, \"date\", true>;\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": { "target": "ES2022", "module": "ES2022", "moduleResolution": "bundler", "experimentalDecorators": true },
+  "files": ["src/app.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    let ts_path = src_dir.join("app.component.ts");
+    let html_path = src_dir.join("app.component.html");
+    fs::write(
+        &ts_path,
+        "import { Component } from '@angular/core';\n\nexport interface User {\n  email: string;\n  age: number;\n}\n\n@Component({\n  selector: 'app-root',\n  standalone: true,\n  imports: [],\n  templateUrl: './app.component.html',\n})\nexport class AppComponent {\n  user!: User;\n  users: User[] = [];\n}\n",
+    )
+    .unwrap();
+
+    let html_text = concat!(
+        "{{ user. }}\n",
+        "@for (item of users; track item) {\n",
+        "  {{ item. }}\n",
+        "}\n"
+    );
+    fs::write(&html_path, html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&html_path.to_string_lossy());
+    let ts_uri = fs_path_to_uri(&ts_path.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": html_text } }
+        }),
+        // 2. Dotted completion on `user.` (line 0, char 8) -> `email`, `age`
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 8 } }
+        }),
+        // 3. Dotted completion on `@for` item `item.` (line 2, char 10) -> `email`, `age`
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 10 } }
+        }),
+        // 4. NG8002 auto-import Quick Fix for `[routerLink]` -> `import { RouterLink } from '@angular/router'`
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "NG8002",
+                        "message": "Can't bind to 'routerLink' since it isn't a known property of 'a'.",
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }
+                    }]
+                }
+            }
+        }),
+        // 5. NG8004 auto-import Quick Fix for `| date` -> `import { DatePipe } from '@angular/common'`
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "NG8004",
+                        "message": "No pipe found with name 'date'.",
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }
+                    }]
+                }
+            }
+        }),
+        // 6. workspace/symbol search for "RouterLink"
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "workspace/symbol",
+            "params": { "query": "RouterLink" }
+        }),
+        // 7. Incremental ranged didChange (textDocumentSync: 2)
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": html_uri, "version": 2 },
+                "contentChanges": [{
+                    "range": { "start": { "line": 0, "character": 8 }, "end": { "line": 0, "character": 8 } },
+                    "text": "email"
+                }]
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    let mut server = AngularLanguageServer::new();
+    server.run_stdio(&mut reader, &mut output_bytes).unwrap();
+
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .unwrap_or_else(|| panic!("missing response for id={req_id}"))
+    };
+
+    assert_eq!(by_id(1)["result"]["capabilities"]["textDocumentSync"], 2);
+    assert_eq!(by_id(1)["result"]["capabilities"]["workspaceSymbolProvider"], true);
+
+    // Dotted `user.` completions
+    let user_props: Vec<&str> = by_id(2)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(user_props.contains(&"email"), "user. props={user_props:?}");
+    assert!(user_props.contains(&"age"), "user. props={user_props:?}");
+
+    // Dotted `@for` `item.` completions
+    let item_props: Vec<&str> = by_id(3)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(item_props.contains(&"email"), "item. props={item_props:?}");
+    assert!(item_props.contains(&"age"), "item. props={item_props:?}");
+
+    // NG8002 RouterLink auto-import from `@angular/router`
+    let ng8002_actions = by_id(4)["result"].as_array().unwrap();
+    assert!(!ng8002_actions.is_empty(), "expected RouterLink auto-import");
+    let router_import_edit = ng8002_actions[0]["edit"]["changes"][&ts_uri][0]["newText"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        router_import_edit.contains("import { RouterLink } from '@angular/router'"),
+        "unexpected edit: {router_import_edit}"
+    );
+
+    // NG8004 DatePipe auto-import from `@angular/common`
+    let ng8004_actions = by_id(5)["result"].as_array().unwrap();
+    assert!(!ng8004_actions.is_empty(), "expected DatePipe auto-import");
+    let pipe_import_edit = ng8004_actions[0]["edit"]["changes"][&ts_uri][0]["newText"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        pipe_import_edit.contains("import { DatePipe } from '@angular/common'"),
+        "unexpected edit: {pipe_import_edit}"
+    );
+
+    // workspace/symbol finds RouterLink from node_modules
+    let ws_syms = by_id(6)["result"].as_array().unwrap();
+    assert!(ws_syms.iter().any(|s| s["name"].as_str().unwrap_or("").contains("RouterLink")));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn lsp_tcb_type_definition_builtin_hover_completion_resolve_codelens_get_tcb_and_typed_inlay_hints() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-tcb-1to1-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(core_dir.join("index.d.ts"), ngrs_ngtsc::core::DEFAULT_ANGULAR_CORE_DTS).unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true,
+    "strict": true
+  },
+  "angularCompilerOptions": {
+    "strictTemplates": true
+  },
+  "files": ["src/models.ts", "src/badge.component.ts", "src/app.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    let models_ts = src_dir.join("models.ts");
+    fs::write(
+        &models_ts,
+        "export interface Profile {\n  city: string;\n}\nexport interface User {\n  id: number;\n  profile: Profile;\n}\n",
+    )
+    .unwrap();
+
+    let badge_ts = src_dir.join("badge.component.ts");
+    fs::write(
+        &badge_ts,
+        "import { Component } from '@angular/core';\n\n@Component({\n  selector: 'app-badge',\n  standalone: true,\n  template: `<span>Badge</span>`,\n})\nexport class BadgeComponent {}\n",
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    let app_ts_text = concat!(
+        "import { Component } from '@angular/core';\n",
+        "import { User } from './models';\n\n",
+        "@Component({\n",
+        "  selector: 'app-root',\n",
+        "  standalone: true,\n",
+        "  imports: [],\n",
+        "  templateUrl: './app.component.html',\n",
+        "})\n",
+        "export class AppComponent {\n",
+        "  user!: User;\n",
+        "  users: User[] = [];\n",
+        "  /** @deprecated Use `user` instead. */\n",
+        "  legacyName = 'old';\n",
+        "}\n"
+    );
+    fs::write(&app_ts, app_ts_text).unwrap();
+
+    let app_html_text = concat!(
+        "{{ user.profile.city }}\n",
+        "@for (u of users; track u.id) {\n",
+        "  @let total = 42;\n",
+        "  {{ legacyName }} {{ total }}\n",
+        "}\n",
+        "@defer (on viewport) {\n",
+        "  <app-badge></app-badge>\n",
+        "} @placeholder {\n",
+        "  <span>Loading...</span>\n",
+        "}\n"
+    );
+    fs::write(&app_html, app_html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+    let ts_uri = fs_path_to_uri(&app_ts.to_string_lossy());
+    let models_uri = fs_path_to_uri(&models_ts.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": app_html_text } }
+        }),
+        // 2. Deep TCB hover on `city` in `{{ user.profile.city }}` (line 0, char 17)
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 17 } }
+        }),
+        // 3. `textDocument/typeDefinition` on `user` (line 0, char 4) -> jumps to `models.ts` `interface User`!
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/typeDefinition",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 4 } }
+        }),
+        // 4. Built-in `@defer` hover on line 5, char 2
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 5, "character": 2 } }
+        }),
+        // 5. `templateUrl` Go-to-Definition in `app.component.ts` (line 7, char 20) -> jumps to `app.component.html`!
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": ts_uri }, "position": { "line": 7, "character": 20 } }
+        }),
+        // 6. Element tag completion on `<app-b` (line 6, char 8) -> returns out-of-scope `app-badge` with auto-import `data`
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 6, "character": 8 } }
+        }),
+        // 7. CodeLens on `app.component.html` -> `Used as templateUrl in AppComponent`
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/codeLens",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        // 8. `angular/getTcb` on `{{ user.profile.city }}`
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "angular/getTcb",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 17 } }
+        }),
+        // 9. `angular/getComponentsWithTemplateFile` & `angular/getTemplateLocationForComponent`
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "angular/getComponentsWithTemplateFile",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "angular/getTemplateLocationForComponent",
+            "params": { "textDocument": { "uri": ts_uri }, "position": { "line": 10, "character": 5 } }
+        }),
+        // 11. Typed Inlay Hints (`: User` for `u` and `: number` for `total`)
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "textDocument/inlayHint",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    let mut server = AngularLanguageServer::new();
+    server.run_stdio(&mut reader, &mut output_bytes).unwrap();
+
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .unwrap_or_else(|| panic!("missing response for id={req_id}"))
+    };
+
+    // Deep TCB hover on `Profile.city: string`
+    let city_hover = by_id(2)["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(city_hover.contains("Profile.city: string"), "city_hover={city_hover}");
+
+    // `typeDefinition` jumps to `models.ts`
+    assert_eq!(by_id(3)["result"]["uri"], models_uri);
+
+    // Built-in `@defer` hover documentation
+    let defer_hover = by_id(4)["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(defer_hover.contains("@defer") && defer_hover.contains("angular.dev/guide/templates/defer"), "defer_hover={defer_hover}");
+
+    // `templateUrl` Go-to-Definition jumps to `app.component.html`
+    assert_eq!(by_id(5)["result"]["uri"], html_uri);
+
+    // Out-of-scope `<app-badge>` completion + `completionItem/resolve` auto-import test!
+    let comp_items = by_id(6)["result"].as_array().unwrap();
+    let badge_item = comp_items
+        .iter()
+        .find(|i| i["label"] == "app-badge")
+        .expect("expected out-of-scope app-badge tag completion")
+        .clone();
+    assert!(badge_item["data"].is_object(), "expected auto-import data on app-badge");
+
+    // Verify `completionItem/resolve` produces `additionalTextEdits`
+    let resolve_in = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "completionItem/resolve", "params": badge_item }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let mut r2 = Cursor::new(resolve_in);
+    let mut o2 = Vec::new();
+    AngularLanguageServer::new().run_stdio(&mut r2, &mut o2).unwrap();
+    let res2 = decode_all_messages(&o2);
+    let resolved_item = &res2.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"];
+    let add_edits = resolved_item["additionalTextEdits"].as_array().expect("additionalTextEdits");
+    assert!(add_edits.len() >= 2, "expected ES import + imports[] edit: {add_edits:?}");
+
+    // CodeLens
+    let lenses = by_id(7)["result"].as_array().unwrap();
+    assert_eq!(lenses[0]["command"]["title"], "Used as templateUrl in AppComponent");
+
+    // `angular/getTcb`
+    let tcb_res = &by_id(8)["result"];
+    assert!(tcb_res["content"].as_str().unwrap_or("").contains("_tcb"), "tcb={tcb_res}");
+    assert!(!tcb_res["selections"].as_array().unwrap().is_empty(), "expected TCB selection span");
+
+    // Bidirectional template <-> component commands
+    assert_eq!(by_id(9)["result"][0]["uri"], ts_uri);
+    assert_eq!(by_id(10)["result"]["uri"], html_uri);
+
+    // Real typed Inlay Hints (`: User` and `: number` / `: 42`)
+    let hint_labels: Vec<&str> = by_id(11)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["label"].as_str())
+        .collect();
+    assert!(hint_labels.iter().any(|l| l.contains("User")), "expected ': User' inlay hint, got {hint_labels:?}");
+    assert!(hint_labels.iter().any(|l| l.contains("number") || l.contains("42")), "expected @let type inlay hint, got {hint_labels:?}");
+
+    // Verify `@deprecated` `DiagnosticTag::Deprecated = 2` was published for `{{ legacyName }}`!
+    let pub_diags: Vec<&Value> = responses
+        .iter()
+        .filter(|m| m.get("method") == Some(&json!("textDocument/publishDiagnostics")))
+        .flat_map(|m| m["params"]["diagnostics"].as_array().unwrap().iter())
+        .collect();
+    assert!(
+        pub_diags.iter().any(|d| {
+            d["tags"]
+                .as_array()
+                .is_some_and(|t| t.contains(&json!(2)))
+        }),
+        "expected DiagnosticTag::Deprecated (2) on {{ legacyName }}, got {pub_diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn lsp_symbol_exact_rename_ignores_comments_handles_input_alias_selector_pipe_and_local_ref() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-rename-exact-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(core_dir.join("package.json"), r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#).unwrap();
+    fs::write(core_dir.join("index.d.ts"), ngrs_ngtsc::core::DEFAULT_ANGULAR_CORE_DTS).unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": { "target": "ES2022", "module": "ES2022", "moduleResolution": "bundler", "experimentalDecorators": true },
+  "angularCompilerOptions": { "strictTemplates": true },
+  "files": ["src/shout.pipe.ts", "src/badge.component.ts", "src/app.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    let pipe_ts = src_dir.join("shout.pipe.ts");
+    fs::write(
+        &pipe_ts,
+        "import { Pipe, PipeTransform } from '@angular/core';\n\n@Pipe({ name: 'shout', standalone: true })\nexport class ShoutPipe implements PipeTransform {\n  transform(v: string): string { return v.toUpperCase(); }\n}\n",
+    )
+    .unwrap();
+
+    let badge_ts = src_dir.join("badge.component.ts");
+    fs::write(
+        &badge_ts,
+        "import { Component, Input } from '@angular/core';\n\n@Component({\n  selector: 'app-badge',\n  standalone: true,\n  template: `<span>{{ internalLabel }}</span>`,\n})\nexport class BadgeComponent {\n  @Input('cardLabel') internalLabel = '';\n}\n",
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    fs::write(
+        &app_ts,
+        concat!(
+            "import { Component } from '@angular/core';\n",
+            "import { BadgeComponent } from './badge.component';\n",
+            "import { ShoutPipe } from './shout.pipe';\n\n",
+            "// title in a comment MUST NOT be renamed!\n",
+            "const UNRELATED_STRING = 'title';\n\n",
+            "@Component({\n",
+            "  selector: 'app-root',\n",
+            "  standalone: true,\n",
+            "  imports: [BadgeComponent, ShoutPipe],\n",
+            "  templateUrl: './app.component.html',\n",
+            "})\n",
+            "export class AppComponent {\n",
+            "  title = 'Hello';\n",
+            "  readTitle(): string { return this.title; }\n",
+            "}\n"
+        ),
+    )
+    .unwrap();
+
+    let html_text = concat!(
+        "<div #boxRef id=\"b1\">{{ boxRef.id }}</div>\n",
+        "<h1>{{ title | shout }}</h1>\n",
+        "<app-badge [cardLabel]=\"title\"></app-badge>\n"
+    );
+    fs::write(&app_html, html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+    let ts_uri = fs_path_to_uri(&app_ts.to_string_lossy());
+    let badge_uri = fs_path_to_uri(&badge_ts.to_string_lossy());
+    let pipe_uri = fs_path_to_uri(&pipe_ts.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": html_text } }
+        }),
+        // 2. Rename `title` -> `heading` (line 1, char 8) — must NOT touch comment line 4 or string literal line 5!
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 1, "character": 8 }, "newName": "heading" }
+        }),
+        // 3. Rename aliased `[cardLabel]` -> `pillLabel` (line 2, char 14)
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 14 }, "newName": "pillLabel" }
+        }),
+        // 4. Rename `<app-badge>` selector -> `app-pill` (line 2, char 4)
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 4 }, "newName": "app-pill" }
+        }),
+        // 5. Rename `| shout` pipe -> `yell` (line 1, char 17)
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 1, "character": 17 }, "newName": "yell" }
+        }),
+        // 6. Rename local `#boxRef` -> `panelRef` (line 0, char 25)
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 25 }, "newName": "panelRef" }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    AngularLanguageServer::new().run_stdio(&mut reader, &mut output_bytes).unwrap();
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses.iter().find(|m| m.get("id") == Some(&json!(req_id))).unwrap()
+    };
+
+    // 2. Symbol-exact rename on `title`: exactly 2 edits in `.ts` (line 14 decl + line 15 `this.title`), 0 on comment/string!
+    let ts_edits = by_id(2)["result"]["changes"][&ts_uri].as_array().unwrap();
+    assert_eq!(ts_edits.len(), 2, "must only rename real AST identifiers, got {ts_edits:?}");
+    assert!(ts_edits.iter().all(|e| e["range"]["start"]["line"].as_u64().unwrap() >= 14));
+    assert_eq!(by_id(2)["result"]["changes"][&html_uri].as_array().unwrap().len(), 2);
+
+    // 3. Aliased `[cardLabel]` rename updates `@Input('cardLabel')` literal in `badge.component.ts` + `[cardLabel]` in `.html`!
+    let alias_changes = by_id(3)["result"]["changes"].as_object().unwrap();
+    assert_eq!(alias_changes[&badge_uri].as_array().unwrap().len(), 1);
+    assert_eq!(alias_changes[&html_uri].as_array().unwrap().len(), 1);
+
+    // 4. `<app-badge>` selector rename updates `selector: 'app-badge'` + BOTH `<app-badge` and `</app-badge>`!
+    let sel_changes = by_id(4)["result"]["changes"].as_object().unwrap();
+    assert_eq!(sel_changes[&badge_uri].as_array().unwrap().len(), 1);
+    assert_eq!(sel_changes[&html_uri].as_array().unwrap().len(), 2);
+
+    // 5. `| shout` pipe rename updates `@Pipe({ name: 'shout' })` + `| shout`!
+    let pipe_changes = by_id(5)["result"]["changes"].as_object().unwrap();
+    assert_eq!(pipe_changes[&pipe_uri].as_array().unwrap().len(), 1);
+    assert_eq!(pipe_changes[&html_uri].as_array().unwrap().len(), 1);
+
+    // 6. Local `#boxRef` rename updates `#boxRef` + `boxRef.id`!
+    assert_eq!(by_id(6)["result"]["changes"][&html_uri].as_array().unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn lsp_all_five_codefixes_and_signal_input_and_query_refactorings() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-fixes-refactors-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(core_dir.join("package.json"), r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#).unwrap();
+    fs::write(core_dir.join("index.d.ts"), ngrs_ngtsc::core::DEFAULT_ANGULAR_CORE_DTS).unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": { "target": "ES2022", "module": "ES2022", "moduleResolution": "bundler", "experimentalDecorators": true },
+  "angularCompilerOptions": { "strictTemplates": true },
+  "files": ["src/unused.directive.ts", "src/req-card.component.ts", "src/app.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        src_dir.join("unused.directive.ts"),
+        "import { Directive } from '@angular/core';\n@Directive({ selector: '[appUnused]', standalone: true })\nexport class UnusedDirective {}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        src_dir.join("req-card.component.ts"),
+        "import { Component, Input } from '@angular/core';\n@Component({ selector: 'app-req-card', standalone: true, template: `` })\nexport class ReqCardComponent {\n  @Input({ required: true }) cardId!: string;\n}\n",
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    let app_ts_text = concat!(
+        "import { Component, Input, ViewChild } from '@angular/core';\n",
+        "import { UnusedDirective } from './unused.directive';\n",
+        "import { ReqCardComponent } from './req-card.component';\n\n",
+        "@Component({\n",
+        "  selector: 'app-root',\n",
+        "  standalone: true,\n",
+        "  imports: [UnusedDirective, ReqCardComponent],\n",
+        "  templateUrl: './app.component.html',\n",
+        "})\n",
+        "export class AppComponent {\n",
+        "  @Input() headerText: string = 'Hi';\n",
+        "  @ViewChild('saveBtn') saveBtn?: any;\n",
+        "  title = 'Main';\n",
+        "  logHeader(): string { return this.headerText; }\n",
+        "  focusBtn(): any { return this.saveBtn; }\n",
+        "}\n"
+    );
+    fs::write(&app_ts, app_ts_text).unwrap();
+
+    let app_html_text = concat!(
+        "<input ([value])=\"title\" />\n",
+        "{{ titl }} {{ headerText }}\n",
+        "<button #saveBtn (click)=\"onSaveClick($event)\"></button>\n",
+        "<app-req-card></app-req-card>\n"
+    );
+    fs::write(&app_html, app_html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+    let ts_uri = fs_path_to_uri(&app_ts.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": app_html_text } }
+        }),
+        // 2. CodeFix #2: `NG8101` banana-in-box (`([value])` -> `[(value)]`)
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 24 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "NG8101",
+                        "message": "In the two-way binding syntax the parentheses should be inside the brackets",
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 24 } }
+                    }]
+                }
+            }
+        }),
+        // 3. CodeFix #3A: `TS2551` spelling suggestion (`titl` -> `title`) + declare property/signal
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 7 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "TS2551",
+                        "message": "Property 'titl' does not exist on type 'AppComponent'.",
+                        "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 7 } }
+                    }]
+                }
+            }
+        }),
+        // 4. CodeFix #3B: `TS2339` declare missing method `onSaveClick($event: Event): void`
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 2, "character": 26 }, "end": { "line": 2, "character": 37 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "TS2339",
+                        "message": "Property 'onSaveClick' does not exist on type 'AppComponent'.",
+                        "range": { "start": { "line": 2, "character": 26 }, "end": { "line": 2, "character": 37 } }
+                    }]
+                }
+            }
+        }),
+        // 5. CodeFix #4: `NG8008` add missing required input `[cardId]=""`
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 3, "character": 1 }, "end": { "line": 3, "character": 13 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "NG8008",
+                        "message": "Required input 'cardId' from component ReqCardComponent must be specified.",
+                        "range": { "start": { "line": 3, "character": 1 }, "end": { "line": 3, "character": 13 } }
+                    }]
+                }
+            }
+        }),
+        // 6. CodeFix #5: `NG8113` remove unused standalone import `UnusedDirective` (line 7, char 13 in `app.component.ts`)
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": ts_uri },
+                "range": { "start": { "line": 7, "character": 13 }, "end": { "line": 7, "character": 27 } },
+                "context": {
+                    "diagnostics": [{
+                        "code": "NG8113",
+                        "message": "UnusedDirective is not used within the template of AppComponent",
+                        "range": { "start": { "line": 7, "character": 13 }, "end": { "line": 7, "character": 27 } }
+                    }]
+                }
+            }
+        }),
+        // 7. Refactoring #1: Convert `@Input() headerText` (line 11, char 12) -> Signal `input<string>('Hi')` + `this.headerText()` + `{{ headerText() }}`!
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": ts_uri },
+                "range": { "start": { "line": 11, "character": 12 }, "end": { "line": 11, "character": 12 } },
+                "context": { "diagnostics": [], "only": ["refactor.rewrite"] }
+            }
+        }),
+        // 8. Refactoring #2: Convert `@ViewChild('saveBtn') saveBtn` (line 12, char 25) -> Signal `viewChild<any>('saveBtn')` + `this.saveBtn()`!
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": ts_uri },
+                "range": { "start": { "line": 12, "character": 25 }, "end": { "line": 12, "character": 25 } },
+                "context": { "diagnostics": [], "only": ["refactor.rewrite"] }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    AngularLanguageServer::new().run_stdio(&mut reader, &mut output_bytes).unwrap();
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses.iter().find(|m| m.get("id") == Some(&json!(req_id))).unwrap()
+    };
+
+    // NG8101 banana-in-box
+    let banana_fix = &by_id(2)["result"][0];
+    assert_eq!(banana_fix["edit"]["changes"][&html_uri][0]["newText"], "[(value)]");
+
+    // TS2551 spelling + property/signal declaration
+    let ts2551_titles: Vec<&str> = by_id(3)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(ts2551_titles.contains(&"Change spelling to 'title'"), "got {ts2551_titles:?}");
+    assert!(ts2551_titles.iter().any(|t| t.contains("Declare property 'titl'")));
+    assert!(ts2551_titles.iter().any(|t| t.contains("Declare signal 'titl'")));
+
+    // TS2339 missing method with `$event: Event`
+    let method_fix = &by_id(4)["result"][0];
+    let method_text = method_fix["edit"]["changes"][&ts_uri][0]["newText"].as_str().unwrap_or("");
+    assert!(method_text.contains("onSaveClick($event: Event): void"), "method_text={method_text}");
+
+    // NG8008 missing required inputs
+    let req_fix = &by_id(5)["result"][0];
+    assert_eq!(req_fix["edit"]["changes"][&html_uri][0]["newText"], " [cardId]=\"\"");
+
+    // NG8113 remove unused standalone import
+    let unused_fix = &by_id(6)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["title"] == "Remove unused import 'UnusedDirective'")
+        .expect("NG8113 fix");
+    let unused_ts_edits = unused_fix["edit"]["changes"][&ts_uri].as_array().unwrap();
+    assert!(unused_ts_edits.iter().any(|e| e["newText"] == "[ReqCardComponent]"), "edits={unused_ts_edits:?}");
+
+    // Refactoring #1: `@Input() headerText` -> `readonly headerText = input<string>('Hi');` + `()` in `.ts` and `.html`!
+    let sig_inp_action = by_id(7)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["data"]["refactorId"] == "convert-field-to-signal-input")
+        .expect("expected convert-field-to-signal-input refactoring");
+    let sig_inp_ts_edits = sig_inp_action["edit"]["changes"][&ts_uri].as_array().unwrap();
+    assert!(sig_inp_ts_edits.iter().any(|e| e["newText"] == "readonly headerText = input<string>('Hi');"), "ts_edits={sig_inp_ts_edits:?}");
+    assert!(sig_inp_ts_edits.iter().any(|e| e["newText"] == "()"), "expected this.headerText() call edit");
+    let sig_inp_html_edits = sig_inp_action["edit"]["changes"][&html_uri].as_array().unwrap();
+    assert!(sig_inp_html_edits.iter().any(|e| e["newText"] == "()"), "expected {{ headerText() }} template edit");
+
+    // Refactoring #2: `@ViewChild('saveBtn') saveBtn` -> `readonly saveBtn = viewChild<any>('saveBtn');` + `this.saveBtn()`!
+    let sig_query_action = by_id(8)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["data"]["refactorId"] == "convert-field-to-signal-query")
+        .expect("expected convert-field-to-signal-query refactoring");
+    let sig_q_ts_edits = sig_query_action["edit"]["changes"][&ts_uri].as_array().unwrap();
+    assert!(sig_q_ts_edits.iter().any(|e| e["newText"] == "readonly saveBtn = viewChild<any>('saveBtn');"), "q_edits={sig_q_ts_edits:?}");
+    assert!(sig_q_ts_edits.iter().any(|e| e["newText"] == "()"), "expected this.saveBtn() call edit");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

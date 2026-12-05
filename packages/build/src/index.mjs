@@ -26,7 +26,11 @@ export {
   parseTranslationFile,
   translateLocalizedCode,
 } from './i18n-localize.mjs';
-export { transformIndexHtmlContent } from './index-html.mjs';
+export {
+  inlineCriticalCssInHtml,
+  inlineExternalFontsInHtml,
+  transformIndexHtmlContent,
+} from './index-html.mjs';
 export {
   loadProxyConfiguration,
   makeUrlRegExpFromGlob,
@@ -80,3 +84,15 @@ export {
   migrateWorkspaceJsoncText,
   ngAdd,
 } from './ng-add.mjs';
+export { generateAngularArtifact } from './generate.mjs';
+export { createNewAngularWorkspace } from './new-workspace.mjs';
+export {
+  discoverStaticRoutesFromSource,
+  expandDynamicPrerenderRoutes,
+  prerenderStaticRoutes,
+  resolvePrerenderRoutes,
+} from './prerender.mjs';
+export {
+  createAngularSsrManifestPlugin,
+  emitAngularSsrManifests,
+} from './ssr-manifest.mjs';

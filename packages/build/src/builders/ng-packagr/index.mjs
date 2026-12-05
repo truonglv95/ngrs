@@ -636,8 +636,113 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
 }
 
 export async function* executeNgPackagrBuilder(options = {}, context = {}) {
-  const res = await executeNgPackagrBuild(options, context);
-  yield res;
+  const firstRes = await executeNgPackagrBuild(options, context);
+  yield firstRes;
+
+  if (!options.watch) {
+    return;
+  }
+
+  const workspaceRoot = context?.workspaceRoot || options?.workspaceRoot || process.cwd();
+  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose));
+  const rawProject = options.project || 'ng-package.json';
+  const watchDir = path.dirname(path.resolve(workspaceRoot, rawProject));
+
+  let closed = false;
+  let wakeNext = null;
+  const queue = [];
+  let timer = null;
+  let building = false;
+  let pendingRebuild = false;
+
+  const triggerRebuild = () => {
+    if (closed) return;
+    if (building) {
+      pendingRebuild = true;
+      return;
+    }
+    building = true;
+    executeNgPackagrBuild(options, context)
+      .then((res) => {
+        queue.push(res);
+        if (wakeNext) {
+          const w = wakeNext;
+          wakeNext = null;
+          w();
+        }
+      })
+      .catch((err) => {
+        logger.error(err?.message || String(err));
+        queue.push({ success: false, error: err?.message || String(err) });
+        if (wakeNext) {
+          const w = wakeNext;
+          wakeNext = null;
+          w();
+        }
+      })
+      .finally(() => {
+        building = false;
+        if (pendingRebuild && !closed) {
+          pendingRebuild = false;
+          triggerRebuild();
+        }
+      });
+  };
+
+  let watcher = null;
+  try {
+    watcher = fs.watch(watchDir, { recursive: true }, (_event, filename) => {
+      if (!filename) return;
+      const norm = String(filename).replace(/\\/g, '/');
+      if (
+        norm.startsWith('dist/') ||
+        norm.includes('/dist/') ||
+        norm.includes('node_modules/') ||
+        norm.startsWith('.git/')
+      ) {
+        return;
+      }
+      if (!/\.(?:ts|html|css|scss|sass|less|json)$/i.test(norm)) {
+        return;
+      }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(triggerRebuild, 80);
+    });
+  } catch (err) {
+    logger.warn(`[ngrs:ng-packagr] Watch initialization warning: ${err?.message || err}`);
+    return;
+  }
+
+  const stopWatch = () => {
+    if (closed) return;
+    closed = true;
+    if (timer) clearTimeout(timer);
+    try {
+      watcher?.close();
+    } catch {}
+    if (wakeNext) {
+      const w = wakeNext;
+      wakeNext = null;
+      w();
+    }
+  };
+  context?.addTeardown?.(stopWatch);
+
+  logger.info(`[ngrs:ng-packagr] Watching ${watchDir} for library changes...`);
+  try {
+    while (!closed) {
+      if (queue.length === 0) {
+        await new Promise((resolve) => {
+          wakeNext = resolve;
+        });
+      }
+      while (queue.length > 0 && !closed) {
+        yield queue.shift();
+      }
+    }
+  } finally {
+    stopWatch();
+  }
 }
 
 export const ngPackagrBuilder = createBuilder(executeNgPackagrBuilder);

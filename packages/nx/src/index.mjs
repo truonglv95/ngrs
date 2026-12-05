@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 
 const localRequire = createRequire(import.meta.url);
 const initMod = localRequire('./generators/init/index.cjs');
+const scaffoldMod = localRequire('./generators/scaffold/index.cjs');
 
 export { applicationExecutor } from './executors/application/index.mjs';
 export { toArchitectContext } from './executors/context-adapter.mjs';
@@ -18,3 +19,14 @@ export const {
   migrateNxJsonText,
   migrateNxWorkspaceOnDisk,
 } = initMod;
+
+export const {
+  applicationGenerator,
+  libraryGenerator,
+  hostGenerator,
+  remoteGenerator,
+  executeApplicationOnTree,
+  executeLibraryOnTree,
+  executeHostOnTree,
+  executeRemoteOnTree,
+} = scaffoldMod;

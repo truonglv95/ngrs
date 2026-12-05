@@ -14,6 +14,7 @@ const NGRS_BUILD_EXECUTORS = new Set([
 ]);
 
 const NGRS_TEST_EXECUTORS = new Set(['@ngrs/nx:unit-test', '@ngrs/build:unit-test']);
+const NGRS_LINT_EXECUTORS = new Set(['@ngrs/lint:lint']);
 
 function inferTargetCacheMetadata(targetDef, projectRoot) {
   const executor = targetDef?.executor || targetDef?.builder;
@@ -41,6 +42,12 @@ function inferTargetCacheMetadata(targetDef, projectRoot) {
     return {
       cache: targetDef.cache ?? true,
       outputs: targetDef.outputs ?? [`{workspaceRoot}/coverage/${projectRoot}`],
+    };
+  }
+
+  if (NGRS_LINT_EXECUTORS.has(executor)) {
+    return {
+      cache: targetDef.cache ?? true,
     };
   }
 

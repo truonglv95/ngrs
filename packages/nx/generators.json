@@ -17,6 +17,28 @@
       "schema": "./src/generators/init/schema.json",
       "description": "Add @ngrs/nx to an Nx workspace (`nx add @ngrs/nx`).",
       "hidden": true
+    },
+    "application": {
+      "factory": "./src/generators/application/index.cjs",
+      "schema": "./src/generators/application/schema.json",
+      "description": "Generate an Nx Angular application powered by @ngrs/nx & @ngrs/lint.",
+      "aliases": ["app"]
+    },
+    "library": {
+      "factory": "./src/generators/library/index.cjs",
+      "schema": "./src/generators/library/schema.json",
+      "description": "Generate a buildable/publishable Nx Angular library powered by @ngrs/nx:package.",
+      "aliases": ["lib"]
+    },
+    "host": {
+      "factory": "./src/generators/host/index.cjs",
+      "schema": "./src/generators/host/schema.json",
+      "description": "Generate an Nx Angular Native Federation Host Shell application (and optional Remotes)."
+    },
+    "remote": {
+      "factory": "./src/generators/remote/index.cjs",
+      "schema": "./src/generators/remote/schema.json",
+      "description": "Generate an Nx Angular Native Federation Remote MFE and wire it to a Host Shell."
     }
   },
   "schematics": {
@@ -29,6 +51,26 @@
       "factory": "./src/generators/init/index.cjs",
       "schema": "./src/generators/init/schema.json",
       "description": "Add @ngrs/nx to an Nx workspace."
+    },
+    "application": {
+      "factory": "./src/generators/application/index.cjs",
+      "schema": "./src/generators/application/schema.json",
+      "description": "Generate an Nx Angular application."
+    },
+    "library": {
+      "factory": "./src/generators/library/index.cjs",
+      "schema": "./src/generators/library/schema.json",
+      "description": "Generate an Nx Angular library."
+    },
+    "host": {
+      "factory": "./src/generators/host/index.cjs",
+      "schema": "./src/generators/host/schema.json",
+      "description": "Generate an Nx Angular Native Federation Host Shell."
+    },
+    "remote": {
+      "factory": "./src/generators/remote/index.cjs",
+      "schema": "./src/generators/remote/schema.json",
+      "description": "Generate an Nx Angular Native Federation Remote MFE."
     }
   }
 }

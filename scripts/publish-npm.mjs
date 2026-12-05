@@ -106,9 +106,11 @@ async function main() {
     else publishedCount++;
   }
 
-  //    Step B: Core JS/Compiler packages in dependency order (`@ngrs/compiler` -> `@ngrs/vite` -> `@ngrs/build` -> `@ngrs/nx` -> `@ngrs/module-federation`)
+  //    Step B: Core JS/Compiler packages in dependency order
   for (const relDir of [
     'napi',
+    'packages/language-server',
+    'packages/lint',
     'packages/vite',
     'packages/build',
     'packages/nx',

@@ -1,0 +1,126 @@
+{
+  "name": "ngrs-angular-vscode",
+  "displayName": "ngrs — Rust Angular Language Service",
+  "description": "100% Rust Angular Language Server (1:1 parity with @angular/language-service) powered by ngrs_ngtsc: TCB type-checking, completions, auto-imports, hover, typeDefinition, signature help, symbol-exact rename, all 5 CodeFixes, Signal refactorings, typed inlay hints, CodeLens & Typecheck Block viewer.",
+  "version": "0.3.20",
+  "publisher": "ngrs",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Snippets"
+  ],
+  "activationEvents": [
+    "workspaceContains:angular.json",
+    "workspaceContains:nx.json",
+    "onLanguage:html",
+    "onLanguage:typescript"
+  ],
+  "main": "./dist/extension.cjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "package": "npm run build && npx @vscode/vsce package"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "ngrs.openTcb",
+        "title": "View Typecheck Block",
+        "category": "Angular (ngrs)"
+      },
+      {
+        "command": "ngrs.goToComponentWithTemplateFile",
+        "title": "Go to Component",
+        "category": "Angular (ngrs)"
+      },
+      {
+        "command": "ngrs.goToTemplateForComponent",
+        "title": "Go to Template",
+        "category": "Angular (ngrs)"
+      },
+      {
+        "command": "ngrs.restartServer",
+        "title": "Restart Angular Language Server",
+        "category": "Angular (ngrs)"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "ngrs.goToComponentWithTemplateFile",
+          "when": "editorLangId == html",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ngrs.goToTemplateForComponent",
+          "when": "editorLangId == typescript",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ngrs.openTcb",
+          "when": "editorLangId == html || editorLangId == typescript",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "grammars": [
+      {
+        "injectTo": ["source.ts"],
+        "scopeName": "inline-template.ng",
+        "path": "./syntaxes/inline-template.json"
+      },
+      {
+        "injectTo": ["text.html.basic", "text.html.derivative"],
+        "scopeName": "template.blocks.ng",
+        "path": "./syntaxes/template-blocks.json"
+      }
+    ],
+    "configuration": {
+      "title": "ngrs Angular Language Service",
+      "properties": {
+        "ngrs.lsp.path": {
+          "type": "string",
+          "default": "ngrs",
+          "description": "Path to the native `ngrs` binary (defaults to auto-detected workspace/bundled `ngrs` or PATH)."
+        },
+        "ngrs.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Rust Angular Language Server (`ngrs lsp`)."
+        },
+        "ngrs.lsp.strictTemplates": {
+          "type": "boolean",
+          "default": false,
+          "description": "Force `strictTemplates: true` regardless of `tsconfig.json` settings."
+        },
+        "ngrs.lsp.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Angular template type inlay hints (`@for`, `@if`, `@let`, `$event`)."
+        },
+        "ngrs.lsp.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show 'Used as templateUrl in ...' CodeLens at the top of Angular `.html` templates."
+        },
+        "ngrs.lsp.suppressDiagnosticCodes": {
+          "type": "array",
+          "items": { "type": "number" },
+          "default": [],
+          "description": "List of Angular/TypeScript diagnostic numeric codes to suppress."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/truonglv95/ngrs.git"
+  }
+}

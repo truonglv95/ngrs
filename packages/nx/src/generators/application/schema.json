@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/nx:application",
+  "type": "object",
+  "properties": {
+    "name": { "type": "string", "$default": { "$source": "argv", "index": 0 } },
+    "directory": { "type": "string" },
+    "port": { "type": "number", "default": 4200 },
+    "style": { "type": "string", "enum": ["css", "scss", "sass", "less"], "default": "css" },
+    "prefix": { "type": "string", "default": "app" },
+    "ssr": { "type": "boolean", "default": false },
+    "tags": { "type": "string" }
+  },
+  "required": ["name"]
+}

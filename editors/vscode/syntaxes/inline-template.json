@@ -1,0 +1,29 @@
+{
+  "fileTypes": [],
+  "injectionSelector": "L:meta.decorator.ts -comment -text.html",
+  "patterns": [
+    {
+      "include": "#inlineTemplate"
+    }
+  ],
+  "repository": {
+    "inlineTemplate": {
+      "begin": "(template)\\s*(:)\\s*(`)",
+      "beginCaptures": {
+        "1": { "name": "meta.object-literal.key.ts" },
+        "2": { "name": "punctuation.separator.key-value.ts" },
+        "3": { "name": "punctuation.definition.string.template.begin.ts" }
+      },
+      "end": "(`)",
+      "endCaptures": {
+        "1": { "name": "punctuation.definition.string.template.end.ts" }
+      },
+      "contentName": "text.html.derivative.ng",
+      "patterns": [
+        { "include": "template.blocks.ng" },
+        { "include": "text.html.basic" }
+      ]
+    }
+  },
+  "scopeName": "inline-template.ng"
+}

@@ -1,0 +1,50 @@
+{
+  "name": "@ngrs/language-server",
+  "version": "0.3.20",
+  "description": "100% Rust Angular Language Server (1:1 parity with @angular/language-service) distributed via N-API for VS Code, Cursor, Zed, Neovim & WebStorm",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tpt99/ngrs.git",
+    "directory": "packages/language-server"
+  },
+  "bin": {
+    "ngrs-lsp": "./bin/ngrs-lsp.mjs",
+    "ngrs-language-server": "./bin/ngrs-lsp.mjs"
+  },
+  "main": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "types",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@ngrs/compiler": "0.3.20"
+  },
+  "keywords": [
+    "angular",
+    "language-server",
+    "lsp",
+    "ngrs",
+    "rust",
+    "vscode",
+    "neovim",
+    "zed"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

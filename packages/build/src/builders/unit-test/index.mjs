@@ -571,6 +571,19 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     }
   }
 
+  const rawBrowsers = Array.isArray(options.browsers)
+    ? options.browsers.filter((b) => typeof b === 'string' && b.trim())
+    : [];
+  const normalizeVitestBrowserName = (raw) => {
+    const lower = raw.trim().toLowerCase();
+    if (lower.includes('chrome') || lower.includes('chromium') || lower.includes('edge')) {
+      return 'chromium';
+    }
+    if (lower.includes('firefox')) return 'firefox';
+    if (lower.includes('safari') || lower.includes('webkit')) return 'webkit';
+    return lower;
+  };
+
   const cliOptions = {
     config: externalConfigPath,
     root: projectRoot,
@@ -580,6 +593,18 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     ...(options.outputFile !== undefined ? { outputFile: options.outputFile } : {}),
     ...(normalizedReporters ? { reporters: normalizedReporters } : {}),
     ...(typeof options.ui === 'boolean' ? { ui: options.ui } : {}),
+    ...(rawBrowsers.length > 0
+      ? {
+          browser: {
+            enabled: true,
+            headless: options.headless !== false,
+            provider: 'playwright',
+            instances: [...new Set(rawBrowsers.map(normalizeVitestBrowserName))].map((browser) => ({
+              browser,
+            })),
+          },
+        }
+      : {}),
     ...(options.coverage
       ? {
           coverage: {

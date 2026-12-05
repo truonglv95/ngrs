@@ -739,17 +739,45 @@ export function normalizeApplicationOptions(
     ? path.resolve(resolvedWorkspaceRoot, entryRel)
     : path.join(projectSourceRoot, 'main.ts');
 
-  const rawServerEntry =
-    (typeof rawOptions.server === 'string' && rawOptions.server.trim() !== ''
-      ? rawOptions.server
-      : null) ||
-    (typeof rawOptions.ssr === 'object' &&
+  const explicitServerBootstrap =
+    typeof rawOptions.server === 'string' && rawOptions.server.trim() !== ''
+      ? rawOptions.server.trim()
+      : null;
+  const explicitSsrEntry =
+    typeof rawOptions.ssr === 'object' &&
     typeof rawOptions.ssr?.entry === 'string' &&
     rawOptions.ssr.entry.trim() !== ''
-      ? rawOptions.ssr.entry
-      : null);
+      ? rawOptions.ssr.entry.trim()
+      : null;
+
+  let rawServerEntry = explicitServerBootstrap || explicitSsrEntry;
+  if (
+    !rawServerEntry &&
+    (rawOptions.ssr === true ||
+      rawOptions.server === true ||
+      rawOptions.outputMode === 'server' ||
+      rawOptions.outputMode === 'static' ||
+      rawOptions.appShell)
+  ) {
+    for (const candidateName of ['main.server.ts', 'server.ts']) {
+      const candidateAbs = path.join(projectSourceRoot, candidateName);
+      if (fs.existsSync(candidateAbs)) {
+        rawServerEntry = toPosixPath(path.relative(resolvedWorkspaceRoot, candidateAbs));
+        break;
+      }
+    }
+  }
   const serverEntry = rawServerEntry
     ? path.resolve(resolvedWorkspaceRoot, rawServerEntry)
+    : undefined;
+  const ssrEntry = explicitSsrEntry
+    ? path.resolve(resolvedWorkspaceRoot, explicitSsrEntry)
+    : rawOptions.ssr === true && fs.existsSync(path.join(projectSourceRoot, 'server.ts'))
+      ? path.join(projectSourceRoot, 'server.ts')
+      : undefined;
+  const serverRoutesCandidate = path.join(projectSourceRoot, 'app', 'app.routes.server.ts');
+  const serverRoutesEntry = fs.existsSync(serverRoutesCandidate)
+    ? serverRoutesCandidate
     : undefined;
 
   if (!rawOptions.tsConfig) {
@@ -912,11 +940,16 @@ export function normalizeApplicationOptions(
     colors: typeof rawOptions.colors === 'boolean' ? rawOptions.colors : undefined,
     clearScreen: Boolean(rawOptions.clearScreen ?? false),
     ssr: rawOptions.ssr ?? false,
+    ssrEntry,
+    serverRoutesEntry,
     prerender: rawOptions.prerender ?? false,
+    appShell: rawOptions.appShell ?? false,
     outputMode: rawOptions.outputMode ?? undefined,
     serviceWorker: rawOptions.serviceWorker ?? false,
     localize: rawOptions.localize ?? false,
     i18nMissingTranslation: rawOptions.i18nMissingTranslation ?? 'warning',
+    i18nDuplicateTranslation: rawOptions.i18nDuplicateTranslation ?? 'warning',
+    security: rawOptions.security ?? {},
     i18n: projectMetadata?.i18n ?? rawOptions.i18n ?? null,
     webWorkerTsConfig:
       typeof rawOptions.webWorkerTsConfig === 'string' && rawOptions.webWorkerTsConfig.trim()

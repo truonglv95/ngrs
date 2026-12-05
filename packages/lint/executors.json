@@ -1,0 +1,16 @@
+{
+  "executors": {
+    "lint": {
+      "implementation": "./src/executor.cjs",
+      "schema": "./schemas/lint.schema.json",
+      "description": "Lint an Nx Angular application or library natively in Rust."
+    }
+  },
+  "builders": {
+    "lint": {
+      "implementation": "./src/builder.cjs",
+      "schema": "./schemas/lint.schema.json",
+      "description": "Lint an Angular application or library natively in Rust."
+    }
+  }
+}

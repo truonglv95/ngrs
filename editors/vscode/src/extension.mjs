@@ -1,0 +1,286 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import * as vscode from 'vscode';
+import { LanguageClient, TransportKind } from 'vscode-languageclient/node';
+
+const TCB_SCHEME = 'ngrs-tcb';
+
+/** @type {LanguageClient | undefined} */
+let client;
+/** @type {vscode.StatusBarItem | undefined} */
+let statusBarItem;
+/** @type {vscode.OutputChannel | undefined} */
+let outputChannel;
+
+/** In-memory store backing `ngrs-tcb://` virtual TypeCheck Block preview documents. */
+const tcbDocuments = new Map();
+const tcbEmitter = new vscode.EventEmitter();
+
+function resolveLspExecutable(context) {
+  const cfg = vscode.workspace.getConfiguration('ngrs.lsp');
+  const configured = (cfg.get('path', '') || '').trim();
+  if (configured && configured !== 'ngrs') {
+    if (configured.endsWith('.mjs') || configured.endsWith('.js')) {
+      return { command: 'node', args: [configured, '--stdio'], label: `node ${configured}` };
+    }
+    return { command: configured, args: ['lsp'], label: `${configured} lsp` };
+  }
+
+  const isWin = process.platform === 'win32';
+  const exeName = isWin ? 'ngrs.exe' : 'ngrs';
+
+  // 1. Bundled platform binary inside VSIX (`bin/ngrs-<platform>-<arch>` or `bin/ngrs`)
+  const extCandidates = [
+    path.join(
+      context.extensionPath,
+      'bin',
+      `ngrs-${process.platform}-${process.arch}${isWin ? '.exe' : ''}`,
+    ),
+    path.join(context.extensionPath, 'bin', exeName),
+  ];
+  for (const cand of extCandidates) {
+    if (fs.existsSync(cand)) {
+      return { command: cand, args: ['lsp'], label: `${cand} lsp` };
+    }
+  }
+
+  // 2. Workspace local Cargo binary OR zero-Cargo npm N-API packages (`@ngrs/language-server` / `@ngrs/build`)
+  for (const folder of vscode.workspace.workspaceFolders || []) {
+    const wsRoot = folder.uri.fsPath;
+    for (const nativeCand of [
+      path.join(wsRoot, 'target', 'release', exeName),
+      path.join(wsRoot, 'target', 'debug', exeName),
+    ]) {
+      if (fs.existsSync(nativeCand)) {
+        return { command: nativeCand, args: ['lsp'], label: `${nativeCand} lsp` };
+      }
+    }
+
+    for (const [scriptRel, scriptArgs] of [
+      [path.join('node_modules', '@ngrs', 'language-server', 'bin', 'ngrs-lsp.mjs'), ['--stdio']],
+      [path.join('packages', 'language-server', 'bin', 'ngrs-lsp.mjs'), ['--stdio']],
+      [path.join('node_modules', '@ngrs', 'build', 'bin', 'ngrs.mjs'), ['lsp']],
+      [path.join('packages', 'build', 'bin', 'ngrs.mjs'), ['lsp']],
+    ]) {
+      const absScript = path.join(wsRoot, scriptRel);
+      if (fs.existsSync(absScript)) {
+        return {
+          command: 'node',
+          args: [absScript, ...scriptArgs],
+          label: `node ${scriptRel} ${scriptArgs.join(' ')}`,
+        };
+      }
+    }
+  }
+
+  const fallback = configured || 'ngrs';
+  return { command: fallback, args: ['lsp'], label: `${fallback} lsp` };
+}
+
+function readInitializationOptions() {
+  const cfg = vscode.workspace.getConfiguration('ngrs.lsp');
+  return {
+    strictTemplates: cfg.get('strictTemplates', false),
+    inlayHints: cfg.get('inlayHints', true),
+    codeLens: cfg.get('codeLens', true),
+    suppressDiagnosticCodes: cfg.get('suppressDiagnosticCodes', []),
+  };
+}
+
+async function openLocation(uriStr, rangeObj) {
+  const uri = vscode.Uri.parse(uriStr);
+  const doc = await vscode.workspace.openTextDocument(uri);
+  const start = new vscode.Position(
+    rangeObj?.start?.line ?? 0,
+    rangeObj?.start?.character ?? 0,
+  );
+  const end = new vscode.Position(
+    rangeObj?.end?.line ?? start.line,
+    rangeObj?.end?.character ?? start.character,
+  );
+  const selection = new vscode.Range(start, end);
+  await vscode.window.showTextDocument(doc, { selection, preview: true });
+}
+
+async function startLanguageClient(context) {
+  const cfg = vscode.workspace.getConfiguration('ngrs.lsp');
+  if (!cfg.get('enable', true)) {
+    if (statusBarItem) {
+      statusBarItem.text = '$(circle-slash) Angular (ngrs disabled)';
+    }
+    return;
+  }
+
+  const resolved = resolveLspExecutable(context);
+  const serverOptions = {
+    run: { command: resolved.command, args: resolved.args, transport: TransportKind.stdio },
+    debug: { command: resolved.command, args: resolved.args, transport: TransportKind.stdio },
+  };
+
+  const clientOptions = {
+    documentSelector: [
+      { scheme: 'file', language: 'html' },
+      { scheme: 'file', language: 'typescript' },
+    ],
+    initializationOptions: readInitializationOptions(),
+    outputChannel,
+    synchronize: {
+      configurationSection: 'ngrs.lsp',
+      fileEvents: vscode.workspace.createFileSystemWatcher('**/*.{ts,html,scss,css,json}'),
+    },
+  };
+
+  client = new LanguageClient(
+    'ngrsAngularLsp',
+    'ngrs Angular Language Server',
+    serverOptions,
+    clientOptions,
+  );
+
+  if (statusBarItem) {
+    statusBarItem.text = '$(sync~spin) Angular (ngrs)';
+    statusBarItem.show();
+  }
+
+  try {
+    await client.start();
+    if (statusBarItem) {
+      statusBarItem.text = '$(zap) Angular (ngrs)';
+      statusBarItem.tooltip = `Rust Angular Language Server running (${resolved.label}) — Click to restart`;
+    }
+  } catch (err) {
+    if (statusBarItem) {
+      statusBarItem.text = '$(error) Angular (ngrs)';
+    }
+    vscode.window.showWarningMessage(
+      `ngrs Angular Language Server failed to start ("${resolved.label}"). Install @ngrs/language-server (or @ngrs/build) or set "ngrs.lsp.path". (${err?.message || err})`,
+    );
+  }
+}
+
+export function activate(context) {
+  outputChannel = vscode.window.createOutputChannel('ngrs Angular Language Server');
+  statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBarItem.command = 'ngrs.restartServer';
+  context.subscriptions.push(outputChannel, statusBarItem);
+
+  // Virtual document provider for `angular/getTcb` ("View Typecheck Block")
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(TCB_SCHEME, {
+      onDidChange: tcbEmitter.event,
+      provideTextDocumentContent(uri) {
+        return tcbDocuments.get(uri.toString()) ?? '// No TypeCheck Block available';
+      },
+    }),
+  );
+
+  // Internal command invoked by CodeLens (`Used as templateUrl in AppComponent`)
+  context.subscriptions.push(
+    vscode.commands.registerCommand('ngrs.goToLocation', async (uriStr, rangeObj) => {
+      if (uriStr) {
+        await openLocation(uriStr, rangeObj);
+      }
+    }),
+  );
+
+  // Command: View Typecheck Block (`angular/getTcb`)
+  context.subscriptions.push(
+    vscode.commands.registerCommand('ngrs.openTcb', async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || !client) return;
+      const res = await client.sendRequest('angular/getTcb', {
+        textDocument: { uri: editor.document.uri.toString() },
+        position: {
+          line: editor.selection.active.line,
+          character: editor.selection.active.character,
+        },
+      });
+      if (!res || !res.content) {
+        vscode.window.showInformationMessage('No Angular Typecheck Block available at cursor.');
+        return;
+      }
+      const virtualUri = vscode.Uri.parse(`${TCB_SCHEME}:${res.fileName || '/typecheck.ngtypecheck.ts'}`);
+      tcbDocuments.set(virtualUri.toString(), res.content);
+      tcbEmitter.fire(virtualUri);
+      const doc = await vscode.workspace.openTextDocument(virtualUri);
+      await vscode.languages.setTextDocumentLanguage(doc, 'typescript');
+      const shown = await vscode.window.showTextDocument(doc, {
+        viewColumn: vscode.ViewColumn.Beside,
+        preview: true,
+        preserveFocus: false,
+      });
+      if (Array.isArray(res.selections) && res.selections.length > 0) {
+        shown.selections = res.selections.map(
+          (r) =>
+            new vscode.Selection(
+              new vscode.Position(r.start.line, r.start.character),
+              new vscode.Position(r.end.line, r.end.character),
+            ),
+        );
+        shown.revealRange(shown.selections[0], vscode.TextEditorRevealType.InCenter);
+      }
+    }),
+  );
+
+  // Command: Go to Component (`angular/getComponentsWithTemplateFile`)
+  context.subscriptions.push(
+    vscode.commands.registerCommand('ngrs.goToComponentWithTemplateFile', async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || !client) return;
+      const locs = await client.sendRequest('angular/getComponentsWithTemplateFile', {
+        textDocument: { uri: editor.document.uri.toString() },
+      });
+      if (!Array.isArray(locs) || locs.length === 0) {
+        vscode.window.showInformationMessage('No @Component found referencing this template.');
+        return;
+      }
+      await openLocation(locs[0].uri, locs[0].range);
+    }),
+  );
+
+  // Command: Go to Template (`angular/getTemplateLocationForComponent`)
+  context.subscriptions.push(
+    vscode.commands.registerCommand('ngrs.goToTemplateForComponent', async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || !client) return;
+      const loc = await client.sendRequest('angular/getTemplateLocationForComponent', {
+        textDocument: { uri: editor.document.uri.toString() },
+        position: {
+          line: editor.selection.active.line,
+          character: editor.selection.active.character,
+        },
+      });
+      if (!loc || !loc.uri) {
+        vscode.window.showInformationMessage('No template found for @Component at cursor.');
+        return;
+      }
+      await openLocation(loc.uri, loc.range);
+    }),
+  );
+
+  // Command: Restart Language Server
+  context.subscriptions.push(
+    vscode.commands.registerCommand('ngrs.restartServer', async () => {
+      if (client) {
+        await client.stop();
+        client = undefined;
+      }
+      await startLanguageClient(context);
+    }),
+  );
+
+  startLanguageClient(context);
+
+  context.subscriptions.push({
+    dispose: () => {
+      client?.stop();
+    },
+  });
+}
+
+export function deactivate() {
+  if (!client) {
+    return undefined;
+  }
+  return client.stop();
+}

@@ -12,22 +12,33 @@ function decodeXmlEntities(str) {
 }
 
 /**
- * Parses Angular i18n translation files in JSON (`.json`), XLIFF 1.2 / 2.0 (`.xlf` / `.xliff`),
- * or XTB (`.xtb`) format into a `Map<messageId, translatedString>`.
+ * Parses Angular i18n translation files in JSON (`.json`), ARB (`.arb`), XLIFF 1.2 / 2.0
+ * (`.xlf` / `.xliff`), or XTB (`.xtb`) format into a `Map<messageId, translatedString>`.
+ *
+ * @param {string} absPath
+ * @param {{ duplicateIds?: string[] }} [options]
  */
-export async function parseTranslationFile(absPath) {
+export async function parseTranslationFile(absPath, options = {}) {
   const raw = await readFile(absPath, 'utf8');
   const ext = path.extname(absPath).toLowerCase();
   /** @type {Map<string, string>} */
   const translations = new Map();
+  const recordEntry = (id, val) => {
+    if (translations.has(id) && Array.isArray(options.duplicateIds)) {
+      options.duplicateIds.push(id);
+    }
+    translations.set(id, val);
+  };
 
-  if (ext === '.json') {
+  if (ext === '.json' || ext === '.arb') {
     const parsed = JSON.parse(raw);
     const map = parsed.translations || parsed;
     if (map && typeof map === 'object') {
       for (const [id, val] of Object.entries(map)) {
+        // ARB metadata keys start with `@` (e.g. `@@locale`, `@greeting`)
+        if (ext === '.arb' && id.startsWith('@')) continue;
         if (typeof val === 'string') {
-          translations.set(id, val);
+          recordEntry(id, val);
         }
       }
     }
@@ -43,7 +54,7 @@ export async function parseTranslationFile(absPath) {
     const targetMatch = /<target\b[^>]*>([\s\S]*?)<\/target>/.exec(body);
     if (targetMatch) {
       const cleaned = targetMatch[1].replace(/<x\b[^>]*equiv-text="([^"]*)"[^>]*\/>/g, (_, eq) => eq);
-      translations.set(id, decodeXmlEntities(cleaned));
+      recordEntry(id, decodeXmlEntities(cleaned));
     }
   }
 
@@ -55,7 +66,7 @@ export async function parseTranslationFile(absPath) {
       const body = m[2];
       const targetMatch = /<target\b[^>]*>([\s\S]*?)<\/target>/.exec(body);
       if (targetMatch) {
-        translations.set(id, decodeXmlEntities(targetMatch[1]));
+        recordEntry(id, decodeXmlEntities(targetMatch[1]));
       }
     }
   }
@@ -64,7 +75,7 @@ export async function parseTranslationFile(absPath) {
   if (translations.size === 0) {
     const xtbRe = /<translation\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/translation>/g;
     while ((m = xtbRe.exec(raw)) !== null) {
-      translations.set(m[1], decodeXmlEntities(m[2]));
+      recordEntry(m[1], decodeXmlEntities(m[2]));
     }
   }
 
@@ -152,6 +163,7 @@ export async function applyI18nLocalizeBuilds({
   localizeOption,
   workspaceRoot,
   missingTranslation = 'warning',
+  duplicateTranslation = 'warning',
   logger = console,
 }) {
   if (!localizeOption || !i18nConfig) {
@@ -208,13 +220,25 @@ export async function applyI18nLocalizeBuilds({
         } else if (typeof localeCfg === 'object' && typeof localeCfg.baseHref === 'string') {
           baseHrefSubPath = localeCfg.baseHref.replace(/^\/+|\/+$/g, '') || locale;
         }
+        const duplicateIds = [];
         for (const relFile of transFiles) {
           const absFile = path.resolve(workspaceRoot, relFile);
           if (fs.existsSync(absFile)) {
-            const parsed = await parseTranslationFile(absFile);
+            const parsed = await parseTranslationFile(absFile, { duplicateIds });
             for (const [k, v] of parsed.entries()) {
+              if (translations.has(k)) {
+                duplicateIds.push(k);
+              }
               translations.set(k, v);
             }
+          }
+        }
+        if (duplicateIds.length > 0 && duplicateTranslation !== 'ignore') {
+          const dupMsg = `Locale "${locale}" has duplicate translations for ${duplicateIds.length} message ID(s): ${[...new Set(duplicateIds)].slice(0, 5).join(', ')}`;
+          if (duplicateTranslation === 'error') {
+            errors.push(dupMsg);
+          } else if (duplicateTranslation === 'warning') {
+            logger.warn?.(dupMsg);
           }
         }
       }
