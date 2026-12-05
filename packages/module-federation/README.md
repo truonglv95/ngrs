@@ -190,9 +190,18 @@ How it works:
 
 ### Runtime (`@ngrs/module-federation/runtime`)
 
-- **`initFederation(manifestUrlOrRemotes, options?)`**: Fetches Host + Remote `remoteEntry.json` manifests, negotiates singleton versions, isolates non-singleton conflicts into `importmap.scopes`, and injects `<script type="importmap">`.
+- **`initFederation(manifestUrlOrRemotes, options?)`**: Fetches Host + Remote `remoteEntry.json` manifests, negotiates singleton versions, isolates non-singleton conflicts into `importmap.scopes`, and injects `<script type="importmap">`. In dev mode, automatically subscribes to each remote's cross-origin SSE stream (`/@ngrs/mf-hmr`) so editing a Remote MFE automatically reloads the Shell (or invokes `options.onRemoteUpdate(event)` for custom soft re-mounting without a full page reload, plus dispatches `ngrs:remote-update` on `window`).
 - **`loadRemoteModule({ remoteName, exposedModule, remoteEntry? })`** or **`loadRemoteModule(remoteName, exposedModule)`**: Dynamically imports an exposed remote ESM module via native browser `import()`.
 - **`getFederationState()` / `resetFederationState()`**: Inspect or reset runtime federation state (useful for unit tests).
+
+---
+
+## Ecosystem
+
+- [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Drop-in `@angular/build` replacement for Angular CLI (`ng add @ngrs/build`)
+- [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin, executors & generators (`npx nx add @ngrs/nx`)
+- [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Standalone Vite 8 & Vitest plugins
+- [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 
 ---
 

@@ -24,6 +24,8 @@ const BUILDER_MIGRATIONS = Object.freeze({
   '@angular/build:extract-i18n': '@ngrs/build:extract-i18n',
   '@angular-devkit/build-angular:extract-i18n': '@ngrs/build:extract-i18n',
   '@angular/build:unit-test': '@ngrs/build:unit-test',
+  '@angular/build:ng-packagr': '@ngrs/build:ng-packagr',
+  '@angular-devkit/build-angular:ng-packagr': '@ngrs/build:ng-packagr',
 });
 
 /**

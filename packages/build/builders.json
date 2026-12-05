@@ -29,6 +29,11 @@
       "implementation": "./src/builders/unit-test/index.cjs",
       "schema": "./schemas/unit-test.schema.json",
       "description": "Run Angular unit tests with Vitest & @ngrs/vite (1:1 compatible with @angular/build:unit-test)."
+    },
+    "ng-packagr": {
+      "implementation": "./src/builders/ng-packagr/index.cjs",
+      "schema": "./schemas/ng-packagr.schema.json",
+      "description": "Build an Angular library into Angular Package Format (APF) using @ngrs/compiler (Rust) & Vite 8 Rolldown."
     }
   }
 }

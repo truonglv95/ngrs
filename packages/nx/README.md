@@ -77,6 +77,7 @@ npx nx g @ngrs/nx:init --no-plugin           # Skip adding @ngrs/nx/plugin to nx
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Angular CLI builders (`ng add @ngrs/build`)
+- [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Vite 8 & Vitest plugins
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 

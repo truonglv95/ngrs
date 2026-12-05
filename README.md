@@ -1,6 +1,6 @@
-# `ngrs` — 100% Rust Angular Compiler, Linker, Vite 8 (Rolldown) Plugin, Nx Plugin & CLI
+# `ngrs` — 100% Rust Angular Compiler, Linker, Vite 8 (Rolldown) Plugin, Nx Plugin, Native Federation & CLI
 
-`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), CLI (`ngrs` / `ngc` / `ng-xi18n`), Node.js N-API toolchain (`@ngrs/compiler`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), 1:1 Angular CLI compatible build system (`@ngrs/build`), and first-class **Nx Monorepo** plugin (`@ngrs/nx`), powered in-process by **`tsrs`** (TypeScript 7 in Rust), **`grass_compiler`** (pure-Rust Sass), and **Vite 8's native Rust Rolldown bundler** (Rolldown + Oxc + LightningCSS).
+`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), CLI (`ngrs` / `ngc` / `ng-xi18n`), Node.js N-API toolchain (`@ngrs/compiler`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), 1:1 Angular CLI compatible build system (`@ngrs/build`), first-class **Nx Monorepo** plugin (`@ngrs/nx`), and zero-Webpack **Native Federation** Micro Frontends (`@ngrs/module-federation`), powered in-process by **`tsrs`** (TypeScript 7 in Rust), **`grass_compiler`** (pure-Rust Sass), and **Vite 8's native Rust Rolldown bundler** (Rolldown + Oxc + LightningCSS).
 
 ---
 
@@ -103,7 +103,13 @@ ng add @ngrs/build
 
 # Nx Monorepos (`nx.json` + `apps/*` + `libs/*`)
 npx nx add @ngrs/nx
+
+# Native Federation Micro Frontends (Angular CLI & Nx — zero Webpack!)
+npx ngrs-mf init --type remote --port 4201
+npx ngrs-mf init --type shell --port 4200 --remotes mfe-orders=http://localhost:4201/remoteEntry.json
 ```
+
+See [`packages/module-federation/README.md`](./packages/module-federation/README.md) for full Host/Remote setup, opt-in Nx workspace singleton sharing, lazy on-demand dev-server bundling, and cross-origin live reload (`/@ngrs/mf-hmr`).
 
 Then run standard Angular CLI, Nx, or `ngrs` commands as usual:
 
@@ -317,7 +323,7 @@ npm run build:napi
 # Run full Rust unit & conformance test suite
 cargo test --workspace
 
-# Run @ngrs/vite, @ngrs/build & @ngrs/nx E2E test suites + cleanroom tarball verification
+# Run @ngrs/vite, @ngrs/build, @ngrs/nx & @ngrs/module-federation E2E test suites + cleanroom tarball verification
 npm test
 npm run pack:verify
 ```

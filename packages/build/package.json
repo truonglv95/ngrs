@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/build",
-  "version": "0.3.19",
+  "version": "0.3.20",
   "description": "1:1 Angular CLI compatible Application Builder, Vite Dev-Server & CLI powered by @ngrs/compiler and @ngrs/vite",
   "type": "module",
   "builders": "./builders.json",
@@ -41,6 +41,10 @@
       "import": "./src/builders/unit-test/index.mjs",
       "require": "./src/builders/unit-test/index.cjs"
     },
+    "./builders/ng-packagr": {
+      "import": "./src/builders/ng-packagr/index.mjs",
+      "require": "./src/builders/ng-packagr/index.cjs"
+    },
     "./schematics/*": "./schematics/*",
     "./package.json": "./package.json"
   },
@@ -52,8 +56,8 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/compiler": "0.3.19",
-    "@ngrs/vite": "0.3.19",
+    "@ngrs/compiler": "0.3.20",
+    "@ngrs/vite": "0.3.20",
     "jsonc-parser": "^3.3.1",
     "mrmime": "^2.0.1",
     "picomatch": "^4.0.2"

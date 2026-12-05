@@ -21,6 +21,11 @@ export {
   supportColor,
   withProgress,
 } from './stats-table.mjs';
+export {
+  applyI18nLocalizeBuilds,
+  parseTranslationFile,
+  translateLocalizedCode,
+} from './i18n-localize.mjs';
 export { transformIndexHtmlContent } from './index-html.mjs';
 export {
   loadProxyConfiguration,
@@ -64,6 +69,11 @@ export {
   executeUnitTestBuilder,
   unitTestBuilder,
 } from './builders/unit-test/index.mjs';
+export {
+  executeNgPackagrBuild,
+  executeNgPackagrBuilder,
+  ngPackagrBuilder,
+} from './builders/ng-packagr/index.mjs';
 export {
   BUILDER_MIGRATIONS,
   initWorkspaceWithNgrsBuild,

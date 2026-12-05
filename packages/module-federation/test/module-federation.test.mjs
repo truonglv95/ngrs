@@ -56,7 +56,7 @@ async function createMinimalAngularRemoteWorkspace(tmpDir) {
   );
   await writeFile(
     path.join(nm, '@angular', 'core', 'index.d.ts'),
-    `export interface Component { selector?: string; standalone?: boolean; template?: string; }
+    `export interface Component { selector?: string; standalone?: boolean; template?: string; templateUrl?: string; }
 export declare function Component(m: Component): ClassDecorator;
 export declare function ɵɵdefineComponent(d: any): any;
 export declare function ɵɵdefineFactory(d: any): any;
@@ -626,7 +626,7 @@ async function createMinimalNxMonorepoWorkspace(tmpDir) {
   );
   await writeFile(
     path.join(nm, '@angular', 'core', 'index.d.ts'),
-    `export interface Component { selector?: string; standalone?: boolean; template?: string; }
+    `export interface Component { selector?: string; standalone?: boolean; template?: string; templateUrl?: string; }
 export interface Injectable { providedIn?: 'root' | 'platform' | 'any' | null; }
 export declare function Component(m: Component): ClassDecorator;
 export declare function Injectable(m?: Injectable): ClassDecorator;
@@ -1138,6 +1138,242 @@ test('config: wildcard tsconfig.base.json paths only resolve Nx libs explicitly 
       undefined,
       '@myorg/heavy-feature MUST NOT be shared when not declared in shared',
     );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('serveFederation: editing MFE source rebuilds /@ngrs/exposed/* live and broadcasts SSE /@ngrs/mf-hmr', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-live-hmr-'));
+  let handle = null;
+  let sseController = null;
+  try {
+    await createMinimalAngularRemoteWorkspace(tmpDir);
+
+    const gen = serveFederation({
+      workspaceRoot: tmpDir,
+      project: 'mfe-orders',
+      host: '127.0.0.1',
+      port: 0,
+      progress: false,
+    });
+    handle = (await gen.next()).value;
+    assert.equal(handle.success, true);
+
+    const reJson = await (await fetch(`${handle.baseUrl}remoteEntry.json`)).json();
+    assert.equal(reJson.devHmr, '@ngrs/mf-hmr', 'dev remoteEntry.json should advertise devHmr SSE endpoint');
+    const exposedUrl = `${handle.baseUrl}${reJson.exposes[0].outFileName}`;
+
+    // Connect SSE stream
+    sseController = new AbortController();
+    const sseRes = await fetch(`${handle.baseUrl}@ngrs/mf-hmr`, { signal: sseController.signal });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get('access-control-allow-origin'), '*');
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    // Wait for initial `: connected` comment
+    const firstChunk = await reader.read();
+    assert.match(decoder.decode(firstChunk.value), /connected mfe-orders/);
+
+    // Edit remote-widget.component.ts on disk
+    const widgetFile = path.join(tmpDir, 'src', 'remote-widget.component.ts');
+    await writeFile(
+      widgetFile,
+      `import { Component } from '@angular/core';
+
+@Component({
+  selector: 'mfe-orders-widget',
+  standalone: true,
+  template: '<section class="orders-widget">Orders LIVE RELOADED V2</section>',
+})
+export class RemoteWidgetComponent {}
+`,
+    );
+
+    // Wait for SSE `event: mfe-update`
+    let sseBuf = '';
+    const deadline = Date.now() + 5000;
+    while (!sseBuf.includes('event: mfe-update') && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+    }
+    assert.match(sseBuf, /event: mfe-update/);
+    assert.match(sseBuf, /"remoteName":"mfe-orders"/);
+
+    // Verify exposed endpoint now serves the rebuilt V2 template!
+    const v2Code = await (await fetch(exposedUrl)).text();
+    assert.match(v2Code, /Orders LIVE RELOADED V2/);
+
+    sseController.abort();
+    sseController = null;
+    await handle.close();
+    handle = null;
+    await gen.return();
+  } finally {
+    if (sseController) sseController.abort();
+    if (handle?.close) await handle.close().catch(() => {});
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('serveFederation: editing external .html template emits True Component HMR (event: mfe-hmr) and serves /@ng/component', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-comp-hmr-'));
+  let handle = null;
+  let sseController = null;
+  try {
+    await createMinimalAngularRemoteWorkspace(tmpDir);
+
+    // Switch RemoteWidgetComponent to use an external templateUrl
+    await writeFile(
+      path.join(tmpDir, 'src', 'remote-widget.component.html'),
+      `<section class="orders-widget">External Template V1</section>\n`,
+    );
+    await writeFile(
+      path.join(tmpDir, 'src', 'remote-widget.component.ts'),
+      `import { Component } from '@angular/core';
+
+@Component({
+  selector: 'mfe-orders-widget',
+  standalone: true,
+  templateUrl: './remote-widget.component.html',
+})
+export class RemoteWidgetComponent {}
+`,
+    );
+
+    const gen = serveFederation({
+      workspaceRoot: tmpDir,
+      project: 'mfe-orders',
+      host: '127.0.0.1',
+      port: 0,
+      progress: false,
+    });
+    handle = (await gen.next()).value;
+    assert.equal(handle.success, true);
+
+    sseController = new AbortController();
+    const sseRes = await fetch(`${handle.baseUrl}@ngrs/mf-hmr`, { signal: sseController.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    await reader.read(); // initial `: connected`
+
+    // Edit ONLY the external .html file!
+    await writeFile(
+      path.join(tmpDir, 'src', 'remote-widget.component.html'),
+      `<section class="orders-widget">External Template HMR V2</section>\n`,
+    );
+
+    let sseBuf = '';
+    const abortTimer = setTimeout(() => sseController?.abort(), 4000);
+    try {
+      while (!sseBuf.includes('event: mfe-hmr') && !sseBuf.includes('event: mfe-update')) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    assert.match(sseBuf, /event: mfe-hmr/, `expected mfe-hmr SSE event, got: ${sseBuf}`);
+
+    const dataLine = sseBuf.split('\n').find((l) => l.startsWith('data: '));
+    const payload = JSON.parse(dataLine.slice('data: '.length));
+    assert.ok(payload.updates.length >= 1, 'should include at least one component HMR update ID');
+
+    const hmrId = payload.updates[0].id;
+    const hmrModRes = await fetch(
+      `${handle.baseUrl}@ng/component?c=${encodeURIComponent(hmrId)}&t=${payload.timestamp}`,
+    );
+    assert.equal(hmrModRes.status, 200);
+    assert.equal(hmrModRes.headers.get('access-control-allow-origin'), '*');
+    const hmrModCode = await hmrModRes.text();
+    assert.match(hmrModCode, /External Template HMR V2/);
+
+    sseController.abort();
+    sseController = null;
+    await handle.close();
+    handle = null;
+    await gen.return();
+  } finally {
+    if (sseController) sseController.abort();
+    if (handle?.close) await handle.close().catch(() => {});
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildFederation: supports multi-locale i18n (localize: true) with per-locale remoteEntry.json and translated exposed chunks', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-i18n-'));
+  try {
+    await createMinimalAngularRemoteWorkspace(tmpDir);
+    await mkdir(path.join(tmpDir, 'src', 'locale'), { recursive: true });
+
+    await writeFile(
+      path.join(tmpDir, 'src', 'locale', 'messages.vi.xlf'),
+      `<?xml version="1.0" encoding="UTF-8" ?>
+<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+  <file source-language="en-US" target-language="vi">
+    <body>
+      <trans-unit id="ordersTitle">
+        <source>Orders Dashboard</source>
+        <target>Bảng Điều Khiển Đơn Hàng</target>
+      </trans-unit>
+    </body>
+  </file>
+</xliff>
+`,
+    );
+
+    // Update remote-widget.component.ts to use $localize
+    await writeFile(
+      path.join(tmpDir, 'src', 'remote-widget.component.ts'),
+      `import { Component } from '@angular/core';
+declare const $localize: any;
+
+@Component({
+  selector: 'mfe-orders-widget',
+  standalone: true,
+  template: '<section>Orders</section>',
+})
+export class RemoteWidgetComponent {
+  readonly heading = $localize\`:@@ordersTitle:Orders Dashboard\`;
+}
+`,
+    );
+
+    // Enable i18n + localize: true in angular.json
+    const ngJsonPath = path.join(tmpDir, 'angular.json');
+    const ngJson = JSON.parse(await readFile(ngJsonPath, 'utf8'));
+    ngJson.projects['mfe-orders'].i18n = {
+      sourceLocale: 'en-US',
+      locales: { vi: 'src/locale/messages.vi.xlf' },
+    };
+    ngJson.projects['mfe-orders'].architect.build.options.localize = true;
+    await writeFile(ngJsonPath, JSON.stringify(ngJson, null, 2));
+
+    const res = await buildFederation({
+      workspaceRoot: tmpDir,
+      project: 'mfe-orders',
+      configuration: 'production',
+      progress: false,
+    });
+
+    assert.equal(res.success, true);
+    assert.ok(res.remoteEntriesByLocale['en-US'], 'should emit en-US remoteEntry.json');
+    assert.ok(res.remoteEntriesByLocale['vi'], 'should emit vi remoteEntry.json');
+
+    const enManifest = JSON.parse(await readFile(res.remoteEntriesByLocale['en-US'], 'utf8'));
+    const viManifest = JSON.parse(await readFile(res.remoteEntriesByLocale['vi'], 'utf8'));
+    const exposedFile = viManifest.exposes.find((e) => e.key === './RemoteWidget').outFileName;
+
+    const enExposed = await readFile(path.join(res.outputPath, 'en-US', exposedFile), 'utf8');
+    const viExposed = await readFile(path.join(res.outputPath, 'vi', exposedFile), 'utf8');
+    assert.match(enExposed, /Orders Dashboard/);
+    assert.match(viExposed, /Bảng Điều Khiển Đơn Hàng/);
+    assert.ok(enManifest.shared.some((s) => s.packageName === '@angular/core'));
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

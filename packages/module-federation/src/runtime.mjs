@@ -10,6 +10,7 @@ const state = {
   initialized: false,
   importMap: { imports: {}, scopes: {} },
   remotes: new Map(),
+  eventSources: new Map(),
 };
 
 function parseSemver(v) {
@@ -210,6 +211,91 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
     document.head.appendChild(script);
   }
 
+  // Subscribe to cross-origin dev SSE streams (`/@ngrs/mf-hmr`) exposed by remote dev-servers
+  if (options.liveReload !== false && typeof globalThis.EventSource === 'function') {
+    // Initialize lightweight HMR event bus for cross-origin Angular Component HMR (`ɵɵreplaceMetadata`)
+    if (!globalThis.__ngrsMfHot) {
+      const listeners = new Map();
+      globalThis.__ngrsMfHot = {
+        on(event, fn) {
+          let set = listeners.get(event);
+          if (!set) {
+            set = new Set();
+            listeners.set(event, set);
+          }
+          set.add(fn);
+        },
+        off(event, fn) {
+          listeners.get(event)?.delete(fn);
+        },
+        emit(event, data) {
+          const set = listeners.get(event);
+          if (!set) return;
+          for (const fn of set) {
+            try {
+              fn(data);
+            } catch (err) {
+              console.error('[@ngrs/module-federation] Component HMR error:', err);
+            }
+          }
+        },
+      };
+    }
+
+    for (const [remoteName, remoteInfo] of state.remotes.entries()) {
+      const devHmrPath = remoteInfo.manifest?.devHmr;
+      if (!devHmrPath || state.eventSources.has(remoteName)) continue;
+      try {
+        const sseUrl = resolveUrl(remoteInfo.baseUrl, devHmrPath);
+        const es = new globalThis.EventSource(sseUrl);
+
+        // True Angular Component HMR (`.html` / `.scss` hot-swap via `ɵɵreplaceMetadata`, zero F5!)
+        es.addEventListener('mfe-hmr', (ev) => {
+          let payload = { type: 'mfe-hmr', remoteName, updates: [], timestamp: Date.now() };
+          try {
+            payload = { ...payload, ...JSON.parse(ev.data || '{}') };
+          } catch {}
+          for (const upd of payload.updates || []) {
+            globalThis.__ngrsMfHot.emit('angular:component-update', upd);
+          }
+          if (
+            typeof globalThis.window !== 'undefined' &&
+            typeof globalThis.CustomEvent === 'function'
+          ) {
+            globalThis.window.dispatchEvent(
+              new globalThis.CustomEvent('ngrs:remote-hmr', { detail: payload }),
+            );
+          }
+        });
+
+        // Full module rebuild (`.ts` logic edits -> soft `onRemoteUpdate` or Shell auto-reload)
+        es.addEventListener('mfe-update', (ev) => {
+          let payload = { type: 'mfe-update', remoteName, timestamp: Date.now() };
+          try {
+            payload = { ...payload, ...JSON.parse(ev.data || '{}') };
+          } catch {}
+          remoteInfo.revision = payload.timestamp || Date.now();
+          if (
+            typeof globalThis.window !== 'undefined' &&
+            typeof globalThis.CustomEvent === 'function'
+          ) {
+            globalThis.window.dispatchEvent(
+              new globalThis.CustomEvent('ngrs:remote-update', { detail: payload }),
+            );
+          }
+          if (typeof options.onRemoteUpdate === 'function') {
+            options.onRemoteUpdate(payload);
+          } else if (typeof globalThis.location?.reload === 'function') {
+            globalThis.location.reload();
+          }
+        });
+        state.eventSources.set(remoteName, es);
+      } catch {
+        // Ignore EventSource connection issues in non-browser environments
+      }
+    }
+  }
+
   return state.importMap;
 }
 
@@ -246,12 +332,15 @@ export async function loadRemoteModule(remoteNameOrOptions, exposedModuleArg) {
   }
 
   const normalizedKey = exposedModule.startsWith('./') ? exposedModule : `./${exposedModule}`;
-  const targetUrl = remote.exposes.get(exposedModule) || remote.exposes.get(normalizedKey);
-  if (!targetUrl) {
+  const baseTargetUrl = remote.exposes.get(exposedModule) || remote.exposes.get(normalizedKey);
+  if (!baseTargetUrl) {
     throw new Error(
       `[@ngrs/module-federation] Remote "${remoteName}" does not expose "${exposedModule}". Available: ${[...remote.exposes.keys()].join(', ')}`,
     );
   }
+  const targetUrl = remote.revision
+    ? `${baseTargetUrl}${baseTargetUrl.includes('?') ? '&' : '?'}t=${remote.revision}`
+    : baseTargetUrl;
 
   return import(/* @vite-ignore */ targetUrl);
 }
@@ -264,4 +353,10 @@ export function resetFederationState() {
   state.initialized = false;
   state.importMap = { imports: {}, scopes: {} };
   state.remotes.clear();
+  for (const es of state.eventSources.values()) {
+    try {
+      es.close?.();
+    } catch {}
+  }
+  state.eventSources.clear();
 }

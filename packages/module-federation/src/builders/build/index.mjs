@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -10,8 +10,10 @@ import {
   loadWorkspace,
   normalizeApplicationOptions,
   parseTargetString,
+  parseTranslationFile,
   resolveProjectName,
   resolveTargetOptions,
+  translateLocalizedCode,
 } from '@ngrs/build';
 import {
   filterUnusedSharedDependencies,
@@ -61,13 +63,13 @@ export async function bundleExposedModules({
   const compiler =
     existingCompiler ||
     (await NgrsProgram.openAsync(resolvedTsconfig, {
-      hmr: false,
+      hmr: Boolean(dev),
       sourceMap: Boolean(dev && appOptions.sourceMap?.scripts),
       compilationMode: 'full',
       emitDts: false,
       skipTypecheck: true,
       oneShot: !dev,
-      trackResources: false,
+      trackResources: Boolean(dev),
       inlineStyleLanguage: appOptions.inlineStyleLanguage,
       styleIncludePaths: (appOptions.stylePreprocessorOptions?.includePaths || []).map((p) =>
         path.resolve(appOptions.workspaceRoot, p),
@@ -155,16 +157,20 @@ export async function bundleExposedModules({
     for (const item of generated.output) {
       if (item.type !== 'chunk') continue;
       let fileName = item.fileName;
+      let chunkCode = item.code;
+      if (dev && chunkCode.includes('import.meta.hot')) {
+        chunkCode = chunkCode.replace(/\bimport\.meta\.hot\b/g, '(globalThis.__ngrsMfHot || import.meta.hot)');
+      }
       if (item.isEntry && !dev) {
-        const hash8 = createHash('sha256').update(item.code).digest('hex').slice(0, 8);
+        const hash8 = createHash('sha256').update(chunkCode).digest('hex').slice(0, 8);
         fileName = `${item.name}-${hash8}.js`;
       }
       if (outDir) {
         const dest = path.join(outDir, fileName);
-        await writeFile(dest, item.code, 'utf8');
-        exposedFilesOnDisk.set(fileName, { absPath: dest, code: item.code });
+        await writeFile(dest, chunkCode, 'utf8');
+        exposedFilesOnDisk.set(fileName, { absPath: dest, code: chunkCode });
       } else {
-        exposedFilesOnDisk.set(fileName, { code: item.code });
+        exposedFilesOnDisk.set(fileName, { code: chunkCode });
       }
       if (item.isEntry && nameToKey.has(item.name)) {
         exposedManifestEntries.push({
@@ -177,7 +183,7 @@ export async function bundleExposedModules({
     if (bundle) await bundle.close().catch(() => {});
   }
 
-  return { exposedManifestEntries, exposedFilesOnDisk };
+  return { exposedManifestEntries, exposedFilesOnDisk, compiler };
 }
 
 /**
@@ -266,6 +272,103 @@ export async function buildFederation(options = {}, context = {}) {
     appOptions.outputOptions?.browserDir ||
     path.join(appOptions.outputOptions.base, appOptions.outputOptions.browser || 'browser');
   await mkdir(browserOutDir, { recursive: true });
+
+  // Multi-locale i18n federation build (`localize: true | ["vi", "en-US"]`)
+  if (appOptions.localize && appOptions.i18n) {
+    const i18nConfig = appOptions.i18n;
+    const sourceLocale =
+      typeof i18nConfig.sourceLocale === 'string'
+        ? i18nConfig.sourceLocale
+        : i18nConfig.sourceLocale?.code || 'en-US';
+    const configuredLocales = i18nConfig.locales || {};
+    const targetLocales = [
+      ...new Set(
+        appOptions.localize === true
+          ? [sourceLocale, ...Object.keys(configuredLocales)]
+          : Array.isArray(appOptions.localize)
+            ? appOptions.localize
+            : [],
+      ),
+    ];
+
+    if (targetLocales.length > 0) {
+      const [{ sharedManifestEntries, sharedFilesOnDisk }, { exposedManifestEntries, exposedFilesOnDisk }] =
+        await Promise.all([
+          bundleSharedDependencies({
+            sharedMap,
+            workspaceRoot: loaded.workspaceRoot,
+            projectRoot: appOptions.projectRoot,
+            outDir: null,
+            dev: devMode,
+          }),
+          bundleExposedModules({
+            exposes: fedConfig.exposes,
+            sharedSpecs,
+            appOptions: federatedAppOptions,
+            outDir: null,
+            dev: devMode,
+          }),
+        ]);
+
+      const remoteEntry = {
+        name: fedConfig.name || projectName,
+        shared: sharedManifestEntries,
+        exposes: exposedManifestEntries,
+      };
+      const remoteEntriesByLocale = {};
+
+      for (const locale of targetLocales) {
+        const localeCfg = configuredLocales[locale];
+        let subPath = locale;
+        const translations = new Map();
+        if (locale !== sourceLocale && localeCfg) {
+          if (typeof localeCfg === 'object' && typeof localeCfg.subPath === 'string') {
+            subPath = localeCfg.subPath;
+          } else if (typeof localeCfg === 'object' && typeof localeCfg.baseHref === 'string') {
+            subPath = localeCfg.baseHref.replace(/^\/+|\/+$/g, '') || locale;
+          }
+          const transFiles =
+            typeof localeCfg === 'string'
+              ? [localeCfg]
+              : Array.isArray(localeCfg.translation)
+                ? localeCfg.translation
+                : localeCfg.translation
+                  ? [localeCfg.translation]
+                  : [];
+          for (const relFile of transFiles) {
+            const absFile = path.resolve(loaded.workspaceRoot, relFile);
+            if (fs.existsSync(absFile)) {
+              const parsed = await parseTranslationFile(absFile);
+              for (const [k, v] of parsed.entries()) translations.set(k, v);
+            }
+          }
+        }
+
+        const localeDir = path.join(browserOutDir, subPath);
+        await mkdir(localeDir, { recursive: true });
+
+        for (const [fileName, srcAbs] of sharedFilesOnDisk.entries()) {
+          await copyFile(srcAbs, path.join(localeDir, fileName));
+        }
+        for (const [fileName, entry] of exposedFilesOnDisk.entries()) {
+          const localizedCode = translateLocalizedCode(entry.code, translations);
+          await writeFile(path.join(localeDir, fileName), localizedCode, 'utf8');
+        }
+
+        const localeRemoteEntryPath = path.join(localeDir, 'remoteEntry.json');
+        await writeFile(localeRemoteEntryPath, JSON.stringify(remoteEntry, null, 2), 'utf8');
+        remoteEntriesByLocale[locale] = localeRemoteEntryPath;
+      }
+
+      return {
+        ...buildResult,
+        outputPath: browserOutDir,
+        remoteEntry,
+        remoteEntryPath: remoteEntriesByLocale[sourceLocale] || Object.values(remoteEntriesByLocale)[0],
+        remoteEntriesByLocale,
+      };
+    }
+  }
 
   const [{ sharedManifestEntries }, { exposedManifestEntries }] = await Promise.all([
     bundleSharedDependencies({

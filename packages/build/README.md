@@ -97,9 +97,10 @@ Configure in `angular.json` under `architect.build.options` or `architect.serve.
 
 ## Supported Builders
 
-- `@ngrs/build:application` — Production & development builds (direct native Rust Rolldown + Oxc + LightningCSS)
+- `@ngrs/build:application` — Production & development builds (direct native Rust Rolldown + Oxc + LightningCSS, SSR, SSG `prerender`, PWA `serviceWorker`, multi-locale `localize`, `webWorkerTsConfig`)
 - `@ngrs/build:browser-esbuild` / `@ngrs/build:browser` — Legacy builder aliases
 - `@ngrs/build:dev-server` — Vite 8 dev-server with in-memory Rolldown app bundling, Component HMR, proxy, SSL, and live diagnostics
+- `@ngrs/build:ng-packagr` — APF Angular library builder (`ng-package.json` + secondary entry points + `.d.ts` + FESM2022)
 - `@ngrs/build:unit-test` — Vitest + `happy-dom` / `jsdom` runner with V8 coverage
 - `@ngrs/build:extract-i18n` — Native Rust XLIFF / XLIFF2 / XMB / JSON extractor
 
@@ -108,6 +109,7 @@ Configure in `angular.json` under `architect.build.options` or `architect.serve.
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Angular CLI builders & `ngrs` CLI
+- [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin, executors & generators
 - [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Standalone Vite 8 & Vitest plugins
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings

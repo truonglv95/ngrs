@@ -91,4 +91,13 @@ const { css, loadedFiles, warnings } = compileSassWithDeps(
 | Linux (musl / Alpine) | `x64`, `arm64` | `@ngrs/linux-x64-musl`, `@ngrs/linux-arm64-musl` |
 | Windows (MSVC) | `x64`, `arm64` | `@ngrs/win32-x64`, `@ngrs/win32-arm64` |
 
+---
+
+## Ecosystem
+
+- [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Drop-in `@angular/build` replacement for Angular CLI (`ng add @ngrs/build`)
+- [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
+- [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin, executors & generators (`npx nx add @ngrs/nx`)
+- [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Standalone Vite 8 & Vitest plugins
+
 Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)

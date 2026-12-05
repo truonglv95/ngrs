@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { formatEsbuildDiagnostics } from '@ngrs/vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
+import { applyI18nLocalizeBuilds } from '../../i18n-localize.mjs';
 import { inlineCriticalCssInHtml, transformIndexHtmlContent } from '../../index-html.mjs';
+import { prerenderStaticRoutes } from '../../prerender.mjs';
+import { augmentAppWithServiceWorker } from '../../service-worker.mjs';
+import { createAngularWebWorkerPlugin } from '../../web-worker.mjs';
 import {
   calculateEstimatedTransferSizes,
   formatBuildMessage,
@@ -1499,6 +1503,16 @@ async function executeDirectRolldownBrowserBuild({
             },
           },
         },
+        createAngularWebWorkerPlugin({
+          rolldownMod,
+          workspaceRoot: appOptions.workspaceRoot,
+          webWorkerTsConfig: appOptions.webWorkerTsConfig,
+          tsconfigPath: appOptions.tsconfigPath,
+          minify: Boolean(appOptions.optimization.scripts),
+          sourceMap: enableSourceMap,
+          outputHashing: appOptions.outputHashing,
+          define: defineMap,
+        }),
         {
           name: 'ngrs:angular-compiler',
           load: {
@@ -2310,9 +2324,14 @@ export async function executeApplicationBuild(
           await writeFile(outHtmlPath, finalHtml, 'utf8');
         }
 
-        // Optional SSR server bundle when configured
+        // Optional SSR server bundle when configured (`ssr`, `prerender`, or `outputMode: "server"`)
         const serverStats = [];
-        if (appOptions.ssr && appOptions.serverEntry && fs.existsSync(appOptions.serverEntry)) {
+        const shouldBuildServer = Boolean(
+          (appOptions.ssr || appOptions.prerender || appOptions.outputMode === 'server') &&
+            appOptions.serverEntry &&
+            fs.existsSync(appOptions.serverEntry),
+        );
+        if (shouldBuildServer) {
           await mkdir(outputOptions.serverDir, { recursive: true });
           const {
             viteBuild: srvViteBuild,
@@ -2385,6 +2404,54 @@ export async function executeApplicationBuild(
                 stats: [entry.fileName, entry.name, entry.size, '-'],
               });
             }
+          }
+
+          // Optional SSG static route prerendering (`prerender: true | { routes, routesFile }`)
+          if (appOptions.prerender || appOptions.outputMode === 'static') {
+            await prerenderStaticRoutes({
+              serverOutDir: outputOptions.serverDir,
+              browserOutDir: outputOptions.browserDir,
+              prerenderOption: appOptions.prerender,
+              workspaceRoot: appOptions.workspaceRoot,
+              indexHtmlFile: appOptions.indexHtmlOptions?.output || 'index.html',
+              logger,
+            });
+          }
+        }
+
+        // Optional Angular i18n multi-locale localization (`localize: true | ["vi", "en"]`)
+        let localizedDirs = [outputOptions.browserDir];
+        if (appOptions.localize && appOptions.i18n) {
+          const i18nRes = await applyI18nLocalizeBuilds({
+            browserOutDir: outputOptions.browserDir,
+            i18nConfig: appOptions.i18n,
+            localizeOption: appOptions.localize,
+            workspaceRoot: appOptions.workspaceRoot,
+            missingTranslation: appOptions.i18nMissingTranslation,
+            logger,
+          });
+          if (i18nRes.errors?.length) {
+            for (const errMsg of i18nRes.errors) {
+              logger.error(formatBuildMessage(errMsg, 'error', colors));
+            }
+            hasError = true;
+          }
+          if (i18nRes.localizedLocales.length > 0) {
+            localizedDirs = i18nRes.localizedLocales.map((l) => l.outDir);
+          }
+        }
+
+        // Optional PWA Service Worker (`serviceWorker: true | "ngsw-config.json"`)
+        if (appOptions.serviceWorker) {
+          for (const targetBrowserDir of localizedDirs) {
+            await augmentAppWithServiceWorker({
+              workspaceRoot: appOptions.workspaceRoot,
+              projectRoot: appOptions.projectRoot,
+              browserOutDir: targetBrowserDir,
+              serviceWorkerConfigPath:
+                typeof appOptions.serviceWorker === 'string' ? appOptions.serviceWorker : undefined,
+              baseHref: appOptions.baseHref || '/',
+            });
           }
         }
 

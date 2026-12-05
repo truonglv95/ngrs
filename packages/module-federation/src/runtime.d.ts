@@ -1,7 +1,16 @@
+export interface RemoteUpdateEvent {
+  type: 'mfe-update';
+  remoteName: string;
+  file?: string;
+  timestamp: number;
+}
+
 export interface InitFederationOptions {
   fetchImpl?: typeof fetch;
   hostRemoteEntry?: string | null;
   injectImportMap?: boolean;
+  liveReload?: boolean;
+  onRemoteUpdate?: (event: RemoteUpdateEvent) => void;
 }
 
 export interface LoadRemoteModuleOptions {

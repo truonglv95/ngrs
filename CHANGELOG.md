@@ -1,8 +1,65 @@
 # Changelog
 
-All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Angular CLI builders (`@ngrs/build`), and Nx plugin (`@ngrs/nx`) are documented in this file.
+All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Angular CLI builders (`@ngrs/build`), Nx plugin (`@ngrs/nx`), and Native Federation micro-frontend package (`@ngrs/module-federation`) are documented in this file.
 
-## [Unreleased]
+## [0.3.20] - 2026-12-05
+
+### Added
+- **Multi-Locale i18n Support in `@ngrs/module-federation:build`**:
+  - When `localize` + `i18n` are configured, `buildFederation` pre-bundles shared ESM once, translates `$localize` in all `exposed-*.js` chunks per locale, and emits per-locale `browser/<locale>/remoteEntry.json` alongside localized app bundles.
+- **Angular CLI Library Builder (`@ngrs/build:ng-packagr`)**:
+  - Added `@ngrs/build:ng-packagr` builder (`packages/build/src/builders/ng-packagr/`) to build Angular libraries (`ng-package.json` + secondary entry points) into APF FESM2022 + `.d.ts` + copied `assets` using Rust `NgrsProgram`, and mapped `@angular/build:ng-packagr` / `@angular-devkit/build-angular:ng-packagr` in `ng add @ngrs/build`.
+- **PWA Service Worker (`serviceWorker: true | "ngsw-config.json"`) (`@ngrs/build`)**:
+  - Added `packages/build/src/service-worker.mjs` to generate `ngsw.json` (SHA-1 `hashTable`, `assetGroups`, `dataGroups`, `navigationUrls`) and copy `ngsw-worker.js` / `safety-worker.js` from `@angular/service-worker`.
+- **Angular i18n Multi-Locale Build (`localize: true | ["vi", "en"]`) (`@ngrs/build`)**:
+  - Added `packages/build/src/i18n-localize.mjs` supporting JSON, XLIFF 1.2, XLIFF 2.0, and XTB translation files to translate `$localize` tagged templates and emit per-locale `browser/<locale>/` builds with updated `<html lang="...">` and `<base href="/<locale>/">`.
+- **SSR & SSG Static Route Prerendering (`prerender`, `ssr.entry`, `outputMode`) (`@ngrs/build`)**:
+  - Added `packages/build/src/prerender.mjs` supporting `prerender: true | { routes, routesFile }` and `outputMode: "static" | "server"` to prerender routes into `browser/<route>/index.html`.
+- **Angular Web Workers (`webWorkerTsConfig`) (`@ngrs/build`)**:
+  - Added `packages/build/src/web-worker.mjs` to detect `new Worker(new URL('./app.worker', import.meta.url))` expressions, compile & bundle TypeScript/JS workers with Rolldown, and emit worker bundles alongside browser chunks.
+- **True Cross-Origin Component HMR (`ɵɵreplaceMetadata`) for Micro Frontends (`@ngrs/module-federation`)**:
+  - Enabled `hmr: true` + `trackResources: true` on exposed MFE modules in dev mode, added CORS-enabled `/@ng/component?c=<id>&t=<ts>` metadata endpoint, and broadcast `event: mfe-hmr` over `/@ngrs/mf-hmr` SSE so editing `.html`/`.scss` inside a Remote MFE hot-swaps templates/styles directly inside the Shell with zero page reload and zero component state loss.
+- **Storybook Vite Adapter (`@ngrs/vite/storybook`)**:
+  - Added `withNgrsStorybook(config, options)` and `storybookAngular(options)` in `@ngrs/vite/storybook` to wire `@ngrs/vite` into Storybook's `viteFinal` configuration.
+- **Cross-Origin Live Reload & `onRemoteUpdate` for Micro Frontends (`@ngrs/module-federation`)**:
+  - Added automatic `exposes` live rebuild and a CORS-enabled SSE endpoint (`/@ngrs/mf-hmr`, advertised via `devHmr` in dev `remoteEntry.json`) in `@ngrs/module-federation:dev-server`.
+  - Updated `@ngrs/module-federation/runtime` (`initFederation`) to subscribe to remote `/@ngrs/mf-hmr` SSE streams in dev mode, automatically cache-bust `loadRemoteModule` URLs (`?t=<timestamp>`), dispatch `ngrs:remote-update` on `window`, and either auto-reload the Shell or invoke `options.onRemoteUpdate(event)` for zero-F5 soft re-mounting.
+- **Unified Ecosystem Cross-Links**:
+  - Added consistent `## Ecosystem` sections linking all 5 npm packages (`@ngrs/build`, `@ngrs/module-federation`, `@ngrs/nx`, `@ngrs/vite`, `@ngrs/compiler`) across every package `README.md`.
+
+## [0.3.19] - 2026-12-05
+
+### Added
+- **New Package: `@ngrs/module-federation` — Zero-Webpack Native Federation (ESM + Import Maps) for Angular CLI & Nx**:
+  - Implemented 1:1 `remoteEntry.json`-compatible Native Federation (`withNativeFederation`, `shareAll`, `share`, `discoverSecondaryEntryPoints`, `discoverTsconfigSharedMappings`) powered by `@ngrs/compiler` (Rust AOT & async Ivy Linker `linkFileAsync`) and Vite 8 (Rolldown).
+  - Added zero-dependency browser runtime (`@ngrs/module-federation/runtime`, ~2.5 KB) with `initFederation`, `loadRemoteModule`, semver singleton negotiation, and `importmap.scopes` isolation for non-singleton packages.
+  - Added `@ngrs/module-federation:build` and `@ngrs/module-federation:dev-server` Angular CLI builders (`builders.json`) and Nx executors (`executors.json`), with bounded parallel shared bundling, workspace-wide disk cache (`.angular/cache/ngrs-federation/`), lazy on-demand dev-server shared bundling, and `features: { ignoreUnusedDeps: true }`.
+  - Added opt-in Nx workspace TS library sharing directly inside `shared` (supporting exact and wildcard `tsconfig.base.json#paths` like `"@myorg/*": ["libs/*/src/index.ts"]`) with automatic cross-lib externalization and live fingerprint-based dev rebuilds.
+  - Added `ngrs-mf init` CLI (`--type host|shell|dynamic-host|remote|mfe`, `--port`, `--project`, `--remotes`), Angular `ng add @ngrs/module-federation` schematic, Nx `nx g @ngrs/module-federation:init` generator, and `@ngrs/nx` `createNodesV2` computation cache inference for `@ngrs/module-federation:build`.
+
+### Fixed
+- **Dev-Server Global SCSS Relative Font / Media `url('../assets/font/...')` 404 (`@ngrs/build`)**:
+  - Rewrote relative `url(...)` assets inside global `.scss`/`.css` bundles (including files outside `angular.json` `assets`) to `/@ngrs/media/<hash>-<filename>` with dedicated dev-server middleware serving exact bytes and MIME types.
+- **Linked Workspace `@ngrs/*` Exclusion in `discoverLocalLinkedPackages` (`@ngrs/vite`)**:
+  - Skipped Node-side `@ngrs/*` packages during Vite `optimizeDeps.include` discovery to prevent pre-bundler warnings and `.node` binary load errors in monorepos.
+
+## [0.3.17] - [0.3.18] - 2026-12-04
+
+### Performance
+- **63–100× Faster Partial-Ivy Linking on Monolithic FESM Bundles (`ngrs_compiler`, `ngrs_ngtsc`)**:
+  - Replaced full-file `String` cloning in `SourceMapRange::from_parse_source_span` and `PartialComponentLinkerVersion1` with shared `Arc<ParseSourceFile>`, cutting 112-component FESM linking from ~12–20s / 8–10 GiB RAM down to ~190ms / 215 MiB.
+  - Changed `ConstantPool::get_shared_function_reference` from O(K²) linear scan to O(1) `FxHashMap` bucketing, and diagnostic dedup to O(1) `FxHashSet`.
+  - Skipped redundant global CSS re-minification when Sass inputs are already compressed.
+- **Enterprise Benchmarks & SEO Package READMEs**:
+  - Added SEO-optimized `README.md` guides and keywords across `@ngrs/build`, `@ngrs/vite`, `@ngrs/nx`, and `@ngrs/compiler`.
+
+## [0.3.14] - [0.3.16] - 2026-12-03
+
+### Added & Performance
+- Upgraded `tsrs` to `7.1.0-beta.tsrs9`, added `fast` mode (`NGRS_FAST=1`), `typeCheck: true | "async" | false`, opt-in `maxMemory` / `NGRS_MAX_MEMORY` checker recycling, dedicated `linker_worker_pool()`, persistent component/global SCSS & linker `stat-index.json` disk caches, and `NGRS_TIMING=1` phase profiler.
+- Added 3 enterprise benchmark suites (`bench-dev-and-build.mjs`, `bench-ngmodule.mjs`, `bench-material-enterprise.mjs`) achieving **13.7×–20.6× faster production builds** and **75×–347× faster Component HMR** vs `@angular/build`.
+
+## [0.3.10] - 2026-12-02
 
 ### Fixed
 - **CSS Custom Properties (`var(--*)` / `[style.--*]`) Compatibility on Angular `<= 21` (`ngrs_compiler`, `ngrs_ngtsc`, `@ngrs/compiler`, `@ngrs/vite`, `@ngrs/build`)**:

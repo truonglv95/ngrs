@@ -83,9 +83,24 @@ npx vitest run
 
 ---
 
+### Storybook (`@ngrs/vite/storybook`)
+
+```ts
+// .storybook/main.ts
+import { withNgrsStorybook } from '@ngrs/vite/storybook';
+
+export default {
+  framework: '@storybook/angular',
+  viteFinal: (config) => withNgrsStorybook(config, { tsconfig: '.storybook/tsconfig.json' }),
+};
+```
+
+---
+
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Drop-in `@angular/build` replacement for Angular CLI (`ng add @ngrs/build`)
+- [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin & executors (`npx nx add @ngrs/nx`)
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 

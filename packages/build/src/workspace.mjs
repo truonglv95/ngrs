@@ -739,10 +739,18 @@ export function normalizeApplicationOptions(
     ? path.resolve(resolvedWorkspaceRoot, entryRel)
     : path.join(projectSourceRoot, 'main.ts');
 
-  const serverEntry =
-    typeof rawOptions.server === 'string' && rawOptions.server.trim() !== ''
-      ? path.resolve(resolvedWorkspaceRoot, rawOptions.server)
-      : undefined;
+  const rawServerEntry =
+    (typeof rawOptions.server === 'string' && rawOptions.server.trim() !== ''
+      ? rawOptions.server
+      : null) ||
+    (typeof rawOptions.ssr === 'object' &&
+    typeof rawOptions.ssr?.entry === 'string' &&
+    rawOptions.ssr.entry.trim() !== ''
+      ? rawOptions.ssr.entry
+      : null);
+  const serverEntry = rawServerEntry
+    ? path.resolve(resolvedWorkspaceRoot, rawServerEntry)
+    : undefined;
 
   if (!rawOptions.tsConfig) {
     throw new Error(
@@ -904,6 +912,16 @@ export function normalizeApplicationOptions(
     colors: typeof rawOptions.colors === 'boolean' ? rawOptions.colors : undefined,
     clearScreen: Boolean(rawOptions.clearScreen ?? false),
     ssr: rawOptions.ssr ?? false,
+    prerender: rawOptions.prerender ?? false,
+    outputMode: rawOptions.outputMode ?? undefined,
+    serviceWorker: rawOptions.serviceWorker ?? false,
+    localize: rawOptions.localize ?? false,
+    i18nMissingTranslation: rawOptions.i18nMissingTranslation ?? 'warning',
+    i18n: projectMetadata?.i18n ?? rawOptions.i18n ?? null,
+    webWorkerTsConfig:
+      typeof rawOptions.webWorkerTsConfig === 'string' && rawOptions.webWorkerTsConfig.trim()
+        ? path.resolve(resolvedWorkspaceRoot, rawOptions.webWorkerTsConfig.trim())
+        : undefined,
   };
 }
 
