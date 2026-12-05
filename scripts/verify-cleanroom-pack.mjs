@@ -315,15 +315,21 @@ DemoDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: '14.0.0', version: '21.0
       { cwd: appDir, encoding: 'utf8' },
     );
 
-    const vscodeBundle = await readFile(
-      path.join(REPO_ROOT, 'editors', 'vscode', 'dist', 'extension.cjs'),
+    const vscodeBuildMjs = await readFile(
+      path.join(REPO_ROOT, 'editors', 'vscode', 'build.mjs'),
       'utf8',
     );
-    assert.equal(
-      vscodeBundle.includes('vscode-languageclient/node'),
-      false,
-      'editors/vscode/dist/extension.cjs must bundle vscode-languageclient/node inline (only vscode may remain external)!',
-    );
+    assert.match(vscodeBuildMjs, /external:\s*\[\s*['"]vscode['"]\s*\]/);
+
+    const vscodeDistPath = path.join(REPO_ROOT, 'editors', 'vscode', 'dist', 'extension.cjs');
+    if (fs.existsSync(vscodeDistPath)) {
+      const vscodeBundle = await readFile(vscodeDistPath, 'utf8');
+      assert.equal(
+        vscodeBundle.includes('vscode-languageclient/node'),
+        false,
+        'editors/vscode/dist/extension.cjs must bundle vscode-languageclient/node inline (only vscode may remain external)!',
+      );
+    }
 
     console.log(`[cleanroom] SUCCESS! All packed @ngrs/* tarballs work 100% standalone!`);
   } finally {

@@ -1,10 +1,26 @@
-import { rolldown } from 'rolldown';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+async function loadRolldown() {
+  try {
+    return await import('rolldown');
+  } catch {}
+  for (const base of [process.env.GITHUB_WORKSPACE, path.resolve(process.cwd(), '..', '..')].filter(Boolean)) {
+    try {
+      const req = createRequire(path.join(base, 'package.json'));
+      return await import(pathToFileURL(req.resolve('rolldown')).href);
+    } catch {}
+  }
+  throw new Error('Could not resolve rolldown');
+}
+
+const { rolldown } = await loadRolldown();
 
 const bundle = await rolldown({
   input: './src/extension.mjs',
   platform: 'node',
-  // Bundle `vscode-languageclient/node` directly into `dist/extension.cjs` so the `.vsix`
-  // built with `vsce package --no-dependencies` runs standalone with zero missing runtime deps!
+  // Only `vscode` may remain external so `vsce package --no-dependencies` runs 100% standalone!
   external: ['vscode'],
 });
 
