@@ -1,0 +1,15 @@
+{
+  "$schema": "../../../node_modules/@angular-devkit/schematics/collection-schema.json",
+  "schematics": {
+    "ng-add": {
+      "description": "Initialize @ngrs/module-federation (Native Federation) for an Angular Host/Shell or Remote/MFE.",
+      "factory": "./ng-add/index.cjs",
+      "schema": "./ng-add/schema.json"
+    },
+    "init": {
+      "description": "Initialize @ngrs/module-federation (Native Federation) for an Angular Host/Shell or Remote/MFE.",
+      "factory": "./ng-add/index.cjs",
+      "schema": "./ng-add/schema.json"
+    }
+  }
+}

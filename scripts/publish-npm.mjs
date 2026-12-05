@@ -106,8 +106,14 @@ async function main() {
     else publishedCount++;
   }
 
-  //    Step B: Core JS/Compiler packages in dependency order (`@ngrs/compiler` -> `@ngrs/vite` -> `@ngrs/build` -> `@ngrs/nx`)
-  for (const relDir of ['napi', 'packages/vite', 'packages/build', 'packages/nx']) {
+  //    Step B: Core JS/Compiler packages in dependency order (`@ngrs/compiler` -> `@ngrs/vite` -> `@ngrs/build` -> `@ngrs/nx` -> `@ngrs/module-federation`)
+  for (const relDir of [
+    'napi',
+    'packages/vite',
+    'packages/build',
+    'packages/nx',
+    'packages/module-federation',
+  ]) {
     const status = await publishPackageDir(path.join(REPO_ROOT, relDir), opts);
     if (status === 'skipped') skippedCount++;
     else publishedCount++;

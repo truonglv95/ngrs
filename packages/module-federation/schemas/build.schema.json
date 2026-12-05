@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/module-federation:build",
+  "type": "object",
+  "properties": {
+    "target": {
+      "type": "string",
+      "description": "Underlying Angular application build target (e.g. 'my-app:esbuild' or 'my-app:build-app')."
+    },
+    "federationConfig": {
+      "type": "string",
+      "default": "federation.config.mjs",
+      "description": "Path to federation.config.mjs / federation.config.js relative to project or workspace root."
+    },
+    "dev": {
+      "type": "boolean",
+      "default": false,
+      "description": "Build shared dependencies in development mode."
+    },
+    "skipMappings": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": true
+}

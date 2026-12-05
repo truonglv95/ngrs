@@ -51,6 +51,7 @@ const packageJsonFiles = [
   path.join(REPO_ROOT, 'packages', 'vite', 'package.json'),
   path.join(REPO_ROOT, 'packages', 'build', 'package.json'),
   path.join(REPO_ROOT, 'packages', 'nx', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'module-federation', 'package.json'),
   ...PLATFORM_TARGETS.map((t) => path.join(REPO_ROOT, 'npm', t.npmDir, 'package.json')),
 ];
 
@@ -60,12 +61,16 @@ for (const file of packageJsonFiles) {
   }
 }
 
-// 2. Update `@ngrs/nx` generators.json version
-const nxGenJsonPath = path.join(REPO_ROOT, 'packages', 'nx', 'generators.json');
-if (fs.existsSync(nxGenJsonPath)) {
-  const gen = JSON.parse(fs.readFileSync(nxGenJsonPath, 'utf8'));
-  gen.version = newVersion;
-  fs.writeFileSync(nxGenJsonPath, JSON.stringify(gen, null, 2) + '\n', 'utf8');
+// 2. Update `@ngrs/nx` & `@ngrs/module-federation` generators.json version
+for (const genJsonPath of [
+  path.join(REPO_ROOT, 'packages', 'nx', 'generators.json'),
+  path.join(REPO_ROOT, 'packages', 'module-federation', 'generators.json'),
+]) {
+  if (fs.existsSync(genJsonPath)) {
+    const gen = JSON.parse(fs.readFileSync(genJsonPath, 'utf8'));
+    gen.version = newVersion;
+    fs.writeFileSync(genJsonPath, JSON.stringify(gen, null, 2) + '\n', 'utf8');
+  }
 }
 
 // 3. Cargo crates
@@ -98,7 +103,14 @@ if (fs.existsSync(rootLockPath)) {
   const lock = JSON.parse(fs.readFileSync(rootLockPath, 'utf8'));
   lock.version = newVersion;
   if (lock.packages && typeof lock.packages === 'object') {
-    for (const wsKey of ['', 'napi', 'packages/build', 'packages/nx', 'packages/vite']) {
+    for (const wsKey of [
+      '',
+      'napi',
+      'packages/build',
+      'packages/module-federation',
+      'packages/nx',
+      'packages/vite',
+    ]) {
       const entry = lock.packages[wsKey];
       if (!entry || typeof entry !== 'object') continue;
       const wsPkgPath = wsKey

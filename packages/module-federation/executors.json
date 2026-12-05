@@ -1,0 +1,26 @@
+{
+  "executors": {
+    "build": {
+      "implementation": "./src/executors/build/index.cjs",
+      "schema": "./schemas/build.schema.json",
+      "description": "Build an Angular Native Federation (ESM + Import Maps) Host or Remote in an Nx workspace using @ngrs/build & Vite 8 Rolldown."
+    },
+    "dev-server": {
+      "implementation": "./src/executors/dev-server/index.cjs",
+      "schema": "./schemas/dev-server.schema.json",
+      "description": "Serve an Angular Native Federation Host or Remote in an Nx workspace with Vite 8, CORS, live /remoteEntry.json, and Nx workspace library HMR."
+    }
+  },
+  "builders": {
+    "build": {
+      "implementation": "./src/builders/build/index.cjs",
+      "schema": "./schemas/build.schema.json",
+      "description": "Build an Angular Native Federation (ESM + Import Maps) Host or Remote."
+    },
+    "dev-server": {
+      "implementation": "./src/builders/dev-server/index.cjs",
+      "schema": "./schemas/dev-server.schema.json",
+      "description": "Serve an Angular Native Federation Host or Remote with Vite 8."
+    }
+  }
+}

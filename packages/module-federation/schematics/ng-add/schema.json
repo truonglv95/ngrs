@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "id": "ngrs-mf-init-schema",
+  "title": "@ngrs/module-federation init options",
+  "type": "object",
+  "properties": {
+    "project": {
+      "type": "string",
+      "description": "Angular or Nx project name to configure."
+    },
+    "type": {
+      "type": "string",
+      "enum": ["host", "shell", "dynamic-host", "remote", "mfe"],
+      "default": "host",
+      "description": "Role of this application: host/shell/dynamic-host or remote/mfe."
+    },
+    "port": {
+      "type": "number",
+      "description": "Dev-server port (defaults to 4200 for host/shell, 4201 for remote/mfe)."
+    },
+    "remotes": {
+      "type": "string",
+      "description": "Comma-separated remote mappings for host/shell, e.g. 'mfe1=http://localhost:4201/remoteEntry.json'."
+    }
+  },
+  "additionalProperties": true
+}

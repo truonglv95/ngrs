@@ -10,6 +10,7 @@ const NGRS_BUILD_EXECUTORS = new Set([
   '@ngrs/build:application',
   '@ngrs/build:browser-esbuild',
   '@ngrs/build:browser',
+  '@ngrs/module-federation:build',
 ]);
 
 const NGRS_TEST_EXECUTORS = new Set(['@ngrs/nx:unit-test', '@ngrs/build:unit-test']);

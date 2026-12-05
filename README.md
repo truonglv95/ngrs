@@ -69,7 +69,8 @@ ngrs/
 ├── packages/
 │   ├── vite/            # `@ngrs/vite` Vite 8 (Rolldown) compiler, Ivy linker & `@ngrs/vite/testing`
 │   ├── build/           # `@ngrs/build` 1:1 `angular.json` builders, `ng add` schematic, Vitest & CLI
-│   └── nx/              # `@ngrs/nx` Nx Monorepo plugin (`createNodesV2`), executors & `nx add` generator
+│   ├── nx/              # `@ngrs/nx` Nx Monorepo plugin (`createNodesV2`), executors & `nx add` generator
+│   └── module-federation/ # `@ngrs/module-federation` Native Federation (ESM + Import Maps) Micro Frontends
 ├── scripts/
 │   └── upstream-sync.sh # Upstream `angular/angular` & `angular/angular-cli` sync & diff tool
 └── UPSTREAM.json        # Pinned upstream Angular & Angular CLI commit manifest
@@ -86,6 +87,7 @@ ngrs/
 | **`@ngrs/vite` (`packages/vite/`)** | Vite 8 (Rolldown) plugin suite (`ngrs:angular-compiler` + `ngrs:ivy-linker` with `.angular/cache/ngrs-linker` caching) plus `@ngrs/vite/testing` (`happy-dom` Vitest integration). |
 | **`@ngrs/build` (`packages/build/`)** | 1:1 `angular.json` Application Builder (`build.rolldownOptions` + Oxc + LightningCSS), Vite 8 Dev-Server (`serveApplication`), Vitest `happy-dom` unit-test runner (`unit-test`), `ng add @ngrs/build` schematic, and `@angular-devkit/architect` builders (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`). |
 | **`@ngrs/nx` (`packages/nx/`)** | First-class Nx Monorepo plugin (`createNodesV2` computation caching), executors (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`), and `npx nx add @ngrs/nx` generator. |
+| **`@ngrs/module-federation` (`packages/module-federation/`)** | Zero-Webpack Native Federation (ESM + Browser Import Maps + `remoteEntry.json`) for Angular Micro Frontends on top of `@ngrs/build`, Rust Ivy Linker & Vite 8 (Rolldown), with `ngrs-mf init` scaffolding. |
 
 ---
 

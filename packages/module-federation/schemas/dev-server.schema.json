@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "@ngrs/module-federation:dev-server",
+  "type": "object",
+  "properties": {
+    "buildTarget": {
+      "type": "string",
+      "description": "Underlying build target."
+    },
+    "federationConfig": {
+      "type": "string",
+      "default": "federation.config.mjs",
+      "description": "Path to federation.config.mjs / federation.config.js."
+    },
+    "port": {
+      "type": "number",
+      "default": 4200
+    },
+    "host": {
+      "type": "string",
+      "default": "localhost"
+    }
+  },
+  "additionalProperties": true
+}

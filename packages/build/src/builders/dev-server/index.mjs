@@ -1106,6 +1106,12 @@ function createDevServerAppBundler({
                 path.isAbsolute(cleanSource);
 
               if (!isRelativeOrAbs) {
+                if (
+                  appOptions.externalDependencies?.length > 0 &&
+                  isSpecExcludedFromPrebundle(cleanSource, appOptions.externalDependencies)
+                ) {
+                  return { id: source, external: true };
+                }
                 const cachedBare = bareResolveCache.get(source);
                 if (cachedBare !== undefined) {
                   if (typeof cachedBare === 'object' && cachedBare?.external) {
@@ -2525,6 +2531,7 @@ export async function startDevServer(
             devBundleState,
             () => activeCompiler,
           ),
+          ...(extensions?.plugins || []),
           ...angular({
             tsconfig: appOptions.tsconfigPath,
             workspaceRoot: appOptions.workspaceRoot,
@@ -2918,7 +2925,6 @@ export async function startDevServer(
               }
             },
           }),
-          ...(extensions?.plugins || []),
         ],
         server: {
           port: serveOptions.port,
@@ -3310,6 +3316,11 @@ export async function* executeDevServerBuilder(options = {}, context = {}, exten
     loaded.workspaceRoot,
     normalizedServe.buildTarget.project,
   );
+  if (Array.isArray(extensions?.externalDependencies) && extensions.externalDependencies.length > 0) {
+    normalizedApp.externalDependencies = [
+      ...new Set([...(normalizedApp.externalDependencies || []), ...extensions.externalDependencies]),
+    ];
+  }
 
   const watchQueue = [];
   let watchWake = null;

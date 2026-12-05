@@ -1,0 +1,669 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parse as parseJsonc } from 'jsonc-parser';
+
+export const DEFAULT_SKIP_LIST = [
+  'rxjs/ajax',
+  'rxjs/fetch',
+  'rxjs/testing',
+  'rxjs/webSocket',
+  '@angular/common/locales',
+  '@angular/common/upgrade',
+  '@angular/core/testing',
+  '@angular/common/testing',
+  '@angular/router/testing',
+  '@angular/forms/testing',
+  '@angular/platform-browser/testing',
+  '@angular/compiler',
+  '@angular/compiler-cli',
+  '@angular/cli',
+  '@angular/build',
+  '@angular-devkit/',
+  '@schematics/',
+  '@ngrs/',
+  '@nx/',
+  '@types/',
+  'zone.js',
+  'typescript',
+  'vite',
+  'vitest',
+  'rolldown',
+  'esbuild',
+  'sass',
+  'sass-embedded',
+  'tailwindcss',
+  'postcss',
+  'autoprefixer',
+  'happy-dom',
+  'jsdom',
+];
+
+function isSkipped(pkgName, skipList) {
+  for (const rule of skipList) {
+    if (typeof rule === 'string') {
+      if (pkgName === rule || pkgName.startsWith(rule.endsWith('/') ? rule : `${rule}/`)) {
+        return true;
+      }
+    } else if (rule instanceof RegExp) {
+      if (rule.test(pkgName)) return true;
+    } else if (typeof rule === 'function') {
+      if (rule(pkgName)) return true;
+    }
+  }
+  return false;
+}
+
+function findPackageJsonPath(pkgName, searchDirs) {
+  for (const dir of searchDirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, 'node_modules', ...pkgName.split('/'), 'package.json');
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Discovers secondary entry points (e.g. `@angular/common/http`, `@angular/material/table`,
+ * `rxjs/operators`) from a package's `exports` map in `package.json`.
+ */
+export function discoverSecondaryEntryPoints(pkgName, pkgJsonOrDir, skipList = DEFAULT_SKIP_LIST) {
+  const secondaries = [];
+  let pkgJson = pkgJsonOrDir;
+  if (typeof pkgJsonOrDir === 'string') {
+    const candidate = pkgJsonOrDir.endsWith('package.json')
+      ? pkgJsonOrDir
+      : path.join(pkgJsonOrDir, 'package.json');
+    try {
+      pkgJson = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+    } catch {
+      return secondaries;
+    }
+  }
+  const exportsField = pkgJson?.exports;
+  if (!exportsField || typeof exportsField !== 'object') {
+    return secondaries;
+  }
+  for (const [subpath, target] of Object.entries(exportsField)) {
+    if (subpath === '.' || !subpath.startsWith('./')) continue;
+    if (
+      subpath.includes('*') ||
+      subpath.endsWith('/') ||
+      subpath.endsWith('package.json') ||
+      subpath.endsWith('.json')
+    ) {
+      continue;
+    }
+    if (subpath.endsWith('.css') || subpath.endsWith('.scss') || subpath.endsWith('.sass') || subpath.endsWith('.min.js')) {
+      continue;
+    }
+    // Check that target resolves to a JS/MJS entry (not pure CSS/JSON)
+    const targetStr =
+      typeof target === 'string'
+        ? target
+        : target?.default || target?.esm2022 || target?.es2022 || target?.import || target?.module;
+    if (typeof targetStr === 'string' && /\.(?:css|scss|sass|json|d\.ts)$/i.test(targetStr)) {
+      continue;
+    }
+    const fullSpec = `${pkgName}/${subpath.slice(2)}`;
+    if (!isSkipped(fullSpec, skipList)) {
+      secondaries.push(fullSpec);
+    }
+  }
+  return secondaries;
+}
+
+/**
+ * Helper matching `@angular-architects/native-federation`'s `shareAll(...)`:
+ * marks all workspace `dependencies` (and optionally their secondary entry points) as shared.
+ */
+export function shareAll(config = {}) {
+  return {
+    __ngrsShareAll: true,
+    singleton: config.singleton ?? true,
+    strictVersion: config.strictVersion ?? true,
+    requiredVersion: config.requiredVersion ?? 'auto',
+    transient: Boolean(config.transient ?? false),
+    includeSecondaries: config.includeSecondaries ?? true,
+  };
+}
+
+/**
+ * Explicit shared packages helper matching `share({ ... })`.
+ */
+export function share(record = {}) {
+  return { ...record };
+}
+
+function resolveSingleTsEntry(candidateBase) {
+  const fileCandidates = [
+    candidateBase,
+    `${candidateBase}.ts`,
+    `${candidateBase}.mts`,
+    `${candidateBase}.tsx`,
+    path.join(candidateBase, 'index.ts'),
+    path.join(candidateBase, 'src', 'index.ts'),
+  ];
+  for (const f of fileCandidates) {
+    if (fs.existsSync(f) && fs.statSync(f).isFile()) {
+      return f;
+    }
+  }
+  return null;
+}
+
+function buildWorkspaceLibMeta(entryPath, workspaceRoot, foundTsconfig, opts) {
+  let libRoot = path.dirname(entryPath);
+  let libVersion = '0.0.0';
+  let cur = path.dirname(entryPath);
+  const resolvedWs = path.resolve(workspaceRoot);
+  while (cur && cur.length > resolvedWs.length && cur.startsWith(resolvedWs)) {
+    const libPkgJson = path.join(cur, 'package.json');
+    const libProjectJson = path.join(cur, 'project.json');
+    if (fs.existsSync(libPkgJson)) {
+      libRoot = cur;
+      try {
+        const pkg = JSON.parse(fs.readFileSync(libPkgJson, 'utf8'));
+        if (pkg?.version) libVersion = pkg.version;
+      } catch {}
+      break;
+    }
+    if (fs.existsSync(libProjectJson)) {
+      libRoot = cur;
+      break;
+    }
+    cur = path.dirname(cur);
+  }
+  return {
+    singleton: opts.singleton ?? true,
+    strictVersion: opts.strictVersion ?? false,
+    requiredVersion: opts.requiredVersion || 'auto',
+    version: libVersion,
+    isWorkspaceLib: true,
+    entryPath,
+    libRoot,
+    tsconfigPath: foundTsconfig,
+  };
+}
+
+function matchRequestedPattern(alias, requestedPatterns) {
+  if (!requestedPatterns) return true;
+  for (const pat of requestedPatterns) {
+    if (pat === alias) return true;
+    if (pat.includes('*')) {
+      const [pre, post = ''] = pat.split('*');
+      if (alias.startsWith(pre) && alias.endsWith(post) && alias.length >= pre.length + post.length) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function expandWildcardPathMapping(aliasKey, rawTarget, baseDir, requestedPatterns) {
+  const starIdx = aliasKey.indexOf('*');
+  const targetStarIdx = rawTarget.indexOf('*');
+  if (starIdx === -1 || targetStarIdx === -1) return [];
+
+  const aliasPrefix = aliasKey.slice(0, starIdx);
+  const aliasSuffix = aliasKey.slice(starIdx + 1);
+  const targetPrefix = rawTarget.slice(0, targetStarIdx);
+  const targetSuffix = rawTarget.slice(targetStarIdx + 1);
+
+  // Fast path: if requestedPatterns only has exact aliases (no `*`), directly substitute without scanning disk!
+  if (requestedPatterns && requestedPatterns.every((p) => !p.includes('*'))) {
+    const results = [];
+    for (const reqAlias of requestedPatterns) {
+      if (
+        reqAlias.startsWith(aliasPrefix) &&
+        reqAlias.endsWith(aliasSuffix) &&
+        reqAlias.length > aliasPrefix.length + aliasSuffix.length
+      ) {
+        const matched = reqAlias.slice(aliasPrefix.length, reqAlias.length - aliasSuffix.length);
+        const candidateBase = path.resolve(baseDir, `${targetPrefix}${matched}${targetSuffix}`);
+        const entryPath = resolveSingleTsEntry(candidateBase);
+        if (entryPath) {
+          results.push({ alias: reqAlias, entryPath });
+        }
+      }
+    }
+    return results;
+  }
+
+  // Directory scan for wildcard expansion (e.g. `"@myorg/*": ["libs/*/src/index.ts"]`)
+  const scanBase = path.resolve(baseDir, targetPrefix);
+  if (!fs.existsSync(scanBase) || !fs.statSync(scanBase).isDirectory()) {
+    return [];
+  }
+
+  const results = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(scanBase, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'node_modules') {
+      continue;
+    }
+    const candidateAlias = `${aliasPrefix}${ent.name}${aliasSuffix}`;
+    if (!matchRequestedPattern(candidateAlias, requestedPatterns)) {
+      continue;
+    }
+    const candidateBase = path.resolve(baseDir, `${targetPrefix}${ent.name}${targetSuffix}`);
+    const entryPath = resolveSingleTsEntry(candidateBase);
+    if (entryPath) {
+      results.push({ alias: candidateAlias, entryPath });
+    }
+  }
+  return results;
+}
+
+/**
+ * Discovers Nx / TypeScript workspace libraries declared in `tsconfig.base.json` (or `tsconfig.json`)
+ * under `compilerOptions.paths` — supporting BOTH exact keys and wildcard `*` mappings
+ * (e.g. `@myorg/<name>` -> `libs/<name>/src/index.ts`).
+ *
+ * When `sharedMappings` is an array of specific names (or patterns), ONLY those matching entries
+ * are resolved (zero unnecessary disk scanning or bundling of unrelated workspace libraries).
+ */
+export function discoverTsconfigSharedMappings(
+  workspaceRoot,
+  { tsconfigPath, sharedMappings, skipList = DEFAULT_SKIP_LIST } = {},
+) {
+  if (!sharedMappings || !workspaceRoot) {
+    return {};
+  }
+
+  let requestedPatterns = null;
+  let customTsconfig = tsconfigPath || null;
+  let defaultSingleton = true;
+  let defaultStrictVersion = false;
+
+  if (Array.isArray(sharedMappings)) {
+    requestedPatterns = sharedMappings.filter((s) => typeof s === 'string' && s.length > 0);
+    if (requestedPatterns.length === 0) return {};
+  } else if (typeof sharedMappings === 'object') {
+    if (Array.isArray(sharedMappings.paths)) {
+      requestedPatterns = sharedMappings.paths.filter((s) => typeof s === 'string' && s.length > 0);
+      if (requestedPatterns.length === 0) return {};
+    }
+    if (sharedMappings.tsconfig) {
+      customTsconfig = sharedMappings.tsconfig;
+    }
+    if (sharedMappings.singleton !== undefined) {
+      defaultSingleton = Boolean(sharedMappings.singleton);
+    }
+    if (sharedMappings.strictVersion !== undefined) {
+      defaultStrictVersion = Boolean(sharedMappings.strictVersion);
+    }
+  }
+
+  const tsconfigCandidates = customTsconfig
+    ? [path.resolve(workspaceRoot, customTsconfig)]
+    : [
+        path.join(workspaceRoot, 'tsconfig.base.json'),
+        path.join(workspaceRoot, 'tsconfig.json'),
+      ];
+
+  let foundTsconfig = null;
+  for (const candidate of tsconfigCandidates) {
+    if (fs.existsSync(candidate)) {
+      foundTsconfig = candidate;
+      break;
+    }
+  }
+  if (!foundTsconfig) {
+    return {};
+  }
+
+  let parsed;
+  try {
+    parsed = parseJsonc(fs.readFileSync(foundTsconfig, 'utf8'));
+  } catch {
+    return {};
+  }
+
+  const compilerOpts = parsed?.compilerOptions || {};
+  const pathsMap = compilerOpts.paths;
+  if (!pathsMap || typeof pathsMap !== 'object') {
+    return {};
+  }
+
+  const tsconfigDir = path.dirname(foundTsconfig);
+  const baseDir = compilerOpts.baseUrl
+    ? path.resolve(tsconfigDir, compilerOpts.baseUrl)
+    : tsconfigDir;
+
+  const resolvedMappings = {};
+  const opts = { singleton: defaultSingleton, strictVersion: defaultStrictVersion };
+
+  for (const [aliasKey, targets] of Object.entries(pathsMap)) {
+    if (!aliasKey || !Array.isArray(targets) || targets.length === 0) {
+      continue;
+    }
+    const rawTarget = targets[0];
+    if (typeof rawTarget !== 'string') continue;
+
+    if (aliasKey.includes('*')) {
+      const expanded = expandWildcardPathMapping(aliasKey, rawTarget, baseDir, requestedPatterns);
+      for (const { alias, entryPath } of expanded) {
+        if (!isSkipped(alias, skipList)) {
+          resolvedMappings[alias] = buildWorkspaceLibMeta(
+            entryPath,
+            workspaceRoot,
+            foundTsconfig,
+            opts,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (!matchRequestedPattern(aliasKey, requestedPatterns)) {
+      continue;
+    }
+    if (isSkipped(aliasKey, skipList)) {
+      continue;
+    }
+
+    const entryPath = resolveSingleTsEntry(path.resolve(baseDir, rawTarget));
+    if (!entryPath) continue;
+
+    resolvedMappings[aliasKey] = buildWorkspaceLibMeta(
+      entryPath,
+      workspaceRoot,
+      foundTsconfig,
+      opts,
+    );
+  }
+
+  return resolvedMappings;
+}
+
+/**
+ * Defines a Native Federation configuration (`federation.config.mjs` / `federation.config.js`).
+ */
+export function withNativeFederation(config = {}) {
+  return {
+    name: config.name || '',
+    exposes: { ...(config.exposes || {}) },
+    shared: config.shared || shareAll(),
+    sharedMappings: config.sharedMappings ?? false,
+    skip: [...DEFAULT_SKIP_LIST, ...(Array.isArray(config.skip) ? config.skip : [])],
+    features: {
+      ignoreUnusedDeps: Boolean(config.features?.ignoreUnusedDeps ?? false),
+      ...(config.features || {}),
+    },
+  };
+}
+
+/**
+ * Resolves `shared` config (expanding `shareAll(...)` against workspace `package.json` and
+ * discovering Angular secondary entry points) into a normalized map:
+ *   `pkgSpecifier -> { singleton, strictVersion, requiredVersion, version, packageInfo }`
+ */
+export function resolveSharedDependencies(federationConfig, { workspaceRoot, projectRoot }) {
+  const skipList = Array.isArray(federationConfig?.skip)
+    ? federationConfig.skip
+    : DEFAULT_SKIP_LIST;
+  const searchDirs = [projectRoot, workspaceRoot, process.cwd()].filter(Boolean);
+
+  // Locate root package.json dependencies
+  let rootDeps = {};
+  for (const dir of [projectRoot, workspaceRoot]) {
+    if (!dir) continue;
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        rootDeps = { ...(parsed.dependencies || {}), ...rootDeps };
+      } catch {
+        // Ignore malformed package.json
+      }
+    }
+  }
+
+  /** @type {Record<string, { singleton: boolean, strictVersion: boolean, requiredVersion: string, version: string, entryPoint?: string }>} */
+  const resolved = {};
+
+  const addSharedEntry = (spec, opts, fallbackVersion) => {
+    if (isSkipped(spec, skipList)) return;
+    const parts = spec.startsWith('@') ? spec.split('/').slice(0, 2) : [spec.split('/')[0]];
+    const basePkg = parts.join('/');
+    const pkgJsonPath = findPackageJsonPath(basePkg, searchDirs);
+    if (!pkgJsonPath) return;
+
+    let pkgJson;
+    try {
+      pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    } catch {
+      return;
+    }
+    const installedVersion = pkgJson.version || '0.0.0';
+    const requiredVersion =
+      opts.requiredVersion && opts.requiredVersion !== 'auto'
+        ? opts.requiredVersion
+        : fallbackVersion || `^${installedVersion}`;
+
+    resolved[spec] = {
+      singleton: opts.singleton ?? true,
+      strictVersion: opts.strictVersion ?? false,
+      requiredVersion,
+      version: installedVersion,
+      packageRoot: path.dirname(pkgJsonPath),
+      pkgJson,
+    };
+
+    if (opts.includeSecondaries !== false && spec === basePkg) {
+      const secondaries = discoverSecondaryEntryPoints(basePkg, pkgJson, skipList);
+      for (const sec of secondaries) {
+        if (!resolved[sec]) {
+          resolved[sec] = {
+            singleton: opts.singleton ?? true,
+            strictVersion: opts.strictVersion ?? false,
+            requiredVersion,
+            version: installedVersion,
+            packageRoot: path.dirname(pkgJsonPath),
+            pkgJson,
+          };
+        }
+      }
+    }
+  };
+
+  const SHARE_ALL_META_KEYS = new Set([
+    '__ngrsShareAll',
+    'singleton',
+    'strictVersion',
+    'requiredVersion',
+    'transient',
+    'includeSecondaries',
+  ]);
+
+  const rawShared = federationConfig?.shared;
+  /** @type {Array<{ spec: string, opts: any }>} */
+  const explicitWorkspaceCandidates = [];
+
+  if (rawShared && typeof rawShared === 'object') {
+    if (rawShared.__ngrsShareAll) {
+      for (const [pkgName, verRange] of Object.entries(rootDeps)) {
+        addSharedEntry(pkgName, rawShared, verRange);
+      }
+    }
+    for (const [spec, entryOpts] of Object.entries(rawShared)) {
+      if (SHARE_ALL_META_KEYS.has(spec)) continue;
+      if (entryOpts && typeof entryOpts === 'object') {
+        const before = Boolean(resolved[spec]);
+        if (!spec.includes('*')) {
+          addSharedEntry(spec, entryOpts, rootDeps[spec]);
+        }
+        // If not found in node_modules (or contains wildcard `*`), resolve via tsconfig.base.json#paths!
+        if (!resolved[spec] && !before) {
+          explicitWorkspaceCandidates.push({ spec, opts: entryOpts });
+        }
+      }
+    }
+  }
+
+  // Resolve ONLY explicitly listed Nx workspace libraries in `shared` via `tsconfig.base.json#paths`
+  if (explicitWorkspaceCandidates.length > 0) {
+    const requestedSpecs = explicitWorkspaceCandidates.map((c) => c.spec);
+    const matchedLibs = discoverTsconfigSharedMappings(workspaceRoot, {
+      sharedMappings: requestedSpecs,
+      skipList,
+    });
+    for (const [alias, libInfo] of Object.entries(matchedLibs)) {
+      const explicit = explicitWorkspaceCandidates.find(
+        (c) => c.spec === alias || matchRequestedPattern(alias, [c.spec]),
+      );
+      resolved[alias] = {
+        ...libInfo,
+        ...(explicit?.opts?.singleton !== undefined ? { singleton: explicit.opts.singleton } : {}),
+        ...(explicit?.opts?.strictVersion !== undefined
+          ? { strictVersion: explicit.opts.strictVersion }
+          : {}),
+        ...(explicit?.opts?.requiredVersion ? { requiredVersion: explicit.opts.requiredVersion } : {}),
+      };
+    }
+  }
+
+  // Optional `sharedMappings` (`['@myorg/auth', '@myorg/core/*']` or `true`)
+  if (federationConfig?.sharedMappings) {
+    const workspaceLibs = discoverTsconfigSharedMappings(workspaceRoot, {
+      sharedMappings: federationConfig.sharedMappings,
+      skipList,
+    });
+    for (const [alias, libInfo] of Object.entries(workspaceLibs)) {
+      if (!resolved[alias]) {
+        resolved[alias] = libInfo;
+      }
+    }
+  }
+
+  return resolved;
+}
+
+const IMPORT_SPEC_RE =
+  /(?:(?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?|import\s*\(\s*)['"]([^'"\n]+)['"]/g;
+
+function scanImportsInDir(rootDir, visitedDirs, outSpecs) {
+  if (!rootDir || visitedDirs.has(rootDir) || !fs.existsSync(rootDir)) return;
+  visitedDirs.add(rootDir);
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (
+        ent.name === 'node_modules' ||
+        ent.name === 'dist' ||
+        ent.name.startsWith('.') ||
+        ent.name.endsWith('.spec.ts') ||
+        ent.name.endsWith('.test.ts')
+      ) {
+        continue;
+      }
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && /\.[cm]?[jt]sx?$/.test(ent.name)) {
+        try {
+          const text = fs.readFileSync(full, 'utf8');
+          IMPORT_SPEC_RE.lastIndex = 0;
+          let m;
+          while ((m = IMPORT_SPEC_RE.exec(text)) !== null) {
+            const spec = m[1];
+            if (spec && !spec.startsWith('.') && !spec.startsWith('/')) {
+              outSpecs.add(spec);
+            }
+          }
+        } catch {}
+      }
+    }
+  };
+  walk(rootDir);
+}
+
+/**
+ * Filters `sharedMap` down to only packages actually imported by the application (plus transitive
+ * imports of used Nx workspace libraries and required `@angular/core/primitives/*` subpaths).
+ */
+export function filterUnusedSharedDependencies(sharedMap, sourceRoot) {
+  const usedSpecs = new Set();
+  const visitedDirs = new Set();
+  scanImportsInDir(sourceRoot, visitedDirs, usedSpecs);
+
+  // Transitively scan any used Nx workspace libs so their dependencies are also retained
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const [spec, meta] of Object.entries(sharedMap)) {
+      if (meta?.isWorkspaceLib && usedSpecs.has(spec)) {
+        const libDir = meta.libRoot || path.dirname(meta.entryPath);
+        if (!visitedDirs.has(libDir)) {
+          scanImportsInDir(libDir, visitedDirs, usedSpecs);
+          expanded = true;
+        }
+      }
+    }
+  }
+
+  // Always retain Angular runtime primitives & tslib/rxjs when `@angular/core` is used
+  if (usedSpecs.has('@angular/core')) {
+    for (const spec of Object.keys(sharedMap)) {
+      if (
+        spec.startsWith('@angular/core/primitives/') ||
+        spec === 'tslib' ||
+        spec === 'rxjs' ||
+        spec === 'rxjs/operators'
+      ) {
+        usedSpecs.add(spec);
+      }
+    }
+  }
+
+  const filtered = {};
+  for (const [spec, meta] of Object.entries(sharedMap)) {
+    if (usedSpecs.has(spec)) {
+      filtered[spec] = meta;
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Loads `federation.config.mjs` / `federation.config.js` / `federation.config.cjs`.
+ */
+export async function loadFederationConfig(workspaceRoot, projectRoot, configPath) {
+  const candidates = [];
+  if (configPath) {
+    candidates.push(path.resolve(workspaceRoot, configPath));
+    if (projectRoot) candidates.push(path.resolve(projectRoot, configPath));
+  } else {
+    for (const dir of [projectRoot, workspaceRoot].filter(Boolean)) {
+      candidates.push(
+        path.join(dir, 'federation.config.mjs'),
+        path.join(dir, 'federation.config.js'),
+        path.join(dir, 'federation.config.cjs'),
+      );
+    }
+  }
+
+  for (const absPath of candidates) {
+    if (fs.existsSync(absPath)) {
+      const mod = await import(`${pathToFileURL(absPath).href}?t=${Date.now()}`);
+      const cfg = mod.default ?? mod;
+      return { config: withNativeFederation(cfg), configPath: absPath };
+    }
+  }
+
+  return { config: withNativeFederation({}), configPath: null };
+}

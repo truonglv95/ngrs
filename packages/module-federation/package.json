@@ -1,0 +1,94 @@
+{
+  "name": "@ngrs/module-federation",
+  "version": "0.3.19",
+  "description": "Native Federation (ESM + Import Maps) for Angular micro-frontends powered by @ngrs/build, @ngrs/compiler (Rust) & Vite 8 Rolldown",
+  "type": "module",
+  "builders": "./builders.json",
+  "executors": "./executors.json",
+  "schematics": "./schematics/collection.json",
+  "generators": "./generators.json",
+  "bin": {
+    "ngrs-mf": "bin/ngrs-mf.mjs"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs"
+    },
+    "./config": {
+      "types": "./src/config.d.ts",
+      "import": "./src/config.mjs",
+      "require": "./src/config.cjs"
+    },
+    "./runtime": {
+      "types": "./src/runtime.d.ts",
+      "import": "./src/runtime.mjs"
+    },
+    "./builders/build": {
+      "import": "./src/builders/build/index.mjs",
+      "require": "./src/builders/build/index.cjs"
+    },
+    "./builders/dev-server": {
+      "import": "./src/builders/dev-server/index.mjs",
+      "require": "./src/builders/dev-server/index.cjs"
+    },
+    "./executors.json": "./executors.json",
+    "./builders.json": "./builders.json",
+    "./generators.json": "./generators.json",
+    "./schematics/collection.json": "./schematics/collection.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "builders.json",
+    "executors.json",
+    "generators.json",
+    "schematics",
+    "schemas",
+    "src"
+  ],
+  "dependencies": {
+    "@ngrs/build": "0.3.19",
+    "@ngrs/compiler": "0.3.19",
+    "jsonc-parser": "^3.3.1"
+  },
+  "peerDependencies": {
+    "vite": "^8.0.0"
+  },
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "keywords": [
+    "angular",
+    "micro-frontend",
+    "microfrontend",
+    "module-federation",
+    "native-federation",
+    "import-maps",
+    "esm",
+    "vite",
+    "rolldown",
+    "rust",
+    "ngrs",
+    "angular-cli",
+    "nx",
+    "nx-monorepo"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "packages/module-federation"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
+  }
+}

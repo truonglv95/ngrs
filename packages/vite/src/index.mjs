@@ -613,7 +613,11 @@ export function discoverLocalLinkedPackages(searchDirs = []) {
         missingNodeModulesAliases.push({ pkgName, targetDir: realDir });
       }
     }
-    if (!posixReal.includes('/node_modules/') && isJsLinkedPackageDir(realDir)) {
+    if (
+      !pkgName.startsWith('@ngrs/') &&
+      !posixReal.includes('/node_modules/') &&
+      isJsLinkedPackageDir(realDir)
+    ) {
       jsPackageNames.add(pkgName);
       jsRealDirs.add(posixReal);
       for (const sub of collectExportedJsSubpaths(pkgName, realDir)) {

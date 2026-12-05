@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/angular-cli-builders",
+  "builders": {
+    "build": {
+      "implementation": "./src/builders/build/index.cjs",
+      "schema": "./schemas/build.schema.json",
+      "description": "Build an Angular Native Federation Host or Remote using @ngrs/build (Rust + Rolldown)."
+    },
+    "dev-server": {
+      "implementation": "./src/builders/dev-server/index.cjs",
+      "schema": "./schemas/dev-server.schema.json",
+      "description": "Serve an Angular Native Federation Host or Remote with Vite 8, CORS, live remoteEntry.json & Component HMR."
+    }
+  }
+}

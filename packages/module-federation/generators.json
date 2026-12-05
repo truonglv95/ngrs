@@ -1,0 +1,11 @@
+{
+  "name": "@ngrs/module-federation",
+  "version": "0.3.19",
+  "generators": {
+    "init": {
+      "factory": "./src/generators/init/index.cjs",
+      "schema": "./schematics/ng-add/schema.json",
+      "description": "Initialize Native Federation (@ngrs/module-federation) for an Nx Angular Host/Shell or Remote/MFE."
+    }
+  }
+}

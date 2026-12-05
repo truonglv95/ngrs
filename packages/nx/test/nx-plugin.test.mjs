@@ -499,3 +499,30 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
     break;
   }
 });
+
+test('@ngrs/nx createNodesV2 infers computation cache & outputs for @ngrs/module-federation:build targets', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-nx-mf-plugin-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(path.join(dir, 'apps', 'mfe-orders'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'apps', 'mfe-orders', 'project.json'),
+    JSON.stringify({
+      name: 'mfe-orders',
+      projectType: 'application',
+      targets: {
+        build: {
+          executor: '@ngrs/module-federation:build',
+          options: { outputPath: 'dist/apps/mfe-orders' },
+        },
+      },
+    }),
+  );
+
+  const [, createNodesFn] = createNodesV2;
+  const results = await createNodesFn(['apps/mfe-orders/project.json'], {}, { workspaceRoot: dir });
+  assert.equal(results.length, 1);
+  const target = results[0][1].projects['apps/mfe-orders'].targets.build;
+  assert.equal(target.cache, true);
+  assert.deepEqual(target.outputs, ['{options.outputPath}']);
+});
