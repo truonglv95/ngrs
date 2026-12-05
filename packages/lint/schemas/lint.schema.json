@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema",
   "title": "ngrs Angular Linter Schema",
-  "description": "Options for @ngrs/lint:lint Angular builder and Nx executor.",
+  "description": "Options for @ngrs/lint:lint Angular builder and Nx executor (1:1 drop-in compatible with @angular-eslint/builder:lint and @nx/eslint:lint).",
   "type": "object",
   "properties": {
     "tsConfig": {
@@ -10,18 +10,59 @@
     },
     "project": {
       "type": "string",
-      "description": "Alias for tsConfig."
+      "description": "Alias for tsConfig or Angular project name."
+    },
+    "lintFilePatterns": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "File patterns accepted for 1:1 compatibility with @angular-eslint/builder:lint and @nx/eslint:lint."
+    },
+    "eslintConfig": {
+      "type": ["string", "null"],
+      "description": "Legacy ESLint config path accepted for migration compatibility."
     },
     "fix": {
       "type": "boolean",
       "default": false,
       "description": "Automatically apply safe AST fixes."
     },
+    "quiet": {
+      "type": "boolean",
+      "default": false,
+      "description": "Report errors only (suppress warnings in output)."
+    },
+    "silent": {
+      "type": "boolean",
+      "default": false,
+      "description": "Suppress console output."
+    },
+    "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "Succeed even if lint errors are present."
+    },
+    "outputFile": {
+      "type": "string",
+      "description": "Optional file path to write the formatted lint report."
+    },
+    "cache": {
+      "type": "boolean",
+      "default": true,
+      "description": "Compatibility flag for lint caching."
+    },
+    "cacheLocation": {
+      "type": "string",
+      "description": "Compatibility flag for lint cache directory."
+    },
+    "cacheStrategy": {
+      "type": "string",
+      "description": "Compatibility flag for lint cache strategy."
+    },
     "format": {
       "type": "string",
-      "enum": ["stylish", "json"],
+      "enum": ["stylish", "stylistic", "json", "sarif"],
       "default": "stylish",
-      "description": "Output format."
+      "description": "Output format ('stylish', 'stylistic', 'json', or 'sarif')."
     },
     "maxWarnings": {
       "type": "number",
@@ -36,5 +77,5 @@
       "description": "Per-rule severity overrides (e.g. { \"prefer-on-push-component-change-detection\": \"error\" })."
     }
   },
-  "additionalProperties": false
+  "additionalProperties": true
 }

@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const localRequire = createRequire(import.meta.url);
 const {
@@ -85,8 +86,14 @@ async function loadRolldown(workspaceRoot) {
   const candidates = [
     () => import('rolldown'),
     () => {
-      const req = createRequire(path.join(workspaceRoot, 'package.json'));
-      return import(req.resolve('rolldown'));
+      const wsReq = createRequire(path.join(workspaceRoot, 'package.json'));
+      return import(pathToFileURL(wsReq.resolve('rolldown')).href);
+    },
+    () => {
+      // pnpm / Yarn strict non-hoisted fallback: resolve `rolldown` via `vite`'s own dependencies!
+      const wsReq = createRequire(path.join(workspaceRoot, 'package.json'));
+      const viteReq = createRequire(wsReq.resolve('vite/package.json'));
+      return import(pathToFileURL(viteReq.resolve('rolldown')).href);
     },
   ];
   for (const loader of candidates) {

@@ -5,8 +5,10 @@
 - **Zero Rust toolchain required** — prebuilt native binaries are installed automatically via `optionalDependencies` for macOS (`arm64`, `x64`), Linux (`x64`/`arm64`, glibc & musl), and Windows (`x64`, `arm64`).
 - Most Angular CLI, Nx, and Vite users should install one of the high-level integrations:
   - **Angular CLI**: [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) (`ng add @ngrs/build`)
+  - **Bun Bundler, Test & SSR**: [`@ngrs/bun`](https://www.npmjs.com/package/@ngrs/bun)
   - **Nx Monorepo**: [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) (`npx nx add @ngrs/nx`)
   - **Vite 8 / Vitest**: [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite)
+  - **Language Server & Linter**: [`@ngrs/language-server`](https://www.npmjs.com/package/@ngrs/language-server) & [`@ngrs/lint`](https://www.npmjs.com/package/@ngrs/lint)
 
 ---
 
@@ -79,6 +81,22 @@ const { css, loadedFiles, warnings } = compileSassWithDeps(
 );
 ```
 
+### 4. Language Server, Linter & Codemod Migrator (`runLspStdio`, `lintProject`, `migrateProject`)
+
+```ts
+import { runLspStdio, lintProject, migrateProject } from '@ngrs/compiler';
+
+// Lint Angular TypeScript & HTML templates in Rust
+const lintReport = lintProject({ workspaceRoot: process.cwd(), fix: true });
+
+// Run bulk Angular Signal / Control-Flow / inject() AST codemods
+const migrationReport = migrateProject({
+  schematic: 'all',
+  workspaceRoot: process.cwd(),
+  dryRun: true,
+});
+```
+
 ---
 
 ## Supported Platforms (Prebuilt Binaries)
@@ -96,8 +114,11 @@ const { css, loadedFiles, warnings } = compileSassWithDeps(
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Drop-in `@angular/build` replacement for Angular CLI (`ng add @ngrs/build`)
+- [`@ngrs/bun`](https://www.npmjs.com/package/@ngrs/bun) — Native Bun bundler, parallel `bun test` runner & `Bun.serve` SSR
 - [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin, executors & generators (`npx nx add @ngrs/nx`)
 - [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Standalone Vite 8 & Vitest plugins
+- [`@ngrs/language-server`](https://www.npmjs.com/package/@ngrs/language-server) — 100% Rust Angular Language Server (`ngrs-lsp`)
+- [`@ngrs/lint`](https://www.npmjs.com/package/@ngrs/lint) — Native Rust Angular template & TypeScript linter
 
 Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)

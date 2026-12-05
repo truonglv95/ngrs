@@ -290,3 +290,54 @@ test('createNewAngularWorkspace (ngrs new) scaffolds standalone SSR + zoneless w
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ngrs init --bun --lint migrates angular.json builders, bundler/runner options, and devDependencies', async () => {
+  const { migrateWorkspaceJsoncText, migratePackageJsonForHappyDom } = await import(
+    '../src/ng-add.mjs'
+  );
+  const rawAngularJson = JSON.stringify(
+    {
+      version: 1,
+      projects: {
+        portal: {
+          projectType: 'application',
+          architect: {
+            build: {
+              builder: '@angular/build:application',
+              options: { browser: 'src/main.ts' },
+            },
+            test: {
+              builder: '@angular/build:unit-test',
+              options: { tsConfig: 'tsconfig.spec.json' },
+            },
+            lint: {
+              builder: '@angular-eslint/builder:lint',
+              options: { lintFilePatterns: ['src/**/*.ts'] },
+            },
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const migrated = migrateWorkspaceJsoncText(rawAngularJson, { bun: true, lint: true });
+  assert.equal(migrated.changed, true);
+  const parsed = JSON.parse(migrated.updatedText);
+  assert.equal(parsed.projects.portal.architect.build.builder, '@ngrs/build:application');
+  assert.equal(parsed.projects.portal.architect.build.options.bundler, 'bun');
+  assert.equal(parsed.projects.portal.architect.test.builder, '@ngrs/build:unit-test');
+  assert.equal(parsed.projects.portal.architect.test.options.runner, 'bun');
+  assert.equal(parsed.projects.portal.architect.lint.builder, '@ngrs/lint:lint');
+
+  const pkgRes = migratePackageJsonForHappyDom(
+    JSON.stringify({ name: 'portal', devDependencies: { '@angular/cli': '^21.2.0' } }, null, 2),
+    { bun: true, lint: true },
+  );
+  assert.equal(pkgRes.changed, true);
+  const updatedPkg = JSON.parse(pkgRes.updatedText);
+  assert.ok(updatedPkg.devDependencies['@ngrs/build']);
+  assert.ok(updatedPkg.devDependencies['@ngrs/bun']);
+  assert.ok(updatedPkg.devDependencies['@ngrs/lint']);
+});

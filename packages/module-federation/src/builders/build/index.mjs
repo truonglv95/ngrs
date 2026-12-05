@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   createConsoleLogger,
@@ -34,8 +35,14 @@ async function loadRolldown(workspaceRoot) {
     const mod = await import('rolldown');
     if (mod && typeof mod.rolldown === 'function') return mod;
   } catch {}
-  const req = createRequire(path.join(workspaceRoot, 'package.json'));
-  return import(req.resolve('rolldown'));
+  const wsReq = createRequire(path.join(workspaceRoot, 'package.json'));
+  try {
+    return await import(pathToFileURL(wsReq.resolve('rolldown')).href);
+  } catch {}
+  // pnpm / Yarn strict non-hoisted fallback: resolve `rolldown` via `vite`'s own dependencies!
+  const vitePkg = wsReq.resolve('vite/package.json');
+  const viteReq = createRequire(vitePkg);
+  return import(pathToFileURL(viteReq.resolve('rolldown')).href);
 }
 
 /**

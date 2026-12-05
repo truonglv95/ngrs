@@ -74,6 +74,7 @@ async function main() {
       tarballsDir,
     );
     const packedLint = npmPackJson(path.join(REPO_ROOT, 'packages', 'lint'), tarballsDir);
+    const packedBun = npmPackJson(path.join(REPO_ROOT, 'packages', 'bun'), tarballsDir);
 
     // Verify `@ngrs/compiler` tarball hygiene: tiny JS/DTS wrapper ONLY (zero `.node` binaries!)
     const napiFiles = packedNapi.files.map((f) => f.path);
@@ -102,7 +103,15 @@ async function main() {
     );
 
     // Verify zero `test/` files leaked into JS packages
-    for (const packed of [packedVite, packedBuild, packedNx, packedMf, packedLsp, packedLint]) {
+    for (const packed of [
+      packedVite,
+      packedBun,
+      packedBuild,
+      packedNx,
+      packedMf,
+      packedLsp,
+      packedLint,
+    ]) {
       assert.equal(
         packed.files.some((f) => f.path.startsWith('test/')),
         false,
@@ -122,6 +131,7 @@ async function main() {
     extractTarball(packedMf.tarballPath, path.join(nmRoot, '@ngrs', 'module-federation'));
     extractTarball(packedLsp.tarballPath, path.join(nmRoot, '@ngrs', 'language-server'));
     extractTarball(packedLint.tarballPath, path.join(nmRoot, '@ngrs', 'lint'));
+    extractTarball(packedBun.tarballPath, path.join(nmRoot, '@ngrs', 'bun'));
 
     const extractedBuildPkg = JSON.parse(
       await readFile(path.join(nmRoot, '@ngrs', 'build', 'package.json'), 'utf8'),
@@ -273,6 +283,47 @@ DemoDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: '14.0.0', version: '21.0
     const linkedCode = await readFile(partialJsPath, 'utf8');
     assert.match(linkedCode, /ɵɵdefineDirective/);
     assert.doesNotMatch(linkedCode, /ɵɵngDeclareDirective/);
+
+    console.log(`[cleanroom] 6. Verifying unpacked @ngrs/lint, @ngrs/language-server, @ngrs/bun, @ngrs/vite/testing & VS Code bundle...`);
+    const ngrsLintBin = path.join(nmRoot, '@ngrs', 'lint', 'bin', 'ngrs-lint.mjs');
+    const lintSarifOut = execFileSync(
+      process.execPath,
+      [ngrsLintBin, '-p', 'tsconfig.app.json', '--format', 'sarif', '--max-warnings', '999'],
+      { cwd: appDir, encoding: 'utf8' },
+    );
+    const sarifJson = JSON.parse(lintSarifOut);
+    assert.equal(sarifJson.version, '2.1.0');
+    assert.equal(sarifJson.runs[0].tool.driver.name, '@ngrs/lint');
+
+    const ngrsLspBin = path.join(nmRoot, '@ngrs', 'language-server', 'bin', 'ngrs-lsp.mjs');
+    const lspVersionOut = execFileSync(process.execPath, [ngrsLspBin, '--version'], {
+      cwd: appDir,
+      encoding: 'utf8',
+    });
+    assert.match(lspVersionOut.trim(), /^\d+\.\d+\.\d+/);
+
+    execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `import('@ngrs/bun').then(async (bunMod) => {
+          if (typeof bunMod.buildAngularWithBun !== 'function') throw new Error('missing buildAngularWithBun');
+          const viteTesting = await import('@ngrs/vite/testing');
+          if (typeof viteTesting.shallowComponent !== 'function') throw new Error('missing shallowComponent');
+        });`,
+      ],
+      { cwd: appDir, encoding: 'utf8' },
+    );
+
+    const vscodeBundle = await readFile(
+      path.join(REPO_ROOT, 'editors', 'vscode', 'dist', 'extension.cjs'),
+      'utf8',
+    );
+    assert.equal(
+      vscodeBundle.includes('vscode-languageclient/node'),
+      false,
+      'editors/vscode/dist/extension.cjs must bundle vscode-languageclient/node inline (only vscode may remain external)!',
+    );
 
     console.log(`[cleanroom] SUCCESS! All packed @ngrs/* tarballs work 100% standalone!`);
   } finally {

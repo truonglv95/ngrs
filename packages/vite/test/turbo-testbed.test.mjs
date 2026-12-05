@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  installTurboCompilerFacade,
+  installTurboTestBed,
+  shallowComponent,
+} from '../src/testing.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const BENCH_PKG = path.join(REPO_ROOT, 'benchmarks', 'package.json');
+
+async function loadRealAngularTestingStack() {
+  const ngCorePkg = path.join(REPO_ROOT, 'benchmarks', 'node_modules', '@angular', 'core');
+  if (!fs.existsSync(ngCorePkg)) return null;
+  const benchReq = createRequire(BENCH_PKG);
+  const viteReq = createRequire(path.join(REPO_ROOT, 'packages', 'vite', 'package.json'));
+  const compilerNapi = viteReq('@ngrs/compiler');
+
+  const linkAndImport = async (specifier) => {
+    const resolved = benchReq.resolve(specifier);
+    return import(pathToFileURL(resolved).href);
+  };
+
+  if (typeof globalThis.document === 'undefined') {
+    const happyPath = viteReq.resolve('happy-dom');
+    const { Window } = await import(pathToFileURL(happyPath).href);
+    const win = new Window({ url: 'http://localhost/' });
+    for (const [k, v] of Object.entries({
+      window: win,
+      document: win.document,
+      navigator: win.navigator,
+      HTMLElement: win.HTMLElement,
+      Element: win.Element,
+      Node: win.Node,
+      Event: win.Event,
+      CustomEvent: win.CustomEvent,
+      MutationObserver: win.MutationObserver,
+    })) {
+      Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+    }
+  }
+
+  installTurboCompilerFacade({ resolveFrom: path.dirname(BENCH_PKG) });
+
+  const [ngCore, ngCommon, coreTesting, pbTesting] = await Promise.all([
+    linkAndImport('@angular/core'),
+    linkAndImport('@angular/common'),
+    linkAndImport('@angular/core/testing'),
+    linkAndImport('@angular/platform-browser/testing'),
+  ]);
+  return { ngCore, ngCommon, coreTesting, pbTesting, compilerNapi };
+}
+
+test('TurboTestBed + TurboCompilerFacade + shallowComponent: full Standalone & NgModule parity, TView preservation, override safety, and zero-JIT shallow rendering', async (t) => {
+  const stack = await loadRealAngularTestingStack();
+  if (!stack) {
+    t.skip('Real @angular/* packages not present in benchmarks/node_modules');
+    return;
+  }
+
+  const { ngCore, ngCommon, coreTesting, pbTesting, compilerNapi } = stack;
+  const { TestBed, getTestBed, TestComponentRenderer } = coreTesting;
+  const { BrowserTestingModule, platformBrowserTesting } = pbTesting;
+
+  class DynamicDOMRenderer extends TestComponentRenderer {
+    insertRootElement(rootElId, tagName = 'div') {
+      const dom = ngCommon.ɵgetDOM();
+      const doc = dom.getDefaultDocument();
+      const old = doc.querySelectorAll('[id^=root]');
+      for (let i = 0; i < old.length; i++) dom.remove(old[i]);
+      const el = doc.createElement(tagName);
+      el.setAttribute('id', rootElId);
+      doc.body.appendChild(el);
+    }
+  }
+
+  class ExtraTestingProviders {}
+  ExtraTestingProviders.ɵfac = (tp) => new (tp || ExtraTestingProviders)();
+  ExtraTestingProviders.ɵmod = ngCore.ɵɵdefineNgModule({ type: ExtraTestingProviders });
+  ExtraTestingProviders.ɵinj = ngCore.ɵɵdefineInjector({
+    providers: [{ provide: TestComponentRenderer, useClass: DynamicDOMRenderer }],
+  });
+
+  const tb = getTestBed();
+  try {
+    tb.resetTestEnvironment();
+  } catch {}
+  tb.initTestEnvironment([BrowserTestingModule, ExtraTestingProviders], platformBrowserTesting(), {
+    errorOnUnknownElements: true,
+    errorOnUnknownProperties: true,
+  });
+  installTurboTestBed({ ngCore, coreTesting });
+
+  // Compile realistic NgModule + Standalone fixtures via Rust `transformAngularFiles`!
+  const tsSource = `
+import { Component, Injectable, Input, NgModule, Pipe, PipeTransform } from '@angular/core';
+
+export let heavyNgModuleChildConstructs = 0;
+export let heavyStandaloneChildConstructs = 0;
+
+@Injectable({ providedIn: 'root' })
+export class LabelService {
+  getLabel() { return 'REAL-SVC'; }
+}
+
+@Pipe({ name: 'shout', standalone: false })
+export class ShoutPipe implements PipeTransform {
+  transform(v: string) { return v.toUpperCase() + '!'; }
+}
+
+@Component({
+  selector: 'app-heavy-mod-child',
+  standalone: false,
+  template: '<span class="heavy-mod">HEAVY-{{ item }}</span>',
+})
+export class HeavyModChildComponent {
+  @Input() item = '';
+  constructor() { heavyNgModuleChildConstructs++; }
+}
+
+@NgModule({
+  declarations: [ShoutPipe, HeavyModChildComponent],
+  exports: [ShoutPipe, HeavyModChildComponent],
+})
+export class SharedUiModule {}
+
+@Component({
+  selector: 'app-mod-host',
+  standalone: false,
+  providers: [LabelService],
+  template: '<div class="mod-host"><b class="lbl">{{ svc.getLabel() | shout }}</b><app-heavy-mod-child [item]="code"></app-heavy-mod-child></div>',
+})
+export class ModHostComponent {
+  code = 'M1';
+  constructor(public svc: LabelService) {}
+}
+
+@Pipe({ name: 'tag', standalone: true })
+export class TagPipe implements PipeTransform {
+  transform(v: string) { return '[' + v + ']'; }
+}
+
+@Component({
+  selector: 'app-heavy-sa-child',
+  standalone: true,
+  template: '<em class="heavy-sa">SA-{{ count }}</em>',
+})
+export class HeavySaChildComponent {
+  @Input() count = 0;
+  constructor() { heavyStandaloneChildConstructs++; }
+}
+
+@Component({
+  selector: 'app-heavy-sa-child',
+  standalone: true,
+  template: '<em class="mock-sa">MOCKED-{{ count }}</em>',
+})
+export class MockSaChildComponent {
+  @Input() count = 0;
+}
+
+@Component({
+  selector: 'app-sa-page',
+  standalone: true,
+  imports: [TagPipe, HeavySaChildComponent],
+  providers: [LabelService],
+  template: '<section class="sa-page"><span class="t">{{ svc.getLabel() | tag }}</span><app-heavy-sa-child [count]="42"></app-heavy-sa-child></section>',
+})
+export class StandalonePageComponent {
+  constructor(public svc: LabelService) {}
+}
+`;
+
+  const compiled = compilerNapi.transformAngularFiles(
+    [{ path: '/virtual/spec-fixtures.ts', content: tsSource }],
+    { compilationMode: 'experimental-local' },
+  );
+  const jsCode = compiled.files[0].js;
+
+  // Evaluate compiled Ivy module by mapping `@angular/core` to our loaded `ngCore`
+  const moduleExports = {};
+  const evalBody = jsCode
+    .replace(/import\s+\*\s+as\s+(\w+)\s+from\s+['"]@angular\/core['"];?/g, 'const $1 = __ngCore;')
+    .replace(/import\s+\{([^}]+)\}\s+from\s+['"]@angular\/core['"];?/g, (_m, specifiers) => {
+      const normalized = specifiers.replace(/\s+as\s+/g, ': ');
+      return `const { ${normalized} } = __ngCore;`;
+    })
+    .replace(/export\s+let\s+(\w+)/g, 'let $1')
+    .replace(/export\s+class\s+(\w+)/g, 'class $1');
+
+  const runner = new Function(
+    '__ngCore',
+    '__out',
+    `${evalBody}
+__out.getCounts = () => ({ heavyNgModuleChildConstructs, heavyStandaloneChildConstructs });
+__out.resetCounts = () => { heavyNgModuleChildConstructs = 0; heavyStandaloneChildConstructs = 0; };
+__out.LabelService = LabelService;
+__out.ShoutPipe = ShoutPipe;
+__out.HeavyModChildComponent = HeavyModChildComponent;
+__out.SharedUiModule = SharedUiModule;
+__out.ModHostComponent = ModHostComponent;
+__out.TagPipe = TagPipe;
+__out.HeavySaChildComponent = HeavySaChildComponent;
+__out.MockSaChildComponent = MockSaChildComponent;
+__out.StandalonePageComponent = StandalonePageComponent;
+`,
+  );
+  runner(ngCore, moduleExports);
+
+  const {
+    LabelService,
+    SharedUiModule,
+    ModHostComponent,
+    HeavySaChildComponent,
+    MockSaChildComponent,
+    StandalonePageComponent,
+    getCounts,
+    resetCounts,
+  } = moduleExports;
+
+  // --- 1. NgModule Test 1: warms scope + TView ---
+  resetCounts();
+  TestBed.configureTestingModule({
+    imports: [SharedUiModule],
+    declarations: [ModHostComponent],
+  });
+  const f1 = TestBed.createComponent(ModHostComponent);
+  f1.detectChanges();
+  assert.equal(f1.nativeElement.querySelector('.lbl').textContent, 'REAL-SVC!');
+  assert.equal(f1.nativeElement.querySelector('.heavy-mod').textContent, 'HEAVY-M1');
+  assert.equal(getCounts().heavyNgModuleChildConstructs, 1);
+  const warmNgModuleTView = ModHostComponent.ɵcmp.tView;
+  assert.ok(warmNgModuleTView, 'ModHostComponent.ɵcmp.tView should be populated');
+  TestBed.resetTestingModule();
+
+  // --- 2. NgModule Test 2 (identical scope): preserves exact `TView` without rebuilding! ---
+  TestBed.configureTestingModule({
+    imports: [SharedUiModule],
+    declarations: [ModHostComponent],
+  });
+  const f2 = TestBed.createComponent(ModHostComponent);
+  f2.detectChanges();
+  assert.equal(
+    ModHostComponent.ɵcmp.tView,
+    warmNgModuleTView,
+    'TurboTestBed must preserve warm NgModule TView across identical configureTestingModule runs!',
+  );
+  TestBed.resetTestingModule();
+
+  // --- 3. NgModule Test 3: `shallowComponent(ModHostComponent)` strips HeavyModChildComponent (0 constructs!) while keeping ShoutPipe! ---
+  resetCounts();
+  TestBed.configureTestingModule({
+    imports: [SharedUiModule],
+    declarations: [ModHostComponent],
+  });
+  shallowComponent(ModHostComponent);
+  const f3 = TestBed.createComponent(ModHostComponent);
+  f3.detectChanges();
+  assert.equal(f3.nativeElement.querySelector('.lbl').textContent, 'REAL-SVC!');
+  assert.equal(
+    getCounts().heavyNgModuleChildConstructs,
+    0,
+    'shallowComponent on NgModule host must NOT instantiate HeavyModChildComponent!',
+  );
+  TestBed.resetTestingModule();
+
+  // --- 4. NgModule Test 4: verify automatic restore after `shallowComponent()` ---
+  resetCounts();
+  TestBed.configureTestingModule({
+    imports: [SharedUiModule],
+    declarations: [ModHostComponent],
+  });
+  const f4 = TestBed.createComponent(ModHostComponent);
+  f4.detectChanges();
+  assert.equal(
+    getCounts().heavyNgModuleChildConstructs,
+    1,
+    'HeavyModChildComponent must be automatically restored after TestBed.resetTestingModule()!',
+  );
+  TestBed.resetTestingModule();
+
+  // --- 5. NgModule Override Safety: `overrideProvider` invalidates warm TView cleanly ---
+  TestBed.configureTestingModule({
+    imports: [SharedUiModule],
+    declarations: [ModHostComponent],
+  });
+  TestBed.overrideProvider(LabelService, { useValue: { getLabel: () => 'overridden-mod' } });
+  const f5 = TestBed.createComponent(ModHostComponent);
+  f5.detectChanges();
+  assert.equal(f5.nativeElement.querySelector('.lbl').textContent, 'OVERRIDDEN-MOD!');
+  TestBed.resetTestingModule();
+
+  // --- 6. Standalone Test 1 & 2: O(1) cached graph + overrideProvider + shallowComponent replace ---
+  resetCounts();
+  TestBed.configureTestingModule({ imports: [StandalonePageComponent] });
+  const s1 = TestBed.createComponent(StandalonePageComponent);
+  s1.detectChanges();
+  assert.equal(s1.nativeElement.querySelector('.t').textContent, '[REAL-SVC]');
+  assert.equal(s1.nativeElement.querySelector('.heavy-sa').textContent, 'SA-42');
+  assert.equal(getCounts().heavyStandaloneChildConstructs, 1);
+  TestBed.resetTestingModule();
+
+  // Standalone shallowComponent with zero-JIT child replacement (`HeavySaChildComponent` -> `MockSaChildComponent`)
+  resetCounts();
+  shallowComponent(StandalonePageComponent, {
+    replace: [[HeavySaChildComponent, MockSaChildComponent]],
+  });
+  TestBed.configureTestingModule({ imports: [StandalonePageComponent] });
+  const s2 = TestBed.createComponent(StandalonePageComponent);
+  s2.detectChanges();
+  assert.equal(s2.nativeElement.querySelector('.t').textContent, '[REAL-SVC]');
+  assert.equal(s2.nativeElement.querySelector('.mock-sa').textContent, 'MOCKED-42');
+  assert.equal(
+    getCounts().heavyStandaloneChildConstructs,
+    0,
+    'shallowComponent replace must swap HeavySaChildComponent for MockSaChildComponent with zero heavy instantiations!',
+  );
+  TestBed.resetTestingModule();
+
+  // Standalone automatic restore + `TestBed.overrideTemplate` lazy JIT fallback
+  TestBed.configureTestingModule({ imports: [StandalonePageComponent] });
+  TestBed.overrideTemplate(StandalonePageComponent, '<div class="jit-tpl">LAZY-JIT-OK</div>');
+  const s3 = TestBed.createComponent(StandalonePageComponent);
+  s3.detectChanges();
+  assert.equal(s3.nativeElement.querySelector('.jit-tpl').textContent, 'LAZY-JIT-OK');
+  TestBed.resetTestingModule();
+
+  // Verify original Rust AOT template is restored after `overrideTemplate`!
+  resetCounts();
+  const s4 = TestBed.createComponent(StandalonePageComponent);
+  s4.detectChanges();
+  assert.equal(s4.nativeElement.querySelector('.heavy-sa').textContent, 'SA-42');
+  assert.equal(getCounts().heavyStandaloneChildConstructs, 1);
+  TestBed.resetTestingModule();
+});

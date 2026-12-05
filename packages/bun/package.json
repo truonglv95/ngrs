@@ -1,0 +1,66 @@
+{
+  "name": "@ngrs/bun",
+  "version": "0.3.21",
+  "description": "Ultra-fast Bun 1.4+ integration for Angular powered by @ngrs/compiler (Rust): Bun.build bundler plugin (3x faster than Rolldown), native bun test runner (30-50x faster than Vitest), and zero-copy Bun.serve SSR adapter",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "packages/bun"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
+  },
+  "main": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    },
+    "./testing": {
+      "types": "./types/testing.d.ts",
+      "import": "./src/testing.mjs",
+      "default": "./src/testing.mjs"
+    },
+    "./preload": {
+      "import": "./src/preload.mjs",
+      "default": "./src/preload.mjs"
+    },
+    "./ssr": {
+      "types": "./types/ssr.d.ts",
+      "import": "./src/ssr.mjs",
+      "default": "./src/ssr.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "types",
+    "README.md"
+  ],
+  "dependencies": {
+    "@ngrs/compiler": "0.3.21",
+    "jsonc-parser": "^3.3.1"
+  },
+  "engines": {
+    "node": ">=18.19.0",
+    "bun": ">=1.2.0"
+  },
+  "keywords": [
+    "angular",
+    "bun",
+    "bundler",
+    "bun-test",
+    "ssr",
+    "ngrs",
+    "rust",
+    "ivy"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

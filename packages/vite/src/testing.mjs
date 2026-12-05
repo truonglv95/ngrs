@@ -2,7 +2,20 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { angular } from './index.mjs';
+import {
+  installTurboCompilerFacade,
+  installTurboTestBed,
+  shallowComponent,
+} from './turbo-testbed.mjs';
+
+export { installTurboCompilerFacade, installTurboTestBed, shallowComponent };
+
+const TURBO_TESTBED_MOD_PATH = fileURLToPath(new URL('./turbo-testbed.mjs', import.meta.url)).replace(
+  /\\/g,
+  '/',
+);
 
 export const VIRTUAL_INIT_COMPILER_FILE = '__ngrs_init_compiler__.mjs';
 export const VIRTUAL_INIT_TESTBED_FILE = '__ngrs_init_testbed__.mjs';
@@ -131,7 +144,7 @@ function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
   return generatedPath;
 }
 
-function createInitCompilerCode(polyfills, searchDirs) {
+function createInitCompilerCode(polyfills, searchDirs, { projectRoot } = {}) {
   const lines = [];
   for (const spec of polyfills) {
     const localCandidate = path.resolve(searchDirs[0], spec);
@@ -143,6 +156,10 @@ function createInitCompilerCode(polyfills, searchDirs) {
     }
   }
   lines.push(`import '@angular/compiler';`);
+  lines.push(`import { installTurboCompilerFacade } from ${JSON.stringify(TURBO_TESTBED_MOD_PATH)};`);
+  lines.push(
+    `installTurboCompilerFacade(${projectRoot ? `{ resolveFrom: ${JSON.stringify(toPosixPath(projectRoot))} }` : ''});`,
+  );
   return lines.join('\n') + '\n';
 }
 
@@ -158,6 +175,7 @@ import { getTestBed, ɵgetCleanupHook as getCleanupHook, TestComponentRenderer }
 import { BrowserTestingModule, platformBrowserTesting } from '@angular/platform-browser/testing';
 import { ɵgetDOM } from '@angular/common';
 import { afterEach, beforeEach } from 'vitest';
+import { installTurboTestBed } from ${JSON.stringify(TURBO_TESTBED_MOD_PATH)};
 ${providersStmt}
 
 const ANGULAR_TESTBED_SETUP = Symbol.for('@angular/cli/testbed-setup');
@@ -226,6 +244,9 @@ if (!globalThis[ANGULAR_TESTBED_SETUP]) {
     platformBrowserTesting(),
     ngrsInitOptions,
   );
+  if (typeof installTurboTestBed === 'function') {
+    installTurboTestBed({ ngCore: i0, coreTesting: { getTestBed } });
+  }
 
   // User \`setupFiles\` (e.g. src/test-setup.ts) commonly call \`initTestEnvironment\` again, which
   // would throw NG0400 / "Cannot set base providers because it has already been called".
@@ -240,7 +261,11 @@ if (!globalThis[ANGULAR_TESTBED_SETUP]) {
     if (!modules.includes(NgrsTestProvidersModule)) {
       modules.push(NgrsTestProvidersModule);
     }
-    return originalInit(modules, platform, { ...ngrsInitOptions, ...(options || {}) });
+    const res = originalInit(modules, platform, { ...ngrsInitOptions, ...(options || {}) });
+    if (typeof installTurboTestBed === 'function') {
+      installTurboTestBed({ ngCore: i0, coreTesting: { getTestBed } });
+    }
+    return res;
   };
 }
 `;
@@ -271,7 +296,7 @@ export function angularTesting(options = {}) {
     : undefined;
   const resolvedTsconfig = ensureSpecTsconfig(projectRoot, workspaceRoot, options.tsconfig);
 
-  const initCompilerCode = createInitCompilerCode(rawPolyfills, searchDirs);
+  const initCompilerCode = createInitCompilerCode(rawPolyfills, searchDirs, { projectRoot });
   const mockPatchCode = createVitestMockPatchCode();
   const initTestBedCode = createInitTestBedCode({
     providersFile: resolvedProvidersFile,

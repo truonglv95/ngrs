@@ -111,6 +111,7 @@ async function main() {
     'napi',
     'packages/language-server',
     'packages/lint',
+    'packages/bun',
     'packages/vite',
     'packages/build',
     'packages/nx',

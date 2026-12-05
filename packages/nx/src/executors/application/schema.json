@@ -4,6 +4,11 @@
   "description": "Build an Angular application in an Nx workspace using @ngrs/build & Vite 8 Rolldown.",
   "type": "object",
   "properties": {
+    "bundler": {
+      "type": "string",
+      "enum": ["vite", "rolldown", "bun"],
+      "description": "Underlying bundler engine ('vite'/'rolldown' by default, or 'bun' when @ngrs/bun is used)."
+    },
     "browser": {
       "type": "string",
       "description": "The full path for the browser entry point to the application, relative to the current workspace."

@@ -285,6 +285,11 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       loadedWorkspace = loaded.workspace;
       projectName = resolveProjectName(loaded.workspace, projectName);
       projectMetadata = loaded.workspace.projects[projectName] || {};
+      if (!context?.target) {
+        const wsTestOpts =
+          (projectMetadata.architect || projectMetadata.targets)?.test?.options || {};
+        options = { ...wsTestOpts, ...options };
+      }
     } catch {
       projectName = projectName || 'app';
     }
@@ -372,6 +377,58 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
         (excludePatterns.length ? `- Excluded: ${excludePatterns.join(', ')}\n` : ''),
     );
     yield { success: false };
+    return;
+  }
+
+  // Native `bun test` runner path (`"runner": "bun"` or `NGRS_TEST_RUNNER=bun`)
+  const requestedRunner = options.runner || process.env.NGRS_TEST_RUNNER || 'vitest';
+  if (requestedRunner === 'bun') {
+    const { spawnSync } = await import('node:child_process');
+    const preloadCandidates = [
+      resolveFromDirs('@ngrs/bun/preload', searchDirs),
+      path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../../bun/src/preload.mjs'),
+    ].filter(Boolean);
+    const preloadPath = preloadCandidates.find((p) => fs.existsSync(p));
+    if (!preloadPath) {
+      logger.error(
+        `[@ngrs/build:unit-test] Could not resolve '@ngrs/bun/preload'. Install '@ngrs/bun' to use "runner": "bun".`,
+      );
+      yield { success: false };
+      return;
+    }
+
+    const bunBin =
+      typeof globalThis.Bun !== 'undefined' ? process.execPath : process.env.BUN_BIN || 'bun';
+    const bunArgs = ['test', '--preload', preloadPath];
+    const shouldIsolate = options.isolate !== false;
+    if (shouldIsolate && !options.watch) {
+      if (discoveredTestFiles.length > 1) {
+        // `--parallel` spawns CPU-core worker processes and implies `--isolate` (fresh globalThis per file!)
+        bunArgs.push('--parallel');
+      } else {
+        bunArgs.push('--isolate');
+      }
+    } else if (!shouldIsolate && discoveredTestFiles.length > 1 && !options.watch) {
+      bunArgs.push('--parallel', '--no-isolate');
+    }
+    if (options.watch) bunArgs.push('--watch');
+    if (options.coverage) bunArgs.push('--coverage');
+    if (options.filter) bunArgs.push('--test-name-pattern', String(options.filter));
+    for (const specAbs of discoveredTestFiles) {
+      bunArgs.push(specAbs);
+    }
+
+    const res = spawnSync(bunBin, bunArgs, {
+      cwd: projectRoot,
+      stdio: 'inherit',
+      env: { ...process.env },
+    });
+    if (res.error) {
+      logger.error(`[@ngrs/build:unit-test] Failed to launch bun test: ${res.error.message}`);
+      yield { success: false, error: res.error.message };
+      return;
+    }
+    yield { success: res.status === 0 };
     return;
   }
 

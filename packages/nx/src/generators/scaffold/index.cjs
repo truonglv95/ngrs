@@ -99,6 +99,7 @@ function executeApplicationOnTree(tree, options = {}) {
         executor: '@ngrs/nx:application',
         outputs: ['{options.outputPath}'],
         options: {
+          ...(options.bun ? { bundler: 'bun' } : {}),
           outputPath: `dist/${projectRoot}`,
           index: `${projectRoot}/src/index.html`,
           browser: `${projectRoot}/src/main.ts`,
@@ -141,6 +142,7 @@ function executeApplicationOnTree(tree, options = {}) {
       test: {
         executor: '@ngrs/nx:unit-test',
         options: {
+          ...(options.bun ? { runner: 'bun' } : {}),
           tsConfig: `${projectRoot}/tsconfig.spec.json`,
         },
       },
@@ -272,6 +274,7 @@ function executeLibraryOnTree(tree, options = {}) {
     test: {
       executor: '@ngrs/nx:unit-test',
       options: {
+        ...(options.bun ? { runner: 'bun' } : {}),
         tsConfig: `${projectRoot}/tsconfig.spec.json`,
       },
     },

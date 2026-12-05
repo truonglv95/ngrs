@@ -2,7 +2,7 @@
   "name": "ngrs-angular-vscode",
   "displayName": "ngrs — Rust Angular Language Service",
   "description": "100% Rust Angular Language Server (1:1 parity with @angular/language-service) powered by ngrs_ngtsc: TCB type-checking, completions, auto-imports, hover, typeDefinition, signature help, symbol-exact rename, all 5 CodeFixes, Signal refactorings, typed inlay hints, CodeLens & Typecheck Block viewer.",
-  "version": "0.3.20",
+  "version": "0.3.21",
   "publisher": "ngrs",
   "license": "MIT",
   "type": "module",
@@ -69,12 +69,17 @@
     },
     "grammars": [
       {
-        "injectTo": ["source.ts"],
+        "injectTo": [
+          "source.ts"
+        ],
         "scopeName": "inline-template.ng",
         "path": "./syntaxes/inline-template.json"
       },
       {
-        "injectTo": ["text.html.basic", "text.html.derivative"],
+        "injectTo": [
+          "text.html.basic",
+          "text.html.derivative"
+        ],
         "scopeName": "template.blocks.ng",
         "path": "./syntaxes/template-blocks.json"
       }
@@ -109,7 +114,9 @@
         },
         "ngrs.lsp.suppressDiagnosticCodes": {
           "type": "array",
-          "items": { "type": "number" },
+          "items": {
+            "type": "number"
+          },
           "default": [],
           "description": "List of Angular/TypeScript diagnostic numeric codes to suppress."
         }

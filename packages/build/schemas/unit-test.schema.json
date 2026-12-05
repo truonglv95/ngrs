@@ -15,7 +15,7 @@
     "runner": {
       "type": "string",
       "default": "vitest",
-      "enum": ["vitest", "karma"]
+      "enum": ["vitest", "karma", "bun"]
     },
     "runnerConfig": {
       "oneOf": [{ "type": "boolean" }, { "type": "string" }],

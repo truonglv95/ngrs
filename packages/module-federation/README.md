@@ -190,17 +190,20 @@ How it works:
 
 ### Runtime (`@ngrs/module-federation/runtime`)
 
-- **`initFederation(manifestUrlOrRemotes, options?)`**: Fetches Host + Remote `remoteEntry.json` manifests, negotiates singleton versions, isolates non-singleton conflicts into `importmap.scopes`, and injects `<script type="importmap">`. In dev mode, automatically subscribes to each remote's cross-origin SSE stream (`/@ngrs/mf-hmr`) so editing a Remote MFE automatically reloads the Shell (or invokes `options.onRemoteUpdate(event)` for custom soft re-mounting without a full page reload, plus dispatches `ngrs:remote-update` on `window`).
-- **`loadRemoteModule({ remoteName, exposedModule, remoteEntry? })`** or **`loadRemoteModule(remoteName, exposedModule)`**: Dynamically imports an exposed remote ESM module via native browser `import()`.
-- **`getFederationState()` / `resetFederationState()`**: Inspect or reset runtime federation state (useful for unit tests).
+- **`initFederation(manifestUrlOrRemotes, options?)`**: Fault-tolerantly fetches Host + Remote `remoteEntry.json` manifests via `Promise.allSettled` (optional `timeoutMs`), negotiates singleton versions, isolates non-singleton conflicts into `importmap.scopes`, and injects `<script type="importmap">` (or stages remote HTTP ESM modules onto disk automatically during **Node.js / Bun SSR**!). In dev mode, automatically subscribes to each remote's cross-origin SSE stream (`/@ngrs/mf-hmr`) for live MFE Component HMR (`mfe-hmr`) or soft re-mounting.
+- **`loadRemoteModule({ remoteName, exposedModule, remoteEntry?, fallback? })`** or **`loadRemoteModule(remoteName, exposedModule)`**: Dynamically imports an exposed remote ESM module via native `import()`, returning `fallback` gracefully if an offline remote failed during `initFederation`.
+- **`getFederationHealth()` / `getFederationState()` / `resetFederationState()`**: Inspect live remote health (`online` vs `degraded`/`offline` remotes) or reset runtime federation state in unit tests.
 
 ---
 
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Drop-in `@angular/build` replacement for Angular CLI (`ng add @ngrs/build`)
+- [`@ngrs/bun`](https://www.npmjs.com/package/@ngrs/bun) — Native Bun bundler, parallel `bun test` runner & `Bun.serve` SSR
 - [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin, executors & generators (`npx nx add @ngrs/nx`)
 - [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Standalone Vite 8 & Vitest plugins
+- [`@ngrs/language-server`](https://www.npmjs.com/package/@ngrs/language-server) — 100% Rust Angular Language Server (`ngrs-lsp`)
+- [`@ngrs/lint`](https://www.npmjs.com/package/@ngrs/lint) — Native Rust Angular template & TypeScript linter
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 
 ---

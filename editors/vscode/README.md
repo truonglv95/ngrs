@@ -19,12 +19,8 @@
 ## Editor Setup
 
 ### VS Code / Cursor
-1. Build the native `ngrs` binary (`cargo build --release -p ngrs`). The extension automatically detects workspace `target/release/ngrs`, `node_modules/.bin/ngrs`, bundled VSIX binaries, or `ngrs` on `PATH`.
-2. Build & package inside `editors/vscode/`:
-   ```bash
-   npm --prefix editors/vscode run build
-   npm --prefix editors/vscode run package
-   ```
+1. Install `@ngrs/language-server` (or `@ngrs/build`) in your Angular / Nx workspace (`npm install -D @ngrs/language-server`) — zero Rust toolchain required! The extension automatically walks workspace and monorepo parent directories to locate `node_modules/@ngrs/language-server`, `node_modules/@ngrs/build`, or a native `ngrs` binary on `PATH`.
+2. Install the prebuilt `ngrs-angular-vscode.vsix` from [GitHub Releases](https://github.com/truonglv95/ngrs/releases).
 
 ### Neovim (`nvim-lspconfig`)
 ```lua

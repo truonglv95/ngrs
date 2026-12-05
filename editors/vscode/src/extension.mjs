@@ -44,32 +44,39 @@ function resolveLspExecutable(context) {
     }
   }
 
-  // 2. Workspace local Cargo binary OR zero-Cargo npm N-API packages (`@ngrs/language-server` / `@ngrs/build`)
+  // 2. Workspace local Cargo binary OR zero-Cargo npm N-API packages (`@ngrs/language-server` / `@ngrs/build`),
+  //    walking up parent directories so opening a sub-project inside an Nx/pnpm/npm monorepo still finds root `node_modules`!
   for (const folder of vscode.workspace.workspaceFolders || []) {
-    const wsRoot = folder.uri.fsPath;
-    for (const nativeCand of [
-      path.join(wsRoot, 'target', 'release', exeName),
-      path.join(wsRoot, 'target', 'debug', exeName),
-    ]) {
-      if (fs.existsSync(nativeCand)) {
-        return { command: nativeCand, args: ['lsp'], label: `${nativeCand} lsp` };
+    let cur = folder.uri.fsPath;
+    for (let depth = 0; depth < 6 && cur; depth++) {
+      for (const nativeCand of [
+        path.join(cur, 'target', 'release', exeName),
+        path.join(cur, 'target', 'debug', exeName),
+      ]) {
+        if (fs.existsSync(nativeCand)) {
+          return { command: nativeCand, args: ['lsp'], label: `${nativeCand} lsp` };
+        }
       }
-    }
 
-    for (const [scriptRel, scriptArgs] of [
-      [path.join('node_modules', '@ngrs', 'language-server', 'bin', 'ngrs-lsp.mjs'), ['--stdio']],
-      [path.join('packages', 'language-server', 'bin', 'ngrs-lsp.mjs'), ['--stdio']],
-      [path.join('node_modules', '@ngrs', 'build', 'bin', 'ngrs.mjs'), ['lsp']],
-      [path.join('packages', 'build', 'bin', 'ngrs.mjs'), ['lsp']],
-    ]) {
-      const absScript = path.join(wsRoot, scriptRel);
-      if (fs.existsSync(absScript)) {
-        return {
-          command: 'node',
-          args: [absScript, ...scriptArgs],
-          label: `node ${scriptRel} ${scriptArgs.join(' ')}`,
-        };
+      for (const [scriptRel, scriptArgs] of [
+        [path.join('node_modules', '@ngrs', 'language-server', 'bin', 'ngrs-lsp.mjs'), ['--stdio']],
+        [path.join('packages', 'language-server', 'bin', 'ngrs-lsp.mjs'), ['--stdio']],
+        [path.join('node_modules', '@ngrs', 'build', 'bin', 'ngrs.mjs'), ['lsp']],
+        [path.join('packages', 'build', 'bin', 'ngrs.mjs'), ['lsp']],
+      ]) {
+        const absScript = path.join(cur, scriptRel);
+        if (fs.existsSync(absScript)) {
+          return {
+            command: 'node',
+            args: [absScript, ...scriptArgs],
+            label: `node ${scriptRel} ${scriptArgs.join(' ')}`,
+          };
+        }
       }
+
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
     }
   }
 

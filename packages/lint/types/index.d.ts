@@ -1,12 +1,18 @@
 export type RuleSeverity = 'off' | 'warn' | 'error';
+export type LintFormat = 'stylish' | 'stylistic' | 'json' | 'sarif';
 
 export interface LintOptions {
   workspaceRoot?: string;
   project?: string;
   tsConfig?: string;
+  lintFilePatterns?: string[];
   fix?: boolean;
+  quiet?: boolean;
+  silent?: boolean;
+  force?: boolean;
+  outputFile?: string;
   maxWarnings?: number;
-  format?: 'stylish' | 'json';
+  format?: LintFormat;
   rules?: Record<string, RuleSeverity>;
 }
 
@@ -29,7 +35,7 @@ export interface LintReport {
 }
 
 export declare function lintAngularProject(options?: LintOptions): LintReport;
-export declare function formatLintReport(report: LintReport, format?: 'stylish' | 'json'): string;
+export declare function formatLintReport(report: LintReport, format?: LintFormat): string;
 export declare function runLintTarget(
   options?: LintOptions,
   context?: Record<string, unknown>,

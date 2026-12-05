@@ -9,6 +9,7 @@
     "style": { "type": "string", "enum": ["css", "scss", "sass", "less"], "default": "css" },
     "prefix": { "type": "string", "default": "app" },
     "ssr": { "type": "boolean", "default": false },
+    "bun": { "type": "boolean", "default": false, "description": "Configure Bun bundler and test runner (@ngrs/bun)." },
     "tags": { "type": "string" }
   },
   "required": ["name"]

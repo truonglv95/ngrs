@@ -83,28 +83,64 @@ function migrateWorkspaceJsoncText(rawText, options = {}) {
         if (typeof currentBuilder !== 'string') {
           continue;
         }
-        if (currentBuilder.startsWith('@ngrs/build:')) {
+        let effectiveBuilder = currentBuilder;
+        if (currentBuilder.startsWith('@ngrs/build:') || currentBuilder === '@ngrs/lint:lint') {
           alreadyConfiguredCount += 1;
-          continue;
-        }
-        const nextBuilder = BUILDER_MIGRATIONS[currentBuilder];
-        if (!nextBuilder) {
-          continue;
+        } else {
+          let nextBuilder = BUILDER_MIGRATIONS[currentBuilder];
+          if (
+            !nextBuilder &&
+            options.lint &&
+            (currentBuilder === '@angular-eslint/builder:lint' ||
+              currentBuilder === '@nx/eslint:lint')
+          ) {
+            nextBuilder = '@ngrs/lint:lint';
+          }
+          if (!nextBuilder) {
+            continue;
+          }
+
+          const edits = modify(
+            updatedText,
+            ['projects', projName, sectionKey, targetName, 'builder'],
+            nextBuilder,
+            { formattingOptions: { tabSize: 2, insertSpaces: true } },
+          );
+          updatedText = applyEdits(updatedText, edits);
+          effectiveBuilder = nextBuilder;
+          updates.push({
+            project: projName,
+            target: targetName,
+            from: currentBuilder,
+            to: nextBuilder,
+          });
         }
 
-        const edits = modify(
-          updatedText,
-          ['projects', projName, sectionKey, targetName, 'builder'],
-          nextBuilder,
-          { formattingOptions: { tabSize: 2, insertSpaces: true } },
-        );
-        updatedText = applyEdits(updatedText, edits);
-        updates.push({
-          project: projName,
-          target: targetName,
-          from: currentBuilder,
-          to: nextBuilder,
-        });
+        if (options.bun) {
+          if (
+            effectiveBuilder === '@ngrs/build:application' &&
+            targetDef?.options?.bundler !== 'bun'
+          ) {
+            const bEdits = modify(
+              updatedText,
+              ['projects', projName, sectionKey, targetName, 'options', 'bundler'],
+              'bun',
+              { formattingOptions: { tabSize: 2, insertSpaces: true } },
+            );
+            updatedText = applyEdits(updatedText, bEdits);
+          } else if (
+            effectiveBuilder === '@ngrs/build:unit-test' &&
+            targetDef?.options?.runner !== 'bun'
+          ) {
+            const rEdits = modify(
+              updatedText,
+              ['projects', projName, sectionKey, targetName, 'options', 'runner'],
+              'bun',
+              { formattingOptions: { tabSize: 2, insertSpaces: true } },
+            );
+            updatedText = applyEdits(updatedText, rEdits);
+          }
+        }
       }
     }
   }
@@ -219,6 +255,20 @@ function migratePackageJsonForHappyDom(rawPkgText, options = {}) {
     addedHappyDom = true;
   }
 
+  if (options.bun && !(pkg.devDependencies && '@ngrs/bun' in pkg.devDependencies)) {
+    const edits = modify(updatedText, ['devDependencies', '@ngrs/bun'], NGRS_BUILD_VERSION, {
+      formattingOptions: { tabSize: 2, insertSpaces: true },
+    });
+    updatedText = applyEdits(updatedText, edits);
+  }
+
+  if (options.lint && !(pkg.devDependencies && '@ngrs/lint' in pkg.devDependencies)) {
+    const edits = modify(updatedText, ['devDependencies', '@ngrs/lint'], NGRS_BUILD_VERSION, {
+      formattingOptions: { tabSize: 2, insertSpaces: true },
+    });
+    updatedText = applyEdits(updatedText, edits);
+  }
+
   return {
     updatedText,
     changed: updatedText !== rawPkgText,
@@ -293,7 +343,7 @@ function ngAdd(options = {}) {
     if (pkgPath) {
       const pkgBuf = tree.read(pkgPath);
       if (pkgBuf) {
-        const pkgRes = migratePackageJsonForHappyDom(pkgBuf.toString('utf8'));
+        const pkgRes = migratePackageJsonForHappyDom(pkgBuf.toString('utf8'), options);
         if (pkgRes.keptJsdom) {
           context?.logger?.info?.(
             'Detected existing jsdom in package.json; keeping jsdom (supported by @ngrs/build:unit-test).',

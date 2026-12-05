@@ -8,7 +8,7 @@
     "buildTarget": { "type": "string" },
     "runner": {
       "type": "string",
-      "enum": ["vitest", "karma"]
+      "enum": ["vitest", "bun", "karma"]
     },
     "configFile": { "type": "string" },
     "runnerConfig": {

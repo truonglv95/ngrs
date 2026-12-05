@@ -263,6 +263,7 @@ function parseCliArgs(argv) {
           project = takeValue(long.value);
           break;
         case '--dry-run':
+        case '--dryRun':
           overrides.dryRun = parseBooleanInline(long.value, true);
           break;
         case '--coverage':
@@ -374,6 +375,12 @@ function parseCliArgs(argv) {
         case '--outFile':
           overrides.outFile = takeValue(long.value);
           break;
+        case '--bun':
+          overrides.bun = parseBooleanInline(long.value, true);
+          break;
+        case '--lint':
+          overrides.lint = parseBooleanInline(long.value, true);
+          break;
         default:
           throw new Error(`Unknown CLI option "${raw}". Run with --help for usage.`);
       }
@@ -420,6 +427,8 @@ async function main() {
       workspaceRoot: process.cwd(),
       project: parsed.project,
       dryRun: Boolean(parsed.overrides.dryRun),
+      bun: Boolean(parsed.overrides.bun),
+      lint: Boolean(parsed.overrides.lint),
       logger,
     });
     return 0;

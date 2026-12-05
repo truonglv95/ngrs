@@ -1,13 +1,17 @@
 {
   "name": "@ngrs/lint",
-  "version": "0.3.20",
+  "version": "0.3.21",
   "description": "Ultra-fast native Rust Angular Component & Template Linter (50-100x faster than JS linters, with A11y & --fix support)",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tpt99/ngrs.git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
     "directory": "packages/lint"
+  },
+  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
   },
   "bin": {
     "ngrs-lint": "./bin/ngrs-lint.mjs"
@@ -19,6 +23,7 @@
   "exports": {
     ".": {
       "types": "./types/index.d.ts",
+      "import": "./src/index.mjs",
       "default": "./src/index.mjs"
     },
     "./builders.json": "./builders.json",
@@ -35,10 +40,10 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=18.19.0"
   },
   "dependencies": {
-    "@ngrs/compiler": "0.3.20"
+    "@ngrs/compiler": "0.3.21"
   },
   "keywords": [
     "angular",

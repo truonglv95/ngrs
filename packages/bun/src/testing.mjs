@@ -1,0 +1,684 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parse as parseJsonc } from 'jsonc-parser';
+import {
+  linkAngularPackageFile,
+  loadTsconfigPathMappings,
+  resolveTsconfigPathAlias,
+} from './index.mjs';
+import {
+  installTurboCompilerFacade,
+  installTurboTestBed,
+  shallowComponent,
+} from './turbo-testbed.mjs';
+
+export { installTurboCompilerFacade, installTurboTestBed, shallowComponent };
+
+const require = createRequire(import.meta.url);
+const napi = require('@ngrs/compiler');
+
+const { NgrsProgram, transformAngularFiles, compileSass } = napi;
+const COMPILER_VERSION = typeof napi.version === 'function' ? napi.version() : '0.3.20';
+
+const EXTERNAL_TEMPLATE_URL_RE = /\btemplateUrl\s*:\s*(['"`])([^'"`]+)\1/g;
+const EXTERNAL_STYLE_URL_RE = /\bstyleUrl\s*:\s*(['"`])([^'"`]+)\1/g;
+const EXTERNAL_STYLE_URLS_RE = /\bstyleUrls\s*:\s*\[([^\]]*)\]/g;
+
+let registeredPlugin = false;
+
+/**
+ * Process-wide in-memory transform cache shared across all isolated test contexts in a Bun worker.
+ * Avoids re-running `transformAngularFiles` + `compileSass` when hundreds of `.spec.ts` files
+ * import shared modules/components under `bun test --parallel --isolate`.
+ */
+const inMemoryTransformCache = new Map();
+
+function resolveWorkspaceDep(specifier, workspaceRoot) {
+  for (const dir of [workspaceRoot, process.cwd()]) {
+    try {
+      const wsReq = createRequire(path.join(dir, 'package.json'));
+      return wsReq.resolve(specifier);
+    } catch {}
+  }
+  return null;
+}
+
+function discoverWorkspaceTestingConfig(workspaceRoot) {
+  const sassPaths = new Set();
+  let providersFile = null;
+  let teardown = true;
+
+  for (const cfgName of ['angular.json', 'workspace.json']) {
+    const cfgPath = path.join(workspaceRoot, cfgName);
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const parsed = parseJsonc(fs.readFileSync(cfgPath, 'utf8'), [], { allowTrailingComma: true });
+      for (const proj of Object.values(parsed?.projects || {})) {
+        const targets = proj?.architect || proj?.targets || {};
+        for (const [targetName, t] of Object.entries(targets)) {
+          const inc = t?.options?.stylePreprocessorOptions?.includePaths;
+          if (Array.isArray(inc)) {
+            for (const p of inc) {
+              if (typeof p === 'string' && p.trim()) {
+                sassPaths.add(path.resolve(workspaceRoot, p.trim()));
+              }
+            }
+          }
+          if (targetName === 'test' && t?.options) {
+            if (!providersFile && typeof t.options.providersFile === 'string') {
+              providersFile = path.resolve(workspaceRoot, t.options.providersFile);
+            }
+            if (typeof t.options.teardown === 'boolean') {
+              teardown = t.options.teardown;
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const ngPkgPath = path.join(workspaceRoot, 'ng-package.json');
+  if (fs.existsSync(ngPkgPath)) {
+    try {
+      const ngPkg = parseJsonc(fs.readFileSync(ngPkgPath, 'utf8'), [], { allowTrailingComma: true });
+      for (const p of ngPkg?.lib?.styleIncludePaths || []) {
+        if (typeof p === 'string' && p.trim()) {
+          sassPaths.add(path.resolve(workspaceRoot, p.trim()));
+        }
+      }
+    } catch {}
+  }
+
+  return {
+    sassIncludePaths: [...sassPaths],
+    providersFile,
+    teardown,
+  };
+}
+
+function collectCompanionResources(tsPath, tsSource, extraSassPaths) {
+  const dir = path.dirname(tsPath);
+  const additionalFiles = [];
+  const companionStats = [];
+  const loadPaths = [dir, ...(extraSassPaths || [])];
+
+  for (const m of tsSource.matchAll(EXTERNAL_TEMPLATE_URL_RE)) {
+    const absTpl = path.resolve(dir, m[2]);
+    if (fs.existsSync(absTpl)) {
+      const st = fs.statSync(absTpl);
+      companionStats.push(`${absTpl}:${st.mtimeMs}:${st.size}`);
+      additionalFiles.push({ path: absTpl, content: fs.readFileSync(absTpl, 'utf8') });
+    }
+  }
+
+  const addStylePath = (rel) => {
+    const absStyle = path.resolve(dir, rel);
+    if (!fs.existsSync(absStyle)) return;
+    const st = fs.statSync(absStyle);
+    companionStats.push(`${absStyle}:${st.mtimeMs}:${st.size}`);
+    if (/\.(?:scss|sass)$/i.test(absStyle)) {
+      const css = compileSass(absStyle, loadPaths, false);
+      additionalFiles.push({ path: absStyle, content: css });
+    } else {
+      additionalFiles.push({ path: absStyle, content: fs.readFileSync(absStyle, 'utf8') });
+    }
+  };
+
+  for (const m of tsSource.matchAll(EXTERNAL_STYLE_URL_RE)) {
+    addStylePath(m[2]);
+  }
+  for (const m of tsSource.matchAll(EXTERNAL_STYLE_URLS_RE)) {
+    for (const lit of m[1].matchAll(/(['"`])([^'"`]+)\1/g)) {
+      addStylePath(lit[2]);
+    }
+  }
+
+  return { additionalFiles, companionSig: companionStats.join('|') };
+}
+
+function inspectCompanionStatSigOnly(tsPath, tsSource) {
+  const dir = path.dirname(tsPath);
+  const parts = [];
+  for (const m of tsSource.matchAll(EXTERNAL_TEMPLATE_URL_RE)) {
+    const absTpl = path.resolve(dir, m[2]);
+    try {
+      const st = fs.statSync(absTpl);
+      parts.push(`${absTpl}:${st.mtimeMs}:${st.size}`);
+    } catch {}
+  }
+  for (const m of tsSource.matchAll(EXTERNAL_STYLE_URL_RE)) {
+    const absStyle = path.resolve(dir, m[2]);
+    try {
+      const st = fs.statSync(absStyle);
+      parts.push(`${absStyle}:${st.mtimeMs}:${st.size}`);
+    } catch {}
+  }
+  for (const m of tsSource.matchAll(EXTERNAL_STYLE_URLS_RE)) {
+    for (const lit of m[1].matchAll(/(['"`])([^'"`]+)\1/g)) {
+      const absStyle = path.resolve(dir, lit[2]);
+      try {
+        const st = fs.statSync(absStyle);
+        parts.push(`${absStyle}:${st.mtimeMs}:${st.size}`);
+      } catch {}
+    }
+  }
+  return parts.join('|');
+}
+
+function computeTransformDiskCacheKey(filePath, source, additionalFiles) {
+  const h = createHash('sha256');
+  h.update(COMPILER_VERSION);
+  h.update('\0');
+  h.update(filePath);
+  h.update('\0');
+  h.update(source);
+  for (const f of additionalFiles) {
+    h.update('\0');
+    h.update(f.path);
+    h.update('\0');
+    h.update(f.content);
+  }
+  return h.digest('hex');
+}
+
+/**
+ * Registers the native Rust Angular runtime compiler (with RAM + disk transform cache),
+ * Ivy Linker, and `tsconfig.paths` resolver inside `bun test` via `Bun.plugin()`.
+ */
+export function registerAngularBunTestPlugin(options = {}) {
+  if (registeredPlugin) return;
+  if (typeof globalThis.Bun?.plugin !== 'function') {
+    throw new Error('[@ngrs/bun/testing] registerAngularBunTestPlugin() requires the Bun runtime.');
+  }
+  registeredPlugin = true;
+
+  const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
+  const linkerCacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
+  const transformCacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-bun-test');
+  let ensuredTransformCacheDir = false;
+
+  const useFullAot = Boolean(options.aot || process.env.NGRS_BUN_TEST_AOT === '1');
+  const wsCfg = discoverWorkspaceTestingConfig(workspaceRoot);
+  const sassIncludePaths = [
+    ...wsCfg.sassIncludePaths,
+    ...(options.styleIncludePaths || []).map((p) => path.resolve(workspaceRoot, p)),
+  ];
+
+  const tsCand =
+    options.tsconfig ||
+    (fs.existsSync(path.join(workspaceRoot, 'tsconfig.spec.json'))
+      ? 'tsconfig.spec.json'
+      : fs.existsSync(path.join(workspaceRoot, 'tsconfig.json'))
+        ? 'tsconfig.json'
+        : null);
+  const pathMappings = tsCand ? loadTsconfigPathMappings(path.resolve(workspaceRoot, tsCand)) : [];
+
+  let aotProgram = null;
+  if (useFullAot && tsCand) {
+    aotProgram = NgrsProgram.open(path.resolve(workspaceRoot, tsCand), {
+      hmr: false,
+      sourceMap: true,
+      emitDts: false,
+      supportTestBed: true,
+      ...(sassIncludePaths.length > 0 ? { styleIncludePaths: sassIncludePaths } : {}),
+    });
+  }
+
+  globalThis.Bun.plugin({
+    name: 'ngrs-angular-bun-test',
+    setup(build) {
+      if (pathMappings.length > 0) {
+        build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+          const aliased = resolveTsconfigPathAlias(args.path, pathMappings);
+          return aliased ? { path: aliased } : undefined;
+        });
+      }
+
+      // 1. Compile Angular `.ts` files with two-level RAM + Disk cache across `--isolate` contexts
+      build.onLoad({ filter: /\.[cm]?tsx?$/ }, async (args) => {
+        const defaultLoader = args.path.endsWith('.tsx') ? 'tsx' : 'ts';
+        if (args.path.includes('/node_modules/') || args.path.includes('\\node_modules\\')) {
+          return { contents: await readFile(args.path, 'utf8'), loader: defaultLoader };
+        }
+        if (aotProgram) {
+          const emitted = aotProgram.getEmittedJs(args.path);
+          if (emitted !== null && emitted !== undefined) {
+            return { contents: emitted, loader: 'js' };
+          }
+        }
+
+        const fileStat = await stat(args.path);
+        const memHit = inMemoryTransformCache.get(args.path);
+        if (memHit && memHit.mtimeMs === fileStat.mtimeMs && memHit.size === fileStat.size) {
+          if (!memHit.isAngular) {
+            return { contents: memHit.source, loader: defaultLoader };
+          }
+          const currentCompSig = memHit.hasCompanions
+            ? inspectCompanionStatSigOnly(args.path, memHit.source)
+            : '';
+          if (currentCompSig === memHit.companionSig) {
+            return { contents: memHit.js, loader: 'js' };
+          }
+        }
+
+        const source = await readFile(args.path, 'utf8');
+        if (!source.includes('@') || !source.includes('@angular/')) {
+          inMemoryTransformCache.set(args.path, {
+            mtimeMs: fileStat.mtimeMs,
+            size: fileStat.size,
+            isAngular: false,
+            source,
+          });
+          return { contents: source, loader: defaultLoader };
+        }
+
+        const { additionalFiles, companionSig } = collectCompanionResources(
+          args.path,
+          source,
+          sassIncludePaths,
+        );
+
+        const diskKey = computeTransformDiskCacheKey(args.path, source, additionalFiles);
+        const diskPath = path.join(transformCacheDir, `${diskKey}.js`);
+        if (fs.existsSync(diskPath)) {
+          try {
+            const cachedJs = await readFile(diskPath, 'utf8');
+            inMemoryTransformCache.set(args.path, {
+              mtimeMs: fileStat.mtimeMs,
+              size: fileStat.size,
+              isAngular: true,
+              hasCompanions: additionalFiles.length > 0,
+              companionSig,
+              source,
+              js: cachedJs,
+            });
+            return { contents: cachedJs, loader: 'js' };
+          } catch {}
+        }
+
+        const transformed = transformAngularFiles([{ path: args.path, content: source }], {
+          compilationMode: 'experimental-local',
+          additionalFiles: additionalFiles.length > 0 ? additionalFiles : undefined,
+        });
+        const js = transformed?.files?.[0]?.js;
+        if (js) {
+          inMemoryTransformCache.set(args.path, {
+            mtimeMs: fileStat.mtimeMs,
+            size: fileStat.size,
+            isAngular: true,
+            hasCompanions: additionalFiles.length > 0,
+            companionSig,
+            source,
+            js,
+          });
+          try {
+            if (!ensuredTransformCacheDir) {
+              await mkdir(transformCacheDir, { recursive: true });
+              ensuredTransformCacheDir = true;
+            }
+            await writeFile(diskPath, js, 'utf8');
+          } catch {}
+          return { contents: js, loader: 'js' };
+        }
+        return { contents: source, loader: defaultLoader };
+      });
+
+      // 2. Link `@angular/*` and APF `fesm2022` Partial-Ivy `.mjs` runtime modules on demand
+      build.onLoad(
+        { filter: /node_modules[\\/].*(?:\.mjs|fesm20\d\d[\\/].*\.js)$/ },
+        async (args) => {
+          const raw = await readFile(args.path, 'utf8');
+          if (!raw.includes('ɵɵngDeclare')) {
+            return { contents: raw, loader: 'js' };
+          }
+          const linked = await linkAngularPackageFile(args.path, raw, {
+            cacheDir: linkerCacheDir,
+            optimizeForBundling: false,
+          });
+          return { contents: linked, loader: 'js' };
+        },
+      );
+    },
+  });
+}
+
+async function installBunTestGlobalsOnContext() {
+  try {
+    const bunTest = await import('bun:test');
+    const globalMappings = {
+      describe: bunTest.describe,
+      fdescribe: bunTest.describe?.only,
+      xdescribe: bunTest.describe?.skip,
+      it: bunTest.it,
+      fit: bunTest.it?.only,
+      xit: bunTest.it?.skip,
+      test: bunTest.test,
+      expect: bunTest.expect,
+      beforeEach: bunTest.beforeEach,
+      afterEach: bunTest.afterEach,
+      beforeAll: bunTest.beforeAll,
+      afterAll: bunTest.afterAll,
+      spyOn: bunTest.spyOn,
+      jest: bunTest.jest,
+      vi: bunTest.vi || bunTest.jest,
+    };
+    for (const [k, val] of Object.entries(globalMappings)) {
+      if (val !== undefined && globalThis[k] === undefined) {
+        globalThis[k] = val;
+      }
+    }
+
+    if (globalThis.jasmine === undefined && typeof bunTest.mock === 'function') {
+      globalThis.jasmine = {
+        createSpy(_name, originalFn) {
+          const fn = bunTest.mock(originalFn || (() => undefined));
+          fn.and = {
+            returnValue(v) {
+              fn.mockImplementation(() => v);
+              return fn;
+            },
+            returnValues(...values) {
+              let idx = 0;
+              fn.mockImplementation(() => values[Math.min(idx++, values.length - 1)]);
+              return fn;
+            },
+            callFake(fake) {
+              fn.mockImplementation(fake);
+              return fn;
+            },
+            callThrough() {
+              if (originalFn) fn.mockImplementation(originalFn);
+              return fn;
+            },
+            resolveTo(v) {
+              fn.mockImplementation(() => Promise.resolve(v));
+              return fn;
+            },
+            rejectWith(err) {
+              fn.mockImplementation(() => Promise.reject(err));
+              return fn;
+            },
+          };
+          return fn;
+        },
+        createSpyObj(_baseName, methodNames, propertyNames) {
+          const obj = {};
+          const methods = Array.isArray(methodNames)
+            ? methodNames
+            : methodNames && typeof methodNames === 'object'
+              ? Object.keys(methodNames)
+              : [];
+          for (const m of methods) {
+            const spy = globalThis.jasmine.createSpy(m);
+            if (!Array.isArray(methodNames) && methodNames?.[m] !== undefined) {
+              spy.and.returnValue(methodNames[m]);
+            }
+            obj[m] = spy;
+          }
+          if (propertyNames && typeof propertyNames === 'object' && !Array.isArray(propertyNames)) {
+            Object.assign(obj, propertyNames);
+          }
+          return obj;
+        },
+      };
+    }
+    return bunTest;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Bootstraps test globals (`describe`/`it`/`expect`/`vi`/`jasmine`), isolated `happy-dom` DOM
+ * globals, zero-eval `TurboCompilerFacade` (with lazy `@angular/compiler` JIT fallback),
+ * 1:1 Angular `TestBed` (`DynamicDOMTestComponentRenderer` + `providersFile` + cooperative
+ * `initTestEnvironment`), and `TurboTestBed` optimizations on the active `globalThis` context.
+ */
+export async function setupAngularBunTestEnv(options = {}) {
+  globalThis.ngDevMode ??= true;
+  globalThis.ngJitMode ??= false;
+
+  const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
+  const bunTest = options.injectGlobals === false ? null : await installBunTestGlobalsOnContext();
+
+  // Install zero-eval TurboCompilerFacade with lazy `@angular/compiler` fallback on `globalThis.ng`
+  installTurboCompilerFacade({ resolveFrom: workspaceRoot });
+
+  // 1. Register a fresh isolated `happy-dom` Window onto `globalThis` when `document` is absent
+  if (typeof globalThis.document === 'undefined') {
+    const happyDomMain = resolveWorkspaceDep('happy-dom', workspaceRoot);
+    if (happyDomMain) {
+      const { Window } = await import(pathToFileURL(happyDomMain).href);
+      const setDomGlobal = (k, v) => {
+        try {
+          Object.defineProperty(globalThis, k, {
+            value: v,
+            configurable: true,
+            writable: true,
+          });
+        } catch {
+          try {
+            globalThis[k] = v;
+          } catch {}
+        }
+      };
+      const installFreshWindow = () => {
+        const win = new Window({ url: 'http://localhost/' });
+        setDomGlobal('window', win);
+        setDomGlobal('document', win.document);
+        setDomGlobal('navigator', win.navigator);
+        setDomGlobal('location', win.location);
+        setDomGlobal('history', win.history);
+        setDomGlobal('localStorage', win.localStorage);
+        setDomGlobal('sessionStorage', win.sessionStorage);
+        setDomGlobal('CustomEvent', win.CustomEvent);
+        setDomGlobal('Event', win.Event);
+        setDomGlobal('HTMLElement', win.HTMLElement);
+        setDomGlobal('Element', win.Element);
+        setDomGlobal('Node', win.Node);
+        setDomGlobal('MutationObserver', win.MutationObserver);
+        setDomGlobal('getComputedStyle', win.getComputedStyle.bind(win));
+        setDomGlobal('requestAnimationFrame', win.requestAnimationFrame.bind(win));
+        setDomGlobal('cancelAnimationFrame', win.cancelAnimationFrame.bind(win));
+        return win;
+      };
+      let currentWin = installFreshWindow();
+      const baselineWinKeys = new Set(Object.getOwnPropertyNames(currentWin));
+
+      const afterEachFn = bunTest?.afterEach || globalThis.afterEach;
+      if (typeof afterEachFn === 'function') {
+        afterEachFn(async () => {
+          try {
+            await currentWin.happyDOM?.abort?.();
+          } catch {}
+          try {
+            currentWin.document.body.innerHTML = '';
+            currentWin.localStorage.clear();
+            currentWin.sessionStorage.clear();
+            currentWin.document.cookie = '';
+            if (currentWin.location.pathname !== '/' || currentWin.location.search !== '') {
+              currentWin.history.replaceState({}, '', '/');
+            }
+            for (const k of Object.getOwnPropertyNames(currentWin)) {
+              if (!baselineWinKeys.has(k)) {
+                try {
+                  delete currentWin[k];
+                } catch {}
+              }
+            }
+          } catch {
+            currentWin = installFreshWindow();
+          }
+        });
+      }
+    }
+  }
+
+  // Track TestBed initialization per `globalThis` (so `--isolate` initializes TestBed in every isolated file!)
+  if (globalThis.__ngrsTestBedReady) return;
+  globalThis.__ngrsTestBedReady = true;
+
+  // 2. Load `@angular/localize/init` if installed
+  const localizeInit = resolveWorkspaceDep('@angular/localize/init', workspaceRoot);
+  if (localizeInit) {
+    try {
+      await import(pathToFileURL(localizeInit).href);
+    } catch {}
+  }
+
+  // 3. Load Zone.js if present (unless `zoneless: true`)
+  if (!options.zoneless && process.env.NGRS_ZONELESS !== '1') {
+    const zoneEntry = resolveWorkspaceDep('zone.js', workspaceRoot);
+    if (zoneEntry) {
+      await import(pathToFileURL(zoneEntry).href);
+      const zoneTesting = resolveWorkspaceDep('zone.js/testing', workspaceRoot);
+      if (zoneTesting) {
+        await import(pathToFileURL(zoneTesting).href);
+      }
+    }
+  }
+
+  // 4. Initialize 1:1 Angular `TestBed` + `TurboTestBed`
+  const ngCoreEntry = resolveWorkspaceDep('@angular/core', workspaceRoot);
+  const coreTestingEntry = resolveWorkspaceDep('@angular/core/testing', workspaceRoot);
+  const pbTestingEntry =
+    resolveWorkspaceDep('@angular/platform-browser/testing', workspaceRoot) ||
+    resolveWorkspaceDep('@angular/platform-browser-dynamic/testing', workspaceRoot);
+
+  if (ngCoreEntry && coreTestingEntry && pbTestingEntry) {
+    const wsCfg = discoverWorkspaceTestingConfig(workspaceRoot);
+    const providersFile = options.providersFile
+      ? path.resolve(workspaceRoot, options.providersFile)
+      : wsCfg.providersFile;
+    const teardown = options.teardown ?? wsCfg.teardown ?? true;
+    const commonEntry = resolveWorkspaceDep('@angular/common', workspaceRoot);
+
+    const [ngCore, coreTesting, pbTesting, ngCommon] = await Promise.all([
+      import(pathToFileURL(ngCoreEntry).href),
+      import(pathToFileURL(coreTestingEntry).href),
+      import(pathToFileURL(pbTestingEntry).href),
+      commonEntry ? import(pathToFileURL(commonEntry).href) : Promise.resolve(null),
+    ]);
+
+    let extraProviders = [];
+    if (providersFile && fs.existsSync(providersFile)) {
+      try {
+        const mod = await import(pathToFileURL(providersFile).href);
+        if (Array.isArray(mod?.default)) {
+          extraProviders = mod.default;
+        }
+      } catch {}
+    }
+
+    const testBed = coreTesting.getTestBed?.() || coreTesting.TestBed;
+    const TestingModule =
+      pbTesting.BrowserTestingModule || pbTesting.BrowserDynamicTestingModule;
+    const platformTesting =
+      pbTesting.platformBrowserTesting || pbTesting.platformBrowserDynamicTesting;
+
+    if (testBed && TestingModule && platformTesting) {
+      const beforeEachFn = bunTest?.beforeEach || globalThis.beforeEach;
+      const afterEachFn = bunTest?.afterEach || globalThis.afterEach;
+
+      if (typeof coreTesting.ɵgetCleanupHook === 'function') {
+        if (typeof beforeEachFn === 'function') beforeEachFn(coreTesting.ɵgetCleanupHook(false));
+        if (typeof afterEachFn === 'function') afterEachFn(coreTesting.ɵgetCleanupHook(true));
+      } else if (typeof afterEachFn === 'function') {
+        afterEachFn(() => {
+          try {
+            testBed.resetTestingModule();
+          } catch {}
+        });
+      }
+
+      const initModules = [TestingModule];
+      let NgrsTestProvidersModule = null;
+
+      if (
+        typeof ngCore.ɵɵdefineNgModule === 'function' &&
+        typeof ngCore.ɵɵdefineInjector === 'function'
+      ) {
+        const rendererProviders = [];
+        if (coreTesting.TestComponentRenderer && typeof ngCommon?.ɵgetDOM === 'function') {
+          const BaseRenderer = coreTesting.TestComponentRenderer;
+          class DynamicDOMTestComponentRenderer extends BaseRenderer {
+            insertRootElement(rootElId, tagName = 'div') {
+              this.removeAllRootElements();
+              const dom = ngCommon.ɵgetDOM();
+              const doc = dom.getDefaultDocument();
+              if (doc?.body) {
+                const rootElement = doc.createElement(tagName);
+                rootElement.setAttribute('id', rootElId);
+                doc.body.appendChild(rootElement);
+              }
+            }
+            removeAllRootElements() {
+              const dom = ngCommon.ɵgetDOM();
+              const doc = dom.getDefaultDocument();
+              if (doc && typeof doc.querySelectorAll === 'function') {
+                const oldRoots = doc.querySelectorAll('[id^=root]');
+                for (let i = 0; i < oldRoots.length; i++) {
+                  dom.remove(oldRoots[i]);
+                }
+              }
+            }
+          }
+          rendererProviders.push({
+            provide: BaseRenderer,
+            useClass: DynamicDOMTestComponentRenderer,
+          });
+        }
+
+        NgrsTestProvidersModule = class NgrsTestProvidersModule {};
+        NgrsTestProvidersModule.ɵfac = function NgrsTestProvidersModule_Factory(t) {
+          return new (t || NgrsTestProvidersModule)();
+        };
+        NgrsTestProvidersModule.ɵmod = ngCore.ɵɵdefineNgModule({ type: NgrsTestProvidersModule });
+        NgrsTestProvidersModule.ɵinj = ngCore.ɵɵdefineInjector({
+          providers: [
+            ...(typeof globalThis.Zone !== 'undefined' &&
+            typeof ngCore.provideZoneChangeDetection === 'function'
+              ? [ngCore.provideZoneChangeDetection()]
+              : []),
+            ...extraProviders,
+            ...rendererProviders,
+          ],
+        });
+        initModules.push(NgrsTestProvidersModule);
+      }
+
+      const ngrsInitOptions = {
+        errorOnUnknownElements: true,
+        errorOnUnknownProperties: true,
+        ...(teardown === false ? { teardown: { destroyAfterEach: false } } : {}),
+      };
+
+      const originalInit = testBed.initTestEnvironment.bind(testBed);
+      try {
+        testBed.resetTestEnvironment?.();
+      } catch {}
+      originalInit(initModules, platformTesting(), ngrsInitOptions);
+
+      // Install Turbo TestBed runtime optimizer (reflection cache, graph memoization, TView reuse)
+      installTurboTestBed({ ngCore, coreTesting });
+
+      // Cooperative re-init if user setup files call `TestBed.initTestEnvironment(...)` again
+      testBed.initTestEnvironment = (ngModule, platform, userOpts) => {
+        try {
+          testBed.resetTestEnvironment();
+        } catch {}
+        const modules = Array.isArray(ngModule) ? [...ngModule] : [ngModule];
+        if (NgrsTestProvidersModule && !modules.includes(NgrsTestProvidersModule)) {
+          modules.push(NgrsTestProvidersModule);
+        }
+        const res = originalInit(modules, platform, { ...ngrsInitOptions, ...(userOpts || {}) });
+        installTurboTestBed({ ngCore, coreTesting });
+        return res;
+      };
+    }
+  }
+}

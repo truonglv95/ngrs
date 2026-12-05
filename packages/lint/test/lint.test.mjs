@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { formatLintReport, lintAngularProject } from '../src/index.mjs';
+import { formatLintReport, lintAngularProject, runLintTarget } from '../src/index.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -65,6 +65,30 @@ export class HeroComponent {
     assert.ok(initialReport.warningCount >= 2); // OnPush + empty ngOnInit
     const formatted = formatLintReport(initialReport, 'stylish');
     assert.equal(formatted.includes('@angular-eslint/template/alt-text'), true);
+
+    // Verify SARIF 2.1.0 format + quiet mode + runLintTarget with legacy `lintFilePatterns`
+    const sarifParsed = JSON.parse(formatLintReport(initialReport, 'sarif'));
+    assert.equal(sarifParsed.version, '2.1.0');
+    assert.equal(sarifParsed.runs[0].tool.driver.name, '@ngrs/lint');
+    assert.ok(sarifParsed.runs[0].results.length >= 1);
+
+    const quietReport = lintAngularProject({ workspaceRoot: tmpDir, quiet: true });
+    assert.equal(quietReport.warningCount, 0);
+    assert.ok(quietReport.errorCount >= 1);
+
+    const outSarifFile = path.join(tmpDir, 'reports/lint.sarif');
+    const targetRes = await runLintTarget(
+      {
+        lintFilePatterns: ['src/**/*.ts', 'src/**/*.html'],
+        format: 'sarif',
+        outputFile: 'reports/lint.sarif',
+        silent: true,
+      },
+      { workspaceRoot: tmpDir },
+    );
+    assert.equal(targetRes.success, false);
+    const diskSarif = JSON.parse(await fs.readFile(outSarifFile, 'utf8'));
+    assert.equal(diskSarif.version, '2.1.0');
 
     const fixedReport = lintAngularProject({ workspaceRoot: tmpDir, fix: true });
     assert.ok(fixedReport.fixedFiles.length >= 1);

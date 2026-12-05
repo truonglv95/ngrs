@@ -39,7 +39,11 @@ export async function initWorkspaceWithNgrsBuild(options = {}) {
   }
 
   const rawText = await fs.readFile(workspaceFile, 'utf8');
-  const result = migrateWorkspaceJsoncText(rawText, { project: options.project });
+  const result = migrateWorkspaceJsoncText(rawText, {
+    project: options.project,
+    bun: Boolean(options.bun),
+    lint: Boolean(options.lint),
+  });
 
   if (result.changed && !options.dryRun) {
     await fs.writeFile(workspaceFile, result.updatedText, 'utf8');
@@ -49,7 +53,10 @@ export async function initWorkspaceWithNgrsBuild(options = {}) {
   let packageJsonUpdated = false;
   try {
     const rawPkg = await fs.readFile(pkgFile, 'utf8');
-    const pkgRes = migratePackageJsonForHappyDom(rawPkg);
+    const pkgRes = migratePackageJsonForHappyDom(rawPkg, {
+      bun: Boolean(options.bun),
+      lint: Boolean(options.lint),
+    });
     if (pkgRes.changed) {
       packageJsonUpdated = true;
       if (!options.dryRun) {

@@ -920,6 +920,7 @@ export function normalizeApplicationOptions(
     preserveSymlinks:
       rawOptions.preserveSymlinks ?? process.execArgv.includes('--preserve-symlinks'),
     extractLicenses: Boolean(rawOptions.extractLicenses ?? true),
+    bundler: rawOptions.bundler ?? process.env.NGRS_BUNDLER ?? 'auto',
     fast:
       rawOptions.fast !== undefined
         ? Boolean(rawOptions.fast)

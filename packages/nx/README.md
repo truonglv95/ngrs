@@ -40,13 +40,21 @@ While preserving JSONC comments and existing `jsdom` or `happy-dom` setups:
 - Registers `@ngrs/nx/plugin` (`createNodesV2`) in `nx.json` for automatic `cache: true` and `outputs` inference.
 - Migrates `nx.json` `targetDefaults` and all Angular `apps/**/project.json` + `libs/**/project.json` targets (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test`, `extract-i18n`, `package`) with `{projectRoot}`, `{workspaceRoot}`, and `{projectName}` token support.
 
-### Optional Generator Flags
+### Optional Generator Flags & Workspace Scaffolding
 
 ```bash
 npx nx g @ngrs/nx:init --project my-app      # Migrate a single Nx project
-npx nx g @ngrs/nx:init --migrate-karma       # Migrate Karma targets to @ngrs/nx:unit-test (Vitest)
-npx nx g @ngrs/nx:init --migrate-jest        # Migrate Jest targets to @ngrs/nx:unit-test (Vitest)
+npx nx g @ngrs/nx:init --migrate-karma       # Migrate Karma targets to @ngrs/nx:unit-test
+npx nx g @ngrs/nx:init --migrate-jest        # Migrate Jest targets to @ngrs/nx:unit-test
+npx nx g @ngrs/nx:init --migrate-lint        # Migrate ESLint targets to @ngrs/lint:lint
+npx nx g @ngrs/nx:init --bun                 # Configure Bun bundler & test runner (@ngrs/bun)
 npx nx g @ngrs/nx:init --no-plugin           # Skip adding @ngrs/nx/plugin to nx.json
+
+# Scaffold new Nx Angular applications, libraries, and Native Federation MFEs
+npx nx g @ngrs/nx:application shop --ssr --style scss --bun
+npx nx g @ngrs/nx:library shared-ui --buildable
+npx nx g @ngrs/nx:host shell --remotes orders,billing
+npx nx g @ngrs/nx:remote checkout --host shell --port 4203
 ```
 
 ---
@@ -77,8 +85,11 @@ npx nx g @ngrs/nx:init --no-plugin           # Skip adding @ngrs/nx/plugin to nx
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Angular CLI builders (`ng add @ngrs/build`)
+- [`@ngrs/bun`](https://www.npmjs.com/package/@ngrs/bun) — Native Bun bundler, parallel `bun test` runner & `Bun.serve` SSR
 - [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Vite 8 & Vitest plugins
+- [`@ngrs/language-server`](https://www.npmjs.com/package/@ngrs/language-server) — 100% Rust Angular Language Server (`ngrs-lsp`)
+- [`@ngrs/lint`](https://www.npmjs.com/package/@ngrs/lint) — Native Rust Angular template & TypeScript linter
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 
 Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)

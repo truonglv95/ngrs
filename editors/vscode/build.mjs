@@ -3,7 +3,9 @@ import { rolldown } from 'rolldown';
 const bundle = await rolldown({
   input: './src/extension.mjs',
   platform: 'node',
-  external: ['vscode', 'vscode-languageclient/node'],
+  // Bundle `vscode-languageclient/node` directly into `dist/extension.cjs` so the `.vsix`
+  // built with `vsce package --no-dependencies` runs standalone with zero missing runtime deps!
+  external: ['vscode'],
 });
 
 await bundle.write({

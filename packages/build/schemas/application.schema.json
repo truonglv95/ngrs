@@ -268,6 +268,12 @@
       "default": false,
       "description": "Enable tsrs fast mode (lazy .d.ts member parsing/binding + FENNEL locality checker scheduling + full multi-core checkers). Overridable via NGRS_FAST=1."
     },
+    "bundler": {
+      "type": "string",
+      "enum": ["auto", "rolldown", "bun"],
+      "default": "auto",
+      "description": "JavaScript bundler backend ('rolldown' default, 'bun' uses native Bun.build() when running under Bun)."
+    },
     "checkers": {
       "type": "integer",
       "minimum": 1,

@@ -60,6 +60,24 @@ Run tests with:
 npx vitest run
 ```
 
+### Turbo `TestBed` & Zero-JIT `shallowComponent()`
+
+`@ngrs/vite/testing` automatically installs **Turbo `TestBed`** (`2.3×–2.6×` faster NgModule & Standalone `TestBed` execution via zero-`eval` `TurboCompilerFacade`, WeakMap reflection caching, static dependency graph memoization, and NgModule `TView` preservation) plus the `shallowComponent()` helper (**7.6× faster** than `TestBed.overrideComponent` with zero `@angular/compiler` JIT):
+
+```ts
+import { TestBed } from '@angular/core/testing';
+import { shallowComponent } from '@ngrs/vite/testing';
+import { DashboardComponent } from './dashboard.component';
+
+it('renders DashboardComponent shallowly without JIT recompilation', () => {
+  shallowComponent(DashboardComponent, {
+    replace: [[HeavyChartComponent, StubChartComponent]],
+  });
+  const fixture = TestBed.createComponent(DashboardComponent);
+  fixture.detectChanges();
+});
+```
+
 ---
 
 ## Key Features
@@ -100,8 +118,11 @@ export default {
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Drop-in `@angular/build` replacement for Angular CLI (`ng add @ngrs/build`)
+- [`@ngrs/bun`](https://www.npmjs.com/package/@ngrs/bun) — Native Bun bundler, isolated parallel `bun test` runner & `Bun.serve` SSR
 - [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin & executors (`npx nx add @ngrs/nx`)
+- [`@ngrs/language-server`](https://www.npmjs.com/package/@ngrs/language-server) — 100% Rust Angular Language Server (`ngrs-lsp`)
+- [`@ngrs/lint`](https://www.npmjs.com/package/@ngrs/lint) — Native Rust Angular template & TypeScript linter
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 
 Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)

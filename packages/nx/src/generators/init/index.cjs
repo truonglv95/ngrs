@@ -103,12 +103,37 @@ function migrateProjectJsonText(rawText, defaultProjectName, requestedProject, o
       if (!nextExecutor && options.migrateJest && current === '@nx/jest:jest' && hasAngularSibling) {
         nextExecutor = '@ngrs/nx:unit-test';
       }
+      if (
+        !nextExecutor &&
+        options.migrateLint &&
+        (current === '@nx/eslint:lint' || current === '@angular-eslint/builder:lint') &&
+        hasAngularSibling
+      ) {
+        nextExecutor = '@ngrs/lint:lint';
+      }
       if (!nextExecutor) continue;
 
       const edits = modify(updatedText, [sectionKey, targetName, propKey], nextExecutor, {
         formattingOptions: { tabSize: 2, insertSpaces: true },
       });
       updatedText = applyEdits(updatedText, edits);
+      if (options.bun) {
+        if (nextExecutor === '@ngrs/nx:application') {
+          updatedText = applyEdits(
+            updatedText,
+            modify(updatedText, [sectionKey, targetName, 'options', 'bundler'], 'bun', {
+              formattingOptions: { tabSize: 2, insertSpaces: true },
+            }),
+          );
+        } else if (nextExecutor === '@ngrs/nx:unit-test') {
+          updatedText = applyEdits(
+            updatedText,
+            modify(updatedText, [sectionKey, targetName, 'options', 'runner'], 'bun', {
+              formattingOptions: { tabSize: 2, insertSpaces: true },
+            }),
+          );
+        }
+      }
       updates.push({
         project: projectName,
         target: targetName,

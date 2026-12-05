@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/darwin-arm64",
-  "version": "0.3.20",
+  "version": "0.3.21",
   "description": "Prebuilt native Rust Angular compiler binary for ngrs (darwin-arm64)",
   "os": [
     "darwin"

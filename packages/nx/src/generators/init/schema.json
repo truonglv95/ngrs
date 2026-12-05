@@ -24,6 +24,16 @@
       "default": false,
       "description": "Also migrate '@nx/jest:jest' targets on Angular projects to '@ngrs/nx:unit-test'."
     },
+    "migrateLint": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also migrate '@nx/eslint:lint' and '@angular-eslint/builder:lint' targets on Angular projects to '@ngrs/lint:lint'."
+    },
+    "bun": {
+      "type": "boolean",
+      "default": false,
+      "description": "Configure Angular build targets with bundler:'bun' and test targets with runner:'bun'."
+    },
     "skipInstall": {
       "type": "boolean",
       "default": false,

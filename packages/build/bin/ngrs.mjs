@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { generateAngularArtifact } from '../src/generate.mjs';
 import { createNewAngularWorkspace } from '../src/new-workspace.mjs';
 
@@ -29,13 +30,13 @@ const HELP_TEXT = `\
 ngrs v${pkgJson.version} — Native Rust Angular Compiler, Language Server, Linter, Codemod & Application Builder CLI
 
 USAGE:
-  ngrs new <project-name> [--ssr] [--zoneless] [--style css|scss] [--skip-install]
+  ngrs new <project-name> [--bun] [--ssr] [--zoneless] [--style css|scss] [--skip-install]
   ngrs init [project] [--dry-run]
   ngrs build [project] [options]
   ngrs serve [project] [options]
   ngrs test [project] [options]
   ngrs generate|g <component|service|pipe|directive|guard|interceptor> <name> [options]
-  ngrs lint [-p <tsconfig.json>] [--fix] [--format stylish|json] [--max-warnings <n>]
+  ngrs lint [project] [-p <tsconfig.json>] [--fix] [--quiet] [--format stylish|json|sarif] [--max-warnings <n>]
   ngrs migrate <signal-inputs|signal-queries|inject|control-flow|self-closing-tags|all> [--dry-run]
   ngrs lsp [--stdio]
   ngrs compile [-p <tsconfig.json>]
@@ -66,20 +67,105 @@ function runLspCommand() {
   return napi.runLspStdio();
 }
 
+function resolveLintWorkspaceTarget(workspaceRoot, requestedProject) {
+  for (const cfgName of ['angular.json', 'workspace.json']) {
+    const cfgPath = path.join(workspaceRoot, cfgName);
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const parsed = parseJsonc(fs.readFileSync(cfgPath, 'utf8'), [], { allowTrailingComma: true });
+      const projects = parsed?.projects || {};
+      const names = Object.keys(projects);
+      const chosenName =
+        requestedProject && projects[requestedProject]
+          ? requestedProject
+          : !requestedProject && names.length > 0
+            ? parsed.defaultProject && projects[parsed.defaultProject]
+              ? parsed.defaultProject
+              : names[0]
+            : null;
+      if (!chosenName) continue;
+      const proj = projects[chosenName];
+      const lintOpts = proj?.architect?.lint?.options || proj?.targets?.lint?.options || {};
+      let tsConfig = lintOpts.tsConfig || lintOpts.project;
+      if (!tsConfig && typeof proj?.root === 'string') {
+        for (const cand of ['tsconfig.app.json', 'tsconfig.lib.json', 'tsconfig.json']) {
+          const rel = proj.root ? path.posix.join(proj.root, cand) : cand;
+          if (fs.existsSync(path.resolve(workspaceRoot, rel))) {
+            tsConfig = rel;
+            break;
+          }
+        }
+      }
+      return { tsConfig, lintOpts };
+    } catch {}
+  }
+  return null;
+}
+
+function formatCliSarif(report) {
+  const seenRules = new Map();
+  for (const d of report.diagnostics || []) {
+    if (d.rule && !seenRules.has(d.rule)) {
+      seenRules.set(d.rule, { id: d.rule, shortDescription: { text: d.rule } });
+    }
+  }
+  return JSON.stringify(
+    {
+      $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+      version: '2.1.0',
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: '@ngrs/lint',
+              version: pkgJson.version,
+              informationUri: 'https://github.com/truonglv95/ngrs',
+              rules: [...seenRules.values()],
+            },
+          },
+          results: (report.diagnostics || []).map((d) => ({
+            ruleId: d.rule || 'ngrs/lint',
+            level: String(d.severity).toLowerCase() === 'error' ? 'error' : 'warning',
+            message: { text: d.message || '' },
+            locations: [
+              {
+                physicalLocation: {
+                  artifactLocation: { uri: String(d.file || '').replace(/\\/g, '/') },
+                  region: {
+                    startLine: Math.max(1, Number(d.line || 1)),
+                    startColumn: Math.max(1, Number(d.column || 1)),
+                  },
+                },
+              },
+            ],
+          })),
+        },
+      ],
+    },
+    null,
+    2,
+  );
+}
+
 function runLintCommand(argv) {
   const napi = localRequire('@ngrs/compiler');
   if (typeof napi.lintProject !== 'function') {
     console.error('error: @ngrs/compiler does not expose lintProject(). Rebuild or update @ngrs/compiler.');
     return 1;
   }
+  const workspaceRoot = process.cwd();
   const opts = {
-    workspaceRoot: process.cwd(),
+    workspaceRoot,
     project: undefined,
     fix: false,
     maxWarnings: undefined,
     rules: {},
   };
+  let positionalProject = '';
+  let quiet = false;
+  let outputFile = '';
   let format = 'stylish';
+
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') {
@@ -87,10 +173,14 @@ function runLintCommand(argv) {
       return 0;
     } else if (a === '--fix') {
       opts.fix = true;
+    } else if (a === '--quiet') {
+      quiet = true;
     } else if ((a === '-p' || a === '--project') && i + 1 < argv.length) {
       opts.project = argv[++i];
     } else if (a === '--format' && i + 1 < argv.length) {
       format = argv[++i];
+    } else if ((a === '-o' || a === '--output-file') && i + 1 < argv.length) {
+      outputFile = argv[++i];
     } else if (a === '--max-warnings' && i + 1 < argv.length) {
       opts.maxWarnings = Number(argv[++i]);
     } else if (a === '--rule' && i + 1 < argv.length) {
@@ -99,30 +189,76 @@ function runLintCommand(argv) {
       if (eq !== -1) {
         opts.rules[raw.slice(0, eq).trim()] = raw.slice(eq + 1).trim();
       }
+    } else if (!a.startsWith('-') && !positionalProject) {
+      positionalProject = a;
     }
   }
-  const report = napi.lintProject(opts);
+
+  if (!opts.project) {
+    if (
+      positionalProject &&
+      (positionalProject.endsWith('.json') || fs.existsSync(path.resolve(workspaceRoot, positionalProject, 'tsconfig.json')))
+    ) {
+      opts.project = positionalProject;
+    } else {
+      const wsLint = resolveLintWorkspaceTarget(workspaceRoot, positionalProject || undefined);
+      if (wsLint) {
+        if (wsLint.tsConfig) opts.project = wsLint.tsConfig;
+        if (opts.maxWarnings === undefined && typeof wsLint.lintOpts?.maxWarnings === 'number') {
+          opts.maxWarnings = wsLint.lintOpts.maxWarnings;
+        }
+        if (wsLint.lintOpts?.rules && typeof wsLint.lintOpts.rules === 'object') {
+          opts.rules = { ...wsLint.lintOpts.rules, ...opts.rules };
+        }
+        if (!quiet && wsLint.lintOpts?.quiet) quiet = true;
+        if (!outputFile && wsLint.lintOpts?.outputFile) outputFile = wsLint.lintOpts.outputFile;
+        if (format === 'stylish' && wsLint.lintOpts?.format) format = wsLint.lintOpts.format;
+      }
+    }
+  }
+
+  let report = napi.lintProject(opts);
+  if (quiet) {
+    report = {
+      ...report,
+      diagnostics: (report.diagnostics || []).filter(
+        (d) => String(d.severity).toLowerCase() === 'error',
+      ),
+      warningCount: 0,
+    };
+  }
+
+  let outText = '';
   if (format === 'json') {
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    outText = JSON.stringify(report, null, 2);
+  } else if (format === 'sarif') {
+    outText = formatCliSarif(report);
   } else {
+    const lines = [];
     let curFile = '';
     for (const d of report.diagnostics || []) {
       if (d.file !== curFile) {
-        if (curFile) process.stdout.write('\n');
-        process.stdout.write(`${d.file}\n`);
+        if (curFile) lines.push('');
+        lines.push(d.file);
         curFile = d.file;
       }
-      process.stdout.write(
-        `  ${d.line}:${d.column}  ${String(d.severity).padEnd(7)}  ${d.message}  ${d.rule}\n`,
-      );
+      lines.push(`  ${d.line}:${d.column}  ${String(d.severity).padEnd(7)}  ${d.message}  ${d.rule}`);
     }
     if (report.fixedFiles?.length) {
-      process.stdout.write(`\nFixed ${report.fixedFiles.length} file(s) automatically.\n`);
+      lines.push(`\nFixed ${report.fixedFiles.length} file(s) automatically.`);
     }
-    process.stdout.write(
-      `\nChecked ${report.checkedFiles} file(s): ${report.errorCount} error(s), ${report.warningCount} warning(s).\n`,
+    lines.push(
+      `\nChecked ${report.checkedFiles} file(s): ${report.errorCount} error(s), ${report.warningCount} warning(s).`,
     );
+    outText = lines.join('\n');
   }
+
+  if (outputFile) {
+    const absOut = path.resolve(workspaceRoot, outputFile);
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.writeFileSync(absOut, `${outText}\n`, 'utf8');
+  }
+  process.stdout.write(`${outText}\n`);
   if (report.errorCount > 0) return 1;
   if (typeof opts.maxWarnings === 'number' && report.warningCount > opts.maxWarnings) return 1;
   return 0;
@@ -397,6 +533,7 @@ async function main() {
     let prefix = 'app';
     let ssr = false;
     let zoneless = false;
+    let bun = false;
     let skipInstall = false;
     let skipGit = false;
     let dryRun = false;
@@ -407,6 +544,7 @@ async function main() {
         process.stdout.write(HELP_TEXT);
         return 0;
       } else if (a === '--ssr') ssr = true;
+      else if (a === '--bun') bun = true;
       else if (a === '--zoneless' || a === '--experimental-zoneless') zoneless = true;
       else if (a === '--skip-install') skipInstall = true;
       else if (a === '--skip-git' || a === '-g') skipGit = true;
@@ -424,6 +562,7 @@ async function main() {
       prefix,
       ssr,
       zoneless,
+      bun,
       skipInstall,
       skipGit,
       dryRun,

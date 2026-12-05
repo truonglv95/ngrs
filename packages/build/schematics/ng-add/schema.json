@@ -3,11 +3,21 @@
   "$id": "SchematicsNgrsBuildNgAdd",
   "title": "@ngrs/build ng-add Options Schema",
   "type": "object",
-  "description": "Configures an Angular workspace (angular.json) to use @ngrs/build for build, serve, and extract-i18n targets.",
+  "description": "Configures an Angular workspace (angular.json) to use @ngrs/build for build, serve, unit-test, ng-packagr, and optional lint/Bun targets.",
   "properties": {
     "project": {
       "type": "string",
       "description": "Name of a specific project in angular.json to configure. Defaults to all compatible projects in the workspace."
+    },
+    "bun": {
+      "type": "boolean",
+      "default": false,
+      "description": "Configure build targets with bundler:'bun' and test targets with runner:'bun', adding @ngrs/bun to devDependencies."
+    },
+    "lint": {
+      "type": "boolean",
+      "default": false,
+      "description": "Migrate @angular-eslint/builder:lint targets to @ngrs/lint:lint and add @ngrs/lint to devDependencies."
     }
   },
   "additionalProperties": false

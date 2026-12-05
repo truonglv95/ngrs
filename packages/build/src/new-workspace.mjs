@@ -35,6 +35,7 @@ export async function createNewAngularWorkspace({
   prefix = 'app',
   ssr = false,
   zoneless = false,
+  bun = false,
   skipInstall = false,
   skipGit = false,
   dryRun = false,
@@ -84,6 +85,7 @@ export async function createNewAngularWorkspace({
     },
     devDependencies: {
       '@ngrs/build': ngrsVer,
+      ...(bun ? { '@ngrs/bun': ngrsVer } : {}),
       '@ngrs/compiler': ngrsVer,
       '@ngrs/language-server': ngrsVer,
       '@ngrs/lint': ngrsVer,
@@ -99,7 +101,7 @@ export async function createNewAngularWorkspace({
     $schema: './node_modules/@angular/cli/lib/config/schema.json',
     version: 1,
     cli: {
-      packageManager: 'npm',
+      packageManager: bun ? 'bun' : 'npm',
     },
     newProjectRoot: 'projects',
     projects: {
@@ -119,6 +121,7 @@ export async function createNewAngularWorkspace({
             builder: '@ngrs/build:application',
             options: {
               outputPath: `dist/${projectName}`,
+              ...(bun ? { bundler: 'bun' } : {}),
               index: 'src/index.html',
               browser: 'src/main.ts',
               polyfills: zoneless ? [] : ['zone.js'],
@@ -162,6 +165,7 @@ export async function createNewAngularWorkspace({
           test: {
             builder: '@ngrs/build:unit-test',
             options: {
+              ...(bun ? { runner: 'bun' } : {}),
               tsConfig: 'tsconfig.spec.json',
             },
           },
@@ -314,10 +318,11 @@ export async function createNewAngularWorkspace({
     }
     if (!skipInstall) {
       const isWin = process.platform === 'win32';
-      spawnSync(isWin ? 'npm.cmd' : 'npm', ['install'], {
+      const pmCmd = bun ? 'bun' : isWin ? 'npm.cmd' : 'npm';
+      spawnSync(pmCmd, ['install'], {
         cwd: targetDir,
         stdio: 'inherit',
-        shell: isWin,
+        shell: isWin && !bun,
       });
     }
   }

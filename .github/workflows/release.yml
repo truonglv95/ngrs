@@ -137,7 +137,7 @@ jobs:
         run: node scripts/verify-cleanroom-pack.mjs
 
   publish:
-    name: Publish all 15 @ngrs/* packages to npmjs & VSIX to GitHub Release
+    name: Publish all 16 @ngrs/* packages to npmjs & VSIX to GitHub Release
     needs: [build-napi, smoke-test]
     runs-on: ubuntu-latest
     steps:
@@ -185,7 +185,7 @@ jobs:
       - name: Build & Package VS Code Extension (.vsix)
         working-directory: editors/vscode
         run: |
-          npm ci || npm install
+          NPM_CONFIG_WORKSPACES=false npm install --no-package-lock --no-audit --no-fund
           npm run build
           npx --yes @vscode/vsce package --no-dependencies -o ngrs-angular-vscode.vsix
 

@@ -8,6 +8,7 @@
     "importPath": { "type": "string" },
     "buildable": { "type": "boolean", "default": true },
     "publishable": { "type": "boolean", "default": false },
+    "bun": { "type": "boolean", "default": false, "description": "Configure Bun test runner (@ngrs/bun) for the library." },
     "prefix": { "type": "string", "default": "lib" }
   },
   "required": ["name"]

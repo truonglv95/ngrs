@@ -35,9 +35,14 @@ ng extract-i18n
 Or invoke the built-in `ngrs` CLI directly:
 
 ```bash
+npx ngrs new my-app --ssr --zoneless --style scss --bun
+npx ngrs g component features/orders
 npx ngrs build
 npx ngrs serve
 npx ngrs test
+npx ngrs lint --fix
+npx ngrs migrate all --dry-run
+npx ngrs lsp --stdio
 ```
 
 ---
@@ -97,21 +102,24 @@ Configure in `angular.json` under `architect.build.options` or `architect.serve.
 
 ## Supported Builders
 
-- `@ngrs/build:application` — Production & development builds (direct native Rust Rolldown + Oxc + LightningCSS, SSR, SSG `prerender`, PWA `serviceWorker`, multi-locale `localize`, `webWorkerTsConfig`)
+- `@ngrs/build:application` — Production & development builds (Vite 8 Rolldown + Oxc + LightningCSS or `"bundler": "bun"`, `@angular/ssr` manifests, dynamic `getPrerenderParams` + `appShell`, Google/Adobe Fonts CSS inlining, PWA `serviceWorker`, `.xlf`/`.xlf2`/`.xmb`/`.json`/`.arb` `localize`, `webWorkerTsConfig`)
 - `@ngrs/build:browser-esbuild` / `@ngrs/build:browser` — Legacy builder aliases
-- `@ngrs/build:dev-server` — Vite 8 dev-server with in-memory Rolldown app bundling, Component HMR, proxy, SSL, and live diagnostics
-- `@ngrs/build:ng-packagr` — APF Angular library builder (`ng-package.json` + secondary entry points + `.d.ts` + FESM2022)
-- `@ngrs/build:unit-test` — Vitest + `happy-dom` / `jsdom` runner with V8 coverage
-- `@ngrs/build:extract-i18n` — Native Rust XLIFF / XLIFF2 / XMB / JSON extractor
+- `@ngrs/build:dev-server` — Vite 8 dev-server with in-memory Rolldown app bundling, Live Dev-Server SSR, Component HMR, proxy, SSL, and live diagnostics
+- `@ngrs/build:ng-packagr` — APF Angular library builder (`ng-package.json` + secondary entry points + `--watch` + `.d.ts` + FESM2022)
+- `@ngrs/build:unit-test` — Vitest (`happy-dom`, `jsdom`, or Browser Mode) & Bun (`"runner": "bun"` `--parallel --isolate`) with **Turbo `TestBed`** (`2.2×–10.9×` faster `TestBed` + `shallowComponent()`) and V8 coverage
+- `@ngrs/build:extract-i18n` — Native Rust XLIFF / XLIFF2 / XMB / JSON / ARB extractor
 
 ---
 
 ## Ecosystem
 
 - [`@ngrs/build`](https://www.npmjs.com/package/@ngrs/build) — Angular CLI builders & `ngrs` CLI
+- [`@ngrs/bun`](https://www.npmjs.com/package/@ngrs/bun) — Native Bun bundler, parallel `bun test` runner & `Bun.serve` SSR
 - [`@ngrs/module-federation`](https://www.npmjs.com/package/@ngrs/module-federation) — Zero-Webpack Native Federation (ESM + Import Maps) Micro Frontends for Angular CLI & Nx
 - [`@ngrs/nx`](https://www.npmjs.com/package/@ngrs/nx) — First-class Nx monorepo plugin, executors & generators
 - [`@ngrs/vite`](https://www.npmjs.com/package/@ngrs/vite) — Standalone Vite 8 & Vitest plugins
+- [`@ngrs/language-server`](https://www.npmjs.com/package/@ngrs/language-server) — 100% Rust Angular Language Server (`ngrs-lsp`)
+- [`@ngrs/lint`](https://www.npmjs.com/package/@ngrs/lint) — Native Rust Angular template & TypeScript linter
 - [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) — Native Rust N-API compiler, Ivy linker & Sass bindings
 
 Full documentation & benchmarks: [github.com/truonglv95/ngrs](https://github.com/truonglv95/ngrs)
