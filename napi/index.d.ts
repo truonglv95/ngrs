@@ -107,6 +107,11 @@ export declare class NgrsProgram {
   /** Clears all in-memory resource overrides registered via [`Self::set_resource_overrides`]. */
   clearResourceOverrides(): void
   /**
+   * Returns `true` when this [`NgrsProgram`] instance satisfied its initial open directly from
+   * `.angular/cache/ngrs-cache.bin` without running cold TypeScript/Angular compilation.
+   */
+  isRestoredFromDiskCache(): boolean
+  /**
    * Returns the ESM HMR metadata update module (`export default function ...`) for `hmr_id`
    * (accepting either the URL-encoded or decoded `file@ClassName` component ID) when `hmr` is
    * enabled.
@@ -172,6 +177,31 @@ export declare function compileSassWithDeps(filePath: string, loadPaths?: Array<
  * (`ɵɵdefineComponent` or `ɵɵngDeclareComponent` in `"partial"` mode).
  */
 export declare function compileTemplate(template: string, componentName: string, selector: string, options?: TemplateOptions | undefined | null): TemplateCompileResult
+
+/** Key-value pair written in a batch to `.angular/cache/ngrs-cache.bin`. */
+export interface DiskCacheEntry {
+  key: string
+  value: string
+}
+
+/** Reads a UTF-8 entry from the single-file `.angular/cache/ngrs-cache.bin` store. */
+export declare function diskCacheGet(dirOrRoot: string, namespace: string, key: string): string | null
+
+/** Writes a UTF-8 entry to the single-file `.angular/cache/ngrs-cache.bin` store. */
+export declare function diskCacheSet(dirOrRoot: string, namespace: string, key: string, value: string): void
+
+/** Writes multiple UTF-8 entries in one atomic append operation to `.angular/cache/ngrs-cache.bin`. */
+export declare function diskCacheSetBatch(dirOrRoot: string, namespace: string, entries: Array<DiskCacheEntry>): void
+
+/** Returns the resolved file path, entry count, and on-disk byte size of `ngrs-cache.bin`. */
+export declare function diskCacheStats(dirOrRoot: string): DiskCacheStats
+
+/** Inspection statistics for a workspace's single-file `.angular/cache/ngrs-cache.bin` store. */
+export interface DiskCacheStats {
+  filePath: string
+  entryCount: number
+  fileSizeBytes: number
+}
 
 /** Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file. */
 export interface EmittedFile {
@@ -385,6 +415,7 @@ export interface NgrsProgramOptions {
   checkers?: number
   maxMemory?: string
   fast?: boolean
+  useDefineForClassFields?: boolean
 }
 
 /** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */
@@ -471,6 +502,7 @@ export interface TransformOptions {
   strictTemplates?: boolean
   additionalFiles?: Array<VirtualFile>
   enableCssVarNamespacing?: boolean
+  useDefineForClassFields?: boolean
 }
 
 /** Returns the `ngrs_napi` crate version. */

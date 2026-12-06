@@ -5,7 +5,11 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const localRequire = createRequire(import.meta.url);
-const { inlineCriticalCss: nativeInlineCriticalCss } = localRequire('@ngrs/compiler');
+const {
+  inlineCriticalCss: nativeInlineCriticalCss,
+  diskCacheGet,
+  diskCacheSet,
+} = localRequire('@ngrs/compiler');
 
 const WOFF2_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -233,11 +237,10 @@ export async function inlineExternalFontsInHtml(html, options = {}) {
     }
 
     const cacheKey = createHash('sha256').update(parsedUrl.href).digest('hex');
-    const cacheFile = cacheDir ? path.join(cacheDir, `${cacheKey}.css`) : null;
     let fontCss = null;
 
-    if (cacheFile && fs.existsSync(cacheFile)) {
-      fontCss = await readFile(cacheFile, 'utf8').catch(() => null);
+    if (cacheDir && typeof diskCacheGet === 'function') {
+      fontCss = diskCacheGet(cacheDir, 'fonts', cacheKey) ?? null;
     }
 
     if (fontCss === null && typeof fetchFn === 'function') {
@@ -248,9 +251,10 @@ export async function inlineExternalFontsInHtml(html, options = {}) {
         });
         if (res.ok) {
           fontCss = await res.text();
-          if (cacheFile && fontCss) {
-            await mkdir(path.dirname(cacheFile), { recursive: true });
-            await writeFile(cacheFile, fontCss, 'utf8');
+          if (cacheDir && fontCss && typeof diskCacheSet === 'function') {
+            try {
+              diskCacheSet(cacheDir, 'fonts', cacheKey, fontCss);
+            } catch {}
           }
         } else {
           warnings.push(

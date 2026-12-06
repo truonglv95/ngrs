@@ -653,7 +653,7 @@ export async function* serveFederation(options = {}, context = {}) {
       }
       return undefined;
     },
-    resolveId(source) {
+    resolveId(source, importer) {
       const cleanSource = source.split('?')[0];
       const mappedUrl = activeImportMapUrls.get(cleanSource);
       if (mappedUrl) {
@@ -661,6 +661,16 @@ export async function* serveFederation(options = {}, context = {}) {
       }
       if (cleanSource.startsWith('/@ngrs/shared/') || cleanSource.startsWith(sharedUrlPrefix)) {
         return cleanSource;
+      }
+      if (cleanSource.startsWith('/@ngrs/_shared_')) {
+        return `${sharedUrlPrefix}${cleanSource.slice('/@ngrs/'.length)}`;
+      }
+      if (
+        importer &&
+        cleanSource.startsWith('./') &&
+        (importer.includes('/@ngrs/shared/') || importer.startsWith(sharedUrlPrefix))
+      ) {
+        return `${sharedUrlPrefix}${cleanSource.slice(2)}`;
       }
       return null;
     },
@@ -671,6 +681,8 @@ export async function* serveFederation(options = {}, context = {}) {
         fileName = cleanId.slice(sharedUrlPrefix.length);
       } else if (cleanId.startsWith('/@ngrs/shared/')) {
         fileName = cleanId.slice('/@ngrs/shared/'.length);
+      } else if (cleanId.startsWith('/@ngrs/_shared_')) {
+        fileName = cleanId.slice('/@ngrs/'.length);
       }
       if (fileName) {
         const code = await getSharedFileCode(fileName);

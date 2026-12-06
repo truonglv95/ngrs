@@ -9,6 +9,7 @@ import {
   linkAngularPackageFile,
   loadTsconfigPathMappings,
   resolveTsconfigPathAlias,
+  resolveTsconfigUseDefineForClassFields,
 } from './index.mjs';
 import {
   installTurboCompilerFacade,
@@ -21,7 +22,7 @@ export { installTurboCompilerFacade, installTurboTestBed, shallowComponent };
 const require = createRequire(import.meta.url);
 const napi = require('@ngrs/compiler');
 
-const { NgrsProgram, transformAngularFiles, compileSass } = napi;
+const { NgrsProgram, transformAngularFiles, compileSass, diskCacheGet, diskCacheSet } = napi;
 const COMPILER_VERSION = typeof napi.version === 'function' ? napi.version() : '0.3.20';
 
 const EXTERNAL_TEMPLATE_URL_RE = /\btemplateUrl\s*:\s*(['"`])([^'"`]+)\1/g;
@@ -44,6 +45,252 @@ const SPEC_HOOK_IDENTIFIERS = [
   'afterAll',
 ];
 
+function findBalancedCallEnd(code, openParenIdx) {
+  let depth = 0;
+  let i = openParenIdx;
+  const len = code.length;
+  while (i < len) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (code[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (quote === '`' && code[i] === '$' && code[i + 1] === '{') {
+          i += 2;
+          let tplDepth = 1;
+          while (i < len && tplDepth > 0) {
+            if (code[i] === '\\') {
+              i += 2;
+              continue;
+            }
+            if (code[i] === '{') tplDepth += 1;
+            else if (code[i] === '}') tplDepth -= 1;
+            i += 1;
+          }
+          continue;
+        }
+        if (code[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < len && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < len && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function rewriteStaticImportClauseToAwait(clause, specLiteral, uid) {
+  const trimmed = clause.trim();
+  if (!trimmed) {
+    return `await import(${specLiteral});`;
+  }
+  if (trimmed.startsWith('*')) {
+    const asMatch = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
+    if (asMatch) {
+      return `const ${asMatch[1]} = await import(${specLiteral});`;
+    }
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const body = trimmed
+      .slice(1, -1)
+      .replace(/\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/g, '$1: $2');
+    return `const { ${body} } = await import(${specLiteral});`;
+  }
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx === -1) {
+    return `const { default: ${trimmed} } = await import(${specLiteral});`;
+  }
+  const defIdent = trimmed.slice(0, commaIdx).trim();
+  const rest = trimmed.slice(commaIdx + 1).trim();
+  if (rest.startsWith('*')) {
+    const asMatch = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(rest);
+    if (asMatch) {
+      return `const ${asMatch[1]} = await import(${specLiteral}), ${defIdent} = ${asMatch[1]}.default;`;
+    }
+  }
+  if (rest.startsWith('{') && rest.endsWith('}')) {
+    const body = rest
+      .slice(1, -1)
+      .replace(/\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/g, '$1: $2');
+    const tmpVar = `__ngrsMod_${uid}`;
+    return `const ${tmpVar} = await import(${specLiteral}), ${defIdent} = ${tmpVar}.default, { ${body} } = ${tmpVar};`;
+  }
+  return `await import(${specLiteral});`;
+}
+
+/**
+ * Hoists top-level `vi.hoisted(...)` and `vi.mock(spec, factory)` / `jest.mock(spec, factory)` calls
+ * in `.spec.ts` files above static `import` statements (rewriting static imports into dynamic
+ * `await import(...)` bindings) so factory functions — including `async (importOriginal) => ...` —
+ * execute BEFORE the subject modules under test are evaluated!
+ */
+function hoistViMocksInSpecJs(filePath, code) {
+  if (
+    !SPEC_FILE_RE.test(filePath) ||
+    (!code.includes('vi.mock') && !code.includes('jest.mock'))
+  ) {
+    return code;
+  }
+
+  /** @type {Array<{ start: number, end: number, replacement: string }>} */
+  const extracted = [];
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let i = 0;
+  const len = code.length;
+
+  while (i < len) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        if (code[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (code[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < len && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < len && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      continue;
+    }
+
+    if (braceDepth === 0 && parenDepth === 0) {
+      const rest = code.slice(i);
+      const hoistedMatch =
+        /^(?:(?:const|let|var)\s+[^=;]+=\s*)?(?:vi|jest)\.hoisted\s*\(/.exec(rest);
+      if (hoistedMatch && (i === 0 || /[\s;{}]/.test(code[i - 1]))) {
+        const openIdx = i + hoistedMatch[0].length - 1;
+        const closeIdx = findBalancedCallEnd(code, openIdx);
+        if (closeIdx !== -1) {
+          let endIdx = closeIdx + 1;
+          while (endIdx < len && (code[endIdx] === ' ' || code[endIdx] === '\t')) endIdx += 1;
+          if (code[endIdx] === ';') endIdx += 1;
+          const rawStmt = code
+            .slice(i, closeIdx + 1)
+            .replace(/\b(?:vi|jest)\.hoisted\s*\(/, '((__fn) => __fn())(');
+          extracted.push({
+            start: i,
+            end: endIdx,
+            replacement: `${rawStmt};`,
+          });
+          i = endIdx;
+          continue;
+        }
+      }
+
+      const mockMatch = /^(?:await\s+)?(?:vi|jest)\.mock\s*\(/.exec(rest);
+      if (mockMatch && (i === 0 || /[\s;{}]/.test(code[i - 1]))) {
+        const openIdx = i + mockMatch[0].length - 1;
+        const closeIdx = findBalancedCallEnd(code, openIdx);
+        if (closeIdx !== -1) {
+          const innerArgs = code.slice(openIdx + 1, closeIdx);
+          let endIdx = closeIdx + 1;
+          while (endIdx < len && (code[endIdx] === ' ' || code[endIdx] === '\t')) endIdx += 1;
+          if (code[endIdx] === ';') endIdx += 1;
+          extracted.push({
+            start: i,
+            end: endIdx,
+            replacement: `await globalThis.__ngrsViMock(import.meta.dir, ${innerArgs});`,
+          });
+          i = endIdx;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+
+  if (extracted.length === 0 || !extracted.some((e) => e.replacement.includes('__ngrsViMock'))) {
+    return code;
+  }
+
+  let stripped = '';
+  let cursor = 0;
+  for (const item of extracted) {
+    stripped += code.slice(cursor, item.start);
+    cursor = item.end;
+  }
+  stripped += code.slice(cursor);
+
+  const runnerImports = [];
+  let uid = 0;
+  const STATIC_IMPORT_RE =
+    /(^|\n)\s*import\s+(?:([\s\S]*?)\s+from\s+)?(['"][^'"\n]+['"])\s*;?/g;
+  const bodyRewritten = stripped.replace(
+    STATIC_IMPORT_RE,
+    (_full, leadingNl, clause, specLit) => {
+      const rawSpec = specLit.slice(1, -1);
+      const stmt = rewriteStaticImportClauseToAwait(clause || '', specLit, uid++);
+      if (rawSpec === 'vitest' || rawSpec === 'bun:test') {
+        runnerImports.push(stmt);
+        return leadingNl;
+      }
+      return `${leadingNl}${stmt}`;
+    },
+  );
+
+  const hoistedBlock = extracted.map((e) => e.replacement).join('\n');
+  return `${runnerImports.join('\n')}\n${hoistedBlock}\n${bodyRewritten}`;
+}
+
 /**
  * Bun's `bun test` transpiler injects lexical C++ `bun:test` bindings (`it = [native code]`) into
  * `.spec.ts` files when those identifiers are undeclared, bypassing `globalThis.it` (`ProxyZone`
@@ -58,8 +305,9 @@ function injectSpecGlobalBindings(filePath, code) {
     );
     return !declRe.test(code);
   });
-  if (needed.length === 0) return code;
-  return `var { ${needed.join(', ')} } = globalThis; ${code}`;
+  const transformed = hoistViMocksInSpecJs(filePath, code);
+  if (needed.length === 0) return transformed;
+  return `var { ${needed.join(', ')} } = globalThis; ${transformed}`;
 }
 
 let registeredPlugin = false;
@@ -208,9 +456,11 @@ function inspectCompanionStatSigOnly(tsPath, tsSource) {
   return parts.join('|');
 }
 
-function computeTransformDiskCacheKey(filePath, source, additionalFiles) {
+function computeTransformDiskCacheKey(filePath, source, additionalFiles, useDefineForClassFields) {
   const h = createHash('sha256');
   h.update(COMPILER_VERSION);
+  h.update('\0');
+  h.update(useDefineForClassFields === false ? 'udfcf:0' : 'udfcf:1');
   h.update('\0');
   h.update(filePath);
   h.update('\0');
@@ -238,7 +488,6 @@ export function registerAngularBunTestPlugin(options = {}) {
   const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
   const linkerCacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
   const transformCacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-bun-test');
-  let ensuredTransformCacheDir = false;
 
   const useFullAot = Boolean(options.aot || process.env.NGRS_BUN_TEST_AOT === '1');
   const wsCfg = discoverWorkspaceTestingConfig(workspaceRoot);
@@ -254,15 +503,22 @@ export function registerAngularBunTestPlugin(options = {}) {
       : fs.existsSync(path.join(workspaceRoot, 'tsconfig.json'))
         ? 'tsconfig.json'
         : null);
-  const pathMappings = tsCand ? loadTsconfigPathMappings(path.resolve(workspaceRoot, tsCand)) : [];
+  const resolvedTsCand = tsCand ? path.resolve(workspaceRoot, tsCand) : null;
+  const pathMappings = resolvedTsCand ? loadTsconfigPathMappings(resolvedTsCand) : [];
+  const useDefineForClassFields =
+    typeof options.useDefineForClassFields === 'boolean'
+      ? options.useDefineForClassFields
+      : resolveTsconfigUseDefineForClassFields(resolvedTsCand, workspaceRoot);
+  globalThis.__ngrsBunPathMappings = pathMappings;
 
   let aotProgram = null;
-  if (useFullAot && tsCand) {
-    aotProgram = NgrsProgram.open(path.resolve(workspaceRoot, tsCand), {
+  if (useFullAot && resolvedTsCand) {
+    aotProgram = NgrsProgram.open(resolvedTsCand, {
       hmr: false,
       sourceMap: true,
       emitDts: false,
       supportTestBed: true,
+      ...(typeof useDefineForClassFields === 'boolean' ? { useDefineForClassFields } : {}),
       ...(sassIncludePaths.length > 0 ? { styleIncludePaths: sassIncludePaths } : {}),
     });
   }
@@ -270,6 +526,31 @@ export function registerAngularBunTestPlugin(options = {}) {
   globalThis.Bun.plugin({
     name: 'ngrs-angular-bun-test',
     setup(build) {
+      build.onResolve({ filter: /^vitest$/ }, () => ({
+        path: 'vitest',
+        namespace: 'ngrs-vitest-shim',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'ngrs-vitest-shim' }, () => ({
+        contents: `
+export const vi = globalThis.vi;
+export const describe = globalThis.describe;
+export const fdescribe = globalThis.fdescribe;
+export const xdescribe = globalThis.xdescribe;
+export const it = globalThis.it;
+export const fit = globalThis.fit;
+export const xit = globalThis.xit;
+export const test = globalThis.test;
+export const xtest = globalThis.xtest;
+export const expect = globalThis.expect;
+export const beforeEach = globalThis.beforeEach;
+export const afterEach = globalThis.afterEach;
+export const beforeAll = globalThis.beforeAll;
+export const afterAll = globalThis.afterAll;
+export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAll, afterAll };
+`,
+        loader: 'js',
+      }));
+
       if (pathMappings.length > 0) {
         build.onResolve({ filter: /^[^./\\]/ }, (args) => {
           const aliased = resolveTsconfigPathAlias(args.path, pathMappings);
@@ -308,7 +589,14 @@ export function registerAngularBunTestPlugin(options = {}) {
         }
 
         const source = await readFile(args.path, 'utf8');
-        if (!source.includes('@') || !source.includes('@angular/')) {
+        const hasAngularImport = source.includes('@') && source.includes('@angular/');
+        const needsLegacyClassFields =
+          useDefineForClassFields === false && /\bclass\s+/.test(source);
+        const hasHoistedViMock =
+          SPEC_FILE_RE.test(args.path) &&
+          (source.includes('vi.mock') || source.includes('jest.mock'));
+
+        if (!hasAngularImport && !needsLegacyClassFields && !hasHoistedViMock) {
           inMemoryTransformCache.set(args.path, {
             mtimeMs: fileStat.mtimeMs,
             size: fileStat.size,
@@ -318,33 +606,38 @@ export function registerAngularBunTestPlugin(options = {}) {
           return { contents: injectSpecGlobalBindings(args.path, source), loader: defaultLoader };
         }
 
-        const { additionalFiles, companionSig } = collectCompanionResources(
+        const { additionalFiles, companionSig } = hasAngularImport
+          ? collectCompanionResources(args.path, source, sassIncludePaths)
+          : { additionalFiles: [], companionSig: '' };
+
+        const diskKey = computeTransformDiskCacheKey(
           args.path,
           source,
-          sassIncludePaths,
+          additionalFiles,
+          useDefineForClassFields,
         );
-
-        const diskKey = computeTransformDiskCacheKey(args.path, source, additionalFiles);
-        const diskPath = path.join(transformCacheDir, `${diskKey}.js`);
-        if (fs.existsSync(diskPath)) {
+        if (typeof diskCacheGet === 'function') {
           try {
-            const cachedJs = await readFile(diskPath, 'utf8');
-            inMemoryTransformCache.set(args.path, {
-              mtimeMs: fileStat.mtimeMs,
-              size: fileStat.size,
-              isAngular: true,
-              hasCompanions: additionalFiles.length > 0,
-              companionSig,
-              source,
-              js: cachedJs,
-            });
-            return { contents: injectSpecGlobalBindings(args.path, cachedJs), loader: 'js' };
+            const cachedJs = diskCacheGet(transformCacheDir, 'bun-test', `${diskKey}.js`);
+            if (typeof cachedJs === 'string') {
+              inMemoryTransformCache.set(args.path, {
+                mtimeMs: fileStat.mtimeMs,
+                size: fileStat.size,
+                isAngular: true,
+                hasCompanions: additionalFiles.length > 0,
+                companionSig,
+                source,
+                js: cachedJs,
+              });
+              return { contents: injectSpecGlobalBindings(args.path, cachedJs), loader: 'js' };
+            }
           } catch {}
         }
 
         const transformed = transformAngularFiles([{ path: args.path, content: source }], {
           compilationMode: 'experimental-local',
           additionalFiles: additionalFiles.length > 0 ? additionalFiles : undefined,
+          ...(typeof useDefineForClassFields === 'boolean' ? { useDefineForClassFields } : {}),
         });
         const js = transformed?.files?.[0]?.js;
         if (js) {
@@ -357,13 +650,11 @@ export function registerAngularBunTestPlugin(options = {}) {
             source,
             js,
           });
-          try {
-            if (!ensuredTransformCacheDir) {
-              await mkdir(transformCacheDir, { recursive: true });
-              ensuredTransformCacheDir = true;
-            }
-            await writeFile(diskPath, js, 'utf8');
-          } catch {}
+          if (typeof diskCacheSet === 'function') {
+            try {
+              diskCacheSet(transformCacheDir, 'bun-test', `${diskKey}.js`, js);
+            } catch {}
+          }
           return { contents: injectSpecGlobalBindings(args.path, js), loader: 'js' };
         }
         return { contents: injectSpecGlobalBindings(args.path, source), loader: defaultLoader };
@@ -391,6 +682,73 @@ export function registerAngularBunTestPlugin(options = {}) {
 async function installBunTestGlobalsOnContext() {
   try {
     const bunTest = await import('bun:test');
+    const baseVi = bunTest.vi || bunTest.jest;
+    const hoistHelper = (fn) => (typeof fn === 'function' ? fn() : fn);
+    if (baseVi && (typeof baseVi === 'object' || typeof baseVi === 'function')) {
+      try {
+        baseVi.hoisted = hoistHelper;
+      } catch {}
+    }
+    const enhancedVi = baseVi ? Object.create(baseVi) : {};
+    enhancedVi.hoisted = hoistHelper;
+
+    const registerViMock = async (importerDir, spec, factory) => {
+      if (!spec || typeof bunTest.mock?.module !== 'function') return;
+      let resolvedPath = null;
+      const mappings = globalThis.__ngrsBunPathMappings || [];
+      if (mappings.length > 0 && !spec.startsWith('.') && !spec.startsWith('/')) {
+        resolvedPath = resolveTsconfigPathAlias(spec, mappings);
+      }
+      if (!resolvedPath && typeof globalThis.Bun?.resolveSync === 'function') {
+        try {
+          resolvedPath = globalThis.Bun.resolveSync(spec, importerDir || process.cwd());
+        } catch {}
+      }
+
+      const importTarget = resolvedPath ? pathToFileURL(resolvedPath).href : spec;
+      let actualSnapshot = null;
+      if (!factory || factory.length >= 1) {
+        try {
+          const origMod = await import(importTarget);
+          actualSnapshot = Object.assign({}, origMod);
+        } catch {}
+      }
+
+      const importOriginal = async () => actualSnapshot || Object.assign({}, await import(importTarget));
+
+      let mockedExports;
+      if (typeof factory === 'function') {
+        mockedExports = await factory(importOriginal);
+      } else if (actualSnapshot) {
+        mockedExports = {};
+        for (const [k, v] of Object.entries(actualSnapshot)) {
+          mockedExports[k] = typeof v === 'function' ? bunTest.mock(() => undefined) : v;
+        }
+      } else {
+        mockedExports = {};
+      }
+
+      const targetKey = resolvedPath || spec;
+      await bunTest.mock.module(targetKey, () => mockedExports);
+      if (resolvedPath && spec !== resolvedPath && !spec.startsWith('.')) {
+        try {
+          await bunTest.mock.module(spec, () => mockedExports);
+        } catch {}
+      }
+    };
+
+    globalThis.__ngrsViMock = registerViMock;
+    enhancedVi.mock = (spec, factory) => registerViMock(process.cwd(), spec, factory);
+    enhancedVi.importActual = async (spec) => {
+      const mappings = globalThis.__ngrsBunPathMappings || [];
+      const aliased =
+        mappings.length > 0 && !spec.startsWith('.') && !spec.startsWith('/')
+          ? resolveTsconfigPathAlias(spec, mappings)
+          : null;
+      const target = aliased ? pathToFileURL(aliased).href : spec;
+      return Object.assign({}, await import(target));
+    };
+
     const globalMappings = {
       describe: bunTest.describe,
       fdescribe: bunTest.describe?.only,
@@ -407,10 +765,10 @@ async function installBunTestGlobalsOnContext() {
       afterAll: bunTest.afterAll,
       spyOn: bunTest.spyOn,
       jest: bunTest.jest,
-      vi: bunTest.vi || bunTest.jest,
+      vi: enhancedVi,
     };
     for (const [k, val] of Object.entries(globalMappings)) {
-      if (val !== undefined && globalThis[k] === undefined) {
+      if (val !== undefined && (globalThis[k] === undefined || k === 'vi')) {
         globalThis[k] = val;
       }
     }

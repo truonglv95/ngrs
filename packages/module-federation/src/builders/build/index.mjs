@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -21,7 +21,12 @@ import {
   loadFederationConfig,
   resolveSharedDependencies,
 } from '../../config.mjs';
-import { buildLocalImportMap, injectPreModuleImportMap } from '../../import-map-html.mjs';
+import {
+  buildDevServerPreModuleImportMap,
+  buildLocalImportMap,
+  discoverWorkspaceManifestRemotes,
+  injectPreModuleImportMap,
+} from '../../import-map-html.mjs';
 import { bundleSharedDependencies } from '../../shared-bundler.mjs';
 
 const localRequire = createRequire(import.meta.url);
@@ -118,8 +123,7 @@ export async function bundleExposedModules({
       appOptions.workspaceRoot,
       '.angular',
       'cache',
-      'ngrs-federation',
-      'bun-exposed-entries',
+      `.tmp-mf-bun-exposed-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     );
     await mkdir(stageDir, { recursive: true });
 
@@ -165,7 +169,9 @@ export async function bundleExposedModules({
       proxyEntrypoints.push(proxyPath);
     }
 
-    const bunRes = await globalThis.Bun.build({
+    let bunRes;
+    try {
+      bunRes = await globalThis.Bun.build({
       entrypoints: proxyEntrypoints,
       target: 'browser',
       format: 'esm',
@@ -222,6 +228,9 @@ export async function bundleExposedModules({
         },
       ],
     });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
 
     if (!bunRes.success) {
       const msg = (bunRes.logs || []).map((l) => l.message || String(l)).join('\n');
@@ -460,8 +469,10 @@ export async function buildFederation(options = {}, context = {}) {
     ];
 
     if (targetLocales.length > 0) {
-      const [{ sharedManifestEntries, sharedFilesOnDisk }, { exposedManifestEntries, exposedFilesOnDisk }] =
-        await Promise.all([
+      const [
+        { sharedManifestEntries, sharedFilesOnDisk, sharedFileContents },
+        { exposedManifestEntries, exposedFilesOnDisk },
+      ] = await Promise.all([
           bundleSharedDependencies({
             sharedMap,
             workspaceRoot: loaded.workspaceRoot,
@@ -517,8 +528,14 @@ export async function buildFederation(options = {}, context = {}) {
         const localeDir = path.join(browserOutDir, subPath);
         await mkdir(localeDir, { recursive: true });
 
-        for (const [fileName, srcAbs] of sharedFilesOnDisk.entries()) {
-          await copyFile(srcAbs, path.join(localeDir, fileName));
+        if (sharedFileContents && sharedFileContents.size > 0) {
+          for (const [fileName, code] of sharedFileContents.entries()) {
+            await writeFile(path.join(localeDir, fileName), code, 'utf8');
+          }
+        } else {
+          for (const [fileName, srcAbs] of sharedFilesOnDisk.entries()) {
+            await copyFile(srcAbs, path.join(localeDir, fileName));
+          }
         }
         for (const [fileName, entry] of exposedFilesOnDisk.entries()) {
           const localizedCode = translateLocalizedCode(entry.code, translations);
@@ -581,13 +598,28 @@ export async function buildFederation(options = {}, context = {}) {
   await writeFile(remoteEntryPath, JSON.stringify(remoteEntry, null, 2), 'utf8');
 
   // Inject pre-module `<script type="importmap">` before `<link rel="modulepreload">` / `<script type="module">`
-  // in emitted HTML files so browsers resolve bare shared specifiers before any module loads.
-  const prodImportMap = buildLocalImportMap({
-    sharedManifestEntries,
-    exposedManifestEntries,
-    remoteName: remoteEntry.name,
-    urlBasePrefix: './',
-  });
+  // in emitted HTML files so browsers resolve bare shared specifiers (and static remote URLs) before any module loads.
+  const prodRemoteUrls = discoverWorkspaceManifestRemotes(
+    loaded.workspaceRoot,
+    appOptions.projectRoot,
+    fedConfig.rawRemotes ?? fedConfig.remotes,
+    null,
+  );
+  const prodImportMap =
+    Object.keys(prodRemoteUrls).length > 0
+      ? await buildDevServerPreModuleImportMap({
+          hostName: remoteEntry.name || '__host__',
+          sharedManifestEntries,
+          exposedManifestEntries,
+          urlBasePrefix: './',
+          remoteUrls: prodRemoteUrls,
+        })
+      : buildLocalImportMap({
+          sharedManifestEntries,
+          exposedManifestEntries,
+          remoteName: remoteEntry.name,
+          urlBasePrefix: './',
+        });
   for (const htmlFile of ['index.html', 'index.csr.html']) {
     const absHtml = path.join(browserOutDir, htmlFile);
     if (fs.existsSync(absHtml)) {

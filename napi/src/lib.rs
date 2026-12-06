@@ -11,6 +11,7 @@
 //! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
 //! - Native global stylesheet bundling (`bundle_global_style`) & Critical CSS HTML inlining (`inline_critical_css`)
 
+mod disk_cache;
 mod styles_pipeline;
 
 use std::collections::{HashMap, HashSet};
@@ -130,7 +131,7 @@ const HOST_ATTR_PLACEHOLDER: &str = "_nghost-%COMP%";
 
 /// Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`].
 #[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NgrsRelatedInformation {
     pub message: String,
     pub file: Option<String>,
@@ -144,7 +145,7 @@ pub struct NgrsRelatedInformation {
 
 /// Compiler, template, or stylesheet diagnostic returned across the N-API boundary.
 #[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NgrsDiagnostic {
     pub code: i32,
     pub category: String,
@@ -191,11 +192,12 @@ pub struct TransformOptions {
     pub strict_templates: Option<bool>,
     pub additional_files: Option<Vec<VirtualFile>>,
     pub enable_css_var_namespacing: Option<bool>,
+    pub use_define_for_class_fields: Option<bool>,
 }
 
 /// Virtual file entry (`path` + UTF-8 `content`) for in-memory compilation.
 #[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VirtualFile {
     pub path: String,
     pub content: String,
@@ -203,7 +205,7 @@ pub struct VirtualFile {
 
 /// Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file.
 #[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmittedFile {
     pub path: String,
     pub js: String,
@@ -268,7 +270,7 @@ pub struct LinkResult {
 
 /// File replacement rule (`angular.json` `fileReplacements` entry) mapping `replace` -> `with`.
 #[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileReplacement {
     pub replace: String,
     pub with: String,
@@ -276,7 +278,7 @@ pub struct FileReplacement {
 
 /// Options controlling stateful project compilation via [`NgrsProgram::open`].
 #[napi(object)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NgrsProgramOptions {
     pub file_replacements: Option<Vec<FileReplacement>>,
     pub workspace_root: Option<String>,
@@ -301,6 +303,7 @@ pub struct NgrsProgramOptions {
     pub checkers: Option<u32>,
     pub max_memory: Option<String>,
     pub fast: Option<bool>,
+    pub use_define_for_class_fields: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -329,6 +332,78 @@ pub struct RebuildResult {
     pub emitted_files: Vec<EmittedFile>,
     pub diagnostics: Vec<NgrsDiagnostic>,
     pub exit_code: i32,
+}
+
+/// Key-value pair written in a batch to `.angular/cache/ngrs-cache.bin`.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCacheEntry {
+    pub key: String,
+    pub value: String,
+}
+
+/// Inspection statistics for a workspace's single-file `.angular/cache/ngrs-cache.bin` store.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskCacheStats {
+    pub file_path: String,
+    pub entry_count: u32,
+    pub file_size_bytes: f64,
+}
+
+/// Reads a UTF-8 entry from the single-file `.angular/cache/ngrs-cache.bin` store.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn disk_cache_get(dir_or_root: String, namespace: String, key: String) -> Option<String> {
+    if dir_or_root.trim().is_empty() {
+        return None;
+    }
+    disk_cache::NativeDiskCache::open_for(&dir_or_root).get_string(&namespace, &key)
+}
+
+/// Writes a UTF-8 entry to the single-file `.angular/cache/ngrs-cache.bin` store.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn disk_cache_set(dir_or_root: String, namespace: String, key: String, value: String) {
+    if dir_or_root.trim().is_empty() {
+        return;
+    }
+    disk_cache::NativeDiskCache::open_for(&dir_or_root).set_bytes(
+        &namespace,
+        &key,
+        value.as_bytes(),
+    );
+}
+
+/// Writes multiple UTF-8 entries in one atomic append operation to `.angular/cache/ngrs-cache.bin`.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn disk_cache_set_batch(
+    dir_or_root: String,
+    namespace: String,
+    entries: Vec<DiskCacheEntry>,
+) {
+    if dir_or_root.trim().is_empty() || entries.is_empty() {
+        return;
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|e| (e.key.as_str(), e.value.as_bytes()))
+        .collect();
+    disk_cache::NativeDiskCache::open_for(&dir_or_root).set_batch_bytes(&namespace, &refs);
+}
+
+/// Returns the resolved file path, entry count, and on-disk byte size of `ngrs-cache.bin`.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn disk_cache_stats(dir_or_root: String) -> DiskCacheStats {
+    let (file_path, entry_count, file_size_bytes) =
+        disk_cache::NativeDiskCache::open_for(&dir_or_root).stats();
+    DiskCacheStats {
+        file_path,
+        entry_count,
+        file_size_bytes: file_size_bytes as f64,
+    }
 }
 
 // ============================================================================
@@ -568,6 +643,11 @@ pub fn transform_angular_files(
             Tristate::True
         } else {
             Tristate::False
+        },
+        use_define_for_class_fields: match opts.use_define_for_class_fields {
+            Some(true) => Tristate::True,
+            Some(false) => Tristate::False,
+            None => Tristate::Unknown,
         },
         no_lib: Tristate::True,
         single_threaded: Tristate::True,
@@ -2575,6 +2655,11 @@ pub struct NgrsProgram {
     defer_active: bool,
     deferred_rx: DeferredTypecheckReceiverSlot,
     deferred_outcome: DeferredTypecheckOutcomeSlot,
+    cache_root_dir: String,
+    disk_cache_enabled: bool,
+    program_cache_key: String,
+    was_restored_from_disk_cache: bool,
+    needs_compiler_hydration: bool,
 }
 
 impl Drop for NgrsProgram {
@@ -2695,6 +2780,33 @@ impl NgrsProgram {
         let canon_base_norm = normalize_forward_slashes(
             canonicalize_with_existing_ancestor(&resolved_paths.base_path, &os_fs).as_str(),
         );
+        let cache_root_dir = cached_config
+            .ng_options
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| resolved_paths.base_path.as_str().to_owned());
+        let no_cache_env = std::env::var("NGRS_NO_CACHE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let has_initial_overrides = project_options
+            .resource_overrides
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
+        let disk_cache_enabled =
+            !no_cache_env && !has_initial_overrides && cached_config.errors.is_empty();
+        let program_cache_key = if disk_cache_enabled {
+            compute_program_cache_key(
+                &resolved_paths.project_file,
+                &os_fs,
+                &base_norm,
+                &canon_base_norm,
+                &cache_root_dir,
+                &project_options,
+                &cached_config,
+            )
+        } else {
+            String::new()
+        };
 
         let mut instance = Self {
             tsconfig_path,
@@ -2733,7 +2845,16 @@ impl NgrsProgram {
             defer_active,
             deferred_rx: Arc::new(Mutex::new(None)),
             deferred_outcome: Arc::new(Mutex::new(None)),
+            cache_root_dir,
+            disk_cache_enabled,
+            program_cache_key,
+            was_restored_from_disk_cache: false,
+            needs_compiler_hydration: false,
         };
+
+        if instance.disk_cache_enabled && instance.try_restore_from_disk_cache() {
+            return Ok(instance);
+        }
 
         let _ = instance.execute_compilation(None, false, &[], false, false);
         if auto_start_deferred_typecheck
@@ -2760,6 +2881,7 @@ impl NgrsProgram {
         let Some(compiler) = self.live_compiler.take() else {
             return Ok(());
         };
+        let pending_snapshot = self.prepare_deferred_snapshot(compiler.program());
         let is_one_shot = self.project_options.one_shot == Some(true);
         if is_one_shot {
             self.prior_program = None;
@@ -2811,6 +2933,11 @@ impl NgrsProgram {
                     }
                 }
                 let has_any_error = diags.iter().any(|d| d.category == "error");
+                if !has_any_error
+                    && let Some(pending) = pending_snapshot
+                {
+                    finalize_and_persist_snapshot(pending, &diags);
+                }
                 let exit_code = i32::from(has_any_error);
                 // Keep `comp` alive inside `SendNgCompiler` rather than dropping its AST/checker
                 // arenas on the hot build critical path (avoiding allocator lock contention with
@@ -3101,6 +3228,13 @@ impl NgrsProgram {
         self.overlay_fs.clear_resource_overrides();
     }
 
+    /// Returns `true` when this [`NgrsProgram`] instance satisfied its initial open directly from
+    /// `.angular/cache/ngrs-cache.bin` without running cold TypeScript/Angular compilation.
+    #[napi]
+    pub fn is_restored_from_disk_cache(&self) -> bool {
+        self.was_restored_from_disk_cache
+    }
+
     /// Returns the ESM HMR metadata update module (`export default function ...`) for `hmr_id`
     /// (accepting either the URL-encoded or decoded `file@ClassName` component ID) when `hmr` is
     /// enabled.
@@ -3109,6 +3243,12 @@ impl NgrsProgram {
     pub fn get_hmr_update_module(&mut self, hmr_id: String) -> Option<String> {
         if let Some(cached) = self.hmr_updates.get(&hmr_id) {
             return Some(cached.clone());
+        }
+        if self.needs_compiler_hydration && self.live_compiler.is_none() {
+            let _ = self.execute_compilation(None, false, &[], false, false);
+            if let Some(cached) = self.hmr_updates.get(&hmr_id) {
+                return Some(cached.clone());
+            }
         }
         let class_decl = self.hmr_id_to_class.get(&hmr_id).cloned()?;
         let _ = self.reclaim_deferred_compiler();
@@ -3540,8 +3680,11 @@ impl NgrsProgram {
             };
         }
 
+        self.needs_compiler_hydration = false;
         let is_one_shot = self.project_options.one_shot == Some(true);
-        let want_resources = !is_one_shot || self.project_options.track_resources == Some(true);
+        let want_resources = !is_one_shot
+            || self.project_options.track_resources == Some(true)
+            || self.disk_cache_enabled;
         if !is_one_shot {
             self.seed_missing_file_versions(&config.root_names);
         }
@@ -3575,8 +3718,9 @@ impl NgrsProgram {
                     .as_deref()
                     .unwrap_or(&[]),
                 &self.base_path,
+                self.disk_cache_enabled.then_some(self.cache_root_dir.as_str()),
                 self.project_options.disable_native_external_sass == Some(true),
-                !is_one_shot && self.project_options.hmr != Some(false),
+                self.disk_cache_enabled || (!is_one_shot && self.project_options.hmr != Some(false)),
                 want_resources,
                 Arc::clone(&self.overlay_fs),
                 Arc::clone(&self.compiled_styles),
@@ -3742,6 +3886,9 @@ impl NgrsProgram {
                     &config.ts_options,
                     &emit_result,
                 );
+                if config.ng_options.enable_hmr {
+                    self.refresh_hmr_update_caches(&mut compiler, None);
+                }
                 Vec::new()
             } else {
                 let (outputs, reemitted_sf_names) = self.update_emitted_caches(
@@ -3788,6 +3935,12 @@ impl NgrsProgram {
                 0
             };
             self.diagnostics.clone_from(&diagnostics);
+            if !self.defer_active
+                && exit_code == 0
+                && let Some(pending) = self.prepare_deferred_snapshot(compiler.program())
+            {
+                finalize_and_persist_snapshot(pending, &diagnostics);
+            }
             self.prior_program = (!is_one_shot || has_failed_sass).then(|| compiler.program());
             self.prior_state = None;
             self.live_compiler = Some(compiler);
@@ -3837,6 +3990,9 @@ impl NgrsProgram {
                     &config.ts_options,
                     &emit_result,
                 );
+                if config.ng_options.enable_hmr {
+                    self.refresh_hmr_update_caches(&mut compiler, None);
+                }
                 Vec::new()
             } else {
                 let (outputs, reemitted_sf_names) = self.update_emitted_caches(
@@ -3891,6 +4047,11 @@ impl NgrsProgram {
             }
         }
         self.diagnostics.clone_from(&diagnostics);
+        if exit_code == 0
+            && let Some(pending) = self.prepare_deferred_snapshot(compiler.program())
+        {
+            finalize_and_persist_snapshot(pending, &diagnostics);
+        }
 
         if is_one_shot && !has_failed_sass {
             self.prior_program = None;
@@ -4521,13 +4682,23 @@ impl NgrsProgram {
         if attach_inline_sourcemap {
             self.cached_maps.reserve(user_sfs.len() * 2);
         }
+        self.source_to_output_path.clear();
+        self.emitted_dts_by_output_path.clear();
+        let mut seen_out_paths: FxHashSet<String> = FxHashSet::default();
 
         for sf in user_sfs {
             let sf_name = sf.file_name();
             let js_out_path = compute_source_js_output_path(sf, ts_options, program);
+            self.source_to_output_path
+                .insert(sf_name.to_owned(), js_out_path.clone());
             let Some(raw_js) = emit_result.get(&js_out_path) else {
                 continue;
             };
+            let dts_path = matching_dts_path(&js_out_path);
+            let dts_code = emit_result.get(&dts_path).map(str::to_owned);
+            self.emitted_dts_by_output_path
+                .insert(js_out_path.clone(), dts_code);
+            seen_out_paths.insert(js_out_path.clone());
 
             let map_json_arc: Option<Arc<str>> =
                 if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
@@ -4607,6 +4778,387 @@ impl NgrsProgram {
                     );
                 }
             }
+        }
+
+        for emitted in collect_emitted_files(emit_result) {
+            if seen_out_paths.contains(&emitted.path) {
+                continue;
+            }
+            if !emitted.js.is_empty() {
+                let js_arc: Arc<str> = Arc::from(emitted.js.as_str());
+                for key in self.lookup_keys_for_path(&emitted.path) {
+                    insert_entry(
+                        &mut self.cached_js,
+                        &mut self.cached_maps,
+                        key,
+                        &js_arc,
+                        None,
+                    );
+                }
+            }
+            self.emitted_dts_by_output_path
+                .insert(emitted.path, emitted.dts);
+        }
+    }
+
+    fn can_persist_snapshot(&self) -> bool {
+        self.disk_cache_enabled
+            && !self.program_cache_key.is_empty()
+            && self.failed_external_sass.lock().unwrap().is_empty()
+            && self.overlay_fs.resource_overrides.lock().unwrap().is_empty()
+    }
+
+    fn prepare_deferred_snapshot(&self, program: &Program) -> Option<PendingProgramSnapshot> {
+        if !self.can_persist_snapshot() {
+            return None;
+        }
+
+        let mut candidate_watch_paths: IndexSet<String> = IndexSet::new();
+        for &sf in program.get_source_files() {
+            let name = sf.file_name();
+            if name.starts_with("bundled:///") || name.ends_with(".ngtypecheck.ts") {
+                continue;
+            }
+            let abs = self.os_fs.resolve(&[name]);
+            if let Some(with_abs) = self.overlay_fs.replacements.get(&abs) {
+                candidate_watch_paths.insert(with_abs.as_str().to_owned());
+                if self.os_fs.exists(&abs) {
+                    candidate_watch_paths.insert(abs.as_str().to_owned());
+                }
+            } else {
+                candidate_watch_paths.insert(abs.as_str().to_owned());
+            }
+        }
+        for with_abs in self.overlay_fs.replacements.values() {
+            candidate_watch_paths.insert(with_abs.as_str().to_owned());
+        }
+        candidate_watch_paths.insert(self.project_file.as_str().to_owned());
+
+        let mut cursor = self.base_path.as_str().to_owned();
+        let stop_root = normalize_forward_slashes(&self.cache_root_dir);
+        for _ in 0..8 {
+            if cursor.is_empty() || is_os_or_user_home_dir_str(&cursor) {
+                break;
+            }
+            for cfg_name in [
+                "tsconfig.json",
+                "tsconfig.base.json",
+                "tsconfig.app.json",
+                "tsconfig.lib.json",
+                "tsconfig.spec.json",
+                "package.json",
+                "angular.json",
+                "nx.json",
+            ] {
+                let p = AbsoluteFsPath::new_unchecked(self.os_fs.join_str(&cursor, &[cfg_name]));
+                if self.os_fs.exists(&p) && self.os_fs.stat(&p).is_ok_and(|s| s.is_file()) {
+                    candidate_watch_paths.insert(p.into_string());
+                }
+            }
+            if normalize_forward_slashes(&cursor) == stop_root {
+                break;
+            }
+            let parent = self.os_fs.dirname_str(&cursor);
+            if parent == cursor {
+                break;
+            }
+            cursor = parent;
+        }
+
+        let ng_core_pkg = AbsoluteFsPath::new_unchecked(
+            self.os_fs
+                .join_str(&self.cache_root_dir, &["node_modules", "@angular", "core", "package.json"]),
+        );
+        if self.os_fs.exists(&ng_core_pkg) {
+            candidate_watch_paths.insert(ng_core_pkg.into_string());
+        }
+
+        for res in self.get_all_resources() {
+            let abs_res = if self.os_fs.is_rooted(&res) {
+                self.os_fs.resolve(&[res.as_str()])
+            } else {
+                self.os_fs.resolve(&[self.base_path.as_str(), res.as_str()])
+            };
+            candidate_watch_paths.insert(abs_res.into_string());
+        }
+
+        let partials_snapshot: FxHashMap<String, Arc<[String]>> =
+            self.sass_partials.lock().unwrap().clone();
+        for partials in partials_snapshot.values() {
+            for p in partials.iter() {
+                candidate_watch_paths.insert(p.clone());
+            }
+        }
+
+        let mut seen_out_paths: FxHashSet<String> = FxHashSet::default();
+        let mut files: Vec<PersistedEmittedSource> =
+            Vec::with_capacity(self.source_to_output_path.len());
+        let mut sorted_sources: Vec<(&String, &String)> =
+            self.source_to_output_path.iter().collect();
+        sorted_sources.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        for (sf_name, js_out_path) in sorted_sources {
+            let norm_sf = normalize_forward_slashes(sf_name);
+            let sf_keys = if self.cached_js.contains_key(&norm_sf) {
+                vec![norm_sf]
+            } else {
+                self.lookup_keys_for_path(sf_name)
+            };
+            let Some(js_arc) = sf_keys.iter().find_map(|k| self.cached_js.get(k)) else {
+                continue;
+            };
+            let map_json = sf_keys
+                .iter()
+                .find_map(|k| self.cached_maps.get(k))
+                .map(ToString::to_string);
+            let dts = self
+                .emitted_dts_by_output_path
+                .get(js_out_path)
+                .and_then(Clone::clone);
+            let resources = sf_keys
+                .iter()
+                .find_map(|k| self.ts_to_resources.get(k))
+                .cloned()
+                .unwrap_or_default();
+            let hmr_ids = sf_keys
+                .iter()
+                .find_map(|k| self.file_to_hmr_ids.get(k))
+                .cloned()
+                .unwrap_or_default();
+
+            seen_out_paths.insert(js_out_path.clone());
+            files.push(PersistedEmittedSource {
+                sf_name: sf_name.clone(),
+                js_out_path: js_out_path.clone(),
+                js: js_arc.to_string(),
+                map_json,
+                dts,
+                resources,
+                hmr_ids,
+            });
+        }
+
+        let mut extra_outputs: Vec<EmittedFile> = Vec::new();
+        for (out_path, dts_opt) in &self.emitted_dts_by_output_path {
+            if seen_out_paths.contains(out_path) {
+                continue;
+            }
+            let keys = self.lookup_keys_for_path(out_path);
+            let raw_js = keys
+                .iter()
+                .find_map(|k| self.cached_js.get(k))
+                .map_or_else(String::new, ToString::to_string);
+            extra_outputs.push(EmittedFile {
+                path: out_path.clone(),
+                js: raw_js,
+                dts: dts_opt.clone(),
+            });
+        }
+
+        let styles_guard = self.compiled_styles.lock().unwrap();
+        let mut compiled_styles: Vec<PersistedCompiledStyle> =
+            Vec::with_capacity(styles_guard.len());
+        for (style_key, css_arc) in &*styles_guard {
+            let partials = partials_snapshot
+                .get(style_key)
+                .map_or_else(Vec::new, |p| p.to_vec());
+            compiled_styles.push(PersistedCompiledStyle {
+                path: style_key.clone(),
+                css: css_arc.to_string(),
+                partials,
+            });
+        }
+        drop(styles_guard);
+
+        Some(PendingProgramSnapshot {
+            cache_root_dir: self.cache_root_dir.clone(),
+            program_cache_key: self.program_cache_key.clone(),
+            root_names: self.cached_config.root_names.clone(),
+            files,
+            extra_outputs,
+            compiled_styles,
+            candidate_watch_paths: candidate_watch_paths.into_iter().collect(),
+        })
+    }
+
+    fn try_restore_from_disk_cache(&mut self) -> bool {
+        if self.program_cache_key.is_empty() {
+            return false;
+        }
+        let cache = disk_cache::NativeDiskCache::open_for(&self.cache_root_dir);
+        let Some(raw_bytes) = cache.get_bytes("program", &self.program_cache_key) else {
+            return false;
+        };
+        let Ok(mut snapshot) = serde_json::from_slice::<PersistedProgramSnapshot>(&raw_bytes)
+        else {
+            return false;
+        };
+        if snapshot.root_names != self.cached_config.root_names {
+            return false;
+        }
+
+        let mut healed = false;
+        for stamp in &mut snapshot.watched_files {
+            let Some((cur_secs, cur_nanos, cur_size)) = stat_mtime_and_size(&stamp.path) else {
+                return false;
+            };
+            if cur_secs == stamp.mtime_secs
+                && cur_nanos == stamp.mtime_nanos
+                && cur_size == stamp.size
+            {
+                continue;
+            }
+            if cur_size == stamp.size
+                && let Some(ref expected_hash) = stamp.hash128
+                && let Ok(bytes) = std::fs::read(&stamp.path)
+                && fnv1a_128_bytes(&bytes) == *expected_hash
+            {
+                stamp.mtime_secs = cur_secs;
+                stamp.mtime_nanos = cur_nanos;
+                healed = true;
+                continue;
+            }
+            return false;
+        }
+
+        if healed && let Ok(updated_bytes) = serde_json::to_vec(&snapshot) {
+            cache.set_bytes("program", &self.program_cache_key, &updated_bytes);
+        }
+
+        self.apply_persisted_snapshot(snapshot);
+        true
+    }
+
+    fn fast_alias_keys_for_path(&self, raw_path: &str) -> Vec<String> {
+        let norm = normalize_forward_slashes(raw_path);
+        let has_base_alias = self.base_norm != self.canon_base_norm;
+        if let Some(rest) = norm
+            .strip_prefix(self.base_norm.as_str())
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        {
+            let mut out = if has_base_alias && rest.starts_with('/') {
+                vec![norm.clone(), format!("{}{rest}", self.canon_base_norm)]
+            } else {
+                vec![norm]
+            };
+            append_windows_drive_case_variants(&mut out);
+            return out;
+        }
+        if let Some(rest) = norm
+            .strip_prefix(self.canon_base_norm.as_str())
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        {
+            let mut out = if has_base_alias && rest.starts_with('/') {
+                vec![norm.clone(), format!("{}{rest}", self.base_norm)]
+            } else {
+                vec![norm]
+            };
+            append_windows_drive_case_variants(&mut out);
+            return out;
+        }
+        self.lookup_keys_for_path(raw_path)
+    }
+
+    fn apply_persisted_snapshot(&mut self, snapshot: PersistedProgramSnapshot) {
+        self.source_to_output_path.clear();
+        self.cached_js.clear();
+        self.cached_maps.clear();
+        self.emitted_dts_by_output_path.clear();
+        self.ts_to_resources.clear();
+        self.resource_to_owners.clear();
+        self.file_to_hmr_ids.clear();
+        self.hmr_updates.clear();
+        self.hmr_id_to_class.clear();
+
+        self.cached_js.reserve(snapshot.files.len() * 2);
+        self.source_to_output_path.reserve(snapshot.files.len());
+
+        for entry in snapshot.files {
+            self.source_to_output_path
+                .insert(entry.sf_name.clone(), entry.js_out_path.clone());
+            self.emitted_dts_by_output_path
+                .insert(entry.js_out_path.clone(), entry.dts);
+
+            let js_arc: Arc<str> = Arc::from(entry.js.as_str());
+            let map_arc: Option<Arc<str>> = entry.map_json.as_deref().map(Arc::from);
+
+            let sf_keys = self.fast_alias_keys_for_path(&entry.sf_name);
+            let out_keys = if entry.js_out_path == entry.sf_name {
+                Vec::new()
+            } else {
+                self.fast_alias_keys_for_path(&entry.js_out_path)
+            };
+            let stem_js = default_stem_js_path(&entry.sf_name);
+            let stem_keys = if stem_js == entry.js_out_path {
+                Vec::new()
+            } else {
+                self.fast_alias_keys_for_path(&stem_js)
+            };
+
+            for key in sf_keys
+                .iter()
+                .chain(out_keys.iter())
+                .chain(stem_keys.iter())
+            {
+                self.cached_js.insert(key.clone(), Arc::clone(&js_arc));
+                if let Some(ref m) = map_arc {
+                    self.cached_maps.insert(key.clone(), Arc::clone(m));
+                }
+            }
+
+            if !entry.resources.is_empty() {
+                for sf_key in &sf_keys {
+                    self.ts_to_resources
+                        .insert(sf_key.clone(), entry.resources.clone());
+                }
+                for dep in &entry.resources {
+                    for res_key in self.fast_alias_keys_for_path(dep) {
+                        let owners = self.resource_to_owners.entry(res_key).or_default();
+                        push_unique_string(owners, entry.sf_name.clone());
+                    }
+                }
+            }
+
+            if !entry.hmr_ids.is_empty() {
+                for sf_key in sf_keys {
+                    self.file_to_hmr_ids.insert(sf_key, entry.hmr_ids.clone());
+                }
+            }
+        }
+
+        for emitted in snapshot.extra_outputs {
+            if !emitted.js.is_empty() {
+                let js_arc: Arc<str> = Arc::from(emitted.js.as_str());
+                for key in self.fast_alias_keys_for_path(&emitted.path) {
+                    self.cached_js.insert(key, Arc::clone(&js_arc));
+                }
+            }
+            self.emitted_dts_by_output_path
+                .insert(emitted.path, emitted.dts);
+        }
+
+        {
+            let mut styles_guard = self.compiled_styles.lock().unwrap();
+            let mut partials_guard = self.sass_partials.lock().unwrap();
+            styles_guard.clear();
+            partials_guard.clear();
+            for style in snapshot.compiled_styles {
+                let css_arc: Arc<str> = Arc::from(style.css.as_str());
+                let partials_arc: Arc<[String]> = Arc::from(style.partials);
+                for key in self.fast_alias_keys_for_path(&style.path) {
+                    styles_guard.insert(key.clone(), Arc::clone(&css_arc));
+                    partials_guard.insert(key, Arc::clone(&partials_arc));
+                }
+            }
+        }
+
+        self.diagnostics = snapshot.diagnostics;
+        self.was_restored_from_disk_cache = true;
+        self.needs_compiler_hydration = true;
+        if self.defer_active {
+            self.defer_active = false;
+            *self.deferred_outcome.lock().unwrap() =
+                Some((None, self.diagnostics.clone(), 0));
         }
     }
 }
@@ -5096,6 +5648,13 @@ fn load_project_configuration(
     if let Some(sm) = project_options.source_map {
         config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
     }
+    if let Some(udfcf) = project_options.use_define_for_class_fields {
+        config.ts_options.use_define_for_class_fields = if udfcf {
+            Tristate::True
+        } else {
+            Tristate::False
+        };
+    }
     if project_options.emit_dts == Some(false)
         || (project_options.emit_dts.is_none() && project_options.hmr == Some(true))
     {
@@ -5179,10 +5738,164 @@ fn load_project_configuration(
     config
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct WatchedFileStamp {
+    path: String,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    size: u64,
+    hash128: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedEmittedSource {
+    sf_name: String,
+    js_out_path: String,
+    js: String,
+    map_json: Option<String>,
+    dts: Option<String>,
+    resources: Vec<String>,
+    hmr_ids: Vec<String>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedCompiledStyle {
+    path: String,
+    css: String,
+    partials: Vec<String>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedProgramSnapshot {
+    root_names: Vec<String>,
+    files: Vec<PersistedEmittedSource>,
+    extra_outputs: Vec<EmittedFile>,
+    compiled_styles: Vec<PersistedCompiledStyle>,
+    diagnostics: Vec<NgrsDiagnostic>,
+    watched_files: Vec<WatchedFileStamp>,
+}
+
+struct PendingProgramSnapshot {
+    cache_root_dir: String,
+    program_cache_key: String,
+    root_names: Vec<String>,
+    files: Vec<PersistedEmittedSource>,
+    extra_outputs: Vec<EmittedFile>,
+    compiled_styles: Vec<PersistedCompiledStyle>,
+    candidate_watch_paths: Vec<String>,
+}
+
+fn append_windows_drive_case_variants(keys: &mut Vec<String>) {
+    let orig_len = keys.len();
+    for idx in 0..orig_len {
+        let bytes = keys[idx].as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
+            let flipped = if bytes[0].is_ascii_uppercase() {
+                bytes[0].to_ascii_lowercase() as char
+            } else {
+                bytes[0].to_ascii_uppercase() as char
+            };
+            let alt = format!("{flipped}{}", &keys[idx][1..]);
+            push_unique_string(keys, alt);
+        }
+    }
+}
+
+fn compute_program_cache_key(
+    project_file: &AbsoluteFsPath,
+    os_fs: &OsFileSystem,
+    base_norm: &str,
+    canon_base_norm: &str,
+    cache_root_dir: &str,
+    project_options: &NgrsProgramOptions,
+    cached_config: &ParsedConfiguration,
+) -> String {
+    let canon_project = normalize_forward_slashes(
+        canonicalize_with_existing_ancestor(project_file, os_fs).as_str(),
+    );
+    let opts_json = serde_json::to_string(project_options).unwrap_or_default();
+    let cfg_fingerprint = format!(
+        "{:?}|{:?}|{}",
+        cached_config.ts_options,
+        cached_config.ng_options.compilation_mode,
+        cached_config.ng_options.angular_core_version.as_deref().unwrap_or("")
+    );
+    fnv1a_128_hex(&[
+        "ngrs-program-snapshot-v1",
+        env!("CARGO_PKG_VERSION"),
+        &canon_project,
+        base_norm,
+        canon_base_norm,
+        cache_root_dir,
+        &opts_json,
+        &cfg_fingerprint,
+    ])
+}
+
+fn finalize_and_persist_snapshot(
+    pending: PendingProgramSnapshot,
+    diagnostics: &[NgrsDiagnostic],
+) {
+    let mut watched_files: Vec<WatchedFileStamp> =
+        Vec::with_capacity(pending.candidate_watch_paths.len());
+    for raw_p in pending.candidate_watch_paths {
+        let Some((mtime_secs, mtime_nanos, size)) = stat_mtime_and_size(&raw_p) else {
+            return;
+        };
+        let norm_p = normalize_forward_slashes(&raw_p);
+        let hash128 = if !norm_p.contains("/node_modules/") && size <= 4 * 1024 * 1024 {
+            std::fs::read(&raw_p)
+                .ok()
+                .map(|bytes| fnv1a_128_bytes(&bytes))
+        } else {
+            None
+        };
+        watched_files.push(WatchedFileStamp {
+            path: raw_p,
+            mtime_secs,
+            mtime_nanos,
+            size,
+            hash128,
+        });
+    }
+
+    let snapshot = PersistedProgramSnapshot {
+        root_names: pending.root_names,
+        files: pending.files,
+        extra_outputs: pending.extra_outputs,
+        compiled_styles: pending.compiled_styles,
+        diagnostics: diagnostics.to_vec(),
+        watched_files,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+        disk_cache::NativeDiskCache::open_for(&pending.cache_root_dir).set_bytes(
+            "program",
+            &pending.program_cache_key,
+            &bytes,
+        );
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskSassCacheEntry {
     css: String,
-    partials: Vec<(String, u128, u64)>,
+    partials: Vec<(String, u64, u32, u64)>,
+}
+
+fn fnv1a_128_bytes(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b).rotate_left(3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h1:016x}{h2:016x}")
 }
 
 fn fnv1a_128_hex(parts: &[&str]) -> String {
@@ -5203,14 +5916,14 @@ fn fnv1a_128_hex(parts: &[&str]) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-fn stat_mtime_and_size(path_str: &str) -> Option<(u128, u64)> {
+fn stat_mtime_and_size(path_str: &str) -> Option<(u64, u32, u64)> {
     let meta = std::fs::metadata(path_str).ok()?;
-    let mtime = meta
+    let (secs, nanos) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some((mtime, meta.len()))
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    Some((secs, nanos, meta.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5219,6 +5932,7 @@ fn build_native_sass_resource_transform(
     include_paths: &[String],
     silence_deprecations: &[String],
     base_path: &AbsoluteFsPath,
+    cache_root_dir: Option<&str>,
     disable_external_sass: bool,
     track_partials: bool,
     store_compiled_styles: bool,
@@ -5267,10 +5981,7 @@ fn build_native_sass_resource_transform(
         .filter(|&n| n > 0)
         .unwrap_or(4);
     let sass_semaphore = Arc::new((Mutex::new(sass_max_concurrency), std::sync::Condvar::new()));
-    let disk_sass_cache_dir = base_pb.join(".angular").join("cache").join("ngrs-sass-v1");
-    let disk_sass_cache_dir_created = Arc::new(std::sync::atomic::AtomicBool::new(
-        disk_sass_cache_dir.is_dir(),
-    ));
+    let sass_disk_cache = cache_root_dir.map(disk_cache::NativeDiskCache::open_for);
     let extra_paths_key: String = extra_paths
         .iter()
         .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
@@ -5310,17 +6021,20 @@ fn build_native_sass_resource_transform(
                     &extra_paths_key,
                     &silence_key,
                 ]);
-                let cache_file = disk_sass_cache_dir.join(format!("{cache_key}.json"));
-                if disk_sass_cache_dir_created.load(std::sync::atomic::Ordering::Relaxed)
-                    && let Ok(raw_entry) = std::fs::read_to_string(&cache_file)
+                if let Some(ref disk_cache) = sass_disk_cache
+                    && let Some(raw_entry) = disk_cache.get_string("sass", &cache_key)
                     && let Ok(cached) = serde_json::from_str::<DiskSassCacheEntry>(&raw_entry)
-                    && cached.partials.iter().all(|(p, saved_mtime, saved_size)| {
-                        stat_mtime_and_size(p)
-                            .is_some_and(|(m, s)| m == *saved_mtime && s == *saved_size)
-                    })
+                    && cached
+                        .partials
+                        .iter()
+                        .all(|(p, saved_secs, saved_nanos, saved_size)| {
+                            stat_mtime_and_size(p).is_some_and(|(sec, nan, sz)| {
+                                sec == *saved_secs && nan == *saved_nanos && sz == *saved_size
+                            })
+                        })
                 {
                     let partials: Vec<String> =
-                        cached.partials.into_iter().map(|(p, _, _)| p).collect();
+                        cached.partials.into_iter().map(|(p, _, _, _)| p).collect();
                     sass_warnings.lock().unwrap().shift_remove(&canon_style);
                     if track_partials {
                         let css_arc: Arc<str> = Arc::from(cached.css.as_str());
@@ -5416,27 +6130,23 @@ fn build_native_sass_resource_transform(
                                 warn_guard.insert(canon_style.clone(), style_warnings);
                             }
                         }
-                        if !has_warnings {
-                            let partial_stats: Vec<(String, u128, u64)> = partials
+                        if !has_warnings
+                            && let Some(ref disk_cache) = sass_disk_cache
+                        {
+                            let partial_stats: Vec<(String, u64, u32, u64)> = partials
                                 .iter()
                                 .filter_map(|p| {
-                                    stat_mtime_and_size(p).map(|(m, s)| (p.clone(), m, s))
+                                    stat_mtime_and_size(p)
+                                        .map(|(sec, nan, sz)| (p.clone(), sec, nan, sz))
                                 })
                                 .collect();
                             if partial_stats.len() == partials.len() {
-                                if !disk_sass_cache_dir_created
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    && std::fs::create_dir_all(&disk_sass_cache_dir).is_ok()
-                                {
-                                    disk_sass_cache_dir_created
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                                }
                                 let disk_entry = DiskSassCacheEntry {
                                     css: css.clone(),
                                     partials: partial_stats,
                                 };
                                 if let Ok(json) = serde_json::to_string(&disk_entry) {
-                                    let _ = std::fs::write(&cache_file, json);
+                                    disk_cache.set_bytes("sass", &cache_key, json.as_bytes());
                                 }
                             }
                         }

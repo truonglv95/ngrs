@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,18 +12,31 @@ const {
   needsLinking,
   linkFile,
   linkFileAsync,
+  diskCacheGet,
+  diskCacheSet,
   purgeMemory,
   version: getCompilerVersion,
 } = localRequire('@ngrs/compiler');
 
 const CACHE_VERSION =
-  typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.3.18';
+  typeof getCompilerVersion === 'function' ? getCompilerVersion() : '0.3.22';
+const SHARED_GROUP_FORMAT = 'ngrs-mf-pkg-group-v2';
+
+function sanitizePkgStem(spec) {
+  return spec.replace(/^@/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+}
 
 function sanitizePkgFileName(spec, hash8) {
-  const safe = spec
-    .replace(/^@/, '')
-    .replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const safe = sanitizePkgStem(spec);
   return hash8 ? `${safe}-${hash8}.js` : `${safe}.js`;
+}
+
+function extractBasePkgName(spec) {
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : spec;
+  }
+  return spec.split('/')[0] || spec;
 }
 
 function getDefaultConcurrency() {
@@ -90,7 +103,6 @@ async function loadRolldown(workspaceRoot) {
       return import(pathToFileURL(wsReq.resolve('rolldown')).href);
     },
     () => {
-      // pnpm / Yarn strict non-hoisted fallback: resolve `rolldown` via `vite`'s own dependencies!
       const wsReq = createRequire(path.join(workspaceRoot, 'package.json'));
       const viteReq = createRequire(wsReq.resolve('vite/package.json'));
       return import(pathToFileURL(viteReq.resolve('rolldown')).href);
@@ -140,14 +152,18 @@ function createRustIvyLinkerPlugin(dev) {
  * Opens a Rust `NgrsProgram` covering the given workspace library `.ts` entry points by generating
  * a lightweight synthetic tsconfig extending the workspace's `tsconfig.base.json`.
  */
-async function openWorkspaceLibsCompiler(workspaceRoot, entryPaths, baseTsconfigPath, cacheRoot, dev) {
-  const synthTsconfigPath = path.join(
-    cacheRoot,
-    `tsconfig.ngrs-mf-libs-${createHash('sha1').update(entryPaths.join('\0')).digest('hex').slice(0, 8)}.json`,
+async function openWorkspaceLibsCompiler(workspaceRoot, entryPaths, baseTsconfigPath, dev) {
+  const stageDir = path.join(
+    workspaceRoot,
+    '.angular',
+    'cache',
+    `.tmp-mf-wslibs-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   );
+  await mkdir(stageDir, { recursive: true });
+  const synthTsconfigPath = path.join(stageDir, 'tsconfig.ngrs-mf-libs.json');
   const synthConfig = {
     ...(baseTsconfigPath && fs.existsSync(baseTsconfigPath)
-      ? { extends: path.relative(cacheRoot, baseTsconfigPath).replace(/\\/g, '/') }
+      ? { extends: path.relative(stageDir, baseTsconfigPath).replace(/\\/g, '/') }
       : {}),
     compilerOptions: {
       target: 'ES2022',
@@ -156,20 +172,24 @@ async function openWorkspaceLibsCompiler(workspaceRoot, entryPaths, baseTsconfig
       experimentalDecorators: true,
       useDefineForClassFields: false,
     },
-    files: entryPaths.map((p) => path.relative(cacheRoot, p).replace(/\\/g, '/')),
+    files: entryPaths.map((p) => path.relative(stageDir, p).replace(/\\/g, '/')),
   };
   await writeFile(synthTsconfigPath, JSON.stringify(synthConfig, null, 2), 'utf8');
 
-  return NgrsProgram.openAsync(synthTsconfigPath, {
-    workspaceRoot,
-    hmr: false,
-    sourceMap: Boolean(dev),
-    compilationMode: 'full',
-    emitDts: false,
-    skipTypecheck: true,
-    oneShot: true,
-    trackResources: false,
-  });
+  try {
+    return await NgrsProgram.openAsync(synthTsconfigPath, {
+      workspaceRoot,
+      hmr: false,
+      sourceMap: Boolean(dev),
+      compilationMode: 'full',
+      emitDts: false,
+      skipTypecheck: true,
+      oneShot: true,
+      trackResources: false,
+    });
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function createBunIvyLinkerPlugin(dev) {
@@ -243,7 +263,6 @@ export async function bundleWorkspaceLibrary({
   meta,
   otherSharedSpecs,
   workspaceRoot,
-  cacheRoot,
   dev = false,
   rolldownMod = null,
   compiler = null,
@@ -251,13 +270,7 @@ export async function bundleWorkspaceLibrary({
 }) {
   const ownCompiler =
     compiler ||
-    (await openWorkspaceLibsCompiler(
-      workspaceRoot,
-      [meta.entryPath],
-      meta.tsconfigPath,
-      cacheRoot,
-      dev,
-    ));
+    (await openWorkspaceLibsCompiler(workspaceRoot, [meta.entryPath], meta.tsconfigPath, dev));
 
   const otherSharedSet = new Set(otherSharedSpecs);
   const modeEnv = dev ? 'development' : 'production';
@@ -372,19 +385,35 @@ export async function bundleWorkspaceLibrary({
 }
 
 /**
- * Bundles a single npm shared package into a standalone browser ESM file using Rolldown + Rust Ivy Linker.
+ * Bundles one or more entry points belonging to the SAME npm package (`packageRoot`) in a single
+ * shared-graph Rolldown or `Bun.build` pass.
+ *
+ * Why this is essential for Angular 19/20/21+ APF packages (`@angular/common` + `@angular/common/http`,
+ * `@angular/core` + `@angular/core/primitives/*` + `@angular/core/rxjs-interop`, `@angular/cdk/*`,
+ * `@angular/material/*`, `@backbase/*`, `rxjs` + `rxjs/operators`):
+ * APF `fesm2022/` entry points share internal relative `.mjs` chunks (`./xhr.mjs`, `./module.mjs`,
+ * `./root_effect_scheduler.mjs`, `./primitives/di.mjs`, `./signal.mjs`). Bundling all entry points of
+ * a package together preserves 100% singleton identity for internal DI tokens (`XhrFactory`,
+ * `_currentInjector`, `SIGNAL`, `Overlay`, etc.) via shared relative `_shared_*.js` chunks!
+ *
+ * @returns {Promise<Record<string, string>>} Map of `fileName -> jsCode` (both entry files and any shared internal chunks)
  */
-export async function bundleNpmSharedPackage({
-  spec,
-  otherSharedSpecs,
+export async function bundleNpmPackageGroup({
+  specToOutFileName,
+  externalSpecs,
+  chunkPrefix,
   workspaceRoot,
   projectRoot,
   dev = false,
   rolldownMod = null,
   bundler = undefined,
 }) {
-  const otherSharedSet = new Set(otherSharedSpecs);
+  const specs = Object.keys(specToOutFileName);
+  if (specs.length === 0) return {};
+
+  const externalSet = new Set(externalSpecs);
   const modeEnv = dev ? 'development' : 'production';
+  const multiEntry = specs.length > 1;
 
   if (shouldUseBunMfBundler(bundler)) {
     let registerOptionalPeerFallbackOnLoad = () => {};
@@ -404,57 +433,90 @@ export async function bundleNpmSharedPackage({
       workspaceRoot,
       '.angular',
       'cache',
-      'ngrs-federation',
-      'bun-shared-entries',
+      `.tmp-mf-bun-shared-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     );
     await mkdir(stageDir, { recursive: true });
-    const entryFile = path.join(stageDir, `entry-${sanitizePkgFileName(spec, '')}`);
-    await writeFile(entryFile, `export * from ${JSON.stringify(spec)};\n`, 'utf8');
 
-    const bunRes = await globalThis.Bun.build({
-      entrypoints: [entryFile],
-      target: 'browser',
-      format: 'esm',
-      splitting: false,
-      minify: !dev,
-      define: {
-        'process.env.NODE_ENV': JSON.stringify(modeEnv),
-        ...(dev ? {} : { ngDevMode: 'false', ngI18nClosureMode: 'false' }),
-      },
-      plugins: [
-        {
-          name: 'ngrs-mf:bun-shared-ext',
-          setup(build) {
-            registerOptionalPeerFallbackOnLoad(build);
-            build.onResolve({ filter: /^[^./\\]/ }, (args) => {
-              if (args.importer === entryFile && args.path === spec) return undefined;
-              if (otherSharedSet.has(args.path)) {
-                return { path: args.path, external: true };
-              }
-              return resolveExternalSymlinkPeer(args, workspaceRoot, realWs);
-            });
-          },
+    try {
+      const entrypoints = [];
+      const entryFileSet = new Set();
+      for (const spec of specs) {
+        const outFile = specToOutFileName[spec];
+        const entryFile = path.join(stageDir, outFile);
+        await writeFile(entryFile, `export * from ${JSON.stringify(spec)};\n`, 'utf8');
+        entrypoints.push(entryFile);
+        entryFileSet.add(entryFile);
+      }
+
+      const bunRes = await globalThis.Bun.build({
+        entrypoints,
+        target: 'browser',
+        format: 'esm',
+        splitting: multiEntry,
+        minify: !dev,
+        naming: {
+          entry: '[name].[ext]',
+          chunk: `${chunkPrefix}-[name]-[hash].[ext]`,
         },
-        createBunIvyLinkerPlugin(dev),
-      ],
-    });
-    if (!bunRes.success || !bunRes.outputs?.length) {
-      const msg = (bunRes.logs || []).map((l) => l.message || String(l)).join('\n');
-      throw new Error(msg || `Bun.build failed for shared package "${spec}"`);
+        define: {
+          'process.env.NODE_ENV': JSON.stringify(modeEnv),
+          ...(dev ? {} : { ngDevMode: 'false', ngI18nClosureMode: 'false' }),
+        },
+        plugins: [
+          {
+            name: 'ngrs-mf:bun-shared-ext',
+            setup(build) {
+              registerOptionalPeerFallbackOnLoad(build);
+              build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+                if (entryFileSet.has(args.importer)) return undefined;
+                if (externalSet.has(args.path)) {
+                  return { path: args.path, external: true };
+                }
+                return resolveExternalSymlinkPeer(args, workspaceRoot, realWs);
+              });
+            },
+          },
+          createBunIvyLinkerPlugin(dev),
+        ],
+      });
+      if (!bunRes.success || !bunRes.outputs?.length) {
+        const msg = (bunRes.logs || []).map((l) => l.message || String(l)).join('\n');
+        throw new Error(msg || `Bun.build failed for shared package group "${specs[0]}"`);
+      }
+
+      /** @type {Record<string, string>} */
+      const files = {};
+      for (const artifact of bunRes.outputs) {
+        const fileName = path.posix.basename(artifact.path.replace(/\\/g, '/'));
+        if (fileName.endsWith('.map')) continue;
+        files[fileName] = await artifact.text();
+      }
+      return files;
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
-    return bunRes.outputs[0].text();
   }
 
   const rd = rolldownMod || (await loadRolldown(workspaceRoot));
-  const virtualEntryId = `\0ngrs-mf-shared:${spec}`;
+  /** @type {Record<string, string>} */
+  const inputMap = {};
+  /** @type {Map<string, string>} */
+  const virtualIdToSpec = new Map();
+  for (const spec of specs) {
+    const outFile = specToOutFileName[spec];
+    const stem = outFile.replace(/\.js$/, '');
+    const virtualId = `\0ngrs-mf-shared:${spec}`;
+    inputMap[stem] = virtualId;
+    virtualIdToSpec.set(virtualId, spec);
+  }
 
   let bundle = null;
   try {
     bundle = await rd.rolldown({
       cwd: projectRoot || workspaceRoot,
-      input: virtualEntryId,
+      input: multiEntry ? inputMap : Object.values(inputMap)[0],
       platform: 'browser',
-      external: otherSharedSet.size > 0 ? (id) => otherSharedSet.has(id) : undefined,
+      external: externalSet.size > 0 ? (id) => externalSet.has(id) : undefined,
       onLog(level, log, defaultHandler) {
         if (level === 'error') defaultHandler(level, log);
       },
@@ -473,11 +535,12 @@ export async function bundleNpmSharedPackage({
         {
           name: 'ngrs-mf:shared-entry',
           resolveId(source) {
-            if (source === virtualEntryId) return virtualEntryId;
+            if (virtualIdToSpec.has(source)) return source;
             return null;
           },
           load(id) {
-            if (id === virtualEntryId) {
+            const spec = virtualIdToSpec.get(id);
+            if (spec !== undefined) {
               return `export * from ${JSON.stringify(spec)};\n`;
             }
             return null;
@@ -487,36 +550,211 @@ export async function bundleNpmSharedPackage({
       ],
     });
 
-    const generated = await bundle.generate({
-      format: 'es',
-      minify: !dev,
-      codeSplitting: false,
-    });
-    const chunk = generated.output.find((o) => o.type === 'chunk');
-    if (!chunk) {
-      throw new Error(`No JS chunk emitted for shared package "${spec}"`);
+    const generated = await bundle.generate(
+      multiEntry
+        ? {
+            format: 'es',
+            minify: !dev,
+            entryFileNames: '[name].js',
+            chunkFileNames: `${chunkPrefix}-[name]-[hash].js`,
+          }
+        : {
+            format: 'es',
+            minify: !dev,
+            codeSplitting: false,
+          },
+    );
+
+    /** @type {Record<string, string>} */
+    const files = {};
+    if (!multiEntry) {
+      const singleOut = specToOutFileName[specs[0]];
+      const chunk = generated.output.find((o) => o.type === 'chunk');
+      if (!chunk) {
+        throw new Error(`No JS chunk emitted for shared package "${specs[0]}"`);
+      }
+      files[singleOut] = chunk.code;
+      return files;
     }
-    return chunk.code;
+
+    for (const item of generated.output) {
+      if (item.type !== 'chunk') continue;
+      files[item.fileName] = item.code;
+    }
+    return files;
   } finally {
     if (bundle) await bundle.close().catch(() => {});
   }
 }
 
-function computeSharedNpmOutFileName(spec, version, dev, otherCount) {
-  const cacheKey = createHash('sha256')
-    .update(JSON.stringify([CACHE_VERSION, spec, version, dev, otherCount]))
-    .digest('hex')
-    .slice(0, 12);
-  return sanitizePkgFileName(spec, cacheKey.slice(0, 8));
+/**
+ * Backwards-compatible single-package bundler wrapper.
+ */
+export async function bundleNpmSharedPackage({
+  spec,
+  otherSharedSpecs,
+  workspaceRoot,
+  projectRoot,
+  dev = false,
+  rolldownMod = null,
+  bundler = undefined,
+}) {
+  const outName = sanitizePkgFileName(spec, 'single');
+  const files = await bundleNpmPackageGroup({
+    specToOutFileName: { [spec]: outName },
+    externalSpecs: otherSharedSpecs,
+    chunkPrefix: `_shared_${sanitizePkgStem(spec)}`,
+    workspaceRoot,
+    projectRoot,
+    dev,
+    rolldownMod,
+    bundler,
+  });
+  return files[outName] || Object.values(files)[0] || '';
+}
+
+function buildNpmPackageGroups(sharedMap, allSharedSpecs, dev) {
+  /** @type {Map<string, string[]>} */
+  const rawByRoot = new Map();
+  for (const spec of allSharedSpecs) {
+    const meta = sharedMap[spec];
+    if (!meta || meta.isWorkspaceLib) continue;
+    const groupKey = meta.packageRoot || `pkg:${extractBasePkgName(spec)}`;
+    let list = rawByRoot.get(groupKey);
+    if (!list) {
+      list = [];
+      rawByRoot.set(groupKey, list);
+    }
+    list.push(spec);
+  }
+
+  const groups = [];
+  for (const [rootKey, rawSpecs] of rawByRoot.entries()) {
+    const specs = [...rawSpecs].sort();
+    const specSet = new Set(specs);
+    const externalSpecs = allSharedSpecs.filter((s) => !specSet.has(s)).sort();
+    const baseSlug = sanitizePkgStem(extractBasePkgName(specs[0]));
+    const fullHash = createHash('sha256')
+      .update(
+        JSON.stringify([
+          CACHE_VERSION,
+          SHARED_GROUP_FORMAT,
+          dev,
+          specs.map((s) => [s, sharedMap[s]?.version || '0.0.0']),
+          externalSpecs,
+        ]),
+      )
+      .digest('hex');
+    const hash8 = fullHash.slice(0, 8);
+    const cacheKey = `${baseSlug}:${fullHash.slice(0, 24)}`;
+    const chunkPrefix = `_shared_${baseSlug}_${hash8}`;
+    /** @type {Record<string, string>} */
+    const specToOutFileName = {};
+    for (const s of specs) {
+      specToOutFileName[s] = sanitizePkgFileName(s, hash8);
+    }
+    groups.push({
+      rootKey,
+      specs,
+      externalSpecs,
+      baseSlug,
+      hash8,
+      cacheKey,
+      chunkPrefix,
+      specToOutFileName,
+    });
+  }
+  return groups;
+}
+
+async function bundleOrRestoreNpmGroup(group, sharedMap, { workspaceRoot, projectRoot, dev, rolldownMod, bundler }) {
+  if (typeof diskCacheGet === 'function') {
+    try {
+      const rawCached = diskCacheGet(workspaceRoot, 'federation-shared', group.cacheKey);
+      if (typeof rawCached === 'string') {
+        const parsed = JSON.parse(rawCached);
+        if (parsed && Array.isArray(parsed.validSpecs) && parsed.files && typeof parsed.files === 'object') {
+          return parsed;
+        }
+      }
+    } catch {}
+  }
+
+  let validSpecs = group.specs;
+  /** @type {Record<string, string>} */
+  let files;
+  try {
+    files = await bundleNpmPackageGroup({
+      specToOutFileName: group.specToOutFileName,
+      externalSpecs: group.externalSpecs,
+      chunkPrefix: group.chunkPrefix,
+      workspaceRoot,
+      projectRoot,
+      dev,
+      rolldownMod,
+      bundler,
+    });
+  } catch (err) {
+    // If an auto-discovered optional secondary entry point (e.g. `primeng/editor` without `quill`)
+    // failed due to an uninstalled deep transitive peer, isolate and skip only the broken secondary!
+    const hasSecondary = group.specs.some((s) => sharedMap[s]?.isSecondary);
+    if (!hasSecondary) {
+      throw err;
+    }
+    const keptSpecs = [];
+    /** @type {Record<string, string>} */
+    const keptOutMap = {};
+    for (const s of group.specs) {
+      const meta = sharedMap[s];
+      if (!meta?.isSecondary) {
+        keptSpecs.push(s);
+        keptOutMap[s] = group.specToOutFileName[s];
+        continue;
+      }
+      try {
+        await bundleNpmPackageGroup({
+          specToOutFileName: { [s]: group.specToOutFileName[s] },
+          externalSpecs: group.externalSpecs,
+          chunkPrefix: group.chunkPrefix,
+          workspaceRoot,
+          projectRoot,
+          dev,
+          rolldownMod,
+          bundler,
+        });
+        keptSpecs.push(s);
+        keptOutMap[s] = group.specToOutFileName[s];
+      } catch {
+        // Skip broken optional secondary entry point
+      }
+    }
+    validSpecs = keptSpecs;
+    files =
+      keptSpecs.length > 0
+        ? await bundleNpmPackageGroup({
+            specToOutFileName: keptOutMap,
+            externalSpecs: group.externalSpecs,
+            chunkPrefix: group.chunkPrefix,
+            workspaceRoot,
+            projectRoot,
+            dev,
+            rolldownMod,
+            bundler,
+          })
+        : {};
+  }
+
+  const payload = { validSpecs, files };
+  if (typeof diskCacheSet === 'function') {
+    try {
+      diskCacheSet(workspaceRoot, 'federation-shared', group.cacheKey, JSON.stringify(payload));
+    } catch {}
+  }
+  return payload;
 }
 
 /**
  * Prepares a ZERO-COST lazy/on-demand shared bundler for `dev-server` mode.
- *
- * Instead of pre-bundling 100+ shared packages (e.g. all of `@angular/material/*` & `@angular/cdk/*`)
- * before the dev server opens its port, this computes the exact `sharedManifestEntries` in < 2ms and
- * bundles each package lazily on its first HTTP request (with workspace-wide disk caching, in-flight
- * request deduplication, and automatic fingerprint invalidation for Nx workspace TS libs).
  */
 export async function createLazyDevSharedBundler({
   sharedMap,
@@ -527,19 +765,16 @@ export async function createLazyDevSharedBundler({
 }) {
   const useBun = shouldUseBunMfBundler(bundler);
   const allSharedSpecs = Object.keys(sharedMap);
-  const cacheRoot = path.join(
-    workspaceRoot,
-    '.angular',
-    'cache',
-    'ngrs-federation',
-    `${CACHE_VERSION}-dev`,
-  );
-  await mkdir(cacheRoot, { recursive: true });
 
   const sharedManifestEntries = [];
-  /** @type {Map<string, { spec: string, meta: any, otherShared: string[], cachedFile: string, fingerprint?: string }>} */
-  const descriptorsByFileName = new Map();
-  /** @type {Map<string, Promise<string>>} */
+  /** @type {Map<string, string>} fileName -> jsCode */
+  const memoryFiles = new Map();
+  /** @type {Map<string, { spec: string, meta: any, otherShared: string[], fingerprint?: string }>} */
+  const wsLibByFileName = new Map();
+  /** @type {Map<string, any>} entry fileName -> npm group */
+  const npmGroupByEntryFile = new Map();
+  const npmGroups = buildNpmPackageGroups(sharedMap, allSharedSpecs, true);
+  /** @type {Map<string, Promise<any>>} */
   const inFlight = new Map();
   let rolldownPromise = null;
 
@@ -549,113 +784,143 @@ export async function createLazyDevSharedBundler({
     return rolldownPromise;
   };
 
+  const formatOutUrl = (outFileName) =>
+    urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${outFileName}` : outFileName;
+
   for (const spec of allSharedSpecs) {
     const meta = sharedMap[spec];
+    if (!meta?.isWorkspaceLib) continue;
     const otherShared = allSharedSpecs.filter((s) => s !== spec);
-    const outFileName = meta.isWorkspaceLib
-      ? sanitizePkgFileName(spec, '')
-      : computeSharedNpmOutFileName(spec, meta.version, true, otherShared.length);
-
-    descriptorsByFileName.set(outFileName, {
+    const outFileName = sanitizePkgFileName(spec, '');
+    wsLibByFileName.set(outFileName, {
       spec,
       meta,
       otherShared,
-      cachedFile: path.join(cacheRoot, outFileName),
       fingerprint: null,
     });
-
     sharedManifestEntries.push({
       packageName: spec,
-      outFileName: urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${outFileName}` : outFileName,
+      outFileName: formatOutUrl(outFileName),
       requiredVersion: meta.requiredVersion,
       version: meta.version,
       singleton: meta.singleton,
       strictVersion: meta.strictVersion,
+      ...(meta.eager ? { eager: true } : {}),
     });
   }
 
-  /**
-   * Resolves (or lazily bundles & caches) the ESM JS code for a requested `/@ngrs/shared/<fileName>`.
-   */
-  async function getSharedFileCode(fileName) {
-    const desc = descriptorsByFileName.get(fileName);
-    if (!desc) return null;
-
-    if (desc.meta.isWorkspaceLib) {
-      const currentFp = computeWorkspaceLibFingerprint(
-        desc.meta.libRoot || path.dirname(desc.meta.entryPath),
-      );
-      const fpCacheFile = path.join(cacheRoot, `${fileName}.${currentFp}.cache.js`);
-      if (fs.existsSync(fpCacheFile)) {
-        desc.fingerprint = currentFp;
-        return readFile(fpCacheFile, 'utf8');
-      }
-
-      const inflightKey = `${fileName}:${currentFp}`;
-      if (inFlight.has(inflightKey)) {
-        return inFlight.get(inflightKey);
-      }
-
-      const task = (async () => {
-        const rd = await getRolldown();
-        const code = await bundleWorkspaceLibrary({
-          spec: desc.spec,
-          meta: desc.meta,
-          otherSharedSpecs: desc.otherShared,
-          workspaceRoot,
-          cacheRoot,
-          dev: true,
-          rolldownMod: rd,
-          bundler,
-        });
-        await writeFile(fpCacheFile, code, 'utf8');
-        desc.fingerprint = currentFp;
-        return code;
-      })().finally(() => {
-        inFlight.delete(inflightKey);
+  for (const group of npmGroups) {
+    for (const spec of group.specs) {
+      const meta = sharedMap[spec];
+      const outFileName = group.specToOutFileName[spec];
+      npmGroupByEntryFile.set(outFileName, group);
+      sharedManifestEntries.push({
+        packageName: spec,
+        outFileName: formatOutUrl(outFileName),
+        requiredVersion: meta.requiredVersion,
+        version: meta.version,
+        singleton: meta.singleton,
+        strictVersion: meta.strictVersion,
+        ...(meta.eager ? { eager: true } : {}),
       });
-
-      inFlight.set(inflightKey, task);
-      return task;
     }
+  }
 
-    if (fs.existsSync(desc.cachedFile)) {
-      return readFile(desc.cachedFile, 'utf8');
+  async function ensureNpmGroupLoaded(group) {
+    if (inFlight.has(group.cacheKey)) {
+      return inFlight.get(group.cacheKey);
     }
-
-    if (inFlight.has(fileName)) {
-      return inFlight.get(fileName);
-    }
-
     const task = (async () => {
       const rd = await getRolldown();
-      const code = await bundleNpmSharedPackage({
-        spec: desc.spec,
-        otherSharedSpecs: desc.otherShared,
+      const result = await bundleOrRestoreNpmGroup(group, sharedMap, {
         workspaceRoot,
         projectRoot,
         dev: true,
         rolldownMod: rd,
         bundler,
       });
-      await writeFile(desc.cachedFile, code, 'utf8');
-      return code;
+      for (const [fName, code] of Object.entries(result.files || {})) {
+        memoryFiles.set(fName, code);
+      }
+      return result;
     })().finally(() => {
-      inFlight.delete(fileName);
+      inFlight.delete(group.cacheKey);
     });
-
-    inFlight.set(fileName, task);
+    inFlight.set(group.cacheKey, task);
     return task;
+  }
+
+  async function getSharedFileCode(fileName) {
+    const wsDesc = wsLibByFileName.get(fileName);
+    if (wsDesc) {
+      const currentFp = computeWorkspaceLibFingerprint(
+        wsDesc.meta.libRoot || path.dirname(wsDesc.meta.entryPath),
+      );
+      if (wsDesc.fingerprint === currentFp && memoryFiles.has(fileName)) {
+        return memoryFiles.get(fileName);
+      }
+      const wsCacheKey = `wslib:dev:${CACHE_VERSION}:${fileName}:${currentFp}`;
+      if (typeof diskCacheGet === 'function') {
+        const hit = diskCacheGet(workspaceRoot, 'federation-shared', wsCacheKey);
+        if (typeof hit === 'string') {
+          wsDesc.fingerprint = currentFp;
+          memoryFiles.set(fileName, hit);
+          return hit;
+        }
+      }
+
+      if (inFlight.has(wsCacheKey)) {
+        return inFlight.get(wsCacheKey);
+      }
+      const task = (async () => {
+        const rd = await getRolldown();
+        const code = await bundleWorkspaceLibrary({
+          spec: wsDesc.spec,
+          meta: wsDesc.meta,
+          otherSharedSpecs: wsDesc.otherShared,
+          workspaceRoot,
+          dev: true,
+          rolldownMod: rd,
+          bundler,
+        });
+        wsDesc.fingerprint = currentFp;
+        memoryFiles.set(fileName, code);
+        if (typeof diskCacheSet === 'function') {
+          try {
+            diskCacheSet(workspaceRoot, 'federation-shared', wsCacheKey, code);
+          } catch {}
+        }
+        return code;
+      })().finally(() => {
+        inFlight.delete(wsCacheKey);
+      });
+      inFlight.set(wsCacheKey, task);
+      return task;
+    }
+
+    if (memoryFiles.has(fileName)) {
+      return memoryFiles.get(fileName);
+    }
+
+    let ownerGroup = npmGroupByEntryFile.get(fileName);
+    if (!ownerGroup && fileName.startsWith('_shared_')) {
+      ownerGroup = npmGroups.find((g) => fileName.startsWith(`${g.chunkPrefix}-`));
+    }
+    if (!ownerGroup) {
+      return null;
+    }
+
+    await ensureNpmGroupLoaded(ownerGroup);
+    return memoryFiles.get(fileName) ?? null;
   }
 
   return { sharedManifestEntries, getSharedFileCode };
 }
 
 /**
- * Pre-bundles all resolved `shared` dependencies (both npm packages from `node_modules` AND Nx /
- * TypeScript workspace libraries from `tsconfig.base.json#paths`) into standalone browser ESM chunks
- * using Rolldown + `@ngrs/compiler` Rust AOT & async Ivy Linker with bounded parallel concurrency
- * and a persistent workspace-wide disk cache at `<workspaceRoot>/.angular/cache/ngrs-federation/`.
+ * Pre-bundles all resolved `shared` dependencies (both npm package groups AND Nx / TypeScript
+ * workspace libraries) into browser ESM chunks using Rolldown / `Bun.build` + Rust Ivy Linker
+ * and persists cached artifacts in `<workspaceRoot>/.angular/cache/ngrs-cache.bin`.
  */
 export async function bundleSharedDependencies({
   sharedMap,
@@ -669,24 +934,20 @@ export async function bundleSharedDependencies({
 }) {
   const allSharedSpecs = Object.keys(sharedMap);
   if (allSharedSpecs.length === 0) {
-    return { sharedManifestEntries: [], sharedFilesOnDisk: new Map(), workspaceLibsMeta: new Map() };
+    return {
+      sharedManifestEntries: [],
+      sharedFilesOnDisk: new Map(),
+      sharedFileContents: new Map(),
+      workspaceLibsMeta: new Map(),
+    };
   }
 
   const useBun = shouldUseBunMfBundler(bundler);
   const rolldownMod = useBun ? null : await loadRolldown(workspaceRoot);
-  const cacheRoot = path.join(
-    workspaceRoot,
-    '.angular',
-    'cache',
-    'ngrs-federation',
-    `${CACHE_VERSION}-${dev ? 'dev' : 'prod'}`,
-  );
-  await mkdir(cacheRoot, { recursive: true });
   if (outDir) {
     await mkdir(outDir, { recursive: true });
   }
 
-  // Open a single shared Rust NgrsProgram for any uncached workspace TS libs
   const wsLibSpecs = allSharedSpecs.filter((s) => sharedMap[s]?.isWorkspaceLib);
   let wsLibsCompiler = null;
   if (wsLibSpecs.length > 0) {
@@ -696,124 +957,121 @@ export async function bundleSharedDependencies({
       workspaceRoot,
       entryPaths,
       baseTsconfig,
-      cacheRoot,
       dev,
     );
   }
 
   /** @type {Map<string, string>} outFileName -> absPath */
   const sharedFilesOnDisk = new Map();
-  /** @type {Map<string, { spec: string, meta: any, otherShared: string[], fingerprint: string, cacheRoot: string }>} */
+  /** @type {Map<string, string>} outFileName -> jsCode */
+  const sharedFileContents = new Map();
+  /** @type {Map<string, any>} */
   const workspaceLibsMeta = new Map();
+  const formatOutUrl = (outFileName) =>
+    urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${outFileName}` : outFileName;
 
-  const sharedManifestEntries = await runBoundedPool(
-    allSharedSpecs,
-    concurrency,
-    async (spec) => {
-      const meta = sharedMap[spec];
-      const otherShared = allSharedSpecs.filter((s) => s !== spec);
+  const wsEntries = await runBoundedPool(wsLibSpecs, concurrency, async (spec) => {
+    const meta = sharedMap[spec];
+    const otherShared = allSharedSpecs.filter((s) => s !== spec);
+    const fingerprint = computeWorkspaceLibFingerprint(
+      meta.libRoot || path.dirname(meta.entryPath),
+    );
+    const outFileName = dev
+      ? sanitizePkgFileName(spec, '')
+      : sanitizePkgFileName(spec, fingerprint.slice(0, 8));
+    const wsCacheKey = `wslib:${dev ? 'dev' : 'prod'}:${CACHE_VERSION}:${outFileName}:${fingerprint}`;
 
-      if (meta.isWorkspaceLib) {
-        const fingerprint = computeWorkspaceLibFingerprint(
-          meta.libRoot || path.dirname(meta.entryPath),
-        );
-        const outFileName = dev
-          ? sanitizePkgFileName(spec, '')
-          : sanitizePkgFileName(spec, fingerprint.slice(0, 8));
-        const cachedFile = path.join(cacheRoot, `${outFileName}.${fingerprint}.cache.js`);
-
-        let code = null;
-        if (fs.existsSync(cachedFile)) {
-          code = await readFile(cachedFile, 'utf8');
-        } else {
-          code = await bundleWorkspaceLibrary({
-            spec,
-            meta,
-            otherSharedSpecs: otherShared,
-            workspaceRoot,
-            cacheRoot,
-            dev,
-            rolldownMod,
-            compiler: wsLibsCompiler,
-            bundler,
-          });
-          await writeFile(cachedFile, code, 'utf8');
-        }
-
-        const destPath = outDir ? path.join(outDir, outFileName) : cachedFile;
-        if (outDir && destPath !== cachedFile) {
-          await writeFile(destPath, code, 'utf8');
-        }
-        sharedFilesOnDisk.set(outFileName, destPath);
-        workspaceLibsMeta.set(outFileName, {
-          spec,
-          meta,
-          otherShared,
-          fingerprint,
-          cacheRoot,
-        });
-        return {
-          packageName: spec,
-          outFileName: urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${outFileName}` : outFileName,
-          requiredVersion: meta.requiredVersion,
-          version: meta.version,
-          singleton: meta.singleton,
-          strictVersion: meta.strictVersion,
-        };
-      }
-
-      const outFileName = computeSharedNpmOutFileName(spec, meta.version, dev, otherShared.length);
-      const cachedFile = path.join(cacheRoot, outFileName);
-
-      let code = null;
-      if (fs.existsSync(cachedFile)) {
-        code = await readFile(cachedFile, 'utf8');
-      } else {
+    let code = typeof diskCacheGet === 'function'
+      ? diskCacheGet(workspaceRoot, 'federation-shared', wsCacheKey)
+      : null;
+    if (typeof code !== 'string') {
+      code = await bundleWorkspaceLibrary({
+        spec,
+        meta,
+        otherSharedSpecs: otherShared,
+        workspaceRoot,
+        dev,
+        rolldownMod,
+        compiler: wsLibsCompiler,
+        bundler,
+      });
+      if (typeof diskCacheSet === 'function') {
         try {
-          code = await bundleNpmSharedPackage({
-            spec,
-            otherSharedSpecs: otherShared,
-            workspaceRoot,
-            projectRoot,
-            dev,
-            rolldownMod,
-            bundler,
-          });
-          await writeFile(cachedFile, code, 'utf8');
-        } catch (err) {
-          // If an auto-discovered secondary entry point (`includeSecondaries: true`, e.g. `primeng/editor`
-          // when optional `quill` is not installed) fails to bundle due to an uninstalled transitive peer,
-          // skip emitting only that unused secondary entry point rather than aborting production MFE builds.
-          if (meta.isSecondary) {
-            return null;
-          }
-          throw err;
-        }
+          diskCacheSet(workspaceRoot, 'federation-shared', wsCacheKey, code);
+        } catch {}
       }
+    }
 
-      const destPath = outDir ? path.join(outDir, outFileName) : cachedFile;
-      if (outDir && destPath !== cachedFile) {
-        await writeFile(destPath, code, 'utf8');
-      }
+    sharedFileContents.set(outFileName, code);
+    if (outDir) {
+      const destPath = path.join(outDir, outFileName);
+      await writeFile(destPath, code, 'utf8');
       sharedFilesOnDisk.set(outFileName, destPath);
-      return {
+    }
+    workspaceLibsMeta.set(outFileName, {
+      spec,
+      meta,
+      otherShared,
+      fingerprint,
+    });
+    return {
+      packageName: spec,
+      outFileName: formatOutUrl(outFileName),
+      requiredVersion: meta.requiredVersion,
+      version: meta.version,
+      singleton: meta.singleton,
+      strictVersion: meta.strictVersion,
+      ...(meta.eager ? { eager: true } : {}),
+    };
+  });
+
+  const npmGroups = buildNpmPackageGroups(sharedMap, allSharedSpecs, dev);
+  const npmGroupResults = await runBoundedPool(npmGroups, concurrency, async (group) => {
+    const { validSpecs, files } = await bundleOrRestoreNpmGroup(group, sharedMap, {
+      workspaceRoot,
+      projectRoot,
+      dev,
+      rolldownMod,
+      bundler,
+    });
+
+    for (const [fileName, code] of Object.entries(files || {})) {
+      sharedFileContents.set(fileName, code);
+      if (outDir) {
+        const destPath = path.join(outDir, fileName);
+        await writeFile(destPath, code, 'utf8');
+        sharedFilesOnDisk.set(fileName, destPath);
+      }
+    }
+
+    const validSet = new Set(validSpecs);
+    const entries = [];
+    for (const spec of group.specs) {
+      if (!validSet.has(spec)) continue;
+      const meta = sharedMap[spec];
+      const outFileName = group.specToOutFileName[spec];
+      if (!files?.[outFileName]) continue;
+      entries.push({
         packageName: spec,
-        outFileName: urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${outFileName}` : outFileName,
+        outFileName: formatOutUrl(outFileName),
         requiredVersion: meta.requiredVersion,
         version: meta.version,
         singleton: meta.singleton,
         strictVersion: meta.strictVersion,
-      };
-    },
-  );
+        ...(meta.eager ? { eager: true } : {}),
+      });
+    }
+    return entries;
+  });
 
   if (typeof purgeMemory === 'function') {
     purgeMemory();
   }
 
   return {
-    sharedManifestEntries: sharedManifestEntries.filter(Boolean),
+    sharedManifestEntries: [...wsEntries, ...npmGroupResults.flat()].filter(Boolean),
     sharedFilesOnDisk,
+    sharedFileContents,
     workspaceLibsMeta,
   };
 }

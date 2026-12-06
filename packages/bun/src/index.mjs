@@ -14,6 +14,8 @@ const {
   linkFile,
   linkFileAsync,
   compileSass,
+  diskCacheGet,
+  diskCacheSet,
   purgeMemory,
 } = napi;
 
@@ -77,6 +79,88 @@ export function loadTsconfigPathMappings(tsconfigPath) {
   }
 
   return entries;
+}
+
+function readUseDefineFromTsconfigChain(startTsconfigPath) {
+  const seen = new Set();
+  let cur = startTsconfigPath;
+  while (cur && !seen.has(cur) && fs.existsSync(cur)) {
+    seen.add(cur);
+    let parsed;
+    try {
+      parsed = parseJsonc(fs.readFileSync(cur, 'utf8'), [], { allowTrailingComma: true });
+    } catch {
+      break;
+    }
+    if (typeof parsed?.compilerOptions?.useDefineForClassFields === 'boolean') {
+      return parsed.compilerOptions.useDefineForClassFields;
+    }
+    const curDir = path.dirname(cur);
+    const ext = parsed?.extends;
+    if (typeof ext === 'string' && ext.trim()) {
+      const cand = path.resolve(curDir, ext.trim());
+      cur = fs.existsSync(cand)
+        ? cand
+        : fs.existsSync(`${cand}.json`)
+          ? `${cand}.json`
+          : null;
+    } else {
+      cur = null;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves `compilerOptions.useDefineForClassFields` across the active `tsconfig` `extends` chain,
+ * falling back to sibling `tsconfig.app.json` / `angular.json` build/test `tsConfig`s when a spec
+ * tsconfig omits the flag that the application tsconfig sets (e.g. `useDefineForClassFields: false`).
+ */
+export function resolveTsconfigUseDefineForClassFields(tsconfigPath, workspaceRoot) {
+  if (tsconfigPath) {
+    const direct = readUseDefineFromTsconfigChain(tsconfigPath);
+    if (typeof direct === 'boolean') {
+      return direct;
+    }
+  }
+
+  const candidateDirs = new Set();
+  if (tsconfigPath) candidateDirs.add(path.dirname(tsconfigPath));
+  if (workspaceRoot) candidateDirs.add(path.resolve(workspaceRoot));
+
+  for (const dir of candidateDirs) {
+    for (const sibling of ['tsconfig.spec.json', 'tsconfig.app.json', 'tsconfig.json', 'tsconfig.base.json']) {
+      const p = path.join(dir, sibling);
+      const val = readUseDefineFromTsconfigChain(p);
+      if (typeof val === 'boolean') {
+        return val;
+      }
+    }
+  }
+
+  if (workspaceRoot) {
+    for (const cfgName of ['angular.json', 'workspace.json']) {
+      const cfgPath = path.join(workspaceRoot, cfgName);
+      if (!fs.existsSync(cfgPath)) continue;
+      try {
+        const parsed = parseJsonc(fs.readFileSync(cfgPath, 'utf8'), [], { allowTrailingComma: true });
+        for (const proj of Object.values(parsed?.projects || {})) {
+          const targets = proj?.architect || proj?.targets || {};
+          for (const tName of ['test', 'build']) {
+            const tsCfg = targets[tName]?.options?.tsConfig;
+            if (typeof tsCfg === 'string' && tsCfg.trim()) {
+              const val = readUseDefineFromTsconfigChain(path.resolve(workspaceRoot, tsCfg.trim()));
+              if (typeof val === 'boolean') {
+                return val;
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  return undefined;
 }
 
 function extractPackageExportTarget(exportVal) {
@@ -328,18 +412,17 @@ export async function linkAngularPackageFile(filePath, rawCode, options = {}) {
 
   const cacheDir = options.cacheDir || null;
   const optimize = Boolean(options.optimizeForBundling);
-  let cacheFile = null;
+  let cacheKey = null;
 
   if (cacheDir) {
-    const key = createHash('sha1')
+    cacheKey = createHash('sha1')
       .update(LINKER_CACHE_VERSION)
       .update(optimize ? ':1:' : ':0:')
       .update(rawCode)
       .digest('hex');
-    cacheFile = path.join(cacheDir, `${key}.js`);
-    if (fs.existsSync(cacheFile)) {
-      const cached = await readFile(cacheFile, 'utf8').catch(() => null);
-      if (cached !== null) return cached;
+    if (typeof diskCacheGet === 'function') {
+      const cached = diskCacheGet(cacheDir, 'linker', `${cacheKey}.js`);
+      if (typeof cached === 'string') return cached;
     }
   }
 
@@ -353,9 +436,10 @@ export async function linkAngularPackageFile(filePath, rawCode, options = {}) {
       ? await linkFileAsync(filePath, rawCode, linkerOpts)
       : linkFile(filePath, rawCode, linkerOpts);
 
-  if (cacheFile && res?.code) {
-    await mkdir(cacheDir, { recursive: true }).catch(() => {});
-    await writeFile(cacheFile, res.code, 'utf8').catch(() => {});
+  if (cacheDir && cacheKey && res?.code && typeof diskCacheSet === 'function') {
+    try {
+      diskCacheSet(cacheDir, 'linker', `${cacheKey}.js`, res.code);
+    } catch {}
   }
 
   return res?.code || rawCode;

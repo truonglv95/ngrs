@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/module-federation",
-  "version": "0.3.22",
+  "version": "0.3.23",
   "description": "Native Federation (ESM + Import Maps) for Angular micro-frontends powered by @ngrs/build, @ngrs/compiler (Rust) & Vite 8 Rolldown",
   "type": "module",
   "builders": "./builders.json",
@@ -53,9 +53,9 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/build": "0.3.22",
-    "@ngrs/compiler": "0.3.22",
-    "@ngrs/vite": "0.3.22",
+    "@ngrs/build": "0.3.23",
+    "@ngrs/compiler": "0.3.23",
+    "@ngrs/vite": "0.3.23",
     "jsonc-parser": "^3.3.1"
   },
   "peerDependencies": {

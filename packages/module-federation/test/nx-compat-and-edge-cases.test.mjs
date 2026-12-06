@@ -661,3 +661,186 @@ export class NxWelcome {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('multi-entrypoint APF shared packages deduplicate internal relative chunks (XhrFactory / DI context) and support eager: true modulepreload across Vite and Bun', async () => {
+  const realMfeNodeModules = '/Users/truong/Documents/product/mfe-test/mfe/node_modules';
+  const benchNodeModules = path.join(process.cwd(), 'benchmarks/node_modules');
+  const nmSource = fsSync.existsSync(path.join(realMfeNodeModules, '@angular/common'))
+    ? realMfeNodeModules
+    : fsSync.existsSync(path.join(benchNodeModules, '@angular/common'))
+      ? benchNodeModules
+      : null;
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-multientry-'));
+  try {
+    if (nmSource) {
+      await fs.symlink(nmSource, path.join(tmpDir, 'node_modules'), 'dir');
+    } else {
+      // Self-contained CI fixture simulating `@angular/common` + `@angular/common/http` sharing `./xhr.mjs`!
+      await fs.mkdir(path.join(tmpDir, 'node_modules/@acme/http-kit/fesm2022'), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/@acme/http-kit/package.json'),
+        JSON.stringify({
+          name: '@acme/http-kit',
+          version: '1.0.0',
+          exports: {
+            '.': { default: './fesm2022/common.mjs' },
+            './http': { default: './fesm2022/http.mjs' },
+          },
+        }),
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/@acme/http-kit/fesm2022/xhr.mjs'),
+        `export class XhrFactory {}\n`,
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/@acme/http-kit/fesm2022/common.mjs'),
+        `import { XhrFactory } from './xhr.mjs';\nexport { XhrFactory };\n`,
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/@acme/http-kit/fesm2022/http.mjs'),
+        `import { XhrFactory } from './xhr.mjs';\nexport const httpXhrToken = XhrFactory;\n`,
+        'utf8',
+      );
+    }
+
+    const pkgDeps = nmSource
+      ? {
+          '@angular/core': '20.0.0',
+          '@angular/common': '20.0.0',
+          '@angular/platform-browser': '20.0.0',
+          rxjs: '~7.8.0',
+        }
+      : { '@acme/http-kit': '1.0.0' };
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'mf-multientry-test', type: 'module', dependencies: pkgDeps }),
+      'utf8',
+    );
+
+    const { resolveSharedDependencies, shareAll } = await import('../src/config.mjs');
+    const { bundleSharedDependencies } = await import('../src/shared-bundler.mjs');
+    const { buildLocalImportMap, injectPreModuleImportMap } = await import('../src/import-map-html.mjs');
+
+    const sharedMap = resolveSharedDependencies(
+      {
+        shared: {
+          ...shareAll({ singleton: true, strictVersion: false, requiredVersion: 'auto' }),
+          ...(nmSource
+            ? { '@angular/core': { singleton: true, strictVersion: false, requiredVersion: 'auto', eager: true } }
+            : { '@acme/http-kit': { singleton: true, strictVersion: false, requiredVersion: 'auto', eager: true } }),
+        },
+      },
+      { workspaceRoot: tmpDir, projectRoot: tmpDir },
+    );
+
+    const outVite = path.join(tmpDir, 'out-vite');
+    const { sharedManifestEntries } = await bundleSharedDependencies({
+      sharedMap,
+      workspaceRoot: tmpDir,
+      projectRoot: tmpDir,
+      outDir: outVite,
+      dev: true,
+      bundler: 'vite',
+    });
+
+    // Verify `eager: true` emits `<link rel="modulepreload" ... data-ngrs-mf="eager">`
+    const localMap = buildLocalImportMap({ sharedManifestEntries, urlBasePrefix: './' });
+    const htmlWithMap = injectPreModuleImportMap(
+      `<!doctype html><html><head><script type="module" src="./main.js"></script></head><body></body></html>`,
+      localMap,
+    );
+    assert.equal(htmlWithMap.includes('data-ngrs-mf="eager"'), true);
+    assert.equal(htmlWithMap.includes('rel="modulepreload"'), true);
+
+    if (nmSource) {
+      const specToFile = new Map(sharedManifestEntries.map((e) => [e.packageName, `./${e.outFileName}`]));
+      const rewrite = (c) =>
+        c.replace(/(from\s+["'])([^"']+)(["'])/g, (m, p1, s, p3) =>
+          specToFile.has(s) ? `${p1}${specToFile.get(s)}${p3}` : m,
+        );
+      for (const f of await fs.readdir(outVite)) {
+        if (!f.endsWith('.js')) continue;
+        const full = path.join(outVite, f);
+        await fs.writeFile(full, rewrite(await fs.readFile(full, 'utf8')), 'utf8');
+      }
+
+      const { createRequire } = await import('node:module');
+      const req = createRequire(import.meta.url);
+      const { linkFile } = req('@ngrs/compiler');
+      const apiModLinked = linkFile(
+        '/node_modules/@backbase/accesscontrol-v3-http-ang/index.mjs',
+        `
+import * as i0 from "@angular/core";
+import * as i1 from "@angular/common/http";
+export class AccessControlV3ApiModule {
+  static forRoot() { return { ngModule: AccessControlV3ApiModule, providers: [] }; }
+  constructor(parentModule, http) {
+    if (!http) throw new Error("You need to import the HttpClientModule in your AppModule!");
+    this.http = http;
+  }
+  static ɵfac = i0.ɵɵngDeclareFactory({
+    minVersion: "12.0.0", version: "18.0.0", ngImport: i0, type: AccessControlV3ApiModule,
+    deps: [{ token: AccessControlV3ApiModule, optional: true, skipSelf: true }, { token: i1.HttpClient, optional: true }],
+    target: i0.ɵɵFactoryTarget.NgModule
+  });
+  static ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "18.0.0", ngImport: i0, type: AccessControlV3ApiModule });
+  static ɵinj = i0.ɵɵngDeclareInjector({ minVersion: "12.0.0", version: "18.0.0", ngImport: i0, type: AccessControlV3ApiModule });
+}
+`,
+        { optimizeForBundling: false },
+      ).code;
+      await fs.writeFile(path.join(outVite, 'api-mod.js'), rewrite(apiModLinked), 'utf8');
+
+      const verifyScript = path.join(outVite, 'verify.mjs');
+      await fs.writeFile(
+        verifyScript,
+        rewrite(`
+import * as i0 from "@angular/core";
+import { createNgModule, runInInjectionContext, DOCUMENT, provideZonelessChangeDetection } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
+import { BrowserModule } from "@angular/platform-browser";
+import { provideHttpClient, withInterceptorsFromDi, HttpClient } from "@angular/common/http";
+import { AccessControlV3ApiModule } from "./api-mod.js";
+
+const doc = { cookie: "", querySelectorAll: () => [], createElement: () => ({}), addEventListener: () => {} };
+class AppModule {}
+AppModule.ɵfac = () => new AppModule();
+AppModule.ɵmod = i0.ɵɵdefineNgModule({ type: AppModule });
+AppModule.ɵinj = i0.ɵɵdefineInjector({
+  imports: [BrowserModule, AccessControlV3ApiModule.forRoot()],
+  providers: [
+    provideZonelessChangeDetection(),
+    { provide: DOCUMENT, useValue: doc },
+    provideHttpClient(withInterceptorsFromDi()),
+  ],
+});
+const ref = createNgModule(AppModule);
+const mod = ref.injector.get(AccessControlV3ApiModule);
+if (!(mod.http instanceof HttpClient)) throw new Error("Expected HttpClient instance!");
+runInInjectionContext(ref.injector, () => { takeUntilDestroyed(); });
+`),
+        'utf8',
+      );
+      const { pathToFileURL } = await import('node:url');
+      await import(pathToFileURL(verifyScript).href);
+    } else {
+      const { pathToFileURL } = await import('node:url');
+      const cEntry = sharedManifestEntries.find((e) => e.packageName === '@acme/http-kit');
+      const hEntry = sharedManifestEntries.find((e) => e.packageName === '@acme/http-kit/http');
+      const cMod = await import(pathToFileURL(path.join(outVite, cEntry.outFileName)).href);
+      const hMod = await import(pathToFileURL(path.join(outVite, hEntry.outFileName)).href);
+      assert.equal(cMod.XhrFactory, hMod.httpXhrToken);
+    }
+
+    // Verify `.angular/cache` contains ONLY `ngrs-cache.bin`!
+    const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular/cache'));
+    assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

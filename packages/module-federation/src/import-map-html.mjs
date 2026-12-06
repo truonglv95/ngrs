@@ -28,11 +28,13 @@ export function injectPreModuleImportMap(html, importMap) {
     return html;
   }
 
-  // Remove any stale `data-ngrs-mf="initial"` importmap if re-transforming
-  const cleanedHtml = html.replace(
-    /\s*<script\b[^>]*\btype=["']importmap["'][^>]*\bdata-ngrs-mf=["']initial["'][^>]*>[\s\S]*?<\/script>/gi,
-    '',
-  );
+  // Remove any stale `data-ngrs-mf="initial"` importmap or `data-ngrs-mf="eager"` modulepreloads if re-transforming
+  const cleanedHtml = html
+    .replace(
+      /\s*<script\b[^>]*\btype=["']importmap["'][^>]*\bdata-ngrs-mf=["']initial["'][^>]*>[\s\S]*?<\/script>/gi,
+      '',
+    )
+    .replace(/\s*<link\b[^>]*\bdata-ngrs-mf=["']eager["'][^>]*>/gi, '');
 
   const payload = {
     imports,
@@ -40,7 +42,16 @@ export function injectPreModuleImportMap(html, importMap) {
   };
   // Escape `</script` defensively inside JSON
   const jsonText = JSON.stringify(payload).replace(/<\/script/gi, '<\\/script');
-  const tag = `<script type="importmap" data-ngrs-mf="initial">${jsonText}</script>`;
+  const eagerPreloads = Array.isArray(importMap.eagerPreloads) ? importMap.eagerPreloads : [];
+  const preloadTags = eagerPreloads
+    .filter((u) => typeof u === 'string' && u.length > 0)
+    .map(
+      (u) =>
+        `<link rel="modulepreload" href="${u.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}" data-ngrs-mf="eager">`,
+    );
+  const tag = [`<script type="importmap" data-ngrs-mf="initial">${jsonText}</script>`, ...preloadTags].join(
+    '\n  ',
+  );
 
   // Find the earliest `<script ...>` or `<link ... rel="modulepreload" ...>` in the document
   const firstScriptMatch = /<script\b/i.exec(cleanedHtml);
@@ -101,10 +112,15 @@ export function buildLocalImportMap({
         ? urlBasePrefix
         : `${urlBasePrefix}/`;
 
+  const eagerPreloads = [];
   for (const sh of sharedManifestEntries) {
     if (!sh?.packageName || !sh?.outFileName) continue;
     const cleanOut = String(sh.outFileName).replace(/^\/+/, '');
-    imports[sh.packageName] = `${prefix}${cleanOut}`;
+    const targetUrl = `${prefix}${cleanOut}`;
+    imports[sh.packageName] = targetUrl;
+    if (sh.eager) {
+      eagerPreloads.push(targetUrl);
+    }
   }
 
   if (remoteName) {
@@ -119,7 +135,10 @@ export function buildLocalImportMap({
     }
   }
 
-  return { imports };
+  return {
+    imports,
+    ...(eagerPreloads.length > 0 ? { eagerPreloads } : {}),
+  };
 }
 
 /**
@@ -235,6 +254,7 @@ export async function buildDevServerPreModuleImportMap({
       singleton: sh.singleton !== false,
       strictVersion: Boolean(sh.strictVersion),
       requiredVersion: sh.requiredVersion || '*',
+      eager: Boolean(sh.eager),
       owner: hostName,
     });
   }
@@ -310,8 +330,12 @@ export async function buildDevServerPreModuleImportMap({
   }
 
   const imports = {};
+  const eagerPreloads = [];
   for (const [pkg, info] of globalImports.entries()) {
     imports[pkg] = info.url;
+    if (info.eager) {
+      eagerPreloads.push(info.url);
+    }
   }
   for (const [spec, url] of Object.entries(exposedImports)) {
     if (!imports[spec]) {
@@ -322,5 +346,6 @@ export async function buildDevServerPreModuleImportMap({
   return {
     imports,
     ...(Object.keys(scopes).length > 0 ? { scopes } : {}),
+    ...(eagerPreloads.length > 0 ? { eagerPreloads } : {}),
   };
 }

@@ -347,9 +347,8 @@ export async function serveAngularWithBun(options = {}) {
     with: path.resolve(workspaceRoot, r.with || r.replaceWith),
   }));
 
-  const cacheRoot = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-bun-dev');
+  const cacheRoot = path.join(workspaceRoot, '.angular', 'cache', `.tmp-bun-dev-${process.pid}`);
   const linkerCacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
-  await mkdir(cacheRoot, { recursive: true });
 
   // Prepare optional polyfills entrypoint file once on disk (`['zone.js']`, etc.)
   const polyfillsList = Array.isArray(options.polyfills)
@@ -359,6 +358,7 @@ export async function serveAngularWithBun(options = {}) {
       : [];
   let polyfillsEntryPath = null;
   if (polyfillsList.length > 0) {
+    await mkdir(cacheRoot, { recursive: true });
     polyfillsEntryPath = path.join(cacheRoot, 'polyfills.mjs');
     const polyLines = polyfillsList.map((spec) => {
       const localCand = path.resolve(workspaceRoot, spec);
@@ -1339,6 +1339,11 @@ export async function serveAngularWithBun(options = {}) {
       } catch {}
     }
     server.stop(true);
+    if (polyfillsEntryPath) {
+      try {
+        fs.rmSync(cacheRoot, { recursive: true, force: true });
+      } catch {}
+    }
     for (const cb of closeListeners) {
       try {
         cb();

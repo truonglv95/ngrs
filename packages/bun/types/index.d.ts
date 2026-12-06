@@ -43,6 +43,10 @@ export declare function resolveTsconfigPathAlias(
   specifier: string,
   mappings: TsconfigPathMappingEntry[],
 ): string | null;
+export declare function resolveTsconfigUseDefineForClassFields(
+  tsconfigPath?: string | null,
+  workspaceRoot?: string,
+): boolean | undefined;
 
 export declare function linkAngularPackageFile(
   filePath: string,

@@ -186,6 +186,7 @@ export function shareAll(config = {}) {
     singleton: config.singleton ?? true,
     strictVersion: config.strictVersion ?? true,
     requiredVersion: config.requiredVersion ?? 'auto',
+    eager: Boolean(config.eager ?? false),
     transient: Boolean(config.transient ?? false),
     includeSecondaries: config.includeSecondaries ?? true,
   };
@@ -241,6 +242,7 @@ function buildWorkspaceLibMeta(entryPath, workspaceRoot, foundTsconfig, opts) {
     singleton: opts.singleton ?? true,
     strictVersion: opts.strictVersion ?? false,
     requiredVersion: opts.requiredVersion || 'auto',
+    eager: Boolean(opts.eager),
     version: libVersion,
     isWorkspaceLib: true,
     entryPath,
@@ -544,6 +546,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
       singleton: opts.singleton ?? true,
       strictVersion: opts.strictVersion ?? false,
       requiredVersion,
+      eager: Boolean(opts.eager),
       version: installedVersion,
       packageRoot,
       pkgJson,
@@ -562,6 +565,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
           singleton: opts.singleton ?? true,
           strictVersion: opts.strictVersion ?? false,
           requiredVersion,
+          eager: Boolean(opts.eager),
           version: installedVersion,
           packageRoot,
           pkgJson,
@@ -576,6 +580,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
     'singleton',
     'strictVersion',
     'requiredVersion',
+    'eager',
     'transient',
     'includeSecondaries',
   ]);
@@ -623,6 +628,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
           ? { strictVersion: explicit.opts.strictVersion }
           : {}),
         ...(explicit?.opts?.requiredVersion ? { requiredVersion: explicit.opts.requiredVersion } : {}),
+        ...(explicit?.opts?.eager !== undefined ? { eager: Boolean(explicit.opts.eager) } : {}),
       };
     }
   }
@@ -696,19 +702,48 @@ export function filterUnusedSharedDependencies(sharedMap, sourceRoot) {
   const visitedDirs = new Set();
   scanImportsInDir(sourceRoot, visitedDirs, usedSpecs);
 
-  // Transitively scan any used Nx workspace libs so their dependencies are also retained
+  // Transitively scan used Nx workspace libs AND used npm shared entry files so transitive shared
+  // dependencies (e.g. `@backbase/accesscontrol-v3-http-ang` -> `@angular/common/http`) are retained!
+  const scannedNpmEntries = new Set();
   let expanded = true;
   while (expanded) {
     expanded = false;
     for (const [spec, meta] of Object.entries(sharedMap)) {
-      if (meta?.isWorkspaceLib && usedSpecs.has(spec)) {
+      if (!usedSpecs.has(spec)) continue;
+      if (meta?.isWorkspaceLib) {
         const libDir = meta.libRoot || path.dirname(meta.entryPath);
         if (!visitedDirs.has(libDir)) {
           scanImportsInDir(libDir, visitedDirs, usedSpecs);
           expanded = true;
         }
+      } else if (meta?.packageRoot && meta?.pkgJson && !scannedNpmEntries.has(spec)) {
+        scannedNpmEntries.add(spec);
+        const basePkg = extractBareBasePkg(spec);
+        const subpathKey =
+          basePkg && spec.length > basePkg.length ? `./${spec.slice(basePkg.length + 1)}` : '.';
+        const entryAbs = resolveExportEntryFile(meta.packageRoot, meta.pkgJson, subpathKey);
+        if (entryAbs && fs.existsSync(entryAbs)) {
+          try {
+            const text = fs.readFileSync(entryAbs, 'utf8');
+            IMPORT_SPEC_RE.lastIndex = 0;
+            let m;
+            while ((m = IMPORT_SPEC_RE.exec(text)) !== null) {
+              const depSpec = m[1];
+              if (depSpec && !depSpec.startsWith('.') && !depSpec.startsWith('/') && !usedSpecs.has(depSpec)) {
+                usedSpecs.add(depSpec);
+                expanded = true;
+              }
+            }
+          } catch {}
+        }
       }
     }
+  }
+
+  // Always retain `@angular/common` when any `@angular/common/*` secondary (e.g. `@angular/common/http`)
+  // is used so `XhrFactory` and shared platform tokens stay paired!
+  if ([...usedSpecs].some((s) => s.startsWith('@angular/common/')) && sharedMap['@angular/common']) {
+    usedSpecs.add('@angular/common');
   }
 
   // Always retain Angular runtime primitives & tslib/rxjs when `@angular/core` is used
@@ -779,6 +814,7 @@ export async function loadFederationConfig(workspaceRoot, projectRoot, configPat
           } finally {
             try {
               fs.unlinkSync(tmpMjs);
+              fs.rmdirSync(cacheDir);
             } catch {}
           }
         } else {

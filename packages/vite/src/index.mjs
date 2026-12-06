@@ -18,6 +18,8 @@ const {
   linkFilesAsync,
   compileSassWithDeps,
   compileSassSourceWithDeps,
+  diskCacheGet,
+  diskCacheSetBatch,
   version: getCompilerVersion,
 } = napi;
 
@@ -880,26 +882,31 @@ function computeLinkerCacheKey(source, { sourceMapping, linkerJitMode, unknownDe
   return fastSha1Hex(prefix, source);
 }
 
-function readLinkerCacheSync(cacheDir, cacheDirExistsOnDisk, key, sourceMapping) {
+function readLinkerCacheSync(cacheDir, key, sourceMapping) {
   const mem = linkerMemoryCache.get(key);
   if (mem) {
     return mem;
   }
-  if (!cacheDir || !cacheDirExistsOnDisk) {
+  if (!cacheDir || typeof diskCacheGet !== 'function') {
     return null;
   }
   try {
     if (!sourceMapping) {
-      const code = fs.readFileSync(path.join(cacheDir, `${key}.js`), 'utf8');
-      const entry = { code, sourceMap: null };
-      linkerMemoryCache.set(key, entry);
-      return entry;
+      const code = diskCacheGet(cacheDir, 'linker', `${key}.js`);
+      if (typeof code === 'string') {
+        const entry = { code, sourceMap: null };
+        linkerMemoryCache.set(key, entry);
+        return entry;
+      }
+      return null;
     }
-    const raw = fs.readFileSync(path.join(cacheDir, `${key}.json`), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.code === 'string') {
-      linkerMemoryCache.set(key, parsed);
-      return parsed;
+    const raw = diskCacheGet(cacheDir, 'linker', `${key}.json`);
+    if (typeof raw === 'string') {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.code === 'string') {
+        linkerMemoryCache.set(key, parsed);
+        return parsed;
+      }
     }
   } catch {
     // Cache miss
@@ -907,45 +914,22 @@ function readLinkerCacheSync(cacheDir, cacheDirExistsOnDisk, key, sourceMapping)
   return null;
 }
 
-async function readLinkerCache(cacheDir, cacheDirExistsOnDisk, key, sourceMapping) {
-  const mem = linkerMemoryCache.get(key);
-  if (mem) {
-    return mem;
-  }
-  if (!cacheDir || !cacheDirExistsOnDisk) {
-    return null;
-  }
-  try {
-    if (!sourceMapping) {
-      const code = await readFile(path.join(cacheDir, `${key}.js`), 'utf8');
-      const entry = { code, sourceMap: null };
-      linkerMemoryCache.set(key, entry);
-      return entry;
-    }
-    const raw = await readFile(path.join(cacheDir, `${key}.json`), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.code === 'string') {
-      linkerMemoryCache.set(key, parsed);
-      return parsed;
-    }
-  } catch {
-    // Cache miss
-  }
-  return null;
+async function readLinkerCache(cacheDir, key, sourceMapping) {
+  return readLinkerCacheSync(cacheDir, key, sourceMapping);
 }
 
 async function flushLinkerCacheWrites(cacheDir, pendingWrites) {
-  if (!cacheDir || pendingWrites.length === 0) {
+  if (!cacheDir || pendingWrites.length === 0 || typeof diskCacheSetBatch !== 'function') {
     return;
   }
   try {
-    await mkdir(cacheDir, { recursive: true });
-    await Promise.all(
-      pendingWrites.map(({ key, entry, sourceMapping }) =>
-        sourceMapping
-          ? writeFile(path.join(cacheDir, `${key}.json`), JSON.stringify(entry), 'utf8')
-          : writeFile(path.join(cacheDir, `${key}.js`), entry.code, 'utf8'),
-      ),
+    diskCacheSetBatch(
+      cacheDir,
+      'linker',
+      pendingWrites.map(({ key, entry, sourceMapping }) => ({
+        key: sourceMapping ? `${key}.json` : `${key}.js`,
+        value: sourceMapping ? JSON.stringify(entry) : entry.code,
+      })),
     );
   } catch {
     // Ignore disk cache write errors on read-only filesystems
@@ -1569,7 +1553,6 @@ export function createRolldownLinkerPlugin(options = {}) {
   const cacheDir = options.cacheDir ?? '';
   const useAsyncRayon = Boolean(options.async) && typeof linkFileAsyncFn === 'function';
   const linkedJsRealDirs = Array.isArray(options.linkedJsRealDirs) ? options.linkedJsRealDirs : [];
-  let cacheDirExists = Boolean(cacheDir && fs.existsSync(cacheDir));
 
   const syncTransform = (code, id) => {
     if (!id || id.startsWith('\0')) {
@@ -1595,7 +1578,7 @@ export function createRolldownLinkerPlugin(options = {}) {
       isInsideRealDirPrefixes(normalizedPath, linkedJsRealDirs);
     const cacheKey = isNodeModules && cacheDir ? computeLinkerCacheKey(code, linkOpts) : '';
     if (cacheKey) {
-      const cached = readLinkerCacheSync(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+      const cached = readLinkerCacheSync(cacheDir, cacheKey, sourceMapping);
       if (cached) {
         let map = null;
         if (sourceMapping && cached.sourceMap) {
@@ -1618,7 +1601,6 @@ export function createRolldownLinkerPlugin(options = {}) {
       return null;
     }
     if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
-      cacheDirExists = true;
       flushLinkerCacheWrites(cacheDir, [
         {
           key: cacheKey,
@@ -1684,7 +1666,7 @@ export function createRolldownLinkerPlugin(options = {}) {
           isInsideRealDirPrefixes(normalizedPath, linkedJsRealDirs);
         const cacheKey = isNodeModules && cacheDir ? computeLinkerCacheKey(code, linkOpts) : '';
         if (cacheKey) {
-          const cached = await readLinkerCache(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+          const cached = await readLinkerCache(cacheDir, cacheKey, sourceMapping);
           if (cached) {
             let map = null;
             if (sourceMapping && cached.sourceMap) {
@@ -1702,7 +1684,6 @@ export function createRolldownLinkerPlugin(options = {}) {
           return null;
         }
         if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
-          cacheDirExists = true;
           const entry = {
             code: linked.code,
             sourceMap: sourceMapping ? (linked.sourceMap ?? null) : null,
@@ -1741,7 +1722,6 @@ export function createEsbuildLinkerPlugin(options = {}) {
     options.unknownDeclarationVersionHandling ?? 'ignore';
   const enableCssVarNamespacing = options.enableCssVarNamespacing;
   const cacheDir = options.cacheDir ?? '';
-  let cacheDirExists = Boolean(cacheDir && fs.existsSync(cacheDir));
 
   return {
     name: 'ngrs-esbuild-ivy-linker',
@@ -1770,7 +1750,7 @@ export function createEsbuildLinkerPlugin(options = {}) {
         };
         const cacheKey = cacheDir ? computeLinkerCacheKey(source, linkOpts) : '';
         if (cacheKey) {
-          const cached = await readLinkerCache(cacheDir, cacheDirExists, cacheKey, sourceMapping);
+          const cached = await readLinkerCache(cacheDir, cacheKey, sourceMapping);
           if (cached) {
             let contents = cached.code;
             if (sourceMapping && cached.sourceMap) {
@@ -1790,7 +1770,6 @@ export function createEsbuildLinkerPlugin(options = {}) {
           return undefined;
         }
         if (cacheKey && (!linked.diagnostics || linked.diagnostics.length === 0)) {
-          cacheDirExists = true;
           flushLinkerCacheWrites(cacheDir, [
             {
               key: cacheKey,
@@ -2715,11 +2694,10 @@ export function angularCompilerPlugin(options = {}) {
           collectComponentStylesForBudgets();
         }
         if (useDeferredTypecheck) {
-          const linkerCachePath =
-            options.linkerCache === false
-              ? ''
-              : path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
-          const hasWarmLinkerCache = Boolean(linkerCachePath && fs.existsSync(linkerCachePath));
+          const hasWarmLinkerCache = Boolean(
+            options.linkerCache !== false &&
+              fs.existsSync(path.join(workspaceRoot, '.angular', 'cache', 'ngrs-cache.bin')),
+          );
           if (!oneShot || isTestMode || hasWarmLinkerCache) {
             opened.startDeferredTypecheck();
           }
@@ -3449,7 +3427,6 @@ export function angularLinkerPlugin(options = {}) {
   let resolvedConfig;
   let sourceMapping = true;
   let linkerCacheDir = '';
-  let linkerCacheDirExists = false;
   let enableCssVarNamespacing = options.enableCssVarNamespacing ?? false;
   /** @type {Array<{ key: string, entry: { code: string, sourceMap: string | null }, sourceMapping: boolean }>} */
   let pendingLinkerCacheWrites = [];
@@ -3547,12 +3524,9 @@ export function angularLinkerPlugin(options = {}) {
         options.linkerCache === false
           ? ''
           : path.join(rootDir, '.angular', 'cache', 'ngrs-linker');
-      linkerCacheDirExists = Boolean(linkerCacheDir && fs.existsSync(linkerCacheDir));
     },
 
-    buildStart() {
-      linkerCacheDirExists = Boolean(linkerCacheDir && fs.existsSync(linkerCacheDir));
-    },
+    buildStart() {},
 
     transform: {
       filter: {
@@ -3603,12 +3577,7 @@ export function angularLinkerPlugin(options = {}) {
         };
         const cacheKey = isNodeModules ? computeLinkerCacheKey(code, linkOpts) : '';
         if (cacheKey && isOneShot) {
-          const cached = readLinkerCacheSync(
-            linkerCacheDir,
-            linkerCacheDirExists,
-            cacheKey,
-            sourceMapping,
-          );
+          const cached = readLinkerCacheSync(linkerCacheDir, cacheKey, sourceMapping);
           if (cached) {
             let map = null;
             if (sourceMapping && cached.sourceMap) {
@@ -3625,12 +3594,7 @@ export function angularLinkerPlugin(options = {}) {
         const pluginContext = this;
         return (async () => {
           if (cacheKey && !isOneShot) {
-            const cached = await readLinkerCache(
-              linkerCacheDir,
-              linkerCacheDirExists,
-              cacheKey,
-              sourceMapping,
-            );
+            const cached = await readLinkerCache(linkerCacheDir, cacheKey, sourceMapping);
             if (cached) {
               let map = null;
               if (sourceMapping && cached.sourceMap) {
@@ -3678,7 +3642,6 @@ export function angularLinkerPlugin(options = {}) {
               linkerMemoryCache.set(cacheKey, entry);
             }
             if (linkerCacheDir) {
-              linkerCacheDirExists = true;
               if (resolvedConfig?.command === 'build') {
                 pendingLinkerCacheWrites.push({ key: cacheKey, entry, sourceMapping });
               } else {

@@ -828,3 +828,175 @@ describe('Zone Isolate Suite ${i}', () => {
     await fs.rm(tmpZone, { recursive: true, force: true });
   }
 });
+
+test('@ngrs/bun/preload respects useDefineForClassFields: false (including from tsconfig.app.json) and supports hoisted vi.mock(..., async (importOriginal) => ...) + vi.hoisted()', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-udfcf-vimock-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/lib'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'udfcf-vimock-app', private: true, type: 'module' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '20.0.0', exports: { '.': './index.mjs' } }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `
+export function Component() { return () => {}; }
+export function Injectable() { return () => {}; }
+export function ɵɵdirectiveInject() { return null; }
+export function ɵɵinject() { return null; }
+export function ɵɵdefineComponent(d) { return d; }
+export function ɵɵdefineInjectable(d) { return d; }
+export function ɵsetClassMetadata() {}
+export function ɵsetClassDebugInfo() {}
+`,
+      'utf8',
+    );
+
+    // Put `useDefineForClassFields: false` ONLY in `tsconfig.app.json` while `tsconfig.spec.json`
+    // extends `tsconfig.json` without repeating `useDefineForClassFields` (exact enterprise Angular setup!)
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+          paths: {
+            '@myorg/navigation': ['./src/lib/navigation.ts'],
+          },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        extends: './tsconfig.json',
+        compilerOptions: {
+          useDefineForClassFields: false,
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.spec.json'),
+      JSON.stringify({
+        extends: './tsconfig.json',
+        include: ['src/**/*.spec.ts'],
+      }),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/lib/navigation.ts'),
+      `
+export const NAV_PREFIX = 'REAL_PREFIX';
+export function resolveUserModeRoute(role: string): string {
+  return \`\${NAV_PREFIX}:\${role}:unmocked\`;
+}
+`,
+      'utf8',
+    );
+
+    // Non-Angular helper class relying on `useDefineForClassFields: false`
+    await fs.writeFile(
+      path.join(tmpDir, 'src/permission-facade.ts'),
+      `
+export class UserPermissionsService {
+  canManageBranch = true;
+}
+
+export class PermissionFacade {
+  allowed = this.userPermissionsService.canManageBranch;
+  constructor(private userPermissionsService: UserPermissionsService) {}
+}
+`,
+      'utf8',
+    );
+
+    // Angular @Component relying on BOTH `useDefineForClassFields: false` AND `@myorg/navigation`
+    await fs.writeFile(
+      path.join(tmpDir, 'src/user-mode-nav.component.ts'),
+      `import { Component } from '@angular/core';
+import { resolveUserModeRoute } from '@myorg/navigation';
+import { UserPermissionsService } from './permission-facade';
+
+@Component({
+  selector: 'app-user-mode-nav',
+  standalone: true,
+  template: '<nav>{{ routeLabel }}</nav>',
+})
+export class UserModeNavComponent {
+  canEdit = this.userPermissionsService.canManageBranch;
+  routeLabel = resolveUserModeRoute('admin');
+
+  constructor(private userPermissionsService: UserPermissionsService) {}
+}
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/user-mode-nav.spec.ts'),
+      `import { describe, it, expect, vi } from 'vitest';
+import { UserModeNavComponent } from './user-mode-nav.component';
+import { PermissionFacade, UserPermissionsService } from './permission-facade';
+import { NAV_PREFIX, resolveUserModeRoute } from '@myorg/navigation';
+
+const hoistedState = vi.hoisted(() => ({ suffix: 'MOCKED_VIA_HOIST' }));
+
+vi.mock('@myorg/navigation', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@myorg/navigation')>();
+  return {
+    ...actual,
+    resolveUserModeRoute: vi.fn((role: string) => \`\${actual.NAV_PREFIX}:\${role}:\${hoistedState.suffix}\`),
+  };
+});
+
+describe('useDefineForClassFields: false + hoisted vi.mock(importOriginal)', () => {
+  it('assigns constructor parameter properties BEFORE class field initializers in both @Component and plain TS classes', () => {
+    const svc = new UserPermissionsService();
+    const facade = new PermissionFacade(svc);
+    expect(facade.allowed).toBe(true);
+
+    const comp = new UserModeNavComponent(svc);
+    expect(comp.canEdit).toBe(true);
+    expect(comp.routeLabel).toBe('REAL_PREFIX:admin:MOCKED_VIA_HOIST');
+    expect(NAV_PREFIX).toBe('REAL_PREFIX');
+    expect(resolveUserModeRoute('ops')).toBe('REAL_PREFIX:ops:MOCKED_VIA_HOIST');
+  });
+});
+`,
+      'utf8',
+    );
+
+    const preloadPath = path.join(REPO_ROOT, 'packages/bun/src/preload.mjs');
+    const run = spawnSync(bunBin, ['test', '--preload', preloadPath], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(
+      run.status,
+      0,
+      `bun test failed for useDefineForClassFields: false + vi.mock:\n${run.stderr}\n${run.stdout}`,
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

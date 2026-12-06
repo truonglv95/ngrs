@@ -588,14 +588,18 @@ assert.equal(testRes.success, true);
     });
     assert.equal(run.status, 0, `Paths + Globals E2E failed:\n${run.stderr}\n${run.stdout}`);
 
-    // Verify `.angular/cache/ngrs-bun-test` persistent transform cache was populated on disk!
-    const bunTransformCacheDir = path.join(tmpDir, '.angular', 'cache', 'ngrs-bun-test');
-    const cachedTransformFiles = await fs.readdir(bunTransformCacheDir);
-    assert.equal(
-      cachedTransformFiles.some((f) => f.endsWith('.js')),
-      true,
-      'expected @ngrs/bun/testing to persist transformed Angular .js files in .angular/cache/ngrs-bun-test',
+    // Verify single-file `.angular/cache/ngrs-cache.bin` persistent store was populated (zero loose `.js` cache dirs)!
+    const angularCacheDir = path.join(tmpDir, '.angular', 'cache');
+    const cacheEntries = await fs.readdir(angularCacheDir);
+    assert.deepEqual(
+      cacheEntries,
+      ['ngrs-cache.bin'],
+      `expected .angular/cache to contain only ngrs-cache.bin, got: ${cacheEntries.join(', ')}`,
     );
+    const { diskCacheStats } = await import('@ngrs/compiler');
+    const stats = diskCacheStats(tmpDir);
+    assert.equal(stats.entryCount > 0, true, 'expected ngrs-cache.bin entryCount > 0');
+    assert.equal(stats.fileSizeBytes > 16, true, 'expected ngrs-cache.bin fileSizeBytes > 16');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

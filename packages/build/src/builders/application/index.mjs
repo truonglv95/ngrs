@@ -49,6 +49,9 @@ const {
   compileSassString: nativeCompileSassString,
   compileSassWithDeps,
   bundleGlobalStyle: nativeBundleGlobalStyle,
+  diskCacheGet,
+  diskCacheSet,
+  diskCacheSetBatch,
   purgeMemory,
   version: getCompilerVersion,
 } = localRequire('@ngrs/compiler');
@@ -661,48 +664,49 @@ export async function compileGlobalStyleBundle(
         try {
           if (typeof compileSassWithDeps === 'function') {
             const minifyFlag = Boolean(appOptions.optimization.styles.minify);
-            const globalSassCacheDir = appOptions.workspaceRoot
-              ? path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-global-sass-v1')
-              : null;
-            const globalSassCacheFile = globalSassCacheDir
-              ? path.join(
-                  globalSassCacheDir,
-                  `${createHash('sha256')
-                    .update(
-                      JSON.stringify([
-                        absFile,
-                        sassLoadPaths,
-                        minifyFlag,
-                        sassCustomOpts?.silenceDeprecations || null,
-                      ]),
-                    )
-                    .digest('hex')
-                    .slice(0, 32)}.json`,
-                )
+            const globalSassCacheKey = appOptions.workspaceRoot
+              ? createHash('sha256')
+                  .update(
+                    JSON.stringify([
+                      absFile,
+                      sassLoadPaths,
+                      minifyFlag,
+                      sassCustomOpts?.silenceDeprecations || null,
+                    ]),
+                  )
+                  .digest('hex')
+                  .slice(0, 32)
               : null;
             let cacheHit = false;
-            if (globalSassCacheFile && fs.existsSync(globalSassCacheFile)) {
+            if (globalSassCacheKey && typeof diskCacheGet === 'function') {
               try {
-                const cached = JSON.parse(fs.readFileSync(globalSassCacheFile, 'utf8'));
-                if (
-                  cached &&
-                  typeof cached.css === 'string' &&
-                  Array.isArray(cached.deps) &&
-                  cached.deps.length > 0 &&
-                  cached.deps.every(([depPath, savedMtime, savedSize]) => {
-                    try {
-                      const st = fs.statSync(depPath);
-                      return st.mtimeMs === savedMtime && st.size === savedSize;
-                    } catch {
-                      return false;
+                const rawCached = diskCacheGet(
+                  appOptions.workspaceRoot,
+                  'global-sass',
+                  globalSassCacheKey,
+                );
+                if (typeof rawCached === 'string') {
+                  const cached = JSON.parse(rawCached);
+                  if (
+                    cached &&
+                    typeof cached.css === 'string' &&
+                    Array.isArray(cached.deps) &&
+                    cached.deps.length > 0 &&
+                    cached.deps.every(([depPath, savedMtime, savedSize]) => {
+                      try {
+                        const st = fs.statSync(depPath);
+                        return st.mtimeMs === savedMtime && st.size === savedSize;
+                      } catch {
+                        return false;
+                      }
+                    })
+                  ) {
+                    compiledCss = cached.css;
+                    for (const [depPath] of cached.deps) {
+                      localLoadedFiles.add(depPath);
                     }
-                  })
-                ) {
-                  compiledCss = cached.css;
-                  for (const [depPath] of cached.deps) {
-                    localLoadedFiles.add(depPath);
+                    cacheHit = true;
                   }
-                  cacheHit = true;
                 }
               } catch {
                 // Fall through to live compilation on corrupted cache entry
@@ -749,18 +753,23 @@ export async function compileGlobalStyleBundle(
                   onStyleDiagnostics?.(filteredWarnings);
                 }
               }
-              if (!hasVisibleWarnings && globalSassCacheFile && globalSassCacheDir) {
+              if (
+                !hasVisibleWarnings &&
+                globalSassCacheKey &&
+                appOptions.workspaceRoot &&
+                typeof diskCacheSet === 'function'
+              ) {
                 try {
                   const deps = [];
                   for (const dp of depPaths) {
                     const st = fs.statSync(dp);
                     deps.push([dp, st.mtimeMs, st.size]);
                   }
-                  fs.mkdirSync(globalSassCacheDir, { recursive: true });
-                  fs.writeFileSync(
-                    globalSassCacheFile,
+                  diskCacheSet(
+                    appOptions.workspaceRoot,
+                    'global-sass',
+                    globalSassCacheKey,
                     JSON.stringify({ css: compiledCss, deps }),
-                    'utf8',
                   );
                 } catch {
                   // Best-effort persistent disk cache
@@ -1409,15 +1418,16 @@ async function executeDirectRolldownBrowserBuild({
   }
 
   const linkerCacheDir = path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-linker');
-  const linkerCacheDirExists = fs.existsSync(linkerCacheDir);
-  const linkerStatIndexPath = path.join(linkerCacheDir, 'stat-index.json');
   /** @type {Record<string, { mtimeMs: number, size: number, key: string }>} */
   let linkerStatIndex = {};
-  if (linkerCacheDirExists) {
+  if (typeof diskCacheGet === 'function') {
     try {
-      const parsed = JSON.parse(fs.readFileSync(linkerStatIndexPath, 'utf8'));
-      if (parsed && typeof parsed === 'object') {
-        linkerStatIndex = parsed;
+      const rawStatIdx = diskCacheGet(linkerCacheDir, 'linker-meta', 'stat-index.json');
+      if (typeof rawStatIdx === 'string') {
+        const parsed = JSON.parse(rawStatIdx);
+        if (parsed && typeof parsed === 'object') {
+          linkerStatIndex = parsed;
+        }
       }
     } catch {
       linkerStatIndex = {};
@@ -1648,24 +1658,30 @@ async function executeDirectRolldownBrowserBuild({
 
               if (cacheKey) {
                 let cached = directLinkerMemoryCache.get(cacheKey) ?? null;
-                if (!cached && linkerCacheDirExists) {
+                if (!cached && typeof diskCacheGet === 'function') {
                   try {
                     if (!wantLinkerSourceMap) {
-                      const cachedCode = fs.readFileSync(
-                        path.join(linkerCacheDir, `${cacheKey}.js`),
-                        'utf8',
+                      const cachedCode = diskCacheGet(
+                        linkerCacheDir,
+                        'linker',
+                        `${cacheKey}.js`,
                       );
-                      cached = { code: cachedCode, sourceMap: null };
-                      directLinkerMemoryCache.set(cacheKey, cached);
-                    } else {
-                      const raw = fs.readFileSync(
-                        path.join(linkerCacheDir, `${cacheKey}.json`),
-                        'utf8',
-                      );
-                      const parsed = JSON.parse(raw);
-                      if (parsed && typeof parsed.code === 'string') {
-                        cached = parsed;
+                      if (typeof cachedCode === 'string') {
+                        cached = { code: cachedCode, sourceMap: null };
                         directLinkerMemoryCache.set(cacheKey, cached);
+                      }
+                    } else {
+                      const raw = diskCacheGet(
+                        linkerCacheDir,
+                        'linker',
+                        `${cacheKey}.json`,
+                      );
+                      if (typeof raw === 'string') {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && typeof parsed.code === 'string') {
+                          cached = parsed;
+                          directLinkerMemoryCache.set(cacheKey, cached);
+                        }
                       }
                     }
                   } catch {
@@ -1757,17 +1773,24 @@ async function executeDirectRolldownBrowserBuild({
 
     if (pendingLinkerCacheWrites.length > 0 || linkerStatIndexDirty) {
       try {
-        await mkdir(linkerCacheDir, { recursive: true });
-        await Promise.all([
-          ...pendingLinkerCacheWrites.map(({ key, entry, sourceMapping }) =>
-            sourceMapping
-              ? writeFile(path.join(linkerCacheDir, `${key}.json`), JSON.stringify(entry), 'utf8')
-              : writeFile(path.join(linkerCacheDir, `${key}.js`), entry.code, 'utf8'),
-          ),
-          ...(linkerStatIndexDirty
-            ? [writeFile(linkerStatIndexPath, JSON.stringify(linkerStatIndex), 'utf8')]
-            : []),
-        ]);
+        if (pendingLinkerCacheWrites.length > 0 && typeof diskCacheSetBatch === 'function') {
+          diskCacheSetBatch(
+            linkerCacheDir,
+            'linker',
+            pendingLinkerCacheWrites.map(({ key, entry, sourceMapping }) => ({
+              key: sourceMapping ? `${key}.json` : `${key}.js`,
+              value: sourceMapping ? JSON.stringify(entry) : entry.code,
+            })),
+          );
+        }
+        if (linkerStatIndexDirty && typeof diskCacheSet === 'function') {
+          diskCacheSet(
+            linkerCacheDir,
+            'linker-meta',
+            'stat-index.json',
+            JSON.stringify(linkerStatIndex),
+          );
+        }
       } catch {
         // Ignore read-only cache dir errors
       }
@@ -3055,9 +3078,11 @@ async function executeBunNativeBrowserBuild({
                   .update(`${COMPILER_CACHE_VERSION}:${optimizeForBundling ? 1 : 0}:`)
                   .update(raw)
                   .digest('hex');
-                const cacheFile = path.join(linkerCacheDir, `${cacheKey}.js`);
-                if (fs.existsSync(cacheFile)) {
-                  return { contents: await readFile(cacheFile, 'utf8'), loader: 'js' };
+                if (typeof diskCacheGet === 'function') {
+                  const hit = diskCacheGet(linkerCacheDir, 'linker', `${cacheKey}.js`);
+                  if (typeof hit === 'string') {
+                    return { contents: hit, loader: 'js' };
+                  }
                 }
                 const linked =
                   typeof linkFileAsync === 'function'
@@ -3069,8 +3094,11 @@ async function executeBunNativeBrowserBuild({
                         sourceMapping: false,
                         optimizeForBundling,
                       });
-                await mkdir(linkerCacheDir, { recursive: true }).catch(() => {});
-                await writeFile(cacheFile, linked.code, 'utf8').catch(() => {});
+                if (typeof diskCacheSet === 'function') {
+                  try {
+                    diskCacheSet(linkerCacheDir, 'linker', `${cacheKey}.js`, linked.code);
+                  } catch {}
+                }
                 return { contents: linked.code, loader: 'js' };
               },
             );
@@ -3091,6 +3119,11 @@ async function executeBunNativeBrowserBuild({
       }
     }
     throw bunErr;
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    try {
+      fs.rmdirSync(path.dirname(stageDir));
+    } catch {}
   }
 
   if (typeof purgeMemory === 'function') {
@@ -3240,7 +3273,9 @@ async function executeBunNativeServerBuild({
     appOptions.fileReplacements.map((r) => [r.replace, r.with]),
   );
 
-  const bunRes = await globalThis.Bun.build({
+  let bunRes;
+  try {
+    bunRes = await globalThis.Bun.build({
     entrypoints,
     outdir: serverOutDir,
     target: 'node',
@@ -3338,9 +3373,11 @@ async function executeBunNativeServerBuild({
                 .update(`${COMPILER_CACHE_VERSION}:${optimizeForBundling ? 1 : 0}:`)
                 .update(raw)
                 .digest('hex');
-              const cacheFile = path.join(linkerCacheDir, `${cacheKey}.js`);
-              if (fs.existsSync(cacheFile)) {
-                return { contents: await readFile(cacheFile, 'utf8'), loader: 'js' };
+              if (typeof diskCacheGet === 'function') {
+                const hit = diskCacheGet(linkerCacheDir, 'linker', `${cacheKey}.js`);
+                if (typeof hit === 'string') {
+                  return { contents: hit, loader: 'js' };
+                }
               }
               const linked =
                 typeof linkFileAsync === 'function'
@@ -3352,8 +3389,11 @@ async function executeBunNativeServerBuild({
                       sourceMapping: false,
                       optimizeForBundling,
                     });
-              await mkdir(linkerCacheDir, { recursive: true }).catch(() => {});
-              await writeFile(cacheFile, linked.code, 'utf8').catch(() => {});
+              if (typeof diskCacheSet === 'function') {
+                try {
+                  diskCacheSet(linkerCacheDir, 'linker', `${cacheKey}.js`, linked.code);
+                } catch {}
+              }
               return { contents: linked.code, loader: 'js' };
             },
           );
@@ -3361,6 +3401,12 @@ async function executeBunNativeServerBuild({
       },
     ],
   });
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    try {
+      fs.rmdirSync(path.dirname(stageDir));
+    } catch {}
+  }
 
   if (typeof purgeMemory === 'function') {
     purgeMemory();
