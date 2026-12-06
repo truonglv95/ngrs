@@ -4,6 +4,11 @@
   "description": "Dev Server target options (1:1 compatible with @angular/build:dev-server and @angular-devkit/build-angular:dev-server).",
   "type": "object",
   "properties": {
+    "bundler": {
+      "type": "string",
+      "enum": ["vite", "rolldown", "bun"],
+      "description": "Dev-server engine ('vite'/'rolldown' by default, or 'bun' for the zero-Vite native Bun.serve + Bun.build dev-server)."
+    },
     "buildTarget": {
       "type": "string",
       "description": "A build builder target to serve in the format of 'project:target[:configuration]'."

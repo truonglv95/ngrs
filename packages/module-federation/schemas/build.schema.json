@@ -20,6 +20,11 @@
     "skipMappings": {
       "type": "boolean",
       "default": false
+    },
+    "bundler": {
+      "type": "string",
+      "enum": ["vite", "bun"],
+      "description": "Bundler backend ('vite' Rolldown or native 'bun')."
     }
   },
   "additionalProperties": true

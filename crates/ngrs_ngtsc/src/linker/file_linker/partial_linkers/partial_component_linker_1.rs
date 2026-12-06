@@ -101,6 +101,7 @@ pub struct PartialComponentLinkerVersion1 {
     source_url: AbsoluteFsPath,
     source_file: Arc<ParseSourceFile>,
     enable_css_var_namespacing: bool,
+    enable_dom_only: bool,
 }
 
 impl PartialComponentLinkerVersion1 {
@@ -116,12 +117,19 @@ impl PartialComponentLinkerVersion1 {
             source_url,
             source_file,
             enable_css_var_namespacing: false,
+            enable_dom_only: true,
         }
     }
 
     #[must_use]
     pub const fn with_css_var_namespacing(mut self, enable: bool) -> Self {
         self.enable_css_var_namespacing = enable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dom_only(mut self, enable: bool) -> Self {
+        self.enable_dom_only = enable;
         self
     }
 
@@ -338,7 +346,9 @@ impl PartialComponentLinkerVersion1 {
             relative_template_path: None,
             i18n_use_external_ids: false,
             declarations,
-            has_directive_dependencies: !is_standalone || has_directive_dependencies,
+            has_directive_dependencies: !self.enable_dom_only
+                || !is_standalone
+                || has_directive_dependencies,
             raw_imports: None,
             foreign_imports: None,
             enable_template_source_locations: Some(false),

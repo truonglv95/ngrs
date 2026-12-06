@@ -126,9 +126,11 @@ fn default_rule_severity(rule: &str) -> RuleSeverity {
 
 fn effective_severity(rule: &str, overrides: &HashMap<String, RuleSeverity>) -> RuleSeverity {
     let short = rule.strip_prefix("@angular-eslint/").unwrap_or(rule);
+    let prefixed = format!("@angular-eslint/{short}");
     overrides
         .get(rule)
         .or_else(|| overrides.get(short))
+        .or_else(|| overrides.get(&prefixed))
         .copied()
         .unwrap_or_else(|| default_rule_severity(short))
 }

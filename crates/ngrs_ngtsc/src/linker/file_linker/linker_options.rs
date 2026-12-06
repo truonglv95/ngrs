@@ -52,6 +52,14 @@ pub struct LinkerOptions {
     /// Whether to inject Angular 22+ `%NS%` CSS variable namespace placeholders (default: `false`).
     #[serde(default)]
     pub enable_css_var_namespacing: bool,
+    /// Whether to emit Angular 20.1+ DOM-only instructions (`ɵɵdomElementStart`, etc.) for
+    /// standalone components without directive dependencies (default: `true`).
+    #[serde(default = "default_true")]
+    pub enable_dom_only: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Default linker options (`source_mapping: true`, `linker_jit_mode: false`,
@@ -64,6 +72,7 @@ pub const DEFAULT_LINKER_OPTIONS: LinkerOptions = LinkerOptions {
     linker_jit_mode: false,
     unknown_declaration_version_handling: UnknownDeclarationVersionHandling::Error,
     enable_css_var_namespacing: false,
+    enable_dom_only: true,
 };
 
 impl Default for LinkerOptions {
@@ -81,6 +90,8 @@ pub struct PartialLinkerOptions {
     pub unknown_declaration_version_handling: Option<UnknownDeclarationVersionHandling>,
     #[serde(default)]
     pub enable_css_var_namespacing: Option<bool>,
+    #[serde(default)]
+    pub enable_dom_only: Option<bool>,
 }
 
 impl PartialLinkerOptions {
@@ -100,6 +111,9 @@ impl PartialLinkerOptions {
             enable_css_var_namespacing: self
                 .enable_css_var_namespacing
                 .unwrap_or(DEFAULT_LINKER_OPTIONS.enable_css_var_namespacing),
+            enable_dom_only: self
+                .enable_dom_only
+                .unwrap_or(DEFAULT_LINKER_OPTIONS.enable_dom_only),
         }
     }
 }
@@ -111,6 +125,7 @@ impl From<LinkerOptions> for PartialLinkerOptions {
             linker_jit_mode: Some(opts.linker_jit_mode),
             unknown_declaration_version_handling: Some(opts.unknown_declaration_version_handling),
             enable_css_var_namespacing: Some(opts.enable_css_var_namespacing),
+            enable_dom_only: Some(opts.enable_dom_only),
         }
     }
 }

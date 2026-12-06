@@ -110,6 +110,20 @@ function parseArgs(argv) {
       options.watch = false;
     } else if (arg === '--coverage') {
       options.coverage = true;
+    } else if (arg === '--bun') {
+      if (command === 'test') {
+        options.runner = 'bun';
+      } else {
+        options.bundler = 'bun';
+      }
+    } else if (arg === '--bundler' && argv[i + 1]) {
+      options.bundler = argv[++i];
+    } else if (arg.startsWith('--bundler=')) {
+      options.bundler = arg.slice('--bundler='.length);
+    } else if (arg === '--runner' && argv[i + 1]) {
+      options.runner = argv[++i];
+    } else if (arg.startsWith('--runner=')) {
+      options.runner = arg.slice('--runner='.length);
     } else if (arg === '--verbose') {
       options.verbose = true;
     }
@@ -170,7 +184,15 @@ async function main() {
     'extract-i18n': extractI18nExecutor,
   };
   const executor = executorMap[parsed.command];
-  for await (const out of executor(parsed.options, context)) {
+  const execResult = executor(parsed.options, context);
+  if (execResult && typeof execResult[Symbol.asyncIterator] === 'function') {
+    for await (const out of execResult) {
+      if (!out?.success) {
+        process.exitCode = 1;
+      }
+    }
+  } else {
+    const out = await execResult;
     if (!out?.success) {
       process.exitCode = 1;
     }

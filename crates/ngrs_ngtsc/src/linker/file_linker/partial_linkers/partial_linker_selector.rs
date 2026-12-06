@@ -96,6 +96,7 @@ pub fn create_linker_map(
         get_range("<=", CURRENT_COMPILER_VERSION).expect("valid compiler version");
 
     let enable_css_var_namespacing = environment.options.enable_css_var_namespacing;
+    let enable_dom_only = environment.options.enable_dom_only;
 
     linkers.insert(
         NG_DECLARE_DIRECTIVE.to_owned(),
@@ -135,7 +136,8 @@ pub fn create_linker_map(
                     source_url.clone(),
                     code.to_owned(),
                 )
-                .with_css_var_namespacing(enable_css_var_namespacing),
+                .with_css_var_namespacing(enable_css_var_namespacing)
+                .with_dom_only(enable_dom_only),
             ),
         )],
     );

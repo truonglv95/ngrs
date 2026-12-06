@@ -59,6 +59,12 @@ where
     let root_dir_refs: Vec<&str> = root_dirs.iter().map(String::as_str).collect();
     let file_path =
         get_project_relative_path(source_file.file_name(), &root_dir_refs, &get_canonical_file_name)
+            .or_else(|| {
+                resolve_nearest_package_relative_hmr_path(
+                    source_file.file_name(),
+                    &get_canonical_file_name,
+                )
+            })
             .unwrap_or_else(|| get_canonical_file_name(source_file.file_name()));
 
     let dependencies = extract_hmr_dependencies(
@@ -118,4 +124,88 @@ where
             )
         })
         .collect()
+}
+
+/// Fallback when `source_file` lives outside `root_dirs` and `workspace_root` (for example, an
+/// external sibling `file:../ui-lib` source package). Walks upward from `dirname(file_name)` to the
+/// nearest directory containing `package.json`, `angular.json`, `nx.json`, or `tsconfig.json`
+/// (stopping strictly before the OS root or user home directory) so HMR IDs stay clean
+/// `<pkg-dir>/<rel-path>` instead of leaking OS user paths like `/Users/<user>/...`.
+fn resolve_nearest_package_relative_hmr_path<F>(
+    file_name: &str,
+    get_canonical_file_name: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> String,
+{
+    if !crate::file_system::is_file_system_configured() {
+        return None;
+    }
+    let fs = crate::file_system::get_file_system();
+    let mut cur = fs.dirname_str(file_name);
+    for _ in 0..16 {
+        if cur.is_empty() || is_os_or_user_home_dir(&cur) {
+            break;
+        }
+        let has_marker = ["package.json", "angular.json", "nx.json", "tsconfig.json"]
+            .iter()
+            .any(|marker| {
+                let p = crate::file_system::AbsoluteFsPath::new_unchecked(
+                    fs.join_str(&cur, &[marker]),
+                );
+                fs.exists(&p)
+            });
+        if has_marker {
+            let rel = get_project_relative_path(file_name, &[cur.as_str()], &get_canonical_file_name)?;
+            let dir_name = cur
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty() && !s.starts_with('.'));
+            return Some(match dir_name {
+                Some(pkg_dir) => format!("{}/{rel}", get_canonical_file_name(pkg_dir)),
+                None => rel,
+            });
+        }
+        let parent = fs.dirname_str(&cur);
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn is_os_or_user_home_dir(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "/users" | "/home" | "/var" | "/private" | "/tmp" | "/private/tmp" | "/private/var"
+    ) {
+        return true;
+    }
+    // `/Users/<username>` or `/home/<username>` (depth == 2)
+    for prefix in ["/users/", "/home/"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && !rest.is_empty()
+            && !rest.contains('/')
+        {
+            return true;
+        }
+    }
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(env_key) {
+            let home_norm = home.replace('\\', "/");
+            let home_trimmed = home_norm.trim_end_matches('/');
+            if !home_trimmed.is_empty() && trimmed.eq_ignore_ascii_case(home_trimmed) {
+                return true;
+            }
+        }
+    }
+    false
 }

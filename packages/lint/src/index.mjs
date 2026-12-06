@@ -26,6 +26,18 @@ export function lintAngularProject(options = {}) {
   }
   const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
   const project = options.project || options.tsConfig || undefined;
+  let normalizedRules;
+  if (options.rules && typeof options.rules === 'object') {
+    normalizedRules = {};
+    for (const [key, val] of Object.entries(options.rules)) {
+      normalizedRules[key] = val;
+      const short = key.startsWith('@angular-eslint/')
+        ? key.slice('@angular-eslint/'.length)
+        : key;
+      normalizedRules[short] = val;
+      normalizedRules[`@angular-eslint/${short}`] = val;
+    }
+  }
   const rawReport = compiler.lintProject({
     workspaceRoot,
     project,
@@ -34,7 +46,7 @@ export function lintAngularProject(options = {}) {
       typeof options.maxWarnings === 'number' && options.maxWarnings >= 0
         ? options.maxWarnings
         : undefined,
-    rules: options.rules || undefined,
+    rules: normalizedRules,
   });
 
   if (options.quiet) {

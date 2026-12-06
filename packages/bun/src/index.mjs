@@ -79,16 +79,203 @@ export function loadTsconfigPathMappings(tsconfigPath) {
   return entries;
 }
 
+function extractPackageExportTarget(exportVal) {
+  if (!exportVal) return null;
+  if (typeof exportVal === 'string') return exportVal;
+  if (typeof exportVal === 'object') {
+    for (const key of ['es2022', 'esm2022', 'fesm2022', 'module', 'import', 'browser', 'default']) {
+      if (key in exportVal) {
+        const inner = extractPackageExportTarget(exportVal[key]);
+        if (inner) return inner;
+      }
+    }
+  }
+  return null;
+}
+
+function resolvePackageDirectoryEntry(dirPath, subpath = '.') {
+  const pkgJsonPath = path.join(dirPath, 'package.json');
+  try {
+    if (!fs.existsSync(pkgJsonPath) || !fs.statSync(pkgJsonPath).isFile()) {
+      return null;
+    }
+    const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    if (pkg.exports && typeof pkg.exports === 'object') {
+      const expTarget = extractPackageExportTarget(pkg.exports[subpath]);
+      if (expTarget) {
+        const resolved = path.resolve(dirPath, expTarget);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+          return resolved;
+        }
+      }
+    }
+    if (subpath === '.') {
+      for (const field of ['fesm2022', 'es2022', 'esm2022', 'module', 'browser', 'main']) {
+        if (typeof pkg[field] === 'string' && pkg[field]) {
+          const resolved = path.resolve(dirPath, pkg[field]);
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+            return resolved;
+          }
+        }
+      }
+    } else {
+      const cleanSub = subpath.replace(/^\.\//, '');
+      const subDir = path.join(dirPath, cleanSub);
+      const subResolved = resolvePackageDirectoryEntry(subDir, '.');
+      if (subResolved) return subResolved;
+    }
+  } catch {}
+  return null;
+}
+
+const OPTIONAL_PEER_NAMESPACE = 'ngrs-optional-peer';
+const importerOptionalDepsCache = new Map();
+
+function extractBasePackageName(specifier) {
+  if (!specifier || specifier.startsWith('.') || specifier.startsWith('/')) return null;
+  if (specifier.startsWith('@')) {
+    const parts = specifier.split('/');
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+  }
+  return specifier.split('/')[0] || null;
+}
+
+function getImporterOptionalDeps(importerPath) {
+  let dir = path.dirname(importerPath);
+  const visited = [];
+  while (dir && dir !== path.dirname(dir)) {
+    if (importerOptionalDepsCache.has(dir)) {
+      const cached = importerOptionalDepsCache.get(dir);
+      for (const v of visited) importerOptionalDepsCache.set(v, cached);
+      return cached;
+    }
+    visited.push(dir);
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const optSet = new Set();
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg?.optionalDependencies && typeof pkg.optionalDependencies === 'object') {
+          for (const k of Object.keys(pkg.optionalDependencies)) optSet.add(k);
+        }
+        if (pkg?.peerDependenciesMeta && typeof pkg.peerDependenciesMeta === 'object') {
+          for (const [k, meta] of Object.entries(pkg.peerDependenciesMeta)) {
+            if (meta?.optional === true) optSet.add(k);
+          }
+        }
+      } catch {}
+      for (const v of visited) importerOptionalDepsCache.set(v, optSet);
+      return optSet;
+    }
+    if (path.basename(dir) === 'node_modules') break;
+    dir = path.dirname(dir);
+  }
+  const empty = new Set();
+  for (const v of visited) importerOptionalDepsCache.set(v, empty);
+  return empty;
+}
+
+function isPackageInstalledInWorkspace(basePkg, workspaceRoot, realWorkspaceRoot) {
+  const relParts = basePkg.split('/');
+  for (const root of [workspaceRoot, realWorkspaceRoot]) {
+    if (!root) continue;
+    let cur = root;
+    while (cur && cur !== path.dirname(cur)) {
+      if (fs.existsSync(path.join(cur, 'node_modules', ...relParts, 'package.json'))) {
+        return true;
+      }
+      cur = path.dirname(cur);
+    }
+  }
+  return false;
+}
+
+export function registerOptionalPeerFallbackOnLoad(build) {
+  build.onLoad({ filter: /.*/, namespace: OPTIONAL_PEER_NAMESPACE }, () => ({
+    contents: `const noop = new Proxy(function () {}, {
+  get(_, prop) {
+    if (prop === '__esModule') return true;
+    if (prop === 'then' || typeof prop === 'symbol') return undefined;
+    if (prop === 'prototype') return {};
+    return noop;
+  },
+  apply() {
+    return noop;
+  },
+  construct() {
+    return noop;
+  },
+});
+const mod = Object.create(noop);
+Object.defineProperty(mod, '__esModule', { value: true });
+module.exports = mod;\n`,
+    loader: 'js',
+  }));
+}
+
+export function resolveExternalSymlinkPeer(args, workspaceRoot, realWorkspaceRoot) {
+  if (
+    !args.importer ||
+    args.path.startsWith('node:') ||
+    args.path.startsWith('bun:') ||
+    typeof globalThis.Bun?.resolveSync !== 'function'
+  ) {
+    return undefined;
+  }
+
+  // Generic npm `peerDependenciesMeta.*.optional` & `optionalDependencies` support for ALL packages:
+  // if a `node_modules` (or symlinked) package imports an optional peer dependency that is NOT installed
+  // in the workspace, resolve to an in-memory lazy Proxy stub instead of failing the build.
+  const basePkg = extractBasePackageName(args.path);
+  if (basePkg && !isPackageInstalledInWorkspace(basePkg, workspaceRoot, realWorkspaceRoot)) {
+    const optionalSet = getImporterOptionalDeps(args.importer);
+    if (optionalSet.has(basePkg)) {
+      return { path: args.path, namespace: OPTIONAL_PEER_NAMESPACE };
+    }
+  }
+
+  const imp = path.normalize(args.importer);
+  if (
+    imp.startsWith(workspaceRoot + path.sep) ||
+    imp.startsWith(realWorkspaceRoot + path.sep)
+  ) {
+    return undefined;
+  }
+  // Resolve peerDependencies of external `file:../my-lib` symlinks from `workspaceRoot` FIRST so
+  // `@angular/*` singletons are never duplicated or resolved from `~/.bun/install/cache`!
+  try {
+    const wsResolved = globalThis.Bun.resolveSync(args.path, workspaceRoot);
+    if (!wsResolved.includes('/.bun/install/cache/') && !wsResolved.includes('\\.bun\\install\\cache\\')) {
+      return { path: fs.realpathSync(wsResolved) };
+    }
+  } catch {}
+  try {
+    const localResolved = globalThis.Bun.resolveSync(args.path, path.dirname(args.importer));
+    return { path: fs.realpathSync(localResolved) };
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveTsconfigPathAlias(specifier, mappings) {
   if (!mappings || mappings.length === 0 || specifier.startsWith('.') || path.isAbsolute(specifier)) {
     return null;
   }
   for (const m of mappings) {
     if (!m.wildcard) {
-      if (specifier !== m.prefix) continue;
-      for (const target of m.targets) {
-        const found = probeResolvedFile(target);
-        if (found) return found;
+      if (specifier === m.prefix) {
+        for (const target of m.targets) {
+          const found = probeResolvedFile(target);
+          if (found) return found;
+        }
+      } else if (specifier.startsWith(`${m.prefix}/`)) {
+        const sub = `./${specifier.slice(m.prefix.length + 1)}`;
+        for (const target of m.targets) {
+          const pkgSub = resolvePackageDirectoryEntry(target, sub);
+          if (pkgSub) return pkgSub;
+          const found = probeResolvedFile(path.join(target, specifier.slice(m.prefix.length + 1)));
+          if (found) return found;
+        }
       }
     } else if (
       specifier.startsWith(m.prefix) &&
@@ -125,6 +312,8 @@ function probeResolvedFile(candidateBase) {
       }
     } catch {}
   }
+  const pkgResolved = resolvePackageDirectoryEntry(candidateBase, '.');
+  if (pkgResolved) return pkgResolved;
   return null;
 }
 
@@ -212,6 +401,7 @@ export function angularBunPlugin(options = {}) {
     async setup(build) {
       if (!activeProgram) {
         activeProgram = await NgrsProgram.openAsync(tsconfigPath, {
+          workspaceRoot,
           hmr: false,
           sourceMap: Boolean(options.sourceMap),
           emitDts: false,
@@ -223,15 +413,25 @@ export function angularBunPlugin(options = {}) {
         });
       }
 
-      if (pathMappings.length > 0) {
-        build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+      let realWorkspaceRoot = workspaceRoot;
+      try {
+        realWorkspaceRoot = fs.realpathSync(workspaceRoot);
+      } catch {}
+
+      registerOptionalPeerFallbackOnLoad(build);
+      const externalSet = new Set(options.external || []);
+      build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+        if (externalSet.has(args.path)) {
+          return { path: args.path, external: true };
+        }
+        if (pathMappings.length > 0) {
           const aliased = resolveTsconfigPathAlias(args.path, pathMappings);
           if (aliased) {
             return { path: replacementMap.get(aliased) || aliased };
           }
-          return undefined;
-        });
-      }
+        }
+        return resolveExternalSymlinkPeer(args, workspaceRoot, realWorkspaceRoot);
+      });
 
       if (replacementMap.size > 0) {
         build.onResolve({ filter: /\.[cm]?tsx?$|^\.\.?\// }, (args) => {
@@ -272,23 +472,41 @@ export function angularBunPlugin(options = {}) {
         if (args.path.includes('/node_modules/') || args.path.includes('\\node_modules\\')) {
           return undefined;
         }
-        const emitted = emittedCodeMap.get(args.path) ?? activeProgram.getEmittedCode(args.path);
+        let emitted =
+          emittedCodeMap.get(args.path) ??
+          activeProgram.getEmittedModule?.(args.path)?.code ??
+          activeProgram.getEmittedCode?.(args.path);
+        if (emitted === null || emitted === undefined) {
+          try {
+            const real = fs.realpathSync(args.path);
+            if (real !== args.path) {
+              emitted =
+                emittedCodeMap.get(real) ??
+                activeProgram.getEmittedModule?.(real)?.code ??
+                activeProgram.getEmittedCode?.(real);
+            }
+          } catch {}
+        }
         if (emitted !== null && emitted !== undefined) {
           return {
             contents: emitted,
-            loader: 'js',
+            loader: 'ts',
           };
         }
         return undefined;
       });
 
-      // 2. Partial-Ivy APF packages inside `node_modules` (`@angular/*`, `@ngrx/*`, `@angular/material`, etc.)
+      // 2. Partial-Ivy APF packages (`node_modules`, `file:../my-lib` symlinks, and `dist/my-lib` APF outputs)
       build.onLoad(
-        { filter: /node_modules[\\/].*(?:\.mjs|fesm20\d\d[\\/].*\.js)$/ },
+        { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
         async (args) => {
           const raw = await readFile(args.path, 'utf8');
-          if (!raw.includes('ɵɵngDeclare')) {
-            return { contents: raw, loader: 'js' };
+          if (
+            !raw.includes('ɵɵngDeclare') &&
+            !raw.includes('\\u0275\\u0275ngDeclare') &&
+            !needsLinking(args.path, raw)
+          ) {
+            return undefined;
           }
           const linked = await linkAngularPackageFile(args.path, raw, {
             cacheDir: linkerCacheDir,
@@ -314,10 +532,15 @@ export function angularBunPlugin(options = {}) {
 }
 
 /**
- * Standalone Ivy Linker `BunPlugin` for linking `node_modules` Partial-Ivy packages in `Bun.build()`.
+ * Standalone Ivy Linker `BunPlugin` for linking Partial-Ivy packages (`node_modules`, `file://` symlinks,
+ * and `dist/*` APF libraries) in `Bun.build()`.
  */
 export function angularLinkerBunPlugin(options = {}) {
   const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
+  let realWorkspaceRoot = workspaceRoot;
+  try {
+    realWorkspaceRoot = fs.realpathSync(workspaceRoot);
+  } catch {}
   const linkerCacheDir =
     options.cacheDir || path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
   const optimizeForBundling = options.optimizeForBundling !== false;
@@ -325,12 +548,20 @@ export function angularLinkerBunPlugin(options = {}) {
   return {
     name: 'ngrs-angular-linker-bun',
     setup(build) {
+      registerOptionalPeerFallbackOnLoad(build);
+      build.onResolve({ filter: /^[^./\\]/ }, (args) =>
+        resolveExternalSymlinkPeer(args, workspaceRoot, realWorkspaceRoot),
+      );
       build.onLoad(
-        { filter: /node_modules[\\/].*(?:\.mjs|fesm20\d\d[\\/].*\.js)$/ },
+        { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
         async (args) => {
           const raw = await readFile(args.path, 'utf8');
-          if (!raw.includes('ɵɵngDeclare')) {
-            return { contents: raw, loader: 'js' };
+          if (
+            !raw.includes('ɵɵngDeclare') &&
+            !raw.includes('\\u0275\\u0275ngDeclare') &&
+            !needsLinking(args.path, raw)
+          ) {
+            return undefined;
           }
           const linked = await linkAngularPackageFile(args.path, raw, {
             cacheDir: linkerCacheDir,
@@ -413,7 +644,7 @@ export async function buildAngularWithBun(options = {}) {
     external,
     naming: options.naming || {
       entry: options.outputHashing ? '[name]-[hash].[ext]' : '[name].[ext]',
-      chunk: options.outputHashing ? 'chunk-[hash].[ext]' : 'chunk-[name].[ext]',
+      chunk: 'chunk-[hash].[ext]',
       asset: options.outputHashing ? 'media/[name]-[hash].[ext]' : 'media/[name].[ext]',
     },
     plugins: [pluginInstance, ...(options.plugins || [])],
@@ -438,3 +669,5 @@ export async function buildAngularWithBun(options = {}) {
     durationMs: +(performance.now() - t0).toFixed(2),
   };
 }
+
+export { serveAngularWithBun } from './dev-server.mjs';

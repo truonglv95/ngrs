@@ -13,7 +13,8 @@
       "default": "partial"
     },
     "deleteOutputPath": { "type": "boolean", "default": true },
-    "sourceMap": { "type": "boolean", "default": true }
+    "sourceMap": { "type": "boolean", "default": true },
+    "bundler": { "type": "string", "enum": ["vite", "bun"] }
   },
   "additionalProperties": true
 }

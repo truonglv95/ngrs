@@ -19,6 +19,11 @@
     "host": {
       "type": "string",
       "default": "localhost"
+    },
+    "bundler": {
+      "type": "string",
+      "enum": ["vite", "bun"],
+      "description": "Dev-server & bundler backend ('vite' or native 'bun')."
     }
   },
   "additionalProperties": true

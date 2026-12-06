@@ -3,15 +3,85 @@ import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { formatBuildMessage, resolveColorsOption, toPosixPath } from '@ngrs/build';
-import { angular, formatDiagnostics, stripJsoncForTsconfig } from '@ngrs/vite';
+import { formatDiagnostics, stripJsoncForTsconfig } from '@ngrs/vite';
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
-import * as vite from 'vite';
 import { toArchitectContext } from '../context-adapter.mjs';
 
 const localRequire = createRequire(import.meta.url);
 const { NgrsProgram } = localRequire('@ngrs/compiler');
-const isRolldownVite = 'rolldownVersion' in vite && Boolean(vite.rolldownVersion);
+
+let cachedViteLibDeps = null;
+async function loadViteLibDeps() {
+  if (!cachedViteLibDeps) {
+    const [viteMod, ngrsViteMod] = await Promise.all([import('vite'), import('@ngrs/vite')]);
+    cachedViteLibDeps = {
+      vite: viteMod,
+      isRolldownVite: 'rolldownVersion' in viteMod && Boolean(viteMod.rolldownVersion),
+      angular: ngrsViteMod.angular,
+    };
+  }
+  return cachedViteLibDeps;
+}
+
+async function bundleNxLibraryFesmWithBun({
+  compiler,
+  entryFile,
+  fesmDir,
+  epFesmName,
+  workspaceRoot,
+  sourceMap,
+}) {
+  const emittedCodeMap = new Map();
+  for (const f of compiler.getAllEmittedFiles()) {
+    if (!f.js) continue;
+    const abs = path.resolve(workspaceRoot, f.path);
+    const stem = abs.replace(/\.[cm]?js$/, '');
+    for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+      emittedCodeMap.set(`${stem}${ext}`, f.js);
+    }
+    try {
+      const realDir = fs.realpathSync(path.dirname(stem));
+      const realStem = path.join(realDir, path.basename(stem));
+      if (realStem !== stem) {
+        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+          emittedCodeMap.set(`${realStem}${ext}`, f.js);
+        }
+      }
+    } catch {}
+  }
+
+  const res = await globalThis.Bun.build({
+    entrypoints: [entryFile],
+    outdir: fesmDir,
+    target: 'browser',
+    format: 'esm',
+    splitting: false,
+    minify: false,
+    sourcemap: sourceMap ? 'external' : 'none',
+    naming: { entry: epFesmName },
+    plugins: [
+      {
+        name: 'ngrs-nx-bun-fesm',
+        setup(build) {
+          build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+            if (path.isAbsolute(args.path)) return undefined;
+            return { path: args.path, external: true };
+          });
+          build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
+            const code = emittedCodeMap.get(path.normalize(args.path));
+            return code !== undefined ? { contents: code, loader: 'js' } : undefined;
+          });
+        },
+      },
+    ],
+  });
+
+  if (!res.success) {
+    const msgs = (res.logs || []).map((l) => l.message || String(l));
+    throw new Error(msgs.join('\n') || `Bun.build() FESM2022 library bundle failed for ${epFesmName}`);
+  }
+}
 
 const IGNORE_SCAN_DIRS = new Set([
   'node_modules',
@@ -338,7 +408,9 @@ export async function packageExecutor(rawOptions = {}, context = {}) {
 
   const orderedEntryPoints = topoSortEntryPoints(rawEntryPoints);
   const compilationMode = options.compilationMode || 'partial';
-  const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
+  const useBunFesmBundler =
+    typeof globalThis.Bun?.build === 'function' &&
+    options.bundler !== 'vite';
   const pkgSlug = slugifyPackageName(rootPkgName);
 
   // Read inherited `paths` from `baseTsconfigPath` (and its `extends` chain) when secondary entry points exist
@@ -420,6 +492,7 @@ export async function packageExecutor(rawOptions = {}, context = {}) {
           paths: mergedPaths,
         },
         files: [toPosixPath(path.relative(tempTsconfigDir, ep.entryFile))],
+        include: [],
         exclude: excludeGlobs,
       };
       await writeFile(activeTsconfig, JSON.stringify(synthTsconfig, null, 2) + '\n', 'utf8');
@@ -447,57 +520,88 @@ export async function packageExecutor(rawOptions = {}, context = {}) {
       ? `${pkgSlug}.mjs`
       : `${pkgSlug}-${slugifyPackageName(ep.subPath)}.mjs`;
 
-    await vite.build({
-      configFile: false,
-      envDir: false,
-      root: ep.dir,
-      logLevel: 'silent',
-      publicDir: false,
-      plugins: [
-        ...angular({
-          tsconfig: activeTsconfig,
-          workspaceRoot,
-          compilationMode,
-          hmr: false,
-          emitDts: false,
-          deferTypecheck: false,
-          useRolldown: isRolldownVite,
-          suppressViteDiagnosticsLog: true,
-          ...(epIncludePaths.length > 0
-            ? { stylePreprocessorOptions: { includePaths: epIncludePaths } }
-            : {}),
-        }),
-      ],
-      build: {
-        outDir: fesmDir,
-        emptyOutDir: false,
-        target: 'es2022',
-        minify: false,
-        sourcemap: Boolean(options.sourceMap ?? true),
-        lib: {
-          entry: ep.entryFile,
-          formats: ['es'],
-          fileName: () => epFesmName,
+    if (useBunFesmBundler) {
+      await bundleNxLibraryFesmWithBun({
+        compiler,
+        entryFile: ep.entryFile,
+        fesmDir,
+        epFesmName,
+        workspaceRoot,
+        sourceMap: Boolean(options.sourceMap ?? true),
+      });
+    } else {
+      const { vite, isRolldownVite, angular } = await loadViteLibDeps();
+      const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
+      await vite.build({
+        configFile: false,
+        envDir: false,
+        root: ep.dir,
+        logLevel: 'silent',
+        publicDir: false,
+        plugins: [
+          ...angular({
+            tsconfig: activeTsconfig,
+            workspaceRoot,
+            compilationMode,
+            hmr: false,
+            emitDts: false,
+            deferTypecheck: false,
+            useRolldown: isRolldownVite,
+            suppressViteDiagnosticsLog: true,
+            ...(epIncludePaths.length > 0
+              ? { stylePreprocessorOptions: { includePaths: epIncludePaths } }
+              : {}),
+          }),
+        ],
+        build: {
+          outDir: fesmDir,
+          emptyOutDir: false,
+          target: 'es2022',
+          minify: false,
+          sourcemap: Boolean(options.sourceMap ?? true),
+          lib: {
+            entry: ep.entryFile,
+            formats: ['es'],
+            fileName: () => epFesmName,
+          },
+          [bundlerOptionsKey]: {
+            external: (id) => !id.startsWith('.') && !path.isAbsolute(id) && !id.startsWith('\0'),
+          },
         },
-        [bundlerOptionsKey]: {
-          external: (id) => !id.startsWith('.') && !path.isAbsolute(id) && !id.startsWith('\0'),
-        },
-      },
-    });
+      });
+    }
 
     const epOutDir = ep.isPrimary ? destDir : path.join(destDir, ep.subPath);
     await mkdir(epOutDir, { recursive: true });
-    const sourceBaseDir = path.resolve(path.dirname(ep.entryFile));
+    const rawSourceBaseDir = path.resolve(path.dirname(ep.entryFile));
+    let realSourceBaseDir = rawSourceBaseDir;
+    try {
+      realSourceBaseDir = fs.realpathSync(rawSourceBaseDir);
+    } catch {}
 
     for (const emitted of compiler.getAllEmittedFiles()) {
       if (!emitted.dts) continue;
       const absOut = path.resolve(workspaceRoot, emitted.path);
-      if (!absOut.startsWith(sourceBaseDir)) continue;
-      if (ep.isPrimary && [...secondaryDirSet].some((d) => absOut.startsWith(d + path.sep))) {
+      const matchedBase = absOut.startsWith(rawSourceBaseDir)
+        ? rawSourceBaseDir
+        : absOut.startsWith(realSourceBaseDir)
+          ? realSourceBaseDir
+          : null;
+      if (!matchedBase) continue;
+      if (
+        ep.isPrimary &&
+        [...secondaryDirSet].some((d) => {
+          let rd = d;
+          try {
+            rd = fs.realpathSync(d);
+          } catch {}
+          return absOut.startsWith(d + path.sep) || absOut.startsWith(rd + path.sep);
+        })
+      ) {
         continue;
       }
       if (/\.(?:spec|test)\.[cm]?[jt]sx?$/.test(absOut)) continue;
-      const rel = toPosixPath(path.relative(sourceBaseDir, absOut)).replace(
+      const rel = toPosixPath(path.relative(matchedBase, absOut)).replace(
         /\.[cm]?[jt]sx?$/,
         '.d.ts',
       );
@@ -506,7 +610,7 @@ export async function packageExecutor(rawOptions = {}, context = {}) {
       await writeFile(destDts, emitted.dts, 'utf8');
     }
 
-    const entryDtsRelName = toPosixPath(path.relative(sourceBaseDir, ep.entryFile)).replace(
+    const entryDtsRelName = toPosixPath(path.relative(rawSourceBaseDir, ep.entryFile)).replace(
       /\.tsx?$/,
       '.d.ts',
     );

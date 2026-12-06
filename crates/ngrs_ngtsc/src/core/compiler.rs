@@ -1132,6 +1132,8 @@ impl CompilationPipeline {
         });
         let legacy_optional_chaining = options.legacy_optional_chaining
             || core_ver.is_some_and(|ver| !core_version_supports_feature(ver, ">= 22.0.0"));
+        let enable_dom_only =
+            core_ver.is_none_or(|ver| core_version_supports_feature(ver, ">= 20.1.0-0"));
         let enable_css_var_namespacing = options.enable_css_var_namespacing.unwrap_or_else(|| {
             core_ver.is_some_and(|ver| {
                 ver != super::feature_detection::PLACEHOLDER_CORE_VERSION
@@ -1153,6 +1155,54 @@ impl CompilationPipeline {
             .iter()
             .map(|p| p.as_str().to_owned())
             .collect();
+        let effective_root_dirs = if root_dir_strings.is_empty() {
+            vec!["/".to_owned()]
+        } else {
+            root_dir_strings
+        };
+        let mut hmr_root_dirs: Vec<String> = Vec::with_capacity(effective_root_dirs.len() + 4);
+        let mut push_hmr_root = |candidate: String| {
+            if !candidate.is_empty() && !hmr_root_dirs.contains(&candidate) {
+                hmr_root_dirs.push(candidate);
+            }
+        };
+        for dir in &effective_root_dirs {
+            push_hmr_root(dir.clone());
+            if crate::file_system::is_file_system_configured() {
+                let fs = crate::file_system::get_file_system();
+                if let Ok(real) = fs.realpath(&crate::file_system::AbsoluteFsPath::new_unchecked(
+                    dir.clone(),
+                )) {
+                    push_hmr_root(real.into_string());
+                }
+            }
+        }
+        if let Some(ws_root) = options.workspace_root.as_deref().filter(|s| !s.is_empty()) {
+            let resolved_ws = if crate::file_system::is_file_system_configured() {
+                let fs = crate::file_system::get_file_system();
+                let abs = fs.resolve(&[ws_root]);
+                let abs_str = abs.as_str().to_owned();
+                push_hmr_root(abs_str.clone());
+                if let Ok(real) = fs.realpath(&abs) {
+                    push_hmr_root(real.into_string());
+                }
+                abs_str
+            } else {
+                ws_root.to_owned()
+            };
+            push_hmr_root(resolved_ws);
+        }
+        if !options.ts_options.config_file_path.is_empty()
+            && crate::file_system::is_file_system_configured()
+        {
+            let fs = crate::file_system::get_file_system();
+            let cfg_dir =
+                fs.resolve(&[&fs.dirname_str(options.ts_options.config_file_path.as_str())]);
+            push_hmr_root(cfg_dir.as_str().to_owned());
+            if let Ok(real) = fs.realpath(&cfg_dir) {
+                push_hmr_root(real.into_string());
+            }
+        }
 
         let component_handler = ComponentDecoratorHandler::new(
             reflector_dyn,
@@ -1178,11 +1228,8 @@ impl CompilationPipeline {
             ComponentHandlerOptions {
                 is_core,
                 strict_ctor_deps: options.strict_injection_parameters,
-                root_dirs: if root_dir_strings.is_empty() {
-                    vec!["/".to_owned()]
-                } else {
-                    root_dir_strings
-                },
+                root_dirs: effective_root_dirs,
+                hmr_root_dirs,
                 use_case_sensitive_file_names: adapter_ref.use_case_sensitive_file_names(),
                 default_preserve_whitespaces: options.preserve_whitespaces,
                 i18n_use_external_ids: options.i18n_use_external_ids,
@@ -1205,6 +1252,7 @@ impl CompilationPipeline {
                 emit_declaration_only,
                 legacy_optional_chaining,
                 enable_css_var_namespacing,
+                enable_dom_only,
                 enable_template_source_locations: options.enable_template_source_locations,
             },
         )

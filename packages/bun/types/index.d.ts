@@ -55,6 +55,7 @@ export declare function angularLinkerBunPlugin(options?: {
   cacheDir?: string;
   optimizeForBundling?: boolean;
 }): unknown;
+export { ServeAngularWithBunOptions, serveAngularWithBun } from './dev-server.js';
 export declare function buildAngularWithBun(options?: BuildAngularWithBunOptions): Promise<{
   success: boolean;
   outputs: unknown[];

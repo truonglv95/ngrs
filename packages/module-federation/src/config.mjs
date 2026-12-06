@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
+
+const localRequire = createRequire(import.meta.url);
 
 export const DEFAULT_SKIP_LIST = [
   'rxjs/ajax',
@@ -63,6 +66,64 @@ function findPackageJsonPath(pkgName, searchDirs) {
     }
   }
   return null;
+}
+
+const STATIC_BARE_IMPORT_RE =
+  /(?:^|[\n;])\s*(?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?['"]([^./'"\n][^'"\n]*)['"]/g;
+
+function extractBareBasePkg(spec) {
+  if (!spec || spec.startsWith('node:') || spec.startsWith('bun:')) return null;
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+  }
+  return spec.split('/')[0] || null;
+}
+
+function resolveExportEntryFile(packageRoot, pkgJson, subpathKey) {
+  const exp = pkgJson?.exports?.[subpathKey];
+  const pick = (val) => {
+    if (!val) return null;
+    if (typeof val === 'string') return val;
+    if (typeof val === 'object') {
+      for (const k of ['es2022', 'esm2022', 'fesm2022', 'module', 'import', 'browser', 'default']) {
+        if (k in val) {
+          const inner = pick(val[k]);
+          if (inner) return inner;
+        }
+      }
+    }
+    return null;
+  };
+  const rel = pick(exp);
+  if (!rel) return null;
+  const abs = path.resolve(packageRoot, rel);
+  return fs.existsSync(abs) && fs.statSync(abs).isFile() ? abs : null;
+}
+
+function hasMissingStaticExternalImports(entryFileAbs, searchDirs, installedCache) {
+  if (!entryFileAbs) return false;
+  let content;
+  try {
+    content = fs.readFileSync(entryFileAbs, 'utf8');
+  } catch {
+    return false;
+  }
+  STATIC_BARE_IMPORT_RE.lastIndex = 0;
+  let m;
+  while ((m = STATIC_BARE_IMPORT_RE.exec(content)) !== null) {
+    const depPkg = extractBareBasePkg(m[1]);
+    if (!depPkg) continue;
+    let isInstalled = installedCache.get(depPkg);
+    if (isInstalled === undefined) {
+      isInstalled = Boolean(findPackageJsonPath(depPkg, searchDirs));
+      installedCache.set(depPkg, isInstalled);
+    }
+    if (!isInstalled) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -389,10 +450,36 @@ export function discoverTsconfigSharedMappings(
  * Defines a Native Federation configuration (`federation.config.mjs` / `federation.config.js`).
  */
 export function withNativeFederation(config = {}) {
+  const normalizedRemotes = [];
+  if (Array.isArray(config.remotes)) {
+    for (const r of config.remotes) {
+      if (typeof r === 'string' && r) normalizedRemotes.push(r);
+      else if (Array.isArray(r) && typeof r[0] === 'string' && r[0]) normalizedRemotes.push(r[0]);
+    }
+  } else if (config.remotes && typeof config.remotes === 'object') {
+    normalizedRemotes.push(...Object.keys(config.remotes));
+  }
+
+  let mergedShared = config.shared ? { ...config.shared } : shareAll();
+  if (Array.isArray(config.additionalShared)) {
+    for (const item of config.additionalShared) {
+      if (Array.isArray(item) && typeof item[0] === 'string') {
+        mergedShared[item[0]] = item[1] || { singleton: true, requiredVersion: 'auto' };
+      } else if (item && typeof item === 'object' && typeof item.libraryName === 'string') {
+        mergedShared[item.libraryName] = item.sharedConfig || {
+          singleton: true,
+          requiredVersion: 'auto',
+        };
+      }
+    }
+  }
+
   return {
     name: config.name || '',
+    remotes: normalizedRemotes,
+    rawRemotes: config.remotes,
     exposes: { ...(config.exposes || {}) },
-    shared: config.shared || shareAll(),
+    shared: mergedShared,
     sharedMappings: config.sharedMappings ?? false,
     skip: [...DEFAULT_SKIP_LIST, ...(Array.isArray(config.skip) ? config.skip : [])],
     features: {
@@ -428,8 +515,9 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
     }
   }
 
-  /** @type {Record<string, { singleton: boolean, strictVersion: boolean, requiredVersion: string, version: string, entryPoint?: string }>} */
+  /** @type {Record<string, { singleton: boolean, strictVersion: boolean, requiredVersion: string, version: string, entryPoint?: string, isSecondary?: boolean }>} */
   const resolved = {};
+  const installedPkgCache = new Map();
 
   const addSharedEntry = (spec, opts, fallbackVersion) => {
     if (isSkipped(spec, skipList)) return;
@@ -437,6 +525,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
     const basePkg = parts.join('/');
     const pkgJsonPath = findPackageJsonPath(basePkg, searchDirs);
     if (!pkgJsonPath) return;
+    installedPkgCache.set(basePkg, true);
 
     let pkgJson;
     try {
@@ -444,6 +533,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
     } catch {
       return;
     }
+    const packageRoot = path.dirname(pkgJsonPath);
     const installedVersion = pkgJson.version || '0.0.0';
     const requiredVersion =
       opts.requiredVersion && opts.requiredVersion !== 'auto'
@@ -455,23 +545,28 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
       strictVersion: opts.strictVersion ?? false,
       requiredVersion,
       version: installedVersion,
-      packageRoot: path.dirname(pkgJsonPath),
+      packageRoot,
       pkgJson,
     };
 
     if (opts.includeSecondaries !== false && spec === basePkg) {
       const secondaries = discoverSecondaryEntryPoints(basePkg, pkgJson, skipList);
       for (const sec of secondaries) {
-        if (!resolved[sec]) {
-          resolved[sec] = {
-            singleton: opts.singleton ?? true,
-            strictVersion: opts.strictVersion ?? false,
-            requiredVersion,
-            version: installedVersion,
-            packageRoot: path.dirname(pkgJsonPath),
-            pkgJson,
-          };
+        if (resolved[sec]) continue;
+        const subpathKey = `./${sec.slice(basePkg.length + 1)}`;
+        const secEntryAbs = resolveExportEntryFile(packageRoot, pkgJson, subpathKey);
+        if (hasMissingStaticExternalImports(secEntryAbs, searchDirs, installedPkgCache)) {
+          continue;
         }
+        resolved[sec] = {
+          singleton: opts.singleton ?? true,
+          strictVersion: opts.strictVersion ?? false,
+          requiredVersion,
+          version: installedVersion,
+          packageRoot,
+          pkgJson,
+          isSecondary: true,
+        };
       }
     }
   };
@@ -653,13 +748,45 @@ export async function loadFederationConfig(workspaceRoot, projectRoot, configPat
         path.join(dir, 'federation.config.mjs'),
         path.join(dir, 'federation.config.js'),
         path.join(dir, 'federation.config.cjs'),
+        path.join(dir, 'module-federation.config.ts'),
+        path.join(dir, 'module-federation.config.mts'),
+        path.join(dir, 'module-federation.config.mjs'),
+        path.join(dir, 'module-federation.config.js'),
       );
     }
   }
 
   for (const absPath of candidates) {
     if (fs.existsSync(absPath)) {
-      const mod = await import(`${pathToFileURL(absPath).href}?t=${Date.now()}`);
+      let mod;
+      if (/\.[cm]?ts$/i.test(absPath)) {
+        const { transformAngularFiles } = localRequire('@ngrs/compiler');
+        const tsSource = fs.readFileSync(absPath, 'utf8');
+        const transformed = transformAngularFiles([{ path: absPath, content: tsSource }], {
+          compilationMode: 'experimental-local',
+        });
+        const jsCode = transformed?.files?.[0]?.js;
+        if (jsCode) {
+          const cacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-mf-cfg');
+          fs.mkdirSync(cacheDir, { recursive: true });
+          const tmpMjs = path.join(
+            cacheDir,
+            `${path.basename(absPath)}.${Date.now()}-${Math.random().toString(36).slice(2)}.mjs`,
+          );
+          fs.writeFileSync(tmpMjs, jsCode, 'utf8');
+          try {
+            mod = await import(pathToFileURL(tmpMjs).href);
+          } finally {
+            try {
+              fs.unlinkSync(tmpMjs);
+            } catch {}
+          }
+        } else {
+          mod = await import(`${pathToFileURL(absPath).href}?t=${Date.now()}`);
+        }
+      } else {
+        mod = await import(`${pathToFileURL(absPath).href}?t=${Date.now()}`);
+      }
       const cfg = mod.default ?? mod;
       return { config: withNativeFederation(cfg), configPath: absPath };
     }

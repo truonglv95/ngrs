@@ -17,6 +17,8 @@ const NX_EXECUTOR_MIGRATIONS = Object.freeze({
   // Dev-server
   '@nx/angular:dev-server': '@ngrs/nx:dev-server',
   '@nx/angular:webpack-dev-server': '@ngrs/nx:dev-server',
+  '@nx/angular:module-federation-dev-server': '@ngrs/module-federation:dev-server',
+  '@nx/angular:module-federation-ssr-dev-server': '@ngrs/module-federation:dev-server',
   '@angular/build:dev-server': '@ngrs/nx:dev-server',
   '@angular-devkit/build-angular:dev-server': '@ngrs/nx:dev-server',
   // Extract-i18n
@@ -82,6 +84,16 @@ function migrateProjectJsonText(rawText, defaultProjectName, requestedProject, o
         );
       });
 
+    const hasMfeSiblingOrConfig =
+      Boolean(options.hasFederationConfig) ||
+      Object.values(targetsObj).some((t) => {
+        const ex = t && (t.executor || t.builder);
+        return (
+          typeof ex === 'string' &&
+          (ex.includes('module-federation') || ex.includes('native-federation'))
+        );
+      });
+
     for (const [targetName, targetDef] of Object.entries(targetsObj)) {
       if (!targetDef || typeof targetDef !== 'object') continue;
       const propKey = 'executor' in targetDef ? 'executor' : 'builder' in targetDef ? 'builder' : null;
@@ -90,6 +102,17 @@ function migrateProjectJsonText(rawText, defaultProjectName, requestedProject, o
       if (typeof current !== 'string' || current.startsWith('@ngrs/')) continue;
 
       let nextExecutor = NX_EXECUTOR_MIGRATIONS[current];
+      if (hasMfeSiblingOrConfig) {
+        if (
+          nextExecutor === '@ngrs/nx:browser' ||
+          nextExecutor === '@ngrs/nx:application' ||
+          nextExecutor === '@ngrs/nx:browser-esbuild'
+        ) {
+          nextExecutor = '@ngrs/module-federation:build';
+        } else if (nextExecutor === '@ngrs/nx:dev-server') {
+          nextExecutor = '@ngrs/module-federation:dev-server';
+        }
+      }
       if (!nextExecutor && current === '@nx/vite:test' && hasAngularSibling) {
         nextExecutor = '@ngrs/nx:unit-test';
       }
@@ -473,8 +496,21 @@ function executeInitOnTree(tree, options = {}, logger) {
   for (const projPath of projectJsonFiles) {
     const fileEntry = readTreeFile(tree, projPath);
     if (!fileEntry) continue;
-    const defaultName = path.posix.basename(path.posix.dirname(projPath.replace(/^\/+/, '')));
-    const res = migrateProjectJsonText(fileEntry.text, defaultName, options.project, options);
+    const projDir = path.posix.dirname(projPath.replace(/^\/+/, ''));
+    const defaultName = path.posix.basename(projDir);
+    const hasFederationConfig = [
+      'module-federation.config.ts',
+      'module-federation.config.mts',
+      'module-federation.config.mjs',
+      'module-federation.config.js',
+      'federation.config.mjs',
+      'federation.config.js',
+      'federation.config.cjs',
+    ].some((cfgName) => Boolean(readTreeFile(tree, projDir ? `${projDir}/${cfgName}` : cfgName)));
+    const res = migrateProjectJsonText(fileEntry.text, defaultName, options.project, {
+      ...options,
+      hasFederationConfig,
+    });
     if (res.changed) {
       writeTreeFile(tree, fileEntry.key, res.updatedText);
       allUpdates.push(...res.updates);

@@ -600,3 +600,876 @@ assert.equal(testRes.success, true);
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('@ngrs/bun/dev-server (serveAngularWithBun) serves in-memory bundles, SCSS styles, static assets, and live WebSocket Component HMR', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-devserver-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/app'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'public'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+
+    await fs.writeFile(path.join(tmpDir, 'public/robots.txt'), 'User-agent: *\n', 'utf8');
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        type: 'module',
+        main: './index.mjs',
+        module: './index.mjs',
+        types: './index.d.ts',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(m: any): ClassDecorator;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export const ɵɵdefineComponent = (d) => d;
+export const ɵɵdefineFactory = (d) => d;
+export const ɵɵdomElementStart = () => ɵɵdomElementStart;
+export const ɵɵdomElementEnd = () => ɵɵdomElementEnd;
+export const ɵɵelementStart = () => ɵɵelementStart;
+export const ɵɵelementEnd = () => ɵɵelementEnd;
+export const ɵɵtext = () => {};
+export const ɵɵgetReplaceMetadataURL = (id, t) => '/@ng/component?c=' + id + '&t=' + t;
+export const ɵɵreplaceMetadata = () => {};
+export const ɵsetClassMetadata = () => {};
+export const ɵsetClassDebugInfo = () => {};
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      '<!doctype html><html><head><base href="/"></head><body><app-root></app-root></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/styles.scss'),
+      '$bg: #1e293b;\nbody { background: $bg; }\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/app.component.html'),
+      '<h1>Initial-Bun-Dev</h1>\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/app.component.scss'),
+      '$fg: #38bdf8;\nh1 { color: $fg; }\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/app.component.ts'),
+      `import { Component } from '@angular/core';
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
+})
+export class AppComponent {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { AppComponent } from './app/app.component';\nconsole.log(AppComponent);\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+          strict: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'utf8',
+    );
+
+    const devServerMod = path.join(REPO_ROOT, 'packages/bun/src/dev-server.mjs');
+    const runnerPath = path.join(tmpDir, 'verify-dev.mjs');
+    await fs.writeFile(
+      runnerPath,
+      `import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { serveAngularWithBun } from ${JSON.stringify(devServerMod)};
+
+const started = await serveAngularWithBun({
+  workspaceRoot: ${JSON.stringify(tmpDir)},
+  projectRoot: ${JSON.stringify(tmpDir)},
+  tsconfig: 'tsconfig.app.json',
+  browser: 'src/main.ts',
+  index: 'src/index.html',
+  styles: ['src/styles.scss'],
+  assets: ['public'],
+  port: 0,
+  host: '127.0.0.1',
+  watch: false,
+});
+
+try {
+  assert.equal(started.success, true, JSON.stringify(started.errors));
+
+  // 1. SPA HTML + injected scripts/styles
+  const html = await (await fetch(\`http://127.0.0.1:\${started.port}/orders/42\`)).text();
+  assert.equal(html.includes('/@ngrs/hmr-client.js'), true);
+  assert.equal(html.includes('/styles.css'), true);
+  assert.equal(html.includes('/@ngrs/main.js'), true);
+
+  // 2. In-memory JS bundle + HMR hook
+  const mainJs = await (await fetch(\`http://127.0.0.1:\${started.port}/@ngrs/main.js\`)).text();
+  assert.equal(mainJs.includes('Initial-Bun-Dev'), true);
+  assert.equal(mainJs.includes('__ngrsBunHot'), true);
+
+  // 3. Global SCSS bundle & static asset
+  const css1 = await (await fetch(\`http://127.0.0.1:\${started.port}/styles.css\`)).text();
+  assert.equal(css1.includes('#1e293b'), true);
+  const robots = await (await fetch(\`http://127.0.0.1:\${started.port}/robots.txt\`)).text();
+  assert.equal(robots.trim(), 'User-agent: *');
+
+  // 4. Connect WebSocket & verify True Component HMR (\`angular:component-update\`) + \`/@ng/component\`
+  const events = [];
+  const ws = new WebSocket(\`ws://127.0.0.1:\${started.port}/@ngrs/hmr-ws\`);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = reject;
+  });
+  ws.onmessage = (ev) => events.push(JSON.parse(ev.data));
+
+  const tplPath = path.join(${JSON.stringify(tmpDir)}, 'src/app/app.component.html');
+  await fs.writeFile(tplPath, '<h1>Updated-Via-Bun-HMR</h1>\\n', 'utf8');
+  await started.triggerFileUpdate(tplPath);
+
+  await new Promise((r) => setTimeout(r, 25));
+  const compEvt = events.find((e) => e.type === 'custom' && e.event === 'angular:component-update');
+  assert.ok(compEvt, 'expected angular:component-update WS event, got: ' + JSON.stringify(events));
+  assert.equal(events.some((e) => e.type === 'full-reload'), false, 'template HMR must NOT trigger full-reload');
+
+  const hmrMod = await (
+    await fetch(\`http://127.0.0.1:\${started.port}/@ng/component?c=\${compEvt.data.id}&t=\${compEvt.data.timestamp}\`)
+  ).text();
+  assert.equal(hmrMod.includes('Updated-Via-Bun-HMR'), true);
+
+  // 5. Global SCSS hot-swap (\`css-update\`)
+  const stylesPath = path.join(${JSON.stringify(tmpDir)}, 'src/styles.scss');
+  await fs.writeFile(stylesPath, '$bg: #10b981;\\nbody { background: $bg; }\\n', 'utf8');
+  await started.triggerFileUpdate(stylesPath);
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(events.some((e) => e.type === 'css-update' && e.bundleName === 'styles.css'), true);
+  const css2 = await (await fetch(\`http://127.0.0.1:\${started.port}/styles.css\`)).text();
+  assert.equal(css2.includes('#10b981'), true);
+
+  ws.close();
+} finally {
+  await started.close();
+}
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [runnerPath], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, `Bun dev-server E2E failed:\n${run.stderr}\n${run.stdout}`);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pure-Bun ng-packagr APF library, file:// Partial-Ivy & CJS packages, SSR server build, global scripts, SCSS @use partials, and inline .component.ts HMR', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const outerDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-full-parity-'));
+  const extIvyDir = path.join(outerDir, 'ext-ivy-lib');
+  const wsDir = path.join(outerDir, 'workspace');
+
+  try {
+    // 1. External `file:../ext-ivy-lib` Partial-Ivy package OUTSIDE workspace/node_modules
+    await fs.mkdir(path.join(extIvyDir, 'fesm2022'), { recursive: true });
+    await fs.writeFile(
+      path.join(extIvyDir, 'package.json'),
+      JSON.stringify({
+        name: 'ext-ivy-lib',
+        version: '1.0.0',
+        module: './fesm2022/ext-ivy-lib.mjs',
+        exports: { '.': { default: './fesm2022/ext-ivy-lib.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(extIvyDir, 'index.d.ts'),
+      `import * as i0 from '@angular/core';
+export declare class ExtBannerComponent {
+  static ɵfac: i0.ɵɵFactoryDeclaration<ExtBannerComponent, never>;
+  static ɵcmp: i0.ɵɵComponentDeclaration<ExtBannerComponent, 'ext-banner', never, {}, {}, never, never, true, never>;
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(extIvyDir, 'fesm2022/ext-ivy-lib.mjs'),
+      `import * as i0 from '@angular/core';
+export class ExtBannerComponent {}
+ExtBannerComponent.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: ExtBannerComponent, deps: [], target: i0.ɵɵFactoryTarget.Component });
+ExtBannerComponent.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "21.0.0", type: ExtBannerComponent, isStandalone: true, selector: "ext-banner", ngImport: i0, template: "<p>EXT-FILE-IVY-OK</p>", isInline: true });
+`,
+      'utf8',
+    );
+
+    // 2. Workspace with `@acme/ui` library (primary + secondary `@acme/ui/badge`), `packages/legacy-cjs`, and `app`
+    await fs.mkdir(path.join(wsDir, 'projects/ui/src/lib'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, 'projects/ui/badge/src'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, 'packages/legacy-cjs'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, 'src/app'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, 'src/styles'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, 'src/scripts'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, 'node_modules/@angular/core'), { recursive: true });
+
+    // Symlink `file:../ext-ivy-lib` & `file:packages/legacy-cjs` into `node_modules`
+    await fs.symlink(extIvyDir, path.join(wsDir, 'node_modules/ext-ivy-lib'), 'dir');
+    await fs.writeFile(
+      path.join(wsDir, 'packages/legacy-cjs/package.json'),
+      JSON.stringify({ name: 'legacy-cjs', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'packages/legacy-cjs/index.d.ts'),
+      `declare const cjs: { getCjsTag(): string };\nexport default cjs;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'packages/legacy-cjs/index.js'),
+      `module.exports = { getCjsTag: function () { return 'CJS-FILE-OK'; } };\n`,
+      'utf8',
+    );
+    await fs.symlink(
+      path.join(wsDir, 'packages/legacy-cjs'),
+      path.join(wsDir, 'node_modules/legacy-cjs'),
+      'dir',
+    );
+
+    // Minimal `@angular/core` stub
+    await fs.writeFile(
+      path.join(wsDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        module: './fesm2022/core.mjs',
+        typings: './index.d.ts',
+        exports: { '.': { types: './index.d.ts', default: './fesm2022/core.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.mkdir(path.join(wsDir, 'node_modules/@angular/core/fesm2022'), { recursive: true });
+    await fs.writeFile(
+      path.join(wsDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(meta: any): any;
+export declare class EnvironmentInjector {}
+export type Type<T> = new (...args: any[]) => T;
+export declare namespace ɵɵFactoryTarget { const Component = 1; }
+export type ɵɵFactoryDeclaration<T, C> = any;
+export type ɵɵComponentDeclaration<T, S, E, I, O, Q, V, St, H> = any;
+export declare function ɵɵdefineComponent(def: any): any;
+export declare function ɵɵelementStart(index: number, name: string, attrs?: number, localRefs?: number): any;
+export declare function ɵɵelementEnd(): any;
+export declare function ɵɵtext(index: number, value?: string): any;
+export declare function ɵɵtextInterpolate(v0: any): any;
+export declare function ɵɵreplaceMetadata(type: any, applyMetadata: any, namespaces: any[], resources: any[]): void;
+export declare function ɵsetClassDebugInfo(type: any, info: any): void;
+export declare function ɵsetClassMetadata(type: any, decorators: any, ctorParameters: any, propDecorators: any): void;
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'node_modules/@angular/core/fesm2022/core.mjs'),
+      `export function Component() { return (t) => t; }
+export const ɵɵFactoryTarget = { Component: 1 };
+export function ɵɵdefineComponent(d) { return d; }
+export function ɵɵelementStart() {}
+export function ɵɵelementEnd() {}
+export function ɵɵtext() {}
+export function ɵɵtextInterpolate(v) { return v; }
+export function ɵɵreplaceMetadata() {}
+export function ɵsetClassDebugInfo() {}
+export function ɵsetClassMetadata() {}
+`,
+      'utf8',
+    );
+
+    // `@acme/ui` library files
+    await fs.writeFile(
+      path.join(wsDir, 'projects/ui/package.json'),
+      JSON.stringify({ name: '@acme/ui', version: '0.1.0' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'projects/ui/ng-package.json'),
+      JSON.stringify({ dest: '../../dist/ui', lib: { entryFile: 'src/public-api.ts' } }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'projects/ui/src/public-api.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'acme-card', standalone: true, template: '<div>ACME-UI-PRIMARY</div>' })
+export class AcmeCardComponent {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'projects/ui/badge/ng-package.json'),
+      JSON.stringify({ lib: { entryFile: 'src/public-api.ts' } }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'projects/ui/badge/src/public-api.ts'),
+      `import { Component } from '@angular/core';
+import { AcmeCardComponent } from '@acme/ui';
+@Component({ selector: 'acme-badge', standalone: true, imports: [AcmeCardComponent], template: '<span>ACME-UI-SECONDARY</span>' })
+export class AcmeBadgeComponent {}
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(wsDir, 'package.json'),
+      JSON.stringify({ name: 'bun-parity-ws', private: true }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+          paths: {
+            '@acme/ui': ['dist/ui'],
+            '@acme/ui/*': ['dist/ui/*'],
+          },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'projects/ui/tsconfig.lib.json'),
+      JSON.stringify({
+        extends: '../../tsconfig.json',
+        compilerOptions: { declaration: true },
+        include: ['**/*.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        extends: './tsconfig.json',
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+
+    // App files: consumes `@acme/ui`, `@acme/ui/badge`, `ext-ivy-lib`, `legacy-cjs`, global scripts, SCSS `@use` partial, and SSR `server.ts`
+    await fs.writeFile(path.join(wsDir, 'src/styles/_vars.scss'), '$brand: #ec4899;\n', 'utf8');
+    await fs.writeFile(
+      path.join(wsDir, 'src/styles.scss'),
+      `@use 'styles/vars' as v;\nbody { color: v.$brand; }\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'src/scripts/global-init.js'),
+      `window.__GLOBAL_INJECTED__ = true;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'src/scripts/lazy-chart.js'),
+      `window.__LAZY_CHART__ = true;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'src/index.html'),
+      '<!doctype html><html><head></head><body><app-root></app-root></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'src/app/app.component.ts'),
+      `import { Component } from '@angular/core';
+import { AcmeCardComponent } from '@acme/ui';
+import { AcmeBadgeComponent } from '@acme/ui/badge';
+import { ExtBannerComponent } from 'ext-ivy-lib';
+import cjsPkg from 'legacy-cjs';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [AcmeCardComponent, AcmeBadgeComponent, ExtBannerComponent],
+  template: '<h2>Inline-Initial {{ tag }}</h2><acme-card></acme-card><acme-badge></acme-badge><ext-banner></ext-banner>',
+})
+export class AppComponent {
+  tag = cjsPkg.getCjsTag();
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'src/main.ts'),
+      `import { AppComponent } from './app/app.component';\nconsole.log(AppComponent);\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'src/server.ts'),
+      `import { AppComponent } from './app/app.component';\nexport const ssrRoot = AppComponent;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          ui: {
+            projectType: 'library',
+            root: 'projects/ui',
+            sourceRoot: 'projects/ui/src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:ng-packagr',
+                options: {
+                  bundler: 'bun',
+                  project: 'projects/ui/ng-package.json',
+                  tsConfig: 'projects/ui/tsconfig.lib.json',
+                },
+              },
+            },
+          },
+          app: {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  bundler: 'bun',
+                  outputPath: 'dist/app',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  server: 'src/server.ts',
+                  ssr: { entry: 'src/server.ts' },
+                  polyfills: [],
+                  tsConfig: 'tsconfig.app.json',
+                  styles: ['src/styles.scss'],
+                  scripts: [
+                    'src/scripts/global-init.js',
+                    { input: 'src/scripts/lazy-chart.js', bundleName: 'lazy-chart', inject: false },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const buildIndexPath = path.join(REPO_ROOT, 'packages/build/src/index.mjs');
+    const devServerPath = path.join(REPO_ROOT, 'packages/bun/src/dev-server.mjs');
+    const runnerPath = path.join(wsDir, 'run-parity.mjs');
+    await fs.writeFile(
+      runnerPath,
+      `import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { executeNgPackagrBuild, buildApplication } from ${JSON.stringify(buildIndexPath)};
+import { serveAngularWithBun } from ${JSON.stringify(devServerPath)};
+
+// A. Build @acme/ui APF library natively with Bun (zero Vite)
+const libRes = await executeNgPackagrBuild({
+  workspaceRoot: ${JSON.stringify(wsDir)},
+  bundler: 'bun',
+  project: 'projects/ui/ng-package.json',
+  tsConfig: 'projects/ui/tsconfig.lib.json',
+});
+assert.equal(libRes.success, true);
+const primaryFesm = await fs.readFile(path.join(${JSON.stringify(wsDir)}, 'dist/ui/fesm2022/acme-ui.mjs'), 'utf8');
+const secondaryFesm = await fs.readFile(path.join(${JSON.stringify(wsDir)}, 'dist/ui/fesm2022/acme-ui-badge.mjs'), 'utf8');
+assert.equal(primaryFesm.includes('ACME-UI-PRIMARY'), true);
+assert.equal(secondaryFesm.includes('ACME-UI-SECONDARY'), true);
+
+// B. Build App + SSR Server natively with Bun consuming dist/ui, file:../ext-ivy-lib, and CJS legacy-cjs
+const appRes = (await buildApplication({ workspaceRoot: ${JSON.stringify(wsDir)}, project: 'app' }).next()).value;
+assert.equal(appRes.success, true, JSON.stringify(appRes.errors));
+const mainBrowserJs = await fs.readFile(path.join(${JSON.stringify(wsDir)}, 'dist/app/browser/main.js'), 'utf8');
+assert.equal(mainBrowserJs.includes('ACME-UI-PRIMARY'), true);
+assert.equal(mainBrowserJs.includes('ACME-UI-SECONDARY'), true);
+assert.equal(mainBrowserJs.includes('EXT-FILE-IVY-OK'), true);
+assert.equal(mainBrowserJs.includes('CJS-FILE-OK'), true);
+assert.equal(mainBrowserJs.includes('ɵɵngDeclare'), false, 'all Partial-Ivy declarations must be linked');
+
+const srvJs = await fs.readFile(path.join(${JSON.stringify(wsDir)}, 'dist/app/server/server.mjs'), 'utf8');
+assert.equal(srvJs.includes('EXT-FILE-IVY-OK'), true);
+
+// C. Serve with Bun Dev-Server: verify global scripts, SCSS @use partial hot-swap, and inline .component.ts HMR
+const dev = await serveAngularWithBun({
+  workspaceRoot: ${JSON.stringify(wsDir)},
+  projectRoot: ${JSON.stringify(wsDir)},
+  tsconfig: 'tsconfig.app.json',
+  browser: 'src/main.ts',
+  index: 'src/index.html',
+  styles: ['src/styles.scss'],
+  scripts: [
+    'src/scripts/global-init.js',
+    { input: 'src/scripts/lazy-chart.js', bundleName: 'lazy-chart', inject: false },
+  ],
+  host: '127.0.0.1',
+  port: 0,
+  watch: false,
+});
+
+try {
+  const html = await (await fetch(\`http://127.0.0.1:\${dev.port}/\`)).text();
+  assert.equal(html.includes('/scripts.js'), true, 'inject:true global script must be in index.html');
+  assert.equal(html.includes('lazy-chart.js'), false, 'inject:false script must NOT be injected into index.html');
+
+  const lazyScript = await (await fetch(\`http://127.0.0.1:\${dev.port}/lazy-chart.js\`)).text();
+  assert.equal(lazyScript.includes('__LAZY_CHART__'), true);
+
+  const devMain = await (await fetch(\`http://127.0.0.1:\${dev.port}/@ngrs/main.js\`)).text();
+  assert.equal(devMain.includes('EXT-FILE-IVY-OK'), true);
+  assert.equal(devMain.includes('ACME-UI-SECONDARY'), true);
+  assert.equal(devMain.includes('ɵɵngDeclare'), false);
+
+  const events = [];
+  const ws = new WebSocket(\`ws://127.0.0.1:\${dev.port}/@ngrs/hmr-ws\`);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  ws.onmessage = (ev) => events.push(JSON.parse(ev.data));
+
+  // Edit imported SCSS @use partial (\`src/styles/_vars.scss\`) -> expect \`css-update\`
+  const varsFile = path.join(${JSON.stringify(wsDir)}, 'src/styles/_vars.scss');
+  await fs.writeFile(varsFile, '$brand: #06b6d4;\\n', 'utf8');
+  await dev.triggerFileUpdate(varsFile);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(events.some((e) => e.type === 'css-update' && e.bundleName === 'styles.css'), true);
+  const updatedCss = await (await fetch(\`http://127.0.0.1:\${dev.port}/styles.css\`)).text();
+  assert.equal(updatedCss.includes('#06b6d4'), true);
+
+  // Edit inline template inside \`src/app/app.component.ts\` -> expect \`angular:component-update\` with ZERO \`full-reload\`!
+  events.length = 0;
+  const appCompTs = path.join(${JSON.stringify(wsDir)}, 'src/app/app.component.ts');
+  const prevCompSrc = await fs.readFile(appCompTs, 'utf8');
+  await fs.writeFile(appCompTs, prevCompSrc.replace('Inline-Initial', 'Inline-Updated-Via-HMR'), 'utf8');
+  await dev.triggerFileUpdate(appCompTs);
+  await new Promise((r) => setTimeout(r, 25));
+
+  const inlineHmrEvt = events.find((e) => e.type === 'custom' && e.event === 'angular:component-update');
+  assert.ok(inlineHmrEvt, 'expected inline .component.ts template edit to emit angular:component-update, got: ' + JSON.stringify(events));
+  assert.equal(events.some((e) => e.type === 'full-reload'), false);
+
+  const inlineHmrMod = await (
+    await fetch(\`http://127.0.0.1:\${dev.port}/@ng/component?c=\${inlineHmrEvt.data.id}&t=\${inlineHmrEvt.data.timestamp}\`)
+  ).text();
+  assert.equal(inlineHmrMod.includes('Inline-Updated-Via-HMR'), true);
+
+  ws.close();
+} finally {
+  await dev.close();
+}
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [runnerPath], {
+      cwd: wsDir,
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, `Full Bun parity E2E failed:\n${run.stderr}\n${run.stdout}`);
+  } finally {
+    await fs.rm(outerDir, { recursive: true, force: true });
+  }
+});
+
+test('Pure-Bun Native Federation MFE (buildFederation & serveFederation with bundler:"bun")', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-mfe-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/app'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core/fesm2022'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        module: './fesm2022/core.mjs',
+        typings: './index.d.ts',
+        exports: { '.': { types: './index.d.ts', default: './fesm2022/core.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(meta: any): any;
+export declare class EnvironmentInjector {}
+export type Type<T> = new (...args: any[]) => T;
+export declare function ɵɵdefineComponent(def: any): any;
+export declare function ɵɵelementStart(index: number, name: string, attrs?: number, localRefs?: number): any;
+export declare function ɵɵelementEnd(): any;
+export declare function ɵɵtext(index: number, value?: string): any;
+export declare function ɵɵreplaceMetadata(type: any, applyMetadata: any, namespaces: any[], resources: any[]): void;
+export declare function ɵsetClassDebugInfo(type: any, info: any): void;
+export declare function ɵsetClassMetadata(type: any, decorators: any, ctorParameters: any, propDecorators: any): void;
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/fesm2022/core.mjs'),
+      `export function Component() { return (t) => t; }
+export function ɵɵdefineComponent(d) { return d; }
+export function ɵɵelementStart() {}
+export function ɵɵelementEnd() {}
+export function ɵɵtext() {}
+export function ɵɵreplaceMetadata() {}
+export function ɵsetClassDebugInfo() {}
+export function ɵsetClassMetadata() {}
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({
+        name: 'mfe-orders',
+        version: '1.0.0',
+        dependencies: { '@angular/core': '21.0.0' },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'federation.config.mjs'),
+      `export default {
+  name: 'mfe-orders',
+  exposes: {
+    './OrderWidget': './src/app/order-widget.component.ts',
+  },
+  shared: {
+    '@angular/core': { singleton: true, strictVersion: false },
+  },
+};
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      '<!doctype html><html><body><app-order-widget></app-order-widget></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/order-widget.component.html'),
+      '<section>MFE-BUN-ORDER-V1</section>\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/order-widget.component.ts'),
+      `import { Component } from '@angular/core';
+@Component({
+  selector: 'app-order-widget',
+  standalone: true,
+  templateUrl: './order-widget.component.html',
+})
+export class OrderWidgetComponent {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { OrderWidgetComponent } from './app/order-widget.component';\nconsole.log(OrderWidgetComponent);\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          'mfe-orders': {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  bundler: 'bun',
+                  outputPath: 'dist/mfe-orders',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  polyfills: [],
+                  tsConfig: 'tsconfig.app.json',
+                },
+              },
+              serve: {
+                builder: '@ngrs/module-federation:dev-server',
+                options: {
+                  bundler: 'bun',
+                  buildTarget: 'mfe-orders:build',
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const mfIndexPath = path.join(REPO_ROOT, 'packages/module-federation/src/index.mjs');
+    const runnerPath = path.join(tmpDir, 'run-mfe-bun.mjs');
+    await fs.writeFile(
+      runnerPath,
+      `import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { buildFederation, serveFederation } from ${JSON.stringify(mfIndexPath)};
+
+// 1. Production MFE build on pure Bun
+const prodRes = await buildFederation({
+  workspaceRoot: ${JSON.stringify(tmpDir)},
+  project: 'mfe-orders',
+  bundler: 'bun',
+});
+assert.equal(prodRes.success, true);
+assert.equal(prodRes.remoteEntry.name, 'mfe-orders');
+assert.equal(prodRes.remoteEntry.exposes.length, 1);
+assert.equal(prodRes.remoteEntry.shared.some((s) => s.packageName === '@angular/core'), true);
+
+const exposedProdCode = await fs.readFile(
+  path.join(prodRes.outputPath, prodRes.remoteEntry.exposes[0].outFileName),
+  'utf8',
+);
+assert.equal(exposedProdCode.includes('MFE-BUN-ORDER-V1'), true);
+assert.equal(exposedProdCode.includes('@angular/core'), true, '@angular/core must stay external in exposed chunk');
+
+// 2. Live MFE Dev-Server on pure Bun (\`Bun.serve\` + SSE \`/@ngrs/mf-hmr\` + \`/@ng/component\`)
+const iter = serveFederation({
+  workspaceRoot: ${JSON.stringify(tmpDir)},
+  project: 'mfe-orders',
+  bundler: 'bun',
+  host: '127.0.0.1',
+  port: 0,
+});
+const first = (await iter.next()).value;
+assert.equal(first.success, true);
+
+try {
+  // CORS preflight
+  const optRes = await fetch(\`http://127.0.0.1:\${first.port}/remoteEntry.json\`, { method: 'OPTIONS' });
+  assert.equal(optRes.status, 204);
+  assert.equal(optRes.headers.get('access-control-allow-origin'), '*');
+
+  const manifest = await (await fetch(\`http://127.0.0.1:\${first.port}/remoteEntry.json\`)).json();
+  assert.equal(manifest.name, 'mfe-orders');
+  assert.equal(manifest.devHmr, '@ngrs/mf-hmr');
+
+  const sharedUrl = \`http://127.0.0.1:\${first.port}/\${manifest.shared[0].outFileName}\`;
+  const sharedJs = await (await fetch(sharedUrl)).text();
+  assert.equal(sharedJs.includes('ɵɵdefineComponent'), true);
+
+  const exposedUrl = \`http://127.0.0.1:\${first.port}/\${manifest.exposes[0].outFileName}\`;
+  const exposedDevJs = await (await fetch(exposedUrl)).text();
+  assert.equal(exposedDevJs.includes('MFE-BUN-ORDER-V1'), true);
+
+  // Open SSE stream \`/@ngrs/mf-hmr\` and edit exposed .html template -> verify \`event: mfe-hmr\`!
+  const abortCtrl = new AbortController();
+  const sseRes = await fetch(\`http://127.0.0.1:\${first.port}/@ngrs/mf-hmr\`, { signal: abortCtrl.signal });
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  const readLoop = (async () => {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+      }
+    } catch {}
+  })();
+
+  await new Promise((r) => setTimeout(r, 40));
+  await fs.writeFile(
+    path.join(${JSON.stringify(tmpDir)}, 'src/app/order-widget.component.html'),
+    '<section>MFE-BUN-ORDER-V2-HMR</section>\\n',
+    'utf8',
+  );
+
+  // Wait for fs.watch + incremental MFE HMR SSE broadcast
+  const deadline = Date.now() + 3000;
+  while (!sseBuffer.includes('event: mfe-hmr') && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  abortCtrl.abort();
+  await readLoop;
+
+  assert.equal(sseBuffer.includes('event: mfe-hmr'), true, 'expected mfe-hmr SSE event, got: ' + sseBuffer);
+  const dataLine = sseBuffer.split('\\n').find((l) => l.startsWith('data: '));
+  const payload = JSON.parse(dataLine.slice(6));
+  const hmrId = payload.updates[0].id;
+  const hmrCode = await (
+    await fetch(\`http://127.0.0.1:\${first.port}/@ng/component?c=\${encodeURIComponent(hmrId)}\`)
+  ).text();
+  assert.equal(hmrCode.includes('MFE-BUN-ORDER-V2-HMR'), true);
+} finally {
+  await first.close();
+}
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [runnerPath], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, `Bun MFE E2E failed:\n${run.stderr}\n${run.stdout}`);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

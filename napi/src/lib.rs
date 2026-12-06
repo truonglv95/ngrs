@@ -279,6 +279,7 @@ pub struct FileReplacement {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NgrsProgramOptions {
     pub file_replacements: Option<Vec<FileReplacement>>,
+    pub workspace_root: Option<String>,
     pub hmr: Option<bool>,
     pub source_map: Option<bool>,
     pub compilation_mode: Option<String>,
@@ -4990,12 +4991,92 @@ impl CompilerHost for ProjectSourceFileCacheHost {
     }
 }
 
+fn is_os_or_user_home_dir_str(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "/users" | "/home" | "/var" | "/private" | "/tmp" | "/private/tmp" | "/private/var"
+    ) {
+        return true;
+    }
+    for prefix in ["/users/", "/home/"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && !rest.is_empty()
+            && !rest.contains('/')
+        {
+            return true;
+        }
+    }
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(env_key) {
+            let home_norm = home.replace('\\', "/");
+            let home_trimmed = home_norm.trim_end_matches('/');
+            if !home_trimmed.is_empty() && trimmed.eq_ignore_ascii_case(home_trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Walks upward from `tsconfig_path` to discover the enclosing Angular / Nx / monorepo workspace
+/// root (`angular.json`, `nx.json`, `pnpm-workspace.yaml`), or parent `package.json` when the
+/// tsconfig resides in a hidden/config subdirectory (`.storybook`, `.angular`, `config`).
+/// Strictly stops before the OS root or user home directory so `/Users/<user>` is never chosen.
+fn detect_workspace_root_for_tsconfig(tsconfig_path: &str, fs: &dyn FileSystem) -> Option<String> {
+    let resolved = calc_project_file_and_base_path(tsconfig_path, fs);
+    let base_str = resolved.base_path.as_str().to_owned();
+    let mut cur = base_str.clone();
+    let mut nearest_pkg_dir: Option<String> = None;
+
+    for _ in 0..12 {
+        if cur.is_empty() || is_os_or_user_home_dir_str(&cur) {
+            break;
+        }
+        for ws_marker in ["angular.json", "nx.json", "pnpm-workspace.yaml"] {
+            let marker_path = AbsoluteFsPath::new_unchecked(fs.join_str(&cur, &[ws_marker]));
+            if fs.exists(&marker_path) {
+                return Some(cur);
+            }
+        }
+        if nearest_pkg_dir.is_none() {
+            let pkg_path = AbsoluteFsPath::new_unchecked(fs.join_str(&cur, &["package.json"]));
+            if fs.exists(&pkg_path) {
+                nearest_pkg_dir = Some(cur.clone());
+            }
+        }
+        let parent = fs.dirname_str(&cur);
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+
+    nearest_pkg_dir.or_else(|| (!is_os_or_user_home_dir_str(&base_str)).then_some(base_str))
+}
+
 fn load_project_configuration(
     tsconfig_path: &str,
     project_options: &NgrsProgramOptions,
     fs: &Arc<dyn FileSystem>,
 ) -> ParsedConfiguration {
     let mut config = read_configuration_with_fs(tsconfig_path, None, None, fs);
+
+    let effective_ws_root = project_options
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| fs.resolve(&[s]).into_string())
+        .or_else(|| detect_workspace_root_for_tsconfig(tsconfig_path, fs.as_ref()));
+    if let Some(ws_root) = effective_ws_root {
+        config.ng_options.workspace_root = Some(ws_root);
+    }
 
     if let Some(mode_str) = project_options.compilation_mode.as_deref() {
         config.ng_options.compilation_mode = parse_compilation_mode(Some(mode_str));

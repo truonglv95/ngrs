@@ -4,6 +4,11 @@
   "description": "Start the Vite 8 HMR development server for an Nx Angular application.",
   "type": "object",
   "properties": {
+    "bundler": {
+      "type": "string",
+      "enum": ["vite", "rolldown", "bun"],
+      "description": "Dev-server engine ('vite'/'rolldown' by default, or 'bun' for the zero-Vite Bun dev-server)."
+    },
     "buildTarget": { "type": "string" },
     "browserTarget": { "type": "string" },
     "port": { "type": "number" },

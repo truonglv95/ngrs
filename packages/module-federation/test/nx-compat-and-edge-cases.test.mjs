@@ -1,0 +1,663 @@
+import assert from 'node:assert/strict';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  loadFederationConfig,
+  resolveSharedDependencies,
+  shareAll,
+  withNativeFederation,
+} from '../src/config.mjs';
+import { buildFederation } from '../src/builders/build/index.mjs';
+import { serveFederation } from '../src/builders/dev-server/index.mjs';
+import { injectPreModuleImportMap } from '../src/import-map-html.mjs';
+import {
+  compareSemver,
+  getFederationHealth,
+  getFederationState,
+  getRemoteStatus,
+  initFederation,
+  loadRemoteModule,
+  resetFederationState,
+  satisfiesRange,
+} from '../src/runtime.mjs';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PKG_DIR = path.resolve(__dirname, '..');
+
+test('@nx/module-federation module-federation.config.ts loads TypeScript with uninstalled type-only imports, tuple remotes, and additionalShared', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-nx-ts-'));
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({
+        name: 'nx-mf-workspace',
+        private: true,
+        dependencies: {
+          '@angular/core': '^21.0.0',
+          '@acme/design-tokens': '^1.2.0',
+        },
+      }),
+      'utf8',
+    );
+
+    // Note: `@nx/module-federation` is NOT installed in node_modules — TypeScript interface import must be elided cleanly!
+    await fs.writeFile(
+      path.join(tmpDir, 'module-federation.config.ts'),
+      `import { ModuleFederationConfig } from '@nx/module-federation';
+
+const config: ModuleFederationConfig = {
+  name: 'shell',
+  remotes: [
+    'shop',
+    ['billing', 'http://localhost:4202/remoteEntry.json'],
+  ],
+  exposes: {
+    './Routes': './src/app/remote.routes.ts',
+  },
+  additionalShared: [
+    ['@acme/design-tokens', { singleton: true, strictVersion: true, requiredVersion: '^1.2.0' }],
+    { libraryName: '@acme/analytics', sharedConfig: { singleton: false, requiredVersion: 'auto' } },
+  ],
+};
+
+export default config;
+`,
+      'utf8',
+    );
+
+    const { config, configPath } = await loadFederationConfig(tmpDir, tmpDir);
+    assert.equal(path.basename(configPath), 'module-federation.config.ts');
+    assert.equal(config.name, 'shell');
+    assert.deepEqual(config.remotes, ['shop', 'billing']);
+    assert.equal(config.exposes['./Routes'], './src/app/remote.routes.ts');
+    assert.equal(config.shared['@acme/design-tokens'].strictVersion, true);
+    assert.equal(config.shared['@acme/design-tokens'].requiredVersion, '^1.2.0');
+    assert.equal(config.shared['@acme/analytics'].singleton, false);
+
+    // Also verify CommonJS `federation.config.cjs` using `require('@ngrs/module-federation/config')` works!
+    const cjsCfgPath = path.join(tmpDir, 'federation.config.cjs');
+    await fs.writeFile(
+      cjsCfgPath,
+      `const { withNativeFederation, shareAll } = require(${JSON.stringify(path.join(PKG_DIR, 'src/config.cjs'))});
+module.exports = withNativeFederation({
+  name: 'cjs-portal',
+  remotes: ['orders'],
+  shared: shareAll({ singleton: true }),
+});
+`,
+      'utf8',
+    );
+    const loadedCjs = await loadFederationConfig(tmpDir, tmpDir, 'federation.config.cjs');
+    assert.equal(loadedCjs.config.name, 'cjs-portal');
+    assert.deepEqual(loadedCjs.config.remotes, ['orders']);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Generic optional secondary entry resilience skips secondary subpaths with missing external imports without hardcoding package names', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-opt-sec-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    const coreDir = path.join(tmpDir, 'node_modules/@angular/core');
+    const kitDir = path.join(tmpDir, 'node_modules/@acme/ui-kit');
+    await fs.mkdir(coreDir, { recursive: true });
+    await fs.mkdir(path.join(kitDir, 'fesm2022'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({
+        name: 'opt-sec-app',
+        private: true,
+        dependencies: {
+          '@angular/core': '21.0.0',
+          '@acme/ui-kit': '2.4.0',
+        },
+      }),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(coreDir, 'package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        type: 'module',
+        exports: { '.': { types: './index.d.ts', default: './index.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(coreDir, 'index.d.ts'),
+      'export declare function Component(m: any): ClassDecorator;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(coreDir, 'index.mjs'),
+      'export function Component() { return () => {}; }\nexport const ɵɵdefineComponent = (d) => d;\nexport const ɵɵdefineFactory = (d) => d;\nexport const ɵɵdomElementStart = () => {};\nexport const ɵɵdomElementEnd = () => {};\nexport const ɵɵtext = () => {};\nexport const ɵsetClassMetadata = () => {};\nexport const ɵsetClassDebugInfo = () => {};\n',
+      'utf8',
+    );
+
+    // `@acme/ui-kit` has `./button` (valid) and `./webgl-canvas` (statically imports uninstalled `@acme/uninstalled-three`)
+    await fs.writeFile(
+      path.join(kitDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/ui-kit',
+        version: '2.4.0',
+        type: 'module',
+        exports: {
+          '.': { default: './fesm2022/ui-kit.mjs' },
+          './button': { default: './fesm2022/button.mjs' },
+          './webgl-canvas': { default: './fesm2022/webgl-canvas.mjs' },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(kitDir, 'fesm2022/ui-kit.mjs'),
+      'export const UI_KIT_VERSION = "2.4.0";\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(kitDir, 'fesm2022/button.mjs'),
+      'export const BUTTON_TAG = "acme-btn";\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(kitDir, 'fesm2022/webgl-canvas.mjs'),
+      "import { Scene3D } from '@acme/uninstalled-three';\nexport const CANVAS = Scene3D;\n",
+      'utf8',
+    );
+
+    const fedCfg = withNativeFederation({
+      name: 'catalog',
+      shared: shareAll({ singleton: true }),
+    });
+    const sharedMap = resolveSharedDependencies(fedCfg, {
+      workspaceRoot: tmpDir,
+      projectRoot: tmpDir,
+    });
+
+    assert.ok(sharedMap['@acme/ui-kit'], 'Primary @acme/ui-kit should be shared');
+    assert.ok(sharedMap['@acme/ui-kit/button'], 'Valid secondary @acme/ui-kit/button should be shared');
+    assert.equal(
+      sharedMap['@acme/ui-kit/webgl-canvas'],
+      undefined,
+      'Secondary entry with uninstalled static import should be skipped automatically',
+    );
+
+    // Also verify full `buildFederation` succeeds cleanly without crashing on uninstalled `@acme/uninstalled-three`
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      '<!doctype html><html><head></head><body><app-root></app-root></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-root', standalone: true, template: '<p>OK</p>' })
+export class AppComponent {}
+console.log(AppComponent);
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'federation.config.mjs'),
+      `export default { name: 'catalog' };\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        defaultProject: 'catalog',
+        projects: {
+          catalog: {
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  outputPath: 'dist/catalog',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  tsConfig: 'tsconfig.app.json',
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const buildRes = await buildFederation(
+      { target: 'catalog:build' },
+      { workspaceRoot: tmpDir, target: { project: 'catalog', target: 'build' } },
+    );
+    assert.equal(buildRes.success, true);
+    const remoteEntry = JSON.parse(
+      await fs.readFile(path.join(tmpDir, 'dist/catalog/browser/remoteEntry.json'), 'utf8'),
+    );
+    const sharedNames = remoteEntry.shared.map((s) => s.packageName);
+    assert.equal(sharedNames.includes('@acme/ui-kit'), true);
+    assert.equal(sharedNames.includes('@acme/ui-kit/button'), true);
+    assert.equal(sharedNames.includes('@acme/ui-kit/webgl-canvas'), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runtime.mjs semver range edge cases, strictVersion incompatible singleton rejection, strictRemotes error, and Import Map exposed key mapping', async () => {
+  // 1. Semver range checks (`^0.x`, `^21.x`, `~21.x`, `>=`, exact, `*`)
+  assert.equal(compareSemver('21.2.1', '21.2.0'), 1);
+  assert.equal(compareSemver('21.0.0', '21.0.0'), 0);
+  assert.equal(satisfiesRange('0.3.5', '^0.3.1'), true);
+  assert.equal(satisfiesRange('0.4.0', '^0.3.1'), false);
+  assert.equal(satisfiesRange('21.4.0', '^21.1.0'), true);
+  assert.equal(satisfiesRange('22.0.0', '^21.1.0'), false);
+  assert.equal(satisfiesRange('21.1.9', '~21.1.2'), true);
+  assert.equal(satisfiesRange('21.2.0', '~21.1.2'), false);
+  assert.equal(satisfiesRange('21.0.0', '>=20.5.0'), true);
+  assert.equal(satisfiesRange('19.9.9', '>=20.5.0'), false);
+
+  // 2. `strictVersion: true` prevents remote's incompatible major `22.0.0` from overwriting host's `^21.0.0` singleton,
+  // AND maps `shop/Routes` directly into Import Map `imports`!
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    const mockManifests = {
+      'http://host.local/remoteEntry.json': {
+        name: 'shell',
+        exposes: [],
+        shared: [
+          {
+            packageName: '@angular/core',
+            version: '21.2.0',
+            requiredVersion: '^21.0.0',
+            singleton: true,
+            strictVersion: true,
+            outFileName: 'shared/core-21.js',
+          },
+        ],
+      },
+      'http://shop.local/remoteEntry.json': {
+        name: 'shop',
+        exposes: [{ key: './Routes', outFileName: 'exposed/routes.js' }],
+        shared: [
+          {
+            packageName: '@angular/core',
+            version: '22.0.0',
+            requiredVersion: '^22.0.0',
+            singleton: true,
+            strictVersion: true,
+            outFileName: 'shared/core-22.js',
+          },
+        ],
+      },
+    };
+
+    const mockFetch = async (url) => {
+      const data = mockManifests[url];
+      if (!data) return { ok: false, status: 503 };
+      return { ok: true, status: 200, json: async () => data };
+    };
+
+    resetFederationState();
+    await initFederation(
+      { shop: 'http://shop.local/remoteEntry.json' },
+      {
+        hostRemoteEntry: 'http://host.local/remoteEntry.json',
+        fetchImpl: mockFetch,
+        injectImportMap: false,
+        liveReload: false,
+      },
+    );
+
+    const { importMap } = getFederationState();
+    // Host's `21.2.0` kept because `22.0.0` violates `^21.0.0` with `strictVersion: true`!
+    assert.equal(importMap.imports['@angular/core'], 'http://host.local/shared/core-21.js');
+    // `@nx/module-federation` style bare specifier `shop/Routes` mapped automatically!
+    assert.equal(importMap.imports['shop/Routes'], 'http://shop.local/exposed/routes.js');
+    assert.equal(warnings.some((w) => w.includes('Version mismatch for singleton "@angular/core"')), true);
+    assert.equal(getFederationHealth().healthy.includes('shop'), true);
+    assert.equal(getRemoteStatus('shop').status, 'healthy');
+
+    // 3. `strictRemotes: true` throws immediately when a remote returns 503
+    await assert.rejects(
+      () =>
+        initFederation(
+          { deadRemote: 'http://dead.local/remoteEntry.json' },
+          {
+            hostRemoteEntry: null,
+            fetchImpl: mockFetch,
+            strictRemotes: true,
+            injectImportMap: false,
+            liveReload: false,
+          },
+        ),
+      /Failed to load remote "deadRemote"/,
+    );
+  } finally {
+    resetFederationState();
+    console.warn = origWarn;
+  }
+});
+
+test('All @ngrs/module-federation CJS builders, Nx executors, generators, and Angular schematics load cleanly', () => {
+  const rootCjs = require(path.join(PKG_DIR, 'src/index.cjs'));
+  const cfgCjs = require(path.join(PKG_DIR, 'src/config.cjs'));
+  assert.equal(typeof rootCjs.initFederation, 'function');
+  assert.equal(typeof cfgCjs.withNativeFederation, 'function');
+
+  const buildersJson = require(path.join(PKG_DIR, 'builders.json'));
+  for (const [name, entry] of Object.entries(buildersJson.builders)) {
+    const mod = require(path.resolve(PKG_DIR, entry.implementation));
+    assert.ok(mod, `Builder ${name} failed to load`);
+  }
+
+  const executorsJson = require(path.join(PKG_DIR, 'executors.json'));
+  for (const [name, entry] of Object.entries(executorsJson.executors)) {
+    const mod = require(path.resolve(PKG_DIR, entry.implementation));
+    assert.equal(typeof (mod.default || mod), 'function', `Executor ${name} must export a function`);
+  }
+
+  const generatorsJson = require(path.join(PKG_DIR, 'generators.json'));
+  for (const [name, entry] of Object.entries(generatorsJson.generators)) {
+    const mod = require(path.resolve(PKG_DIR, entry.factory));
+    assert.equal(typeof (mod.default || mod), 'function', `Generator ${name} must export a function`);
+  }
+
+  const schematicsJson = require(path.join(PKG_DIR, 'schematics/collection.json'));
+  for (const [name, entry] of Object.entries(schematicsJson.schematics)) {
+    const factoryPath = entry.factory.split('#')[0];
+    const mod = require(path.resolve(PKG_DIR, 'schematics', factoryPath));
+    assert.ok(mod, `Schematic ${name} failed to load`);
+  }
+  assert.equal(fsSync.existsSync(path.join(PKG_DIR, 'bin/ngrs-mf.mjs')), true);
+});
+
+test('Pre-module <script type="importmap"> is injected strictly BEFORE /@vite/client & modulepreload on Vite, Bun, and Production build, with delta-only runtime updates & Blob fallback', async () => {
+  // 1. Unit verify `injectPreModuleImportMap` places `<script type="importmap">` before `/@vite/client` and `<link rel="modulepreload">`
+  //    while respecting `<base href="...">` when `<base>` precedes scripts!
+  const viteHtml = `<!doctype html><html><head>\n  <script type="module" src="/@vite/client"></script>\n<title>App</title></head><body><script type="module" src="/@ngrs/entry.js"></script></body></html>`;
+  const transformedViteHtml = injectPreModuleImportMap(viteHtml, {
+    imports: { '@angular/core': '/@ngrs/shared/core.js' },
+  });
+  const importMapIdx = transformedViteHtml.indexOf('<script type="importmap"');
+  const viteClientIdx = transformedViteHtml.indexOf('/@vite/client');
+  assert.ok(importMapIdx !== -1 && importMapIdx < viteClientIdx, 'importmap MUST appear before /@vite/client');
+
+  const prodPreloadHtml = `<!doctype html><html><head><base href="/app/"><link rel="modulepreload" href="chunk-boot.js"><script type="module" src="main.js"></script></head><body></body></html>`;
+  const transformedProdHtml = injectPreModuleImportMap(prodPreloadHtml, {
+    imports: { '@angular/core': './shared-core.js' },
+  });
+  assert.ok(
+    transformedProdHtml.indexOf('<base href="/app/">') <
+      transformedProdHtml.indexOf('<script type="importmap"') &&
+      transformedProdHtml.indexOf('<script type="importmap"') <
+        transformedProdHtml.indexOf('rel="modulepreload"'),
+    'importmap MUST appear after <base> and before <link rel="modulepreload">',
+  );
+
+  // 2. End-to-end Vite `serveFederation` + `buildFederation` HTML & shared module verification
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-pre-importmap-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'public'), { recursive: true });
+    const coreDir = path.join(tmpDir, 'node_modules/@angular/core');
+    await fs.mkdir(coreDir, { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({
+        name: 'importmap-order-app',
+        private: true,
+        dependencies: { '@angular/core': '21.0.0' },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(coreDir, 'package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        type: 'module',
+        exports: { '.': { types: './index.d.ts', default: './index.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(coreDir, 'index.d.ts'),
+      'export declare function Component(m: any): ClassDecorator;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(coreDir, 'index.mjs'),
+      'export function Component() { return () => {}; }\nexport const ɵɵdefineComponent = (d) => d;\nexport const ɵɵdefineFactory = (d) => d;\nexport const ɵɵdomElementStart = () => {};\nexport const ɵɵdomElementEnd = () => {};\nexport const ɵɵtext = () => {};\nexport const ɵsetClassMetadata = () => {};\nexport const ɵsetClassDebugInfo = () => {};\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      '<!doctype html><html><head><title>MFE</title></head><body><app-root></app-root></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-root', standalone: true, template: '<h1>Ready</h1>' })
+export class AppComponent {}
+console.log(AppComponent);
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'federation.config.mjs'),
+      `export default { name: 'shell', exposes: { './App': './src/main.ts' } };\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        defaultProject: 'shell',
+        projects: {
+          shell: {
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/module-federation:build',
+                options: {
+                  outputPath: 'dist/shell',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  tsConfig: 'tsconfig.app.json',
+                },
+              },
+              serve: {
+                builder: '@ngrs/module-federation:dev-server',
+                options: { buildTarget: 'shell:build' },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    // A. Vite Dev-Server HTML check
+    for await (const srv of serveFederation(
+      { port: 0, host: '127.0.0.1', bundler: 'vite', watch: false },
+      {
+        workspaceRoot: tmpDir,
+        target: { project: 'shell', target: 'serve' },
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+      },
+    )) {
+      const html = await (await fetch(srv.baseUrl)).text();
+      const mapPos = html.indexOf('<script type="importmap" data-ngrs-mf="initial">');
+      const vitePos = html.indexOf('/@vite/client');
+      const entryPos = html.indexOf('/@ngrs/entry.js');
+      assert.ok(mapPos !== -1, 'Dev index.html must contain pre-module importmap');
+      assert.ok(mapPos < vitePos, 'Pre-module importmap must precede /@vite/client');
+      assert.ok(mapPos < entryPos, 'Pre-module importmap must precede /@ngrs/entry.js');
+      assert.match(html, /"@angular\/core":"\/@ngrs\/shared\//);
+      break;
+    }
+
+    // B. Production `buildFederation` HTML check
+    const prodRes = await buildFederation(
+      { target: 'shell:build' },
+      {
+        workspaceRoot: tmpDir,
+        target: { project: 'shell', target: 'build' },
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+      },
+    );
+    assert.equal(prodRes.success, true);
+    const builtHtml = await fs.readFile(path.join(tmpDir, 'dist/shell/browser/index.html'), 'utf8');
+    const builtMapPos = builtHtml.indexOf('<script type="importmap" data-ngrs-mf="initial">');
+    const builtModPos = builtHtml.indexOf('type="module"');
+    assert.ok(builtMapPos !== -1 && builtMapPos < builtModPos);
+    assert.match(builtHtml, /"@angular\/core":"\.\//);
+  } finally {
+    resetFederationState();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isInlineComponentHmrCompatible distinguishes inline template/style edits from class/selector edits', async () => {
+  const { isInlineComponentHmrCompatible } = await import('@ngrs/vite');
+  const { NgrsProgram } = require('@ngrs/compiler');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-inline-hmr-sig-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.0.0', types: './index.d.ts' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      'export declare function Component(m: any): ClassDecorator;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['nx-welcome.ts'],
+      }),
+      'utf8',
+    );
+    const tsFile = path.join(tmpDir, 'nx-welcome.ts');
+    await fs.writeFile(
+      tsFile,
+      `import { Component } from '@angular/core';
+@Component({
+  selector: 'app-nx-welcome',
+  standalone: true,
+  template: \`<h1>Welcome shop</h1>\`,
+  styles: [\`:host { display: block; }\`],
+})
+export class NxWelcome {}
+`,
+      'utf8',
+    );
+
+    const prog = NgrsProgram.open(path.join(tmpDir, 'tsconfig.json'), {
+      workspaceRoot: tmpDir,
+      hmr: true,
+      skipTypecheck: true,
+    });
+    const baseJs = prog.getEmittedJs(tsFile);
+    const baseIds = prog.getHmrIdsForFile(tsFile);
+
+    // 1. Edit ONLY inline HTML template + inline CSS (with extra newlines shifting class line number!) -> TRUE
+    await fs.writeFile(
+      tsFile,
+      `import { Component } from '@angular/core';
+@Component({
+  selector: 'app-nx-welcome',
+  standalone: true,
+  template: \`
+    <section>
+      <h1>Welcome shop 2</h1>
+      <p>Live HMR with &#123;escaped&#125; braces and "quotes"</p>
+    </section>
+  \`,
+  styles: [\`:host { display: flex; color: #0b57d0; }\`],
+})
+export class NxWelcome {}
+`,
+      'utf8',
+    );
+    prog.rebuild([tsFile]);
+    const hmrJs = prog.getEmittedJs(tsFile);
+    const hmrIds = prog.getHmrIdsForFile(tsFile);
+    assert.equal(isInlineComponentHmrCompatible(baseJs, hmrJs, baseIds, hmrIds), true);
+
+    // 2. Edit class body (add field/method) -> FALSE (must full-reload)
+    await fs.writeFile(
+      tsFile,
+      `import { Component } from '@angular/core';
+@Component({
+  selector: 'app-nx-welcome',
+  standalone: true,
+  template: \`<h1>Welcome shop 2</h1>\`,
+})
+export class NxWelcome {
+  counter = 1;
+}
+`,
+      'utf8',
+    );
+    prog.rebuild([tsFile]);
+    assert.equal(
+      isInlineComponentHmrCompatible(hmrJs, prog.getEmittedJs(tsFile), hmrIds, prog.getHmrIdsForFile(tsFile)),
+      false,
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

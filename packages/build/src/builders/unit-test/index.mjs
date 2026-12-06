@@ -381,7 +381,8 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
   }
 
   // Native `bun test` runner path (`"runner": "bun"` or `NGRS_TEST_RUNNER=bun`)
-  const requestedRunner = options.runner || process.env.NGRS_TEST_RUNNER || 'vitest';
+  const requestedRunner =
+    options.runner || (options.bun ? 'bun' : undefined) || process.env.NGRS_TEST_RUNNER || 'vitest';
   if (requestedRunner === 'bun') {
     const { spawnSync } = await import('node:child_process');
     const preloadCandidates = [

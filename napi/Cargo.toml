@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_napi"
-version = "0.3.21"
+version = "0.3.22"
 description = "Node.js N-API bindings for the ngrs Angular compiler"
 authors.workspace = true
 repository.workspace = true

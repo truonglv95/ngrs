@@ -65,6 +65,7 @@ SERVE OPTIONS:
       --ssl-key <path>               SSL private key path
       --ssl-cert <path>              SSL certificate path
       --proxy-config <path>          Proxy configuration file (.json, .js, .mjs, .cjs)
+      --bun, --bundler <vite|bun>    Use pure-Bun in-memory Dev-Server (@ngrs/bun/dev-server)
       --hmr / --no-hmr               Enable/disable Angular Hot Module Replacement (default: true)
       --live-reload / --no-live-reload
                                      Enable/disable live page reload on change (default: true)
@@ -378,6 +379,12 @@ function parseCliArgs(argv) {
         case '--bun':
           overrides.bun = parseBooleanInline(long.value, true);
           break;
+        case '--bundler':
+          overrides.bundler = takeValue(long.value);
+          break;
+        case '--runner':
+          overrides.runner = takeValue(long.value);
+          break;
         case '--lint':
           overrides.lint = parseBooleanInline(long.value, true);
           break;
@@ -438,25 +445,75 @@ async function main() {
   const projectName = resolveProjectName(loaded.workspace, parsed.project);
 
   if (parsed.command === 'build') {
-    const { buildApplication } = await import('../src/builders/application/index.mjs');
+    const projectObj = loaded.workspace.projects[projectName] || {};
+    const targets = projectObj.architect || projectObj.targets || {};
+    const declaredBuilder = targets.build?.builder || '@ngrs/build:application';
     const targetSpec = {
       project: projectName,
       target: 'build',
       ...(parsed.configuration ? { configuration: parsed.configuration } : {}),
     };
     const resolvedBuildOpts = {
-      ...resolveTargetOptions(loaded.workspace, targetSpec, 'production'),
+      ...(targets.build ? resolveTargetOptions(loaded.workspace, targetSpec, 'production') : {}),
       ...parsed.overrides,
     };
+
+    // Seamlessly delegate `--bun` / `"bundler": "bun"` builds to native `bun` when invoked via `node`!
+    if (
+      (resolvedBuildOpts.bundler === 'bun' || resolvedBuildOpts.bun) &&
+      typeof globalThis.Bun === 'undefined'
+    ) {
+      const osMod = await import('node:os');
+      const cpMod = await import('node:child_process');
+      const urlMod = await import('node:url');
+      const homeBun = path.join(osMod.homedir(), '.bun', 'bin', 'bun');
+      const bunCmd = process.env.BUN_BIN || (fs.existsSync(homeBun) ? homeBun : 'bun');
+      const probe = cpMod.spawnSync(bunCmd, ['--version'], { encoding: 'utf8' });
+      if (probe.status === 0) {
+        const selfScript = urlMod.fileURLToPath(import.meta.url);
+        return await new Promise((resolve) => {
+          const child = cpMod.spawn(bunCmd, [selfScript, ...process.argv.slice(2)], {
+            stdio: 'inherit',
+          });
+          child.on('exit', (code) => resolve(code ?? 0));
+          child.on('error', () => resolve(1));
+        });
+      }
+    }
 
     const context = createWorkspaceBuilderContext({
       workspaceRoot: loaded.workspaceRoot,
       workspace: loaded.workspace,
       target: targetSpec,
-      builderName: '@ngrs/build:application',
+      builderName: declaredBuilder,
       logger,
     });
 
+    if (declaredBuilder.endsWith(':ng-packagr')) {
+      const { executeNgPackagrBuilder } = await import('../src/builders/ng-packagr/index.mjs');
+      let lastSuccess = true;
+      for await (const output of executeNgPackagrBuilder(resolvedBuildOpts, context)) {
+        lastSuccess = Boolean(output?.success);
+        if (!resolvedBuildOpts.watch) break;
+      }
+      await context.runTeardowns();
+      return lastSuccess ? 0 : 1;
+    }
+
+    if (declaredBuilder === '@ngrs/module-federation:build') {
+      let buildFederation;
+      try {
+        ({ buildFederation } = await import('@ngrs/module-federation'));
+      } catch {
+        const fallbackUrl = new URL('../../module-federation/src/index.mjs', import.meta.url);
+        ({ buildFederation } = await import(fallbackUrl.href));
+      }
+      const out = await buildFederation(resolvedBuildOpts, context);
+      await context.runTeardowns();
+      return out?.success ? 0 : 1;
+    }
+
+    const { buildApplication } = await import('../src/builders/application/index.mjs');
     let lastSuccess = true;
     for await (const output of buildApplication(resolvedBuildOpts, context)) {
       lastSuccess = Boolean(output?.success);
@@ -530,6 +587,51 @@ async function main() {
       loaded.workspaceRoot,
       normalizedServe.buildTarget.project,
     );
+
+    // If `--bun` / `"bundler": "bun"` was requested while running under Node, seamlessly delegate to native `bun`!
+    if (
+      (normalizedServe.bundler === 'bun' || normalizedApp.bundler === 'bun') &&
+      typeof globalThis.Bun === 'undefined'
+    ) {
+      const osMod = await import('node:os');
+      const cpMod = await import('node:child_process');
+      const urlMod = await import('node:url');
+      const homeBun = path.join(osMod.homedir(), '.bun', 'bin', 'bun');
+      const bunCmd =
+        process.env.BUN_BIN || (fs.existsSync(homeBun) ? homeBun : 'bun');
+      const probe = cpMod.spawnSync(bunCmd, ['--version'], { encoding: 'utf8' });
+      if (probe.status === 0) {
+        const selfScript = urlMod.fileURLToPath(import.meta.url);
+        return await new Promise((resolve) => {
+          const child = cpMod.spawn(bunCmd, [selfScript, ...process.argv.slice(2)], {
+            stdio: 'inherit',
+          });
+          child.on('exit', (code) => resolve(code ?? 0));
+          child.on('error', () => resolve(1));
+        });
+      }
+    }
+
+    if (targets.serve?.builder === '@ngrs/module-federation:dev-server') {
+      let serveFederation;
+      try {
+        ({ serveFederation } = await import('@ngrs/module-federation'));
+      } catch {
+        const fallbackUrl = new URL('../../module-federation/src/index.mjs', import.meta.url);
+        ({ serveFederation } = await import(fallbackUrl.href));
+      }
+      const context = createWorkspaceBuilderContext({
+        workspaceRoot: loaded.workspaceRoot,
+        workspace: loaded.workspace,
+        target: { project: projectName, target: 'serve' },
+        builderName: '@ngrs/module-federation:dev-server',
+        logger,
+      });
+      for await (const _out of serveFederation(mergedServeOpts, context)) {
+        // Runs until SIGINT / teardown
+      }
+      return 0;
+    }
 
     const { startDevServer } = await import('../src/builders/dev-server/index.mjs');
     const started = await startDevServer(normalizedServe, normalizedApp, logger);

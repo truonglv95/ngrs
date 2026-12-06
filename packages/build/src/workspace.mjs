@@ -920,7 +920,11 @@ export function normalizeApplicationOptions(
     preserveSymlinks:
       rawOptions.preserveSymlinks ?? process.execArgv.includes('--preserve-symlinks'),
     extractLicenses: Boolean(rawOptions.extractLicenses ?? true),
-    bundler: rawOptions.bundler ?? process.env.NGRS_BUNDLER ?? 'auto',
+    bundler:
+      rawOptions.bundler ??
+      (rawOptions.bun ? 'bun' : undefined) ??
+      process.env.NGRS_BUNDLER ??
+      'auto',
     fast:
       rawOptions.fast !== undefined
         ? Boolean(rawOptions.fast)
@@ -999,6 +1003,12 @@ export function normalizeDevServerOptions(
     projectName,
     workspaceRoot: resolvedWorkspaceRoot,
     projectRoot,
+    bundler:
+      rawServeOptions.bundler === 'vite'
+        ? 'vite'
+        : rawServeOptions.bundler === 'bun' || rawServeOptions.bun || buildTargetOptions?.bundler === 'bun'
+          ? 'bun'
+          : 'vite',
     buildTarget: parsedBuildTarget,
     buildTargetOptions,
     port,

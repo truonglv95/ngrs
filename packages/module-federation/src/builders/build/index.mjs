@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -21,6 +21,7 @@ import {
   loadFederationConfig,
   resolveSharedDependencies,
 } from '../../config.mjs';
+import { buildLocalImportMap, injectPreModuleImportMap } from '../../import-map-html.mjs';
 import { bundleSharedDependencies } from '../../shared-bundler.mjs';
 
 const localRequire = createRequire(import.meta.url);
@@ -57,6 +58,7 @@ export async function bundleExposedModules({
   dev = false,
   urlPrefix = '',
   existingCompiler = null,
+  bundler = undefined,
 }) {
   const entries = Object.entries(exposes || {});
   if (entries.length === 0) {
@@ -70,6 +72,7 @@ export async function bundleExposedModules({
   const compiler =
     existingCompiler ||
     (await NgrsProgram.openAsync(resolvedTsconfig, {
+      workspaceRoot: appOptions.workspaceRoot,
       hmr: Boolean(dev),
       sourceMap: Boolean(dev && appOptions.sourceMap?.scripts),
       compilationMode: 'full',
@@ -83,14 +86,21 @@ export async function bundleExposedModules({
       ),
     }));
 
-  const rolldownMod = await loadRolldown(appOptions.workspaceRoot);
+  const effectiveBundler = bundler ?? appOptions?.bundler;
+  const useBun =
+    effectiveBundler === 'vite'
+      ? false
+      : effectiveBundler === 'bun' || typeof globalThis.Bun?.build === 'function';
   const sharedSpecSet = new Set(sharedSpecs);
 
   const inputMap = {};
   const nameToKey = new Map();
   for (const [key, relPath] of entries) {
     const cleanName = sanitizeExposedName(key);
-    const absEntry = path.resolve(appOptions.projectRoot || appOptions.workspaceRoot, relPath);
+    const candProject = path.resolve(appOptions.projectRoot || appOptions.workspaceRoot, relPath);
+    const candWorkspace = path.resolve(appOptions.workspaceRoot, relPath);
+    const absEntry =
+      fs.existsSync(candProject) || !fs.existsSync(candWorkspace) ? candProject : candWorkspace;
     inputMap[cleanName] = absEntry;
     nameToKey.set(cleanName, key);
   }
@@ -99,10 +109,160 @@ export async function bundleExposedModules({
     await mkdir(outDir, { recursive: true });
   }
 
-  let bundle = null;
   const exposedManifestEntries = [];
   /** @type {Map<string, { absPath?: string, code: string }>} */
   const exposedFilesOnDisk = new Map();
+
+  if (useBun) {
+    const stageDir = path.join(
+      appOptions.workspaceRoot,
+      '.angular',
+      'cache',
+      'ngrs-federation',
+      'bun-exposed-entries',
+    );
+    await mkdir(stageDir, { recursive: true });
+
+    let loadTsconfigPathMappings = () => [];
+    let resolveTsconfigPathAlias = () => null;
+    try {
+      ({ loadTsconfigPathMappings, resolveTsconfigPathAlias } = await import('@ngrs/bun'));
+    } catch {
+      const fb = new URL('../../../../bun/src/index.mjs', import.meta.url);
+      ({ loadTsconfigPathMappings, resolveTsconfigPathAlias } = await import(fb.href));
+    }
+    const pathMappings = loadTsconfigPathMappings(resolvedTsconfig);
+
+    const emittedMap = new Map();
+    for (const f of compiler.getAllEmittedFiles?.() || []) {
+      const code = f.js ?? f.code;
+      if (!code) continue;
+      const abs = path.resolve(appOptions.workspaceRoot, f.path);
+      const stem = abs.replace(/\.[cm]?js$/, '');
+      for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+        emittedMap.set(`${stem}${ext}`, code);
+      }
+      try {
+        const realDir = fs.realpathSync(path.dirname(stem));
+        const realStem = path.join(realDir, path.basename(stem));
+        if (realStem !== stem) {
+          for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+            emittedMap.set(`${realStem}${ext}`, code);
+          }
+        }
+      } catch {}
+    }
+
+    const proxyEntrypoints = [];
+    for (const [cleanName, absTarget] of Object.entries(inputMap)) {
+      const proxyPath = path.join(stageDir, `${cleanName}.ts`);
+      const posixTarget = absTarget.replace(/\\/g, '/');
+      await writeFile(
+        proxyPath,
+        `export * from ${JSON.stringify(posixTarget)};\nimport * as __m from ${JSON.stringify(posixTarget)};\nexport default __m.default;\n`,
+        'utf8',
+      );
+      proxyEntrypoints.push(proxyPath);
+    }
+
+    const bunRes = await globalThis.Bun.build({
+      entrypoints: proxyEntrypoints,
+      target: 'browser',
+      format: 'esm',
+      splitting: proxyEntrypoints.length > 1,
+      minify: !dev,
+      naming: {
+        entry: '[name].js',
+        chunk: 'mf-chunk-[hash].js',
+      },
+      define: {
+        'process.env.NODE_ENV': JSON.stringify(dev ? 'development' : 'production'),
+        ...(dev ? {} : { ngDevMode: 'false', ngI18nClosureMode: 'false' }),
+      },
+      plugins: [
+        {
+          name: 'ngrs-mf:bun-exposed',
+          setup(build) {
+            build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+              if (sharedSpecSet.has(args.path)) {
+                return { path: args.path, external: true };
+              }
+              const aliased = resolveTsconfigPathAlias(args.path, pathMappings);
+              return aliased ? { path: aliased } : undefined;
+            });
+            build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
+              if (
+                args.path.startsWith(stageDir) ||
+                args.path.includes('/node_modules/') ||
+                args.path.includes('\\node_modules\\')
+              ) {
+                return undefined;
+              }
+              let code =
+                emittedMap.get(path.normalize(args.path)) ??
+                compiler.getEmittedModule?.(args.path)?.code;
+              if (code === undefined) {
+                try {
+                  const real = fs.realpathSync(args.path);
+                  code = emittedMap.get(real) ?? compiler.getEmittedModule?.(real)?.code;
+                } catch {}
+              }
+              if (code !== undefined) {
+                if (dev && code.includes('import.meta.hot')) {
+                  code = code.replace(
+                    /\bimport\.meta\.hot\b/g,
+                    '(globalThis.__ngrsMfHot || globalThis.__ngrsBunHot)',
+                  );
+                }
+                return { contents: code, loader: 'ts' };
+              }
+              return undefined;
+            });
+          },
+        },
+      ],
+    });
+
+    if (!bunRes.success) {
+      const msg = (bunRes.logs || []).map((l) => l.message || String(l)).join('\n');
+      throw new Error(msg || 'Bun.build failed for Module Federation exposed modules.');
+    }
+
+    for (const artifact of bunRes.outputs) {
+      let fileName = path.posix.basename(artifact.path.replace(/\\/g, '/'));
+      const itemName = fileName.replace(/\.js$/, '');
+      const isEntry = artifact.kind === 'entry-point' && nameToKey.has(itemName);
+      let chunkCode = await artifact.text();
+      if (dev && chunkCode.includes('import.meta.hot')) {
+        chunkCode = chunkCode.replace(
+          /\bimport\.meta\.hot\b/g,
+          '(globalThis.__ngrsMfHot || globalThis.__ngrsBunHot || import.meta.hot)',
+        );
+      }
+      if (isEntry && !dev) {
+        const hash8 = createHash('sha256').update(chunkCode).digest('hex').slice(0, 8);
+        fileName = `${itemName}-${hash8}.js`;
+      }
+      if (outDir) {
+        const dest = path.join(outDir, fileName);
+        await writeFile(dest, chunkCode, 'utf8');
+        exposedFilesOnDisk.set(fileName, { absPath: dest, code: chunkCode });
+      } else {
+        exposedFilesOnDisk.set(fileName, { code: chunkCode });
+      }
+      if (isEntry) {
+        exposedManifestEntries.push({
+          key: nameToKey.get(itemName),
+          outFileName: urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${fileName}` : fileName,
+        });
+      }
+    }
+
+    return { exposedManifestEntries, exposedFilesOnDisk, compiler };
+  }
+
+  const rolldownMod = await loadRolldown(appOptions.workspaceRoot);
+  let bundle = null;
 
   try {
     bundle = await rolldownMod.rolldown({
@@ -262,11 +422,12 @@ export async function buildFederation(options = {}, context = {}) {
   const sharedSpecs = Object.keys(sharedMap);
   const devMode = Boolean(options.dev ?? !appOptions.optimization?.scripts);
 
-  // Mark all shared packages as external in the main application bundle so they resolve via Import Map
+  // Mark all shared packages AND declared remote prefixes (`shop/*`, `cart/*`) as external in the main application bundle so they resolve via Import Map
+  const remoteExternals = (fedConfig.remotes || []).map((r) => `${r}/*`);
   const federatedAppOptions = {
     ...appOptions,
     externalDependencies: [
-      ...new Set([...(appOptions.externalDependencies || []), ...sharedSpecs]),
+      ...new Set([...(appOptions.externalDependencies || []), ...sharedSpecs, ...(fedConfig.remotes || []), ...remoteExternals]),
     ],
   };
 
@@ -307,6 +468,7 @@ export async function buildFederation(options = {}, context = {}) {
             projectRoot: appOptions.projectRoot,
             outDir: null,
             dev: devMode,
+            bundler: federatedAppOptions.bundler,
           }),
           bundleExposedModules({
             exposes: fedConfig.exposes,
@@ -314,6 +476,7 @@ export async function buildFederation(options = {}, context = {}) {
             appOptions: federatedAppOptions,
             outDir: null,
             dev: devMode,
+            bundler: federatedAppOptions.bundler,
           }),
         ]);
 
@@ -364,6 +527,19 @@ export async function buildFederation(options = {}, context = {}) {
 
         const localeRemoteEntryPath = path.join(localeDir, 'remoteEntry.json');
         await writeFile(localeRemoteEntryPath, JSON.stringify(remoteEntry, null, 2), 'utf8');
+        const localeImportMap = buildLocalImportMap({
+          sharedManifestEntries,
+          exposedManifestEntries,
+          remoteName: remoteEntry.name,
+          urlBasePrefix: './',
+        });
+        for (const htmlFile of ['index.html', 'index.csr.html']) {
+          const absHtml = path.join(localeDir, htmlFile);
+          if (fs.existsSync(absHtml)) {
+            const rawHtml = await readFile(absHtml, 'utf8');
+            await writeFile(absHtml, injectPreModuleImportMap(rawHtml, localeImportMap), 'utf8');
+          }
+        }
         remoteEntriesByLocale[locale] = localeRemoteEntryPath;
       }
 
@@ -384,6 +560,7 @@ export async function buildFederation(options = {}, context = {}) {
       projectRoot: appOptions.projectRoot,
       outDir: browserOutDir,
       dev: devMode,
+      bundler: federatedAppOptions.bundler,
     }),
     bundleExposedModules({
       exposes: fedConfig.exposes,
@@ -391,6 +568,7 @@ export async function buildFederation(options = {}, context = {}) {
       appOptions: federatedAppOptions,
       outDir: browserOutDir,
       dev: devMode,
+      bundler: federatedAppOptions.bundler,
     }),
   ]);
 
@@ -401,6 +579,22 @@ export async function buildFederation(options = {}, context = {}) {
   };
   const remoteEntryPath = path.join(browserOutDir, 'remoteEntry.json');
   await writeFile(remoteEntryPath, JSON.stringify(remoteEntry, null, 2), 'utf8');
+
+  // Inject pre-module `<script type="importmap">` before `<link rel="modulepreload">` / `<script type="module">`
+  // in emitted HTML files so browsers resolve bare shared specifiers before any module loads.
+  const prodImportMap = buildLocalImportMap({
+    sharedManifestEntries,
+    exposedManifestEntries,
+    remoteName: remoteEntry.name,
+    urlBasePrefix: './',
+  });
+  for (const htmlFile of ['index.html', 'index.csr.html']) {
+    const absHtml = path.join(browserOutDir, htmlFile);
+    if (fs.existsSync(absHtml)) {
+      const rawHtml = await readFile(absHtml, 'utf8');
+      await writeFile(absHtml, injectPreModuleImportMap(rawHtml, prodImportMap), 'utf8');
+    }
+  }
 
   return {
     ...buildResult,

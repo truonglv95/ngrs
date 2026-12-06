@@ -23,6 +23,11 @@
     },
     "outputPath": {
       "type": "string"
+    },
+    "bundler": {
+      "type": "string",
+      "enum": ["vite", "bun"],
+      "description": "Bundler used to emit FESM2022 flat bundles ('vite' or 'bun')."
     }
   },
   "additionalProperties": true

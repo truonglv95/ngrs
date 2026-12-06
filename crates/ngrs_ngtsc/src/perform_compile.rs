@@ -851,6 +851,42 @@ pub(crate) fn detect_css_var_namespacing_for_path(
     detect_css_var_namespacing_support(&start_dir, fs, None)
 }
 
+/// Resolves Angular 20.1+ DOM-only instruction support (`ɵɵdomElementStart`, `ɵɵdomElement`, etc.)
+/// for a file path being linked by the Ivy Linker. Returns `false` when the nearest installed
+/// `node_modules/@angular/core/package.json` reports a version older than `20.1.0-0`.
+pub(crate) fn detect_dom_only_support_for_path(
+    file_path: &AbsoluteFsPath,
+    fs: &dyn crate::file_system::ReadonlyFileSystem,
+) -> bool {
+    use crate::core::feature_detection::core_version_supports_feature;
+
+    let dir_str = fs.dirname_str(file_path.as_str());
+    if dir_str.is_empty() {
+        return true;
+    }
+    let mut cur = AbsoluteFsPath::new_unchecked(dir_str);
+    loop {
+        let core_pkg_path = fs.resolve(&[cur.as_str(), "node_modules/@angular/core/package.json"]);
+        if let Ok(raw) = fs.read_file(&core_pkg_path) {
+            let ver_opt = serde_json::from_str::<JsonValue>(&raw)
+                .ok()
+                .and_then(|v| v.get("version").and_then(JsonValue::as_str).map(str::to_owned));
+            return ver_opt.as_deref().is_none_or(|ver| {
+                let trimmed = ver.trim();
+                trimmed.is_empty()
+                    || trimmed.starts_with("0.0.0")
+                    || core_version_supports_feature(trimmed, ">= 20.1.0-0")
+            });
+        }
+        let parent_str = fs.dirname_str(cur.as_str());
+        if parent_str.is_empty() || parent_str == cur.as_str() {
+            break;
+        }
+        cur = AbsoluteFsPath::new_unchecked(parent_str);
+    }
+    true
+}
+
 /// Recursively merges `"angularCompilerOptions"` (or `"bazelOptions.angularCompilerOptions"`)
 /// across `"extends"` (single string or array of strings) from base -> leaf!
 ///
@@ -1643,6 +1679,9 @@ fn overlay_existing_ng_options(target: &mut NgCompilerOptions, existing: &NgComp
     }
     if existing.flat_module_id.is_some() {
         target.flat_module_id.clone_from(&existing.flat_module_id);
+    }
+    if existing.workspace_root.is_some() {
+        target.workspace_root.clone_from(&existing.workspace_root);
     }
     if existing.generate_extra_imports_in_local_mode
         != defaults.generate_extra_imports_in_local_mode

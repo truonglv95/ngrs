@@ -2581,6 +2581,7 @@ export function angularCompilerPlugin(options = {}) {
         : undefined;
 
       const programOptions = {
+        workspaceRoot,
         fileReplacements: normalizedReplacements,
         hmr: enableHmr,
         sourceMap: enableSourceMap,
@@ -3302,12 +3303,21 @@ export function angularCompilerPlugin(options = {}) {
       return [];
     }
 
-    const { currentDiags, tsEvent, prepared } = await runWithDevServerRebuild(
+    const { currentDiags, tsEvent, prepared, canSendInlineHmr } = await runWithDevServerRebuild(
       { file: matchedTsFile, kind: isTsconfigChange ? 'tsconfig' : 'ts' },
       async () => {
         if (isTsconfigChange) {
           refreshTsconfigMappings(tsconfigPath);
         }
+        const prevJs =
+          !isTsconfigChange && enableHmr
+            ? (compiler.getEmittedJs?.(matchedTsFile) ??
+              compiler.getEmittedModule?.(matchedTsFile)?.code ??
+              '')
+            : '';
+        const prevIds =
+          !isTsconfigChange && enableHmr ? compiler.getHmrIdsForFile(matchedTsFile) || [] : [];
+
         const tsRebuildStart = performance.now();
         compiler.rebuild([matchedTsFile]);
         recordSnapshot(matchedTsFile);
@@ -3340,16 +3350,38 @@ export function angularCompilerPlugin(options = {}) {
 
         const diags = compiler.getDiagnostics();
         const mergedTsDiags = mergeWithJsSassWarnings(diags);
+        const hasErrors = mergedTsDiags.some((d) => d.category === 'error');
+        const nextJs =
+          !isTsconfigChange && enableHmr && !hasErrors
+            ? (compiler.getEmittedJs?.(matchedTsFile) ??
+              compiler.getEmittedModule?.(matchedTsFile)?.code ??
+              '')
+            : '';
+        const nextIds =
+          !isTsconfigChange && enableHmr && !hasErrors
+            ? compiler.getHmrIdsForFile(matchedTsFile) || []
+            : [];
+        const inlineHmrOk =
+          !isTsconfigChange &&
+          enableHmr &&
+          !hasErrors &&
+          isInlineComponentHmrCompatible(prevJs, nextJs, prevIds, nextIds);
+
         const ev = {
-          kind: 'reload',
+          kind: inlineHmrOk ? 'component-update' : 'reload',
           file: matchedTsFile,
           durationMs: performance.now() - tsRebuildStart,
-          hasErrors: mergedTsDiags.some((d) => d.category === 'error'),
+          hasErrors,
           diagnostics: mergedTsDiags,
         };
         const prep = await options.prepareDevServerUpdate?.(ev);
         ev.durationMs = performance.now() - tsRebuildStart;
-        return { currentDiags: diags, tsEvent: ev, prepared: prep };
+        return {
+          currentDiags: diags,
+          tsEvent: ev,
+          prepared: prep,
+          canSendInlineHmr: inlineHmrOk,
+        };
       },
     );
 
@@ -3362,16 +3394,31 @@ export function angularCompilerPlugin(options = {}) {
         changedTsPaths.push(rep.replace);
       }
     }
+    const timestamp = Date.now();
+    let sentInlineLiveHmr = false;
     for (const tsPath of changedTsPaths) {
       for (const hmrId of compiler.getHmrIdsForFile(tsPath)) {
         const updateCode = compiler.getHmrUpdateModule(hmrId);
         if (updateCode) {
           activeHmrUpdates.set(hmrId, updateCode);
+          if (canSendInlineHmr) {
+            ctx.server.ws.send({
+              type: 'custom',
+              event: 'angular:component-update',
+              data: { id: hmrId, timestamp },
+            });
+            sentInlineLiveHmr = true;
+          }
         }
       }
     }
 
     const invalidated = invalidateOwnerModules(ctx.server, changedTsPaths);
+    if (canSendInlineHmr && sentInlineLiveHmr) {
+      await options.onDevServerUpdate?.(tsEvent, prepared);
+      return [];
+    }
+    tsEvent.kind = 'reload';
     await options.onDevServerUpdate?.(tsEvent, prepared);
 
     if (tsEvent.hasErrors) {
@@ -3679,6 +3726,137 @@ export function angular(options = {}) {
       ? { ...options, sourceMap: options.linkerSourceMap }
       : options;
   return [angularCompilerPlugin(options), angularLinkerPlugin(linkerOpts)];
+}
+
+function advanceBracketBalance(text, startIdx, endIdx, initialDepth = 0) {
+  let depth = initialDepth;
+  let quote = '';
+  for (let i = startIdx; i < endIdx; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    } else if (ch === '{' || ch === '(' || ch === '[') {
+      depth++;
+    } else if (ch === '}' || ch === ')' || ch === ']') {
+      depth--;
+    }
+  }
+  return depth;
+}
+
+function extractBalancedDefineComponents(jsCode) {
+  const blocks = [];
+  const needle = 'ɵɵdefineComponent(';
+  let searchFrom = 0;
+  while (true) {
+    const idx = jsCode.indexOf(needle, searchFrom);
+    if (idx === -1) break;
+    const openParen = idx + needle.length - 1;
+    let depth = 0;
+    let quote = '';
+    let endParen = -1;
+    for (let i = openParen; i < jsCode.length; i++) {
+      const ch = jsCode[i];
+      if (quote) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+      } else if (ch === '(' || ch === '{' || ch === '[') {
+        depth++;
+      } else if (ch === ')' || ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0) {
+          endParen = i;
+          break;
+        }
+      }
+    }
+    if (endParen === -1) break;
+    blocks.push(jsCode.slice(openParen + 1, endParen));
+    searchFrom = endParen + 1;
+  }
+  return blocks;
+}
+
+export function getComponentStructuralSignature(jsCode) {
+  if (!jsCode) return null;
+  const lines = jsCode.split(/\r?\n/);
+  const keptLines = [];
+  let skipDepth = 0;
+  let skippingBlock = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('//# sourceMappingURL=')) continue;
+    if (/^import\s+\*\s+as\s+i\d+\s+from\s+/.test(trimmed)) continue;
+
+    if (skippingBlock) {
+      skipDepth = advanceBracketBalance(line, 0, line.length, skipDepth);
+      if (skipDepth <= 0) {
+        skippingBlock = false;
+        skipDepth = 0;
+      }
+      continue;
+    }
+
+    if (
+      /^const\s+_c\d+\s*=/.test(trimmed) ||
+      /^(?:static\s+|\w+\.)ɵ(?:fac|cmp|dir|pipe|mod|inj)\s*=/.test(trimmed) ||
+      /^\(\(\)\s*=>\s*\{\s*(?:const\s+id\s*=|\(?typeof\s+ngDevMode)/.test(trimmed) ||
+      /^if\s*\(\s*typeof\s+ngDevMode/.test(trimmed)
+    ) {
+      skipDepth = advanceBracketBalance(line, 0, line.length, 0);
+      if (skipDepth > 0) {
+        skippingBlock = true;
+      }
+      continue;
+    }
+
+    keptLines.push(line);
+  }
+
+  const cmpMetaSigs = extractBalancedDefineComponents(jsCode).map((body) => {
+    const sel = body.match(/\bselectors:\s*(\[\[[\s\S]*?\]\])/)?.[1] || '';
+    const inp = body.match(/\binputs:\s*(\{[\s\S]*?\})/)?.[1] || '';
+    const out = body.match(/\boutputs:\s*(\{[\s\S]*?\})/)?.[1] || '';
+    const enc = body.match(/\bencapsulation:\s*(\d+)/)?.[1] || '0';
+    const cd = body.match(/\bchangeDetection:\s*(\d+)/)?.[1] || '1';
+    const sa = body.match(/\bstandalone:\s*(true|false)/)?.[1] || 'true';
+    const sig = body.match(/\bsignals:\s*(true|false)/)?.[1] || 'false';
+    const hostA = body.match(/\bhostAttrs:\s*(\[[\s\S]*?\])/)?.[1] || '';
+    const hostV = body.match(/\bhostVars:\s*(\d+)/)?.[1] || '';
+    const feat = body.match(/\bfeatures:\s*(\[[\s\S]*?\])/)?.[1] || '';
+    return JSON.stringify({ sel, inp, out, enc, cd, sa, sig, hostA, hostV, feat });
+  });
+
+  return `${keptLines.join('\n')}\n@@META@@\n${cmpMetaSigs.join('\n')}`;
+}
+
+export function isInlineComponentHmrCompatible(prevJs, nextJs, prevIds, nextIds) {
+  if (!prevJs || !nextJs) return false;
+  const cleanPrev = prevJs.replace(/\/\/#\s*sourceMappingURL=.*$/gm, '').trim();
+  const cleanNext = nextJs.replace(/\/\/#\s*sourceMappingURL=.*$/gm, '').trim();
+  if (cleanPrev === cleanNext) return false;
+  if (!Array.isArray(prevIds) || !Array.isArray(nextIds) || prevIds.length === 0) return false;
+  if (prevIds.length !== nextIds.length) return false;
+  for (let i = 0; i < prevIds.length; i++) {
+    if (prevIds[i] !== nextIds[i]) return false;
+  }
+  const prevSig = getComponentStructuralSignature(prevJs);
+  const nextSig = getComponentStructuralSignature(nextJs);
+  return prevSig !== null && prevSig === nextSig;
 }
 
 export default angular;

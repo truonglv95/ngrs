@@ -67,6 +67,51 @@ function getBaseUrl(entryUrl) {
   return idx === -1 ? './' : entryUrl.slice(0, idx + 1);
 }
 
+function normalizeComparableUrl(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const base =
+      typeof globalThis.document?.baseURI === 'string'
+        ? globalThis.document.baseURI
+        : typeof globalThis.location?.href === 'string'
+          ? globalThis.location.href
+          : 'http://localhost/';
+    return new URL(rawUrl, base).href;
+  } catch {
+    return String(rawUrl);
+  }
+}
+
+/**
+ * Reads any `<script type="importmap">` already present in the DOM (e.g. server-injected
+ * pre-module Import Map placed before `/@vite/client`) so `initFederation()` preserves pre-mapped
+ * singletons and only injects delta mappings for newly discovered remotes!
+ */
+function readExistingDomImportMaps() {
+  const imports = {};
+  const scopes = {};
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return { imports, scopes };
+  }
+  const scripts = document.querySelectorAll('script[type="importmap"]');
+  for (let i = 0; i < scripts.length; i++) {
+    try {
+      const parsed = JSON.parse(scripts[i].textContent || '{}');
+      if (parsed?.imports && typeof parsed.imports === 'object') {
+        Object.assign(imports, parsed.imports);
+      }
+      if (parsed?.scopes && typeof parsed.scopes === 'object') {
+        for (const [scopeKey, scopeMap] of Object.entries(parsed.scopes)) {
+          if (scopeMap && typeof scopeMap === 'object') {
+            scopes[scopeKey] = { ...(scopes[scopeKey] || {}), ...scopeMap };
+          }
+        }
+      }
+    } catch {}
+  }
+  return { imports, scopes };
+}
+
 /**
  * Fetches `remoteEntry.json` for host + all remotes, negotiates shared singleton versions,
  * and injects a W3C `<script type="importmap">` into `document.head` (when in a browser).
@@ -192,9 +237,15 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
     }
   }
 
+  const domExisting = readExistingDomImportMaps();
+  const mergedBaselineImports = {
+    ...domExisting.imports,
+    ...(state.importMap.imports || {}),
+  };
+
   /** @type {Map<string, { version: string, url: string, singleton: boolean, strictVersion: boolean, requiredVersion: string, owner: string }>} */
   const globalImports = new Map(
-    Object.entries(state.importMap.imports || {}).map(([pkg, url]) => [
+    Object.entries(mergedBaselineImports).map(([pkg, url]) => [
       pkg,
       {
         version: '0.0.0',
@@ -207,7 +258,10 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
     ]),
   );
   /** @type {Record<string, Record<string, string>>} */
-  const scopes = { ...(state.importMap.scopes || {}) };
+  const scopes = {
+    ...domExisting.scopes,
+    ...(state.importMap.scopes || {}),
+  };
 
   for (const entry of loadedEntries) {
     const { baseUrl, manifest, name } = entry;
@@ -270,6 +324,17 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
   for (const [pkg, info] of globalImports.entries()) {
     imports[pkg] = info.url;
   }
+  // Also map `<remoteName>/<cleanExposedKey>` (e.g. `"shop/Routes"`) directly in the Import Map
+  // so Webpack / `@nx/module-federation` style `import('shop/Routes')` works with zero code changes!
+  for (const [remoteName, remoteObj] of state.remotes.entries()) {
+    for (const [expKey, expUrl] of remoteObj.exposes.entries()) {
+      const cleanSub = String(expKey).replace(/^\.\//, '');
+      const fullRemoteSpec = cleanSub ? `${remoteName}/${cleanSub}` : remoteName;
+      if (!imports[fullRemoteSpec]) {
+        imports[fullRemoteSpec] = expUrl;
+      }
+    }
+  }
 
   state.importMap = {
     imports,
@@ -278,10 +343,53 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
   state.initialized = true;
 
   if (options.injectImportMap !== false && typeof document !== 'undefined' && document.head) {
-    const script = document.createElement('script');
-    script.type = 'importmap';
-    script.textContent = JSON.stringify(state.importMap);
-    document.head.appendChild(script);
+    // If `<script type="importmap">` was already server-injected before `/@vite/client`, only emit
+    // delta entries (newly discovered remote specifiers / remote-only shared libs) so browsers never
+    // warn or reject re-declarations of already-resolved specifiers like `@angular/core`!
+    const hasPreExistingMap = Object.keys(domExisting.imports).length > 0;
+    let mapToInject = null;
+    if (!hasPreExistingMap) {
+      mapToInject = state.importMap;
+    } else {
+      const deltaImports = {};
+      for (const [spec, targetUrl] of Object.entries(state.importMap.imports)) {
+        const prevUrl = domExisting.imports[spec];
+        if (!prevUrl) {
+          deltaImports[spec] = targetUrl;
+        } else if (normalizeComparableUrl(prevUrl) !== normalizeComparableUrl(targetUrl)) {
+          // Only include changed URL if not already resolved by an active script; Chrome 133+ Multiple Import Maps
+          // accepts unresolved updates and ignores resolved ones, while loadRemoteModule has Blob fallback.
+          deltaImports[spec] = targetUrl;
+        }
+      }
+      const deltaScopes = {};
+      for (const [scopeUrl, scopeEntries] of Object.entries(state.importMap.scopes || {})) {
+        const prevScope = domExisting.scopes[scopeUrl] || {};
+        for (const [spec, targetUrl] of Object.entries(scopeEntries || {})) {
+          if (
+            !prevScope[spec] ||
+            normalizeComparableUrl(prevScope[spec]) !== normalizeComparableUrl(targetUrl)
+          ) {
+            deltaScopes[scopeUrl] ??= {};
+            deltaScopes[scopeUrl][spec] = targetUrl;
+          }
+        }
+      }
+      if (Object.keys(deltaImports).length > 0 || Object.keys(deltaScopes).length > 0) {
+        mapToInject = {
+          ...(Object.keys(deltaImports).length > 0 ? { imports: deltaImports } : {}),
+          ...(Object.keys(deltaScopes).length > 0 ? { scopes: deltaScopes } : {}),
+        };
+      }
+    }
+
+    if (mapToInject) {
+      const script = document.createElement('script');
+      script.type = 'importmap';
+      script.setAttribute?.('data-ngrs-mf', hasPreExistingMap ? 'dynamic-delta' : 'dynamic');
+      script.textContent = JSON.stringify(mapToInject);
+      document.head.appendChild(script);
+    }
   }
 
   if (options.liveReload !== false && typeof globalThis.EventSource === 'function') {
@@ -313,9 +421,13 @@ export async function initFederation(manifestOrRemotes = {}, options = {}) {
       };
     }
 
+    const globalSseSet = (globalThis.__ngrsMfSseRemotes ??= new Set());
     for (const [remoteName, remoteInfo] of state.remotes.entries()) {
       const devHmrPath = remoteInfo.manifest?.devHmr;
-      if (!devHmrPath || state.eventSources.has(remoteName)) continue;
+      if (!devHmrPath || state.eventSources.has(remoteName) || globalSseSet.has(remoteName)) {
+        continue;
+      }
+      globalSseSet.add(remoteName);
       try {
         const sseUrl = resolveUrl(remoteInfo.baseUrl, devHmrPath);
         const es = new globalThis.EventSource(sseUrl);
@@ -377,15 +489,12 @@ async function stageHttpModuleForNodeSSR(moduleUrl, remoteName, fetchFn) {
   }
 
   const promise = (async () => {
-    const fsMod = 'node:fs/promises';
-    const pathMod = 'node:path';
-    const urlMod = 'node:url';
-    const cryptoMod = 'node:crypto';
+    const nodeImport = (spec) => import(/* @vite-ignore */ `node:${spec}`);
     const [{ mkdir, writeFile }, path, { pathToFileURL }, { createHash }] = await Promise.all([
-      import(/* @vite-ignore */ fsMod),
-      import(/* @vite-ignore */ pathMod),
-      import(/* @vite-ignore */ urlMod),
-      import(/* @vite-ignore */ cryptoMod),
+      nodeImport('fs/promises'),
+      nodeImport('path'),
+      nodeImport('url'),
+      nodeImport('crypto'),
     ]);
 
     const res = await fetchFn(moduleUrl);
@@ -433,6 +542,62 @@ async function stageHttpModuleForNodeSSR(moduleUrl, remoteName, fetchFn) {
   })();
 
   state.ssrCachePromises.set(moduleUrl, promise);
+  return promise;
+}
+
+const BARE_OR_REL_IMPORT_RE =
+  /((?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?['"]|import\s*\(\s*['"])([^'"\n]+)(['"])/g;
+
+const browserBlobCache = new Map();
+
+/**
+ * Fallback loader for older browsers (< Chrome 133 / < Safari 18.4 / < Firefox 138) that reject
+ * post-module dynamic `<script type="importmap">` when a remote registered dynamically at runtime
+ * imports a specifier that was not in the initial server-injected `<script type="importmap">`.
+ */
+async function importBrowserModuleWithImportMapFallback(moduleUrl, fetchFn) {
+  if (browserBlobCache.has(moduleUrl)) {
+    return browserBlobCache.get(moduleUrl);
+  }
+  const promise = (async () => {
+    const res = await fetchFn(moduleUrl);
+    if (!res.ok) {
+      throw new Error(`[@ngrs/module-federation] Failed to fetch "${moduleUrl}" (${res.status}).`);
+    }
+    let code = await res.text();
+    const relSpecs = new Set();
+    for (const m of code.matchAll(BARE_OR_REL_IMPORT_RE)) {
+      if (m[2] && (m[2].startsWith('./') || m[2].startsWith('../'))) {
+        relSpecs.add(m[2]);
+      }
+    }
+    const relBlobUrls = new Map();
+    await Promise.all(
+      [...relSpecs].map(async (rel) => {
+        const absChild = new URL(rel, moduleUrl).href;
+        const childBlob = await importBrowserModuleWithImportMapFallback(absChild, fetchFn);
+        relBlobUrls.set(rel, childBlob);
+      }),
+    );
+
+    const importMapEntries = state.importMap?.imports || {};
+    code = code.replace(BARE_OR_REL_IMPORT_RE, (full, pre, spec, post) => {
+      if (relBlobUrls.has(spec)) {
+        return `${pre}${relBlobUrls.get(spec)}${post}`;
+      }
+      const mapped = importMapEntries[spec];
+      if (mapped) {
+        const absMapped = normalizeComparableUrl(mapped);
+        return `${pre}${absMapped}${post}`;
+      }
+      return full;
+    });
+
+    const blob = new Blob([code], { type: 'text/javascript' });
+    return URL.createObjectURL(blob);
+  })();
+
+  browserBlobCache.set(moduleUrl, promise);
   return promise;
 }
 
@@ -530,7 +695,23 @@ export async function loadRemoteModule(remoteNameOrOptions, exposedModuleArg, ex
       return await import(/* @vite-ignore */ localFileUrl);
     }
 
-    return await import(/* @vite-ignore */ targetUrl);
+    try {
+      return await import(/* @vite-ignore */ targetUrl);
+    } catch (importErr) {
+      const msg = String(importErr?.message || importErr || '');
+      if (
+        typeof Blob !== 'undefined' &&
+        typeof URL?.createObjectURL === 'function' &&
+        (msg.includes('Failed to resolve module specifier') ||
+          msg.includes('Relative references must start with') ||
+          msg.includes('not a valid URL'))
+      ) {
+        const fetchFn = customFetch || remote.fetchImpl || globalThis.fetch;
+        const blobUrl = await importBrowserModuleWithImportMapFallback(targetUrl, fetchFn);
+        return await import(/* @vite-ignore */ blobUrl);
+      }
+      throw importErr;
+    }
   } catch (err) {
     return resolveFallbackOrThrow(err);
   }

@@ -363,6 +363,7 @@ export interface NgrsDiagnostic {
 /** Options controlling stateful project compilation via [`NgrsProgram::open`]. */
 export interface NgrsProgramOptions {
   fileReplacements?: Array<FileReplacement>
+  workspaceRoot?: string
   hmr?: boolean
   sourceMap?: boolean
   compilationMode?: string

@@ -28,6 +28,40 @@ const EXTERNAL_TEMPLATE_URL_RE = /\btemplateUrl\s*:\s*(['"`])([^'"`]+)\1/g;
 const EXTERNAL_STYLE_URL_RE = /\bstyleUrl\s*:\s*(['"`])([^'"`]+)\1/g;
 const EXTERNAL_STYLE_URLS_RE = /\bstyleUrls\s*:\s*\[([^\]]*)\]/g;
 
+const SPEC_FILE_RE = /\.(?:spec|test)\.[cm]?[jt]sx?$/;
+const SPEC_HOOK_IDENTIFIERS = [
+  'describe',
+  'fdescribe',
+  'xdescribe',
+  'it',
+  'fit',
+  'xit',
+  'test',
+  'xtest',
+  'beforeEach',
+  'afterEach',
+  'beforeAll',
+  'afterAll',
+];
+
+/**
+ * Bun's `bun test` transpiler injects lexical C++ `bun:test` bindings (`it = [native code]`) into
+ * `.spec.ts` files when those identifiers are undeclared, bypassing `globalThis.it` (`ProxyZone`
+ * wrapped by `zone.js/testing`). Binding undeclared test hooks from `globalThis` on line 1 keeps
+ * line numbers 1:1 while routing `describe`/`it`/`beforeEach` through `ProxyZone`!
+ */
+function injectSpecGlobalBindings(filePath, code) {
+  if (!SPEC_FILE_RE.test(filePath)) return code;
+  const needed = SPEC_HOOK_IDENTIFIERS.filter((id) => {
+    const declRe = new RegExp(
+      `\\b(?:import\\s*\\{[^}]*\\b${id}\\b|(?:const|let|var|function)\\s+${id}\\b)`,
+    );
+    return !declRe.test(code);
+  });
+  if (needed.length === 0) return code;
+  return `var { ${needed.join(', ')} } = globalThis; ${code}`;
+}
+
 let registeredPlugin = false;
 
 /**
@@ -42,6 +76,11 @@ function resolveWorkspaceDep(specifier, workspaceRoot) {
     try {
       const wsReq = createRequire(path.join(dir, 'package.json'));
       return wsReq.resolve(specifier);
+    } catch {}
+  }
+  if (specifier === 'happy-dom' || specifier === 'jsdom') {
+    try {
+      return require.resolve(specifier);
     } catch {}
   }
   return null;
@@ -247,7 +286,7 @@ export function registerAngularBunTestPlugin(options = {}) {
         if (aotProgram) {
           const emitted = aotProgram.getEmittedJs(args.path);
           if (emitted !== null && emitted !== undefined) {
-            return { contents: emitted, loader: 'js' };
+            return { contents: injectSpecGlobalBindings(args.path, emitted), loader: 'js' };
           }
         }
 
@@ -255,13 +294,16 @@ export function registerAngularBunTestPlugin(options = {}) {
         const memHit = inMemoryTransformCache.get(args.path);
         if (memHit && memHit.mtimeMs === fileStat.mtimeMs && memHit.size === fileStat.size) {
           if (!memHit.isAngular) {
-            return { contents: memHit.source, loader: defaultLoader };
+            return {
+              contents: injectSpecGlobalBindings(args.path, memHit.source),
+              loader: defaultLoader,
+            };
           }
           const currentCompSig = memHit.hasCompanions
             ? inspectCompanionStatSigOnly(args.path, memHit.source)
             : '';
           if (currentCompSig === memHit.companionSig) {
-            return { contents: memHit.js, loader: 'js' };
+            return { contents: injectSpecGlobalBindings(args.path, memHit.js), loader: 'js' };
           }
         }
 
@@ -273,7 +315,7 @@ export function registerAngularBunTestPlugin(options = {}) {
             isAngular: false,
             source,
           });
-          return { contents: source, loader: defaultLoader };
+          return { contents: injectSpecGlobalBindings(args.path, source), loader: defaultLoader };
         }
 
         const { additionalFiles, companionSig } = collectCompanionResources(
@@ -296,7 +338,7 @@ export function registerAngularBunTestPlugin(options = {}) {
               source,
               js: cachedJs,
             });
-            return { contents: cachedJs, loader: 'js' };
+            return { contents: injectSpecGlobalBindings(args.path, cachedJs), loader: 'js' };
           } catch {}
         }
 
@@ -322,17 +364,17 @@ export function registerAngularBunTestPlugin(options = {}) {
             }
             await writeFile(diskPath, js, 'utf8');
           } catch {}
-          return { contents: js, loader: 'js' };
+          return { contents: injectSpecGlobalBindings(args.path, js), loader: 'js' };
         }
-        return { contents: source, loader: defaultLoader };
+        return { contents: injectSpecGlobalBindings(args.path, source), loader: defaultLoader };
       });
 
-      // 2. Link `@angular/*` and APF `fesm2022` Partial-Ivy `.mjs` runtime modules on demand
+      // 2. Link `@angular/*`, `file://` symlinks, and `dist/*` APF `fesm2022` Partial-Ivy `.mjs` runtime modules on demand
       build.onLoad(
-        { filter: /node_modules[\\/].*(?:\.mjs|fesm20\d\d[\\/].*\.js)$/ },
+        { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js)$/ },
         async (args) => {
           const raw = await readFile(args.path, 'utf8');
-          if (!raw.includes('ɵɵngDeclare')) {
+          if (!raw.includes('ɵɵngDeclare') && !raw.includes('\\u0275\\u0275ngDeclare')) {
             return { contents: raw, loader: 'js' };
           }
           const linked = await linkAngularPackageFile(args.path, raw, {
@@ -357,6 +399,7 @@ async function installBunTestGlobalsOnContext() {
       fit: bunTest.it?.only,
       xit: bunTest.it?.skip,
       test: bunTest.test,
+      xtest: bunTest.test?.skip || bunTest.it?.skip,
       expect: bunTest.expect,
       beforeEach: bunTest.beforeEach,
       afterEach: bunTest.afterEach,
@@ -530,14 +573,127 @@ export async function setupAngularBunTestEnv(options = {}) {
     } catch {}
   }
 
-  // 3. Load Zone.js if present (unless `zoneless: true`)
-  if (!options.zoneless && process.env.NGRS_ZONELESS !== '1') {
+  // 3. Load Zone.js if present (unless `zoneless: true`).
+  // Under `bun test --isolate`, each spec file gets a fresh `globalThis`, so append a unique query
+  // suffix when `globalThis.Zone` is absent on the current context so `zone.js` patches timers BEFORE `zone.js/testing` runs!
+  if (!options.zoneless && process.env.NGRS_ZONELESS !== '1' && typeof globalThis.Zone === 'undefined') {
     const zoneEntry = resolveWorkspaceDep('zone.js', workspaceRoot);
     if (zoneEntry) {
-      await import(pathToFileURL(zoneEntry).href);
+      const ctxTag = `?ngrs_ctx=${Math.random().toString(36).slice(2)}`;
+      await import(`${pathToFileURL(zoneEntry).href}${ctxTag}`);
+      // Sync Zone-patched timers & `__zone_symbol__*` onto `happy-dom`'s `window` so `zone.js/testing` (`fakeAsync` / `tick`)
+      // and component `window.setTimeout(...)` calls share the exact Zone-patched timers!
+      if (globalThis.window && globalThis.window !== globalThis) {
+        for (const k of Object.getOwnPropertyNames(globalThis)) {
+          if (k.startsWith('__zone_symbol__') || k === 'Zone') {
+            try {
+              globalThis.window[k] = globalThis[k];
+            } catch {}
+          }
+        }
+        for (const tKey of ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']) {
+          try {
+            globalThis.window[tKey] = globalThis[tKey];
+          } catch {}
+        }
+      }
       const zoneTesting = resolveWorkspaceDep('zone.js/testing', workspaceRoot);
       if (zoneTesting) {
-        await import(pathToFileURL(zoneTesting).href);
+        const sanitizeSkipOnlyFn = (fn) => {
+          if (typeof fn !== 'function') return fn;
+          const wrapped = (...args) => fn(...args);
+          let eachFn = null;
+          try {
+            if (typeof fn.each === 'function') eachFn = fn.each.bind(fn);
+          } catch {}
+          wrapped.each = eachFn || (() => (...a) => fn(...a));
+          try {
+            if (typeof fn.todo === 'function') wrapped.todo = fn.todo.bind(fn);
+          } catch {}
+          try {
+            if (typeof fn.failing === 'function') wrapped.failing = fn.failing.bind(fn);
+          } catch {}
+          return wrapped;
+        };
+        const zoneHookKeys = [
+          'it',
+          'test',
+          'xit',
+          'fit',
+          'xtest',
+          'describe',
+          'xdescribe',
+          'fdescribe',
+          'beforeEach',
+          'afterEach',
+          'beforeAll',
+          'afterAll',
+        ];
+        // Ensure per-context `jest` object so `jest.__zone_patch__ = true` executes in every `--isolate` context
+        if (globalThis.jest && typeof globalThis.jest === 'object') {
+          globalThis.jest = Object.assign({}, globalThis.jest);
+          delete globalThis.jest.__zone_patch__;
+        }
+        for (const key of zoneHookKeys) {
+          const gFn = globalThis[key];
+          if (typeof gFn !== 'function') continue;
+          const target = sanitizeSkipOnlyFn(gFn);
+          for (const sub of ['skip', 'only']) {
+            try {
+              const subFn = gFn[sub];
+              if (typeof subFn === 'function') {
+                target[sub] = sanitizeSkipOnlyFn(subFn);
+              }
+            } catch {}
+          }
+          globalThis[key] = target;
+          if (globalThis.window && globalThis.window !== globalThis) {
+            try {
+              globalThis.window[key] = target;
+            } catch {}
+          }
+        }
+        if (globalThis.window && globalThis.window !== globalThis && globalThis.jest) {
+          try {
+            globalThis.window.jest = globalThis.jest;
+          } catch {}
+        }
+        await import(`${pathToFileURL(zoneTesting).href}${ctxTag}`);
+        // Sync whichever object (`globalThis` or `window`) received `patchJest`'s ProxyZone wrappers onto both!
+        if (globalThis.window && globalThis.window !== globalThis && globalThis.Zone?.__symbol__) {
+          for (const key of zoneHookKeys) {
+            const sym = globalThis.Zone.__symbol__(key);
+            if (globalThis[sym] && typeof globalThis[key] === 'function') {
+              try {
+                globalThis.window[key] = globalThis[key];
+              } catch {}
+            } else if (globalThis.window[sym] && typeof globalThis.window[key] === 'function') {
+              globalThis[key] = globalThis.window[key];
+            }
+          }
+        }
+        // Fallback safety for explicit `import { test } from 'bun:test'` + `fakeAsync(...)`:
+        // auto-enter a fresh `ProxyZoneSpec` if not already inside one!
+        const Z = globalThis.Zone;
+        if (Z?.__symbol__ && Z.ProxyZoneSpec) {
+          const faMod = Z[Z.__symbol__('fakeAsyncTest')];
+          if (faMod && typeof faMod.fakeAsync === 'function' && !faMod.fakeAsync.__ngrsWrapped) {
+            const rawFakeAsync = faMod.fakeAsync;
+            const safeFakeAsync = (...faArgs) => {
+              const inner = rawFakeAsync(...faArgs);
+              const wrappedInner = function (...callArgs) {
+                if (Z.current?.get?.('ProxyZoneSpec')) {
+                  return inner.apply(this, callArgs);
+                }
+                return Z.current.fork(new Z.ProxyZoneSpec()).run(inner, this, callArgs);
+              };
+              wrappedInner.isFakeAsync = true;
+              return wrappedInner;
+            };
+            safeFakeAsync.__ngrsWrapped = true;
+            faMod.fakeAsync = safeFakeAsync;
+          }
+        }
       }
     }
   }
@@ -581,8 +737,8 @@ export async function setupAngularBunTestEnv(options = {}) {
       pbTesting.platformBrowserTesting || pbTesting.platformBrowserDynamicTesting;
 
     if (testBed && TestingModule && platformTesting) {
-      const beforeEachFn = bunTest?.beforeEach || globalThis.beforeEach;
-      const afterEachFn = bunTest?.afterEach || globalThis.afterEach;
+      const beforeEachFn = globalThis.beforeEach || bunTest?.beforeEach;
+      const afterEachFn = globalThis.afterEach || bunTest?.afterEach;
 
       if (typeof coreTesting.ɵgetCleanupHook === 'function') {
         if (typeof beforeEachFn === 'function') beforeEachFn(coreTesting.ɵgetCleanupHook(false));

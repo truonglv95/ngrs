@@ -338,3 +338,63 @@ __out.StandalonePageComponent = StandalonePageComponent;
   assert.equal(getCounts().heavyStandaloneChildConstructs, 1);
   TestBed.resetTestingModule();
 });
+
+test('Standalone CI-safe TurboCompilerFacade & shallowComponent contract (zero external Angular install required)', () => {
+  const facade = installTurboCompilerFacade();
+  assert.ok(facade);
+  assert.equal(facade, globalThis.ng.ɵcompilerFacade);
+  assert.equal(typeof facade.compileInjector, 'function');
+  assert.equal(typeof facade.compileNgModule, 'function');
+  const injDef = facade.compileInjector({ ɵɵdefineInjector: (d) => d }, 'test.js', {
+    providers: ['P1'],
+  });
+  assert.deepEqual(injDef, { providers: ['P1'] });
+
+  class ChildA {
+    static ɵcmp = { type: ChildA, selectors: [['app-a']] };
+  }
+  class ChildB {
+    static ɵcmp = { type: ChildB, selectors: [['app-b']] };
+  }
+  class MockB {
+    static ɵcmp = { type: MockB, selectors: [['app-b']] };
+  }
+  class DirX {
+    static ɵdir = { type: DirX, selectors: [['', 'dirX', '']] };
+  }
+  class PipeY {
+    static ɵpipe = { type: PipeY, name: 'pipeY' };
+  }
+  class HostComp {
+    static ɵcmp = {
+      type: HostComp,
+      standalone: true,
+      selectors: [['app-host']],
+      dependencies: () => [ChildA, ChildB, DirX, PipeY],
+    };
+  }
+
+  // 1. Default mode (no `keep`): strips child components (ChildA, ChildB) while preserving directives (DirX) & pipes (PipeY)
+  shallowComponent(HostComp);
+  assert.deepEqual(HostComp.ɵcmp.dependencies(), [DirX, PipeY]);
+
+  const stateSym = Symbol.for('@ngrs/testing/turbo-state');
+  const restores = globalThis[stateSym]?.pendingShallowRestores || [];
+  while (restores.length > 0) restores.pop()();
+  assert.deepEqual(HostComp.ɵcmp.dependencies(), [ChildA, ChildB, DirX, PipeY]);
+
+  // 2. Explicit `keep` whitelist + `replace`: keeps only ChildA + MockB
+  shallowComponent(HostComp, {
+    keep: [ChildA],
+    replace: [[ChildB, MockB]],
+  });
+  const deps = HostComp.ɵcmp.dependencies();
+  assert.deepEqual(deps, [ChildA, MockB]);
+
+  // Restore via pendingShallowRestores
+  while (restores.length > 0) restores.pop()();
+  assert.deepEqual(HostComp.ɵcmp.dependencies(), [ChildA, ChildB, DirX, PipeY]);
+
+  class PlainClass {}
+  assert.throws(() => shallowComponent(PlainClass), /does not have an Angular static ɵcmp/);
+});

@@ -1,0 +1,830 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const BUN_SRC_DIR = path.resolve(__dirname, '..', 'src');
+
+function resolveBunBinary() {
+  if (typeof globalThis.Bun !== 'undefined') {
+    return process.execPath;
+  }
+  const homeBun = path.join(os.homedir(), '.bun', 'bin', 'bun');
+  if (fsSync.existsSync(homeBun)) return homeBun;
+  const check = spawnSync('bun', ['--version'], { encoding: 'utf8' });
+  return check.status === 0 ? 'bun' : null;
+}
+
+async function writeMinimalAngularCore(tmpDir, extraRuntimeCode = '') {
+  const coreDir = path.join(tmpDir, 'node_modules', '@angular', 'core');
+  await fs.mkdir(coreDir, { recursive: true });
+  await fs.writeFile(
+    path.join(coreDir, 'package.json'),
+    JSON.stringify({
+      name: '@angular/core',
+      version: '21.0.0',
+      type: 'module',
+      main: './index.mjs',
+      module: './index.mjs',
+      types: './index.d.ts',
+    }),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(coreDir, 'index.d.ts'),
+    [
+      'export declare const CORE_INSTANCE_ID: symbol;',
+      'export declare function Component(m: any): ClassDecorator;',
+      'export declare function Directive(m: any): ClassDecorator;',
+      'export declare function Pipe(m: any): ClassDecorator;',
+      'export declare function Injectable(m?: any): ClassDecorator;',
+      'export declare function signal<T>(v: T): () => T;',
+    ].join('\n'),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(coreDir, 'index.mjs'),
+    [
+      'export const CORE_INSTANCE_ID = Symbol("workspace-angular-core");',
+      'export function Component() { return () => {}; }',
+      'export function Directive() { return () => {}; }',
+      'export function Pipe() { return () => {}; }',
+      'export function Injectable() { return () => {}; }',
+      'export function signal(v) { return () => v; }',
+      'export const ɵɵdefineComponent = (d) => d;',
+      'export const ɵɵdefineDirective = (d) => d;',
+      'export const ɵɵdefinePipe = (d) => d;',
+      'export const ɵɵdefineInjectable = (d) => d;',
+      'export const ɵɵdefineFactory = (d) => d;',
+      'export const ɵɵdomElementStart = () => ɵɵdomElementStart;',
+      'export const ɵɵdomElementEnd = () => ɵɵdomElementEnd;',
+      'export const ɵɵelementStart = () => ɵɵelementStart;',
+      'export const ɵɵelementEnd = () => ɵɵelementEnd;',
+      'export const ɵɵtext = () => {};',
+      'export const ɵɵtextInterpolate1 = () => {};',
+      'export const ɵɵadvance = () => {};',
+      'export const ɵsetClassMetadata = () => {};',
+      'export const ɵsetClassDebugInfo = () => {};',
+      extraRuntimeCode,
+    ].join('\n'),
+    'utf8',
+  );
+}
+
+test('@ngrs/bun generic optional peerDependenciesMeta & optionalDependencies Proxy fallback vs strict error on missing required deps', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-opt-peer-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'dev-ssr-app', private: true }),
+      'utf8',
+    );
+    await writeMinimalAngularCore(tmpDir);
+    const platSrvDir = path.join(tmpDir, 'node_modules', '@angular', 'platform-server');
+    await fs.mkdir(platSrvDir, { recursive: true });
+    await fs.writeFile(
+      path.join(platSrvDir, 'package.json'),
+      JSON.stringify({ name: '@angular/platform-server', version: '21.0.0', type: 'module', main: './index.mjs' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(platSrvDir, 'index.mjs'),
+      `export async function renderApplication(bootstrapFn, { document, url }) {
+  const tag = await bootstrapFn();
+  return document.replace('<app-root></app-root>', \`<app-root data-ssr="\${url}">\${tag}</app-root>\`);
+}
+`,
+      'utf8',
+    );
+
+    // 1. `@acme/fancy-ui` declares `@acme/opt-motion` as optional peer and `@acme/opt-theme` as optionalDependency
+    const fancyDir = path.join(tmpDir, 'node_modules', '@acme', 'fancy-ui');
+    await fs.mkdir(path.join(fancyDir, 'fesm2022'), { recursive: true });
+    await fs.writeFile(
+      path.join(fancyDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/fancy-ui',
+        version: '1.0.0',
+        type: 'module',
+        exports: {
+          '.': { types: './index.d.ts', default: './fesm2022/fancy-ui.mjs' },
+        },
+        peerDependencies: {
+          '@angular/core': '^21.0.0',
+          '@acme/opt-motion': '^2.0.0',
+        },
+        peerDependenciesMeta: {
+          '@acme/opt-motion': { optional: true },
+        },
+        optionalDependencies: {
+          '@acme/opt-theme': '^1.0.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(fancyDir, 'index.d.ts'),
+      'export declare function runFancyEffect(): string;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(fancyDir, 'fesm2022', 'fancy-ui.mjs'),
+      `import { animateWidget, MotionBuilder } from '@acme/opt-motion/browser';
+import { currentPalette } from '@acme/opt-theme';
+
+export function runFancyEffect() {
+  const instance = new MotionBuilder();
+  animateWidget.nested.configure({ fast: true });
+  void currentPalette.primary;
+  return typeof instance === 'object' || typeof instance === 'function' ? 'proxy-ok' : 'bad';
+}
+`,
+      'utf8',
+    );
+
+    // 2. `@acme/broken-pkg` imports `@acme/missing-required` which is NOT marked optional
+    const brokenDir = path.join(tmpDir, 'node_modules', '@acme', 'broken-pkg');
+    await fs.mkdir(brokenDir, { recursive: true });
+    await fs.writeFile(
+      path.join(brokenDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/broken-pkg',
+        version: '1.0.0',
+        type: 'module',
+        main: './index.mjs',
+        peerDependencies: {
+          '@acme/missing-required': '^1.0.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(brokenDir, 'index.mjs'),
+      `import { mustExist } from '@acme/missing-required';\nexport const v = mustExist();\n`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src', 'main.ts'),
+      `import { Component } from '@angular/core';
+import { runFancyEffect } from '@acme/fancy-ui';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  template: '<div>{{ status }}</div>',
+})
+export class AppComponent {
+  status = runFancyEffect();
+}
+console.log('FANCY_STATUS:' + new AppComponent().status);
+`,
+      'utf8',
+    );
+
+    const runnerScript = path.join(tmpDir, 'verify.mjs');
+    await fs.writeFile(
+      runnerScript,
+      `import { buildAngularWithBun, angularLinkerBunPlugin } from ${JSON.stringify(path.join(BUN_SRC_DIR, 'index.mjs'))};
+import path from 'node:path';
+
+const root = ${JSON.stringify(tmpDir)};
+const okRes = await buildAngularWithBun({
+  workspaceRoot: root,
+  entrypoints: ['src/main.ts'],
+  outdir: 'dist/ok',
+  minify: false,
+  splitting: true,
+  outputHashing: true,
+});
+if (!okRes.success) {
+  console.error('Expected optional peer build to succeed:', okRes);
+  process.exit(1);
+}
+
+// Execute emitted bundle to verify runtime Proxy behavior
+const mainOut = okRes.outputs.find((o) => path.basename(o.path).startsWith('main-'));
+if (!mainOut) {
+  console.error('Expected hashed main-[hash].js output, got:', okRes.outputs.map((o) => o.path));
+  process.exit(1);
+}
+await import(mainOut.path);
+
+// Verify missing NON-optional dependency still fails cleanly!
+let failedAsExpected = false;
+try {
+  const badRes = await Bun.build({
+    entrypoints: [path.join(root, 'node_modules/@acme/broken-pkg/index.mjs')],
+    outdir: path.join(root, 'dist/bad'),
+    plugins: [angularLinkerBunPlugin({ workspaceRoot: root })],
+  });
+  if (!badRes.success) failedAsExpected = true;
+} catch {
+  failedAsExpected = true;
+}
+if (!failedAsExpected) {
+  console.error('Expected non-optional missing peer dependency to fail Bun.build!');
+  process.exit(1);
+}
+console.log('REQUIRED_FAIL_OK');
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [runnerScript], { cwd: tmpDir, encoding: 'utf8' });
+    assert.equal(run.status, 0, `Bun optional peer check failed:\n${run.stderr}\n${run.stdout}`);
+    assert.match(run.stdout, /FANCY_STATUS:proxy-ok/);
+    assert.match(run.stdout, /REQUIRED_FAIL_OK/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@ngrs/bun deduplicates @angular/core across external file:// symlinked libraries with nested node_modules', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed');
+    return;
+  }
+
+  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-symlink-dedup-'));
+  try {
+    const appDir = path.join(baseDir, 'app');
+    const extLibDir = path.join(baseDir, 'external-ui-lib');
+    await fs.mkdir(path.join(appDir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(extLibDir, 'fesm2022'), { recursive: true });
+    await fs.mkdir(path.join(extLibDir, 'node_modules', '@angular', 'core'), { recursive: true });
+
+    await writeMinimalAngularCore(appDir);
+
+    // Put a DIFFERENT `@angular/core` copy inside `external-ui-lib/node_modules/@angular/core`
+    await fs.writeFile(
+      path.join(extLibDir, 'node_modules', '@angular', 'core', 'package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.0.0', type: 'module', main: './index.mjs' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(extLibDir, 'node_modules', '@angular', 'core', 'index.mjs'),
+      `export const CORE_INSTANCE_ID = Symbol("DUPLICATE-EXTERNAL-CORE");
+export const ɵɵdefineDirective = (d) => d;
+export const ɵɵdefineFactory = (d) => d;
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(extLibDir, 'package.json'),
+      JSON.stringify({
+        name: '@ext/ui-lib',
+        version: '1.0.0',
+        type: 'module',
+        exports: { '.': { types: './index.d.ts', default: './fesm2022/ui-lib.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(extLibDir, 'index.d.ts'),
+      'export declare const EXT_CORE_ID: symbol;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(extLibDir, 'fesm2022', 'ui-lib.mjs'),
+      `import * as i0 from '@angular/core';
+export const EXT_CORE_ID = i0.CORE_INSTANCE_ID;
+export class ExtDir {
+  static ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: ExtDir, deps: [], target: { Directive: 1 }.Directive });
+}
+`,
+      'utf8',
+    );
+
+    // Symlink `app/node_modules/@ext/ui-lib` -> `../../external-ui-lib`
+    await fs.mkdir(path.join(appDir, 'node_modules', '@ext'), { recursive: true });
+    await fs.symlink(extLibDir, path.join(appDir, 'node_modules', '@ext', 'ui-lib'), 'dir');
+
+    await fs.writeFile(
+      path.join(appDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(appDir, 'src', 'main.ts'),
+      `import { CORE_INSTANCE_ID } from '@angular/core';
+import { EXT_CORE_ID } from '@ext/ui-lib';
+console.log('SAME_CORE_INSTANCE:' + String(CORE_INSTANCE_ID === EXT_CORE_ID));
+`,
+      'utf8',
+    );
+
+    const scriptPath = path.join(appDir, 'run-dedup.mjs');
+    await fs.writeFile(
+      scriptPath,
+      `import { buildAngularWithBun } from ${JSON.stringify(path.join(BUN_SRC_DIR, 'index.mjs'))};
+const res = await buildAngularWithBun({
+  workspaceRoot: ${JSON.stringify(appDir)},
+  entrypoints: ['src/main.ts'],
+  outdir: 'dist/browser',
+  minify: false,
+  typeCheck: false,
+});
+if (!res.success) {
+  console.error(res);
+  process.exit(1);
+}
+await import(res.outputs[0].path);
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [scriptPath], { cwd: appDir, encoding: 'utf8' });
+    assert.equal(run.status, 0, `Dedup build failed:\n${run.stderr}\n${run.stdout}`);
+    assert.match(run.stdout, /SAME_CORE_INSTANCE:true/);
+  } finally {
+    await fs.rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('@ngrs/bun/ssr createBunSsrFetchHandler & serveAngularSsrWithBun: immutable caching, path-traversal safety, prerendered routes, AngularAppEngine & renderRoute', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-ssr-suite-'));
+  try {
+    const browserDir = path.join(tmpDir, 'dist', 'browser');
+    const serverDir = path.join(tmpDir, 'dist', 'server');
+    await fs.mkdir(path.join(browserDir, 'about'), { recursive: true });
+    await fs.mkdir(serverDir, { recursive: true });
+
+    await fs.writeFile(path.join(tmpDir, 'dist', 'secret.txt'), 'TOP_SECRET_OUTSIDE_BROWSER', 'utf8');
+    await fs.writeFile(path.join(browserDir, 'index.csr.html'), '<html><body>CSR_SHELL</body></html>', 'utf8');
+    await fs.writeFile(path.join(browserDir, 'index.html'), '<html><body>WRONG_INDEX</body></html>', 'utf8');
+    await fs.writeFile(path.join(browserDir, 'main-a1b2c3d4.js'), 'console.log("hashed");', 'utf8');
+    await fs.writeFile(path.join(browserDir, 'favicon.ico'), 'ico-bytes', 'utf8');
+    await fs.writeFile(path.join(browserDir, 'about', 'index.html'), '<html><body>STATIC_ABOUT_SSG</body></html>', 'utf8');
+
+    // Server entry 1: `angularAppEngine.handle(req)` + `renderRoute(url, baseHtml)` fallback
+    await fs.writeFile(
+      path.join(serverDir, 'server.mjs'),
+      `export const angularAppEngine = {
+  async handle(req) {
+    const u = new URL(req.url);
+    if (u.pathname === '/engine-route') {
+      return new Response('ENGINE_OK:' + u.searchParams.get('tab'), {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      });
+    }
+    return null;
+  },
+};
+
+export async function renderRoute(url, baseHtml) {
+  if (url.startsWith('/dynamic')) {
+    return baseHtml.replace('CSR_SHELL', 'DYNAMIC_SSR:' + url);
+  }
+  return null;
+}
+`,
+      'utf8',
+    );
+
+    const scriptPath = path.join(tmpDir, 'test-ssr.mjs');
+    await fs.writeFile(
+      scriptPath,
+      `import assert from 'node:assert/strict';
+import { serveAngularSsrWithBun } from ${JSON.stringify(path.join(BUN_SRC_DIR, 'ssr.mjs'))};
+
+const server = await serveAngularSsrWithBun({
+  distDir: ${JSON.stringify(path.join(tmpDir, 'dist'))},
+  port: 0,
+  hostname: '127.0.0.1',
+});
+
+try {
+  const base = \`http://127.0.0.1:\${server.port}\`;
+
+  // 1. Hashed asset -> immutable cache header
+  const hashedRes = await fetch(\`\${base}/main-a1b2c3d4.js\`);
+  assert.equal(hashedRes.status, 200);
+  assert.match(hashedRes.headers.get('cache-control') || '', /immutable/);
+  assert.equal(await hashedRes.text(), 'console.log("hashed");');
+
+  // 2. Unhashed asset -> must-revalidate
+  const icoRes = await fetch(\`\${base}/favicon.ico\`);
+  assert.equal(icoRes.status, 200);
+  assert.match(icoRes.headers.get('cache-control') || '', /must-revalidate/);
+
+  // 3. Pre-rendered static route /about -> serves /about/index.html
+  const aboutRes = await fetch(\`\${base}/about\`);
+  assert.equal(await aboutRes.text(), '<html><body>STATIC_ABOUT_SSG</body></html>');
+
+  // 4. AngularAppEngine Web Request pass-through
+  const engRes = await fetch(\`\${base}/engine-route?tab=metrics\`);
+  assert.equal(await engRes.text(), 'ENGINE_OK:metrics');
+
+  // 5. renderRoute(url, baseHtml) uses index.csr.html over index.html and preserves query string
+  const dynRes = await fetch(\`\${base}/dynamic?page=2\`);
+  assert.equal(await dynRes.text(), '<html><body>DYNAMIC_SSR:/dynamic?page=2</body></html>');
+
+  // 6. Unknown SPA route falls back to CSR shell
+  const fallbackRes = await fetch(\`\${base}/unknown-spa-route\`);
+  assert.equal(fallbackRes.status, 200);
+  assert.equal(await fallbackRes.text(), '<html><body>CSR_SHELL</body></html>');
+
+  // 7. Path traversal attempt (%2e%2e) NEVER leaks ../secret.txt
+  const travRes = await fetch(\`\${base}/%2e%2e/secret.txt\`);
+  const travBody = await travRes.text();
+  assert.equal(travBody.includes('TOP_SECRET_OUTSIDE_BROWSER'), false);
+
+  console.log('SSR_SUITE_OK');
+} finally {
+  server.stop(true);
+}
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [scriptPath], { cwd: tmpDir, encoding: 'utf8' });
+    assert.equal(run.status, 0, `SSR suite failed:\n${run.stderr}\n${run.stdout}`);
+    assert.match(run.stdout, /SSR_SUITE_OK/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@ngrs/bun/dev-server supports live Dev SSR, customFetch, transformIndexHtml, externalAliases, and SCSS cache invalidation', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-dev-adv-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'dev-ssr-app', private: true }),
+      'utf8',
+    );
+    await writeMinimalAngularCore(tmpDir);
+    const platSrvDir = path.join(tmpDir, 'node_modules', '@angular', 'platform-server');
+    await fs.mkdir(platSrvDir, { recursive: true });
+    await fs.writeFile(
+      path.join(platSrvDir, 'package.json'),
+      JSON.stringify({ name: '@angular/platform-server', version: '21.0.0', type: 'module', main: './index.mjs' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(platSrvDir, 'index.mjs'),
+      `export async function renderApplication(bootstrapFn, { document, url }) {
+  const tag = await bootstrapFn();
+  return document.replace('<app-root></app-root>', \`<app-root data-ssr="\${url}">\${tag}</app-root>\`);
+}
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts', 'src/main.server.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src', 'index.html'),
+      '<!doctype html><html><head></head><body><app-root></app-root></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src', '_tokens.scss'),
+      '$accent: #112233;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src', 'styles.scss'),
+      "@use 'tokens';\nbody { color: tokens.$accent; }\n",
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src', 'main.ts'),
+      `import { Component } from '@angular/core';
+import { remoteHelper } from 'shop/Utils';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  template: '<h1>Hello Dev</h1>',
+})
+export class AppComponent {}
+console.log(remoteHelper, AppComponent);
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src', 'main.server.ts'),
+      `export default async function bootstrap() {
+  return 'SSR_READY';
+}
+`,
+      'utf8',
+    );
+
+    const scriptPath = path.join(tmpDir, 'run-dev-adv.mjs');
+    await fs.writeFile(
+      scriptPath,
+      `import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { serveAngularWithBun } from ${JSON.stringify(path.join(BUN_SRC_DIR, 'dev-server.mjs'))};
+
+const root = ${JSON.stringify(tmpDir)};
+const handle = await serveAngularWithBun({
+  workspaceRoot: root,
+  tsconfig: 'tsconfig.json',
+  browser: 'src/main.ts',
+  ssr: true,
+  serverEntry: 'src/main.server.ts',
+  index: 'src/index.html',
+  styles: ['src/styles.scss'],
+  port: 0,
+  host: '127.0.0.1',
+  externalDependencies: ['shop/*'],
+  externalAliasMap: new Map([['shop/Utils', '/@virtual/shop-utils.js']]),
+  customFetch: (req, pathname) => {
+    if (pathname === '/@custom/ping') {
+      return Response.json({ ok: true });
+    }
+    return null;
+  },
+  transformIndexHtml: (html) => html.replace('</head>', '<meta name="x-ngrs" content="1"></head>'),
+});
+
+try {
+  // 1. Custom fetch hook
+  const ping = await (await fetch(\`\${handle.baseUrl}/@custom/ping\`)).json();
+  assert.equal(ping.ok, true);
+
+  // 2. Live Dev SSR + transformIndexHtml + script injection
+  const ssrHtml = await (await fetch(\`\${handle.baseUrl}/orders?filter=open\`)).text();
+  assert.equal(ssrHtml.includes('<meta name="x-ngrs" content="1">'), true);
+  assert.equal(ssrHtml.includes('/orders?filter=open">SSR_READY'), true);
+  assert.equal(ssrHtml.includes('/@ngrs/main.js'), true);
+
+  // 3. External alias rewritten inside emitted /@ngrs/main.js
+  const mainJs = await (await fetch(\`\${handle.baseUrl}/@ngrs/main.js\`)).text();
+  assert.equal(mainJs.includes('/@virtual/shop-utils.js'), true);
+
+  // 4. Initial global SCSS + live partial update
+  const css1 = await (await fetch(\`\${handle.baseUrl}/styles.css\`)).text();
+  assert.match(css1, /#112233/);
+
+  await fs.writeFile(path.join(root, 'src', '_tokens.scss'), '$accent: #ff0055;\\n', 'utf8');
+  await handle.triggerFileUpdate([path.join(root, 'src', '_tokens.scss')]);
+  const css2 = await (await fetch(\`\${handle.baseUrl}/styles.css\`)).text();
+  assert.match(css2, /#ff0055/);
+
+  console.log('DEV_ADV_OK');
+} finally {
+  await handle.close();
+}
+`,
+      'utf8',
+    );
+
+    const run = spawnSync(bunBin, [scriptPath], { cwd: tmpDir, encoding: 'utf8' });
+    assert.equal(run.status, 0, `Dev-server advanced test failed:\n${run.stderr}\n${run.stdout}`);
+    assert.match(run.stdout, /DEV_ADV_OK/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@ngrs/bun/testing shallowComponent & parallel isolated Zone.js + TestBed execution', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed');
+    return;
+  }
+
+  // Part A: Always test `shallowComponent` (keep, remove, replace, add, stripDirectives, stripPipes) in any CI environment
+  const tmpShallow = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-shallow-'));
+  try {
+    const shallowScript = path.join(tmpShallow, 'shallow-check.mjs');
+    await fs.writeFile(
+      shallowScript,
+      `import assert from 'node:assert/strict';
+import { shallowComponent } from ${JSON.stringify(path.join(BUN_SRC_DIR, 'testing.mjs'))};
+
+class HeavyChartComp {
+  static ɵcmp = { type: HeavyChartComp, selectors: [['app-heavy-chart']] };
+}
+class KeepBadgeComp {
+  static ɵcmp = { type: KeepBadgeComp, selectors: [['app-keep-badge']] };
+}
+class MockChartComp {
+  static ɵcmp = { type: MockChartComp, selectors: [['app-heavy-chart']] };
+}
+class TooltipDir {
+  static ɵdir = { type: TooltipDir, selectors: [['', 'appTooltip', '']] };
+}
+class UpperPipe {
+  static ɵpipe = { type: UpperPipe, name: 'upper' };
+}
+class ExtraHelperDir {
+  static ɵdir = { type: ExtraHelperDir, selectors: [['', 'appExtra', '']] };
+}
+class StandaloneHostComp {
+  static ɵcmp = {
+    type: StandaloneHostComp,
+    standalone: true,
+    selectors: [['app-standalone-host']],
+    dependencies: () => [HeavyChartComp, KeepBadgeComp, TooltipDir, UpperPipe],
+  };
+}
+
+// 1. Standalone shallowComponent filters child components, replaces, keeps, strips directives/pipes, and adds extras!
+const s1 = shallowComponent(StandaloneHostComp, {
+  keep: [KeepBadgeComp],
+  replace: [[HeavyChartComp, MockChartComp]],
+  add: [ExtraHelperDir],
+  stripDirectives: true,
+  stripPipes: true,
+});
+assert.equal(s1, StandaloneHostComp);
+const filteredDeps = StandaloneHostComp.ɵcmp.dependencies();
+assert.equal(filteredDeps.includes(KeepBadgeComp), true);
+assert.equal(filteredDeps.includes(MockChartComp), true);
+assert.equal(filteredDeps.includes(ExtraHelperDir), true);
+assert.equal(filteredDeps.includes(HeavyChartComp), false);
+assert.equal(filteredDeps.includes(TooltipDir), false);
+assert.equal(filteredDeps.includes(UpperPipe), false);
+
+// 2. NgModule component attaches shallow-spec onto ɵcmp
+class ModuleHostComp {
+  static ɵcmp = {
+    type: ModuleHostComp,
+    standalone: false,
+    selectors: [['app-module-host']],
+  };
+}
+shallowComponent(ModuleHostComp, { keep: [KeepBadgeComp], stripPipes: true });
+const specSymbol = Symbol.for('@ngrs/testing/shallow-spec');
+assert.ok(ModuleHostComp.ɵcmp[specSymbol]);
+assert.equal(ModuleHostComp.ɵcmp[specSymbol].stripPipes, true);
+
+// 3. Calling shallowComponent on a plain class without ɵcmp throws a clear error
+class NotAComponent {}
+assert.throws(() => shallowComponent(NotAComponent), /does not have an Angular static ɵcmp/);
+
+console.log('SHALLOW_API_OK');
+`,
+      'utf8',
+    );
+    const shallowRun = spawnSync(bunBin, [shallowScript], { cwd: tmpShallow, encoding: 'utf8' });
+    assert.equal(shallowRun.status, 0, `${shallowRun.stderr}\n${shallowRun.stdout}`);
+    assert.match(shallowRun.stdout, /SHALLOW_API_OK/);
+  } finally {
+    await fs.rm(tmpShallow, { recursive: true, force: true });
+  }
+
+  // Part B: If real Angular + zone.js are installed in benchmarks/node_modules, verify `bun test --parallel --isolate` with fakeAsync/tick!
+  const benchNodeModules = path.join(REPO_ROOT, 'benchmarks', 'node_modules');
+  if (!fsSync.existsSync(path.join(benchNodeModules, 'zone.js')) || !fsSync.existsSync(path.join(benchNodeModules, '@angular', 'core'))) {
+    return;
+  }
+
+  const tmpZone = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-zone-isolate-'));
+  try {
+    await fs.symlink(benchNodeModules, path.join(tmpZone, 'node_modules'), 'dir');
+    await fs.mkdir(path.join(tmpZone, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpZone, 'package.json'),
+      JSON.stringify({
+        name: 'zone-isolate-app',
+        private: true,
+        dependencies: { 'zone.js': '^0.15.0', 'happy-dom': '^20.0.0' },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpZone, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpZone, 'src', 'timer-box.component.ts'),
+      `import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-timer-box',
+  standalone: true,
+  template: '<p class="msg">{{ label }}</p>',
+})
+export class TimerBoxComponent {
+  label = 'initial';
+  scheduleUpdate(next: string) {
+    setTimeout(() => {
+      this.label = next;
+    }, 50);
+  }
+}
+`,
+      'utf8',
+    );
+
+    // 4 spec files executed concurrently under `--parallel --isolate` using fakeAsync + tick + xit + test.skip!
+    for (let i = 1; i <= 4; i++) {
+      await fs.writeFile(
+        path.join(tmpZone, 'src', `timer-box-${i}.spec.ts`),
+        `import { TestBed, fakeAsync, tick } from '@angular/core/testing';
+import { TimerBoxComponent } from './timer-box.component';
+
+describe('Zone Isolate Suite ${i}', () => {
+  xit('supports skipped xit under zone.js/testing', () => {
+    throw new Error('should never run');
+  });
+
+  it('supports fakeAsync + tick + TestBed DOM rendering in isolated context ${i}', fakeAsync(() => {
+    TestBed.configureTestingModule({ imports: [TimerBoxComponent] });
+    const fixture = TestBed.createComponent(TimerBoxComponent);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.msg').textContent).toBe('initial');
+
+    fixture.componentInstance.scheduleUpdate('updated-${i}');
+    tick(60);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.msg').textContent).toBe('updated-${i}');
+  }));
+});
+`,
+        'utf8',
+      );
+    }
+
+    const preloadPath = path.join(BUN_SRC_DIR, 'preload.mjs');
+    const zoneRun = spawnSync(
+      bunBin,
+      ['test', '--preload', preloadPath, '--parallel', '--isolate'],
+      { cwd: tmpZone, encoding: 'utf8' },
+    );
+    assert.equal(
+      zoneRun.status,
+      0,
+      `bun test --parallel --isolate with zone.js failed:\n${zoneRun.stderr}\n${zoneRun.stdout}`,
+    );
+  } finally {
+    await fs.rm(tmpZone, { recursive: true, force: true });
+  }
+});

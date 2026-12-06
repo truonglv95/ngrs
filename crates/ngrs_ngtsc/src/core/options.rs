@@ -267,6 +267,10 @@ pub struct NgCompilerOptions {
     pub debug: Option<bool>,
     pub skip_metadata_emit: bool,
     pub skip_template_codegen: bool,
+    /// Optional workspace root directory (matching `@angular/build`'s `workspaceRoot` /
+    /// `host.getCurrentDirectory()`) used to resolve project-relative HMR IDs and debug info paths
+    /// across monorepo apps, shared libraries (`libs/*`), and sub-tsconfigs (e.g. `.storybook`).
+    pub workspace_root: Option<String>,
     /// Internal override when compiling `@angular/core` itself.
     pub is_core: Option<bool>,
     /// Internal testing flag allowing poisoned metadata to be used during resolution.
@@ -354,6 +358,7 @@ impl NgCompilerOptions {
             debug: None,
             skip_metadata_emit: false,
             skip_template_codegen: false,
+            workspace_root: None,
             is_core: None,
             use_poisoned_data: false,
         }

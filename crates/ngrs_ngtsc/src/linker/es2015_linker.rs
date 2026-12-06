@@ -195,6 +195,7 @@ impl LinkerPluginOptions {
             linker_jit_mode: self.linker_jit_mode,
             unknown_declaration_version_handling: self.unknown_declaration_version_handling,
             enable_css_var_namespacing: self.enable_css_var_namespacing,
+            enable_dom_only: None,
         }
     }
 }
@@ -464,6 +465,14 @@ fn link_file_internal(
     if partial_opts.enable_css_var_namespacing.is_none() {
         partial_opts.enable_css_var_namespacing = Some(
             crate::perform_compile::detect_css_var_namespacing_for_path(
+                &source_url,
+                &*options.file_system,
+            ),
+        );
+    }
+    if partial_opts.enable_dom_only.is_none() {
+        partial_opts.enable_dom_only = Some(
+            crate::perform_compile::detect_dom_only_support_for_path(
                 &source_url,
                 &*options.file_system,
             ),

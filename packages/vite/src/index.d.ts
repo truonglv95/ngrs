@@ -198,5 +198,12 @@ export declare function discoverLocalLinkedPackages(searchDirs?: string[]): {
 
 export declare function angularCompilerPlugin(options?: AngularVitePluginOptions): Plugin;
 export declare function angularLinkerPlugin(options?: AngularVitePluginOptions): Plugin;
+export declare function getComponentStructuralSignature(jsCode: string): string | null;
+export declare function isInlineComponentHmrCompatible(
+  prevJs: string,
+  nextJs: string,
+  prevIds: string[],
+  nextIds: string[],
+): boolean;
 export declare function angular(options?: AngularVitePluginOptions): Plugin[];
 export default angular;

@@ -77,7 +77,7 @@ impl NgCompilerHost {
             .map(|f| fs.resolve(&[f.as_str()]).into_string())
             .collect();
 
-        let root_dirs = compute_root_dirs(&*fs, &options.ts_options);
+        let root_dirs = compute_root_dirs(&*fs, options);
         let mut construction_diagnostics = options.validate_options();
         let mut entry_point: Option<AbsoluteFsPath> = None;
         let mut flat_index_generator: Option<FlatIndexGenerator> = None;
@@ -472,20 +472,35 @@ impl NgCompilerHost {
     }
 }
 
-fn compute_root_dirs(fs: &dyn FileSystem, ts_options: &CompilerOptions) -> Vec<AbsoluteFsPath> {
+fn compute_root_dirs(fs: &dyn FileSystem, options: &NgCompilerOptions) -> Vec<AbsoluteFsPath> {
+    fn push_unique(dirs: &mut Vec<AbsoluteFsPath>, p: AbsoluteFsPath) {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    let ts_options = &options.ts_options;
     let mut dirs = Vec::new();
     if let Some(root_dirs) = &ts_options.root_dirs
         && !root_dirs.is_empty()
     {
         for dir in root_dirs {
-            dirs.push(fs.resolve(&[dir.as_str()]));
+            push_unique(&mut dirs, fs.resolve(&[dir.as_str()]));
         }
     } else if !ts_options.root_dir.is_empty() {
-        dirs.push(fs.resolve(&[ts_options.root_dir.as_str()]));
-    } else if !ts_options.config_file_path.is_empty() {
-        dirs.push(fs.resolve(&[&fs.dirname_str(ts_options.config_file_path.as_str())]));
+        push_unique(&mut dirs, fs.resolve(&[ts_options.root_dir.as_str()]));
     } else {
-        dirs.push(fs.pwd());
+        if let Some(ws_root) = options.workspace_root.as_deref().filter(|s| !s.is_empty()) {
+            push_unique(&mut dirs, fs.resolve(&[ws_root]));
+        }
+        if !ts_options.config_file_path.is_empty() {
+            push_unique(
+                &mut dirs,
+                fs.resolve(&[&fs.dirname_str(ts_options.config_file_path.as_str())]),
+            );
+        }
+        if dirs.is_empty() {
+            push_unique(&mut dirs, fs.pwd());
+        }
     }
     dirs
 }

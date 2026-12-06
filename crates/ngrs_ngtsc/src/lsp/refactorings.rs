@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ngrs_compiler::expression_parser::ast::AST;
-use ngrs_compiler::render3::r3_ast::Node;
+use ngrs_compiler::render3::r3_ast::{Node, TemplateAttr};
 use serde_json::{Map, Value, json};
 use tsrs_ast::{
     Kind, Node as TsNode, SourceFile, is_binary_expression,
@@ -797,7 +797,34 @@ fn collect_template_signal_call_inserts(
             Node::LetDeclaration(ld) => {
                 visit_expr_reads(&ld.value.ast, false, names, file_path, edits_by_file);
             }
+            Node::SwitchBlock(sw) => {
+                visit_expr_reads(&sw.expression.ast, false, names, file_path, edits_by_file);
+                for g in &sw.groups {
+                    for c in &g.cases {
+                        if let Some(e) = &c.expression {
+                            visit_expr_reads(&e.ast, false, names, file_path, edits_by_file);
+                        }
+                    }
+                    collect_template_signal_call_inserts(
+                        &g.children,
+                        names,
+                        file_path,
+                        edits_by_file,
+                    );
+                }
+            }
             Node::Template(tpl) => {
+                for ta in &tpl.template_attrs {
+                    if let TemplateAttr::Bound(b) = ta {
+                        visit_expr_reads(&b.value.ast, false, names, file_path, edits_by_file);
+                    }
+                }
+                for inp in &tpl.inputs {
+                    visit_expr_reads(&inp.value.ast, false, names, file_path, edits_by_file);
+                }
+                for ev in &tpl.outputs {
+                    visit_expr_reads(&ev.handler.ast, false, names, file_path, edits_by_file);
+                }
                 collect_template_signal_call_inserts(&tpl.children, names, file_path, edits_by_file);
             }
             _ => {}

@@ -161,6 +161,7 @@ async function openWorkspaceLibsCompiler(workspaceRoot, entryPaths, baseTsconfig
   await writeFile(synthTsconfigPath, JSON.stringify(synthConfig, null, 2), 'utf8');
 
   return NgrsProgram.openAsync(synthTsconfigPath, {
+    workspaceRoot,
     hmr: false,
     sourceMap: Boolean(dev),
     compilationMode: 'full',
@@ -169,6 +170,69 @@ async function openWorkspaceLibsCompiler(workspaceRoot, entryPaths, baseTsconfig
     oneShot: true,
     trackResources: false,
   });
+}
+
+function createBunIvyLinkerPlugin(dev) {
+  const linkFn = typeof linkFileAsync === 'function' ? linkFileAsync : linkFile;
+  return {
+    name: 'ngrs-mf:bun-ivy-linker',
+    setup(build) {
+      build.onLoad(
+        { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
+        async (args) => {
+          const src = await readFile(args.path, 'utf8');
+          if (
+            !src.includes('ɵɵngDeclare') &&
+            !src.includes('\\u0275\\u0275ngDeclare') &&
+            !needsLinking(args.path, src)
+          ) {
+            return undefined;
+          }
+          const res = await linkFn(args.path, src, {
+            sourceMapping: false,
+            linkerJitMode: false,
+            unknownDeclarationVersionHandling: 'error',
+            optimizeForBundling: !dev,
+          });
+          return res.linked ? { contents: res.code, loader: 'js' } : undefined;
+        },
+      );
+    },
+  };
+}
+
+function shouldUseBunMfBundler(explicitBundler) {
+  if (explicitBundler === 'vite') return false;
+  if (explicitBundler === 'bun') {
+    if (typeof globalThis.Bun?.build !== 'function') {
+      throw new Error('[@ngrs/module-federation] bundler:"bun" requires running under the Bun runtime.');
+    }
+    return true;
+  }
+  return typeof globalThis.Bun?.build === 'function';
+}
+
+function snapshotCompilerEmittedMap(compiler, workspaceRoot) {
+  const map = new Map();
+  for (const f of compiler.getAllEmittedFiles?.() || []) {
+    const code = f.js ?? f.code;
+    if (!code) continue;
+    const abs = path.resolve(workspaceRoot, f.path);
+    const stem = abs.replace(/\.[cm]?js$/, '');
+    for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+      map.set(`${stem}${ext}`, code);
+    }
+    try {
+      const realDir = fs.realpathSync(path.dirname(stem));
+      const realStem = path.join(realDir, path.basename(stem));
+      if (realStem !== stem) {
+        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+          map.set(`${realStem}${ext}`, code);
+        }
+      }
+    } catch {}
+  }
+  return map;
 }
 
 /**
@@ -183,8 +247,8 @@ export async function bundleWorkspaceLibrary({
   dev = false,
   rolldownMod = null,
   compiler = null,
+  bundler = undefined,
 }) {
-  const rd = rolldownMod || (await loadRolldown(workspaceRoot));
   const ownCompiler =
     compiler ||
     (await openWorkspaceLibsCompiler(
@@ -198,6 +262,55 @@ export async function bundleWorkspaceLibrary({
   const otherSharedSet = new Set(otherSharedSpecs);
   const modeEnv = dev ? 'development' : 'production';
 
+  if (shouldUseBunMfBundler(bundler)) {
+    const emittedMap = snapshotCompilerEmittedMap(ownCompiler, workspaceRoot);
+    const bunRes = await globalThis.Bun.build({
+      entrypoints: [meta.entryPath],
+      target: 'browser',
+      format: 'esm',
+      splitting: false,
+      minify: !dev,
+      define: {
+        'process.env.NODE_ENV': JSON.stringify(modeEnv),
+        ...(dev ? {} : { ngDevMode: 'false', ngI18nClosureMode: 'false' }),
+      },
+      plugins: [
+        {
+          name: 'ngrs-mf:bun-workspace-lib',
+          setup(build) {
+            if (otherSharedSet.size > 0) {
+              build.onResolve({ filter: /^[^./\\]/ }, (args) =>
+                otherSharedSet.has(args.path) ? { path: args.path, external: true } : undefined,
+              );
+            }
+            build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
+              if (args.path.includes('/node_modules/') || args.path.includes('\\node_modules\\')) {
+                return undefined;
+              }
+              let code =
+                emittedMap.get(path.normalize(args.path)) ??
+                ownCompiler.getEmittedModule?.(args.path)?.code;
+              if (code === undefined) {
+                try {
+                  const real = fs.realpathSync(args.path);
+                  code = emittedMap.get(real) ?? ownCompiler.getEmittedModule?.(real)?.code;
+                } catch {}
+              }
+              return code !== undefined ? { contents: code, loader: 'ts' } : undefined;
+            });
+          },
+        },
+        createBunIvyLinkerPlugin(dev),
+      ],
+    });
+    if (!bunRes.success || !bunRes.outputs?.length) {
+      const msg = (bunRes.logs || []).map((l) => l.message || String(l)).join('\n');
+      throw new Error(msg || `Bun.build failed for workspace shared library "${spec}"`);
+    }
+    return bunRes.outputs[0].text();
+  }
+
+  const rd = rolldownMod || (await loadRolldown(workspaceRoot));
   let bundle = null;
   try {
     bundle = await rd.rolldown({
@@ -268,11 +381,72 @@ export async function bundleNpmSharedPackage({
   projectRoot,
   dev = false,
   rolldownMod = null,
+  bundler = undefined,
 }) {
-  const rd = rolldownMod || (await loadRolldown(workspaceRoot));
   const otherSharedSet = new Set(otherSharedSpecs);
-  const virtualEntryId = `\0ngrs-mf-shared:${spec}`;
   const modeEnv = dev ? 'development' : 'production';
+
+  if (shouldUseBunMfBundler(bundler)) {
+    let registerOptionalPeerFallbackOnLoad = () => {};
+    let resolveExternalSymlinkPeer = () => undefined;
+    try {
+      ({ registerOptionalPeerFallbackOnLoad, resolveExternalSymlinkPeer } = await import('@ngrs/bun'));
+    } catch {
+      const fb = new URL('../../bun/src/index.mjs', import.meta.url);
+      ({ registerOptionalPeerFallbackOnLoad, resolveExternalSymlinkPeer } = await import(fb.href));
+    }
+    let realWs = workspaceRoot;
+    try {
+      realWs = fs.realpathSync(workspaceRoot);
+    } catch {}
+
+    const stageDir = path.join(
+      workspaceRoot,
+      '.angular',
+      'cache',
+      'ngrs-federation',
+      'bun-shared-entries',
+    );
+    await mkdir(stageDir, { recursive: true });
+    const entryFile = path.join(stageDir, `entry-${sanitizePkgFileName(spec, '')}`);
+    await writeFile(entryFile, `export * from ${JSON.stringify(spec)};\n`, 'utf8');
+
+    const bunRes = await globalThis.Bun.build({
+      entrypoints: [entryFile],
+      target: 'browser',
+      format: 'esm',
+      splitting: false,
+      minify: !dev,
+      define: {
+        'process.env.NODE_ENV': JSON.stringify(modeEnv),
+        ...(dev ? {} : { ngDevMode: 'false', ngI18nClosureMode: 'false' }),
+      },
+      plugins: [
+        {
+          name: 'ngrs-mf:bun-shared-ext',
+          setup(build) {
+            registerOptionalPeerFallbackOnLoad(build);
+            build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+              if (args.importer === entryFile && args.path === spec) return undefined;
+              if (otherSharedSet.has(args.path)) {
+                return { path: args.path, external: true };
+              }
+              return resolveExternalSymlinkPeer(args, workspaceRoot, realWs);
+            });
+          },
+        },
+        createBunIvyLinkerPlugin(dev),
+      ],
+    });
+    if (!bunRes.success || !bunRes.outputs?.length) {
+      const msg = (bunRes.logs || []).map((l) => l.message || String(l)).join('\n');
+      throw new Error(msg || `Bun.build failed for shared package "${spec}"`);
+    }
+    return bunRes.outputs[0].text();
+  }
+
+  const rd = rolldownMod || (await loadRolldown(workspaceRoot));
+  const virtualEntryId = `\0ngrs-mf-shared:${spec}`;
 
   let bundle = null;
   try {
@@ -349,7 +523,9 @@ export async function createLazyDevSharedBundler({
   workspaceRoot,
   projectRoot,
   urlPrefix = '@ngrs/shared',
+  bundler = undefined,
 }) {
+  const useBun = shouldUseBunMfBundler(bundler);
   const allSharedSpecs = Object.keys(sharedMap);
   const cacheRoot = path.join(
     workspaceRoot,
@@ -368,6 +544,7 @@ export async function createLazyDevSharedBundler({
   let rolldownPromise = null;
 
   const getRolldown = () => {
+    if (useBun) return Promise.resolve(null);
     if (!rolldownPromise) rolldownPromise = loadRolldown(workspaceRoot);
     return rolldownPromise;
   };
@@ -429,6 +606,7 @@ export async function createLazyDevSharedBundler({
           cacheRoot,
           dev: true,
           rolldownMod: rd,
+          bundler,
         });
         await writeFile(fpCacheFile, code, 'utf8');
         desc.fingerprint = currentFp;
@@ -458,6 +636,7 @@ export async function createLazyDevSharedBundler({
         projectRoot,
         dev: true,
         rolldownMod: rd,
+        bundler,
       });
       await writeFile(desc.cachedFile, code, 'utf8');
       return code;
@@ -486,13 +665,15 @@ export async function bundleSharedDependencies({
   dev = false,
   urlPrefix = '',
   concurrency = getDefaultConcurrency(),
+  bundler = undefined,
 }) {
   const allSharedSpecs = Object.keys(sharedMap);
   if (allSharedSpecs.length === 0) {
     return { sharedManifestEntries: [], sharedFilesOnDisk: new Map(), workspaceLibsMeta: new Map() };
   }
 
-  const rolldownMod = await loadRolldown(workspaceRoot);
+  const useBun = shouldUseBunMfBundler(bundler);
+  const rolldownMod = useBun ? null : await loadRolldown(workspaceRoot);
   const cacheRoot = path.join(
     workspaceRoot,
     '.angular',
@@ -554,6 +735,7 @@ export async function bundleSharedDependencies({
             dev,
             rolldownMod,
             compiler: wsLibsCompiler,
+            bundler,
           });
           await writeFile(cachedFile, code, 'utf8');
         }
@@ -587,15 +769,26 @@ export async function bundleSharedDependencies({
       if (fs.existsSync(cachedFile)) {
         code = await readFile(cachedFile, 'utf8');
       } else {
-        code = await bundleNpmSharedPackage({
-          spec,
-          otherSharedSpecs: otherShared,
-          workspaceRoot,
-          projectRoot,
-          dev,
-          rolldownMod,
-        });
-        await writeFile(cachedFile, code, 'utf8');
+        try {
+          code = await bundleNpmSharedPackage({
+            spec,
+            otherSharedSpecs: otherShared,
+            workspaceRoot,
+            projectRoot,
+            dev,
+            rolldownMod,
+            bundler,
+          });
+          await writeFile(cachedFile, code, 'utf8');
+        } catch (err) {
+          // If an auto-discovered secondary entry point (`includeSecondaries: true`, e.g. `primeng/editor`
+          // when optional `quill` is not installed) fails to bundle due to an uninstalled transitive peer,
+          // skip emitting only that unused secondary entry point rather than aborting production MFE builds.
+          if (meta.isSecondary) {
+            return null;
+          }
+          throw err;
+        }
       }
 
       const destPath = outDir ? path.join(outDir, outFileName) : cachedFile;
@@ -618,5 +811,9 @@ export async function bundleSharedDependencies({
     purgeMemory();
   }
 
-  return { sharedManifestEntries, sharedFilesOnDisk, workspaceLibsMeta };
+  return {
+    sharedManifestEntries: sharedManifestEntries.filter(Boolean),
+    sharedFilesOnDisk,
+    workspaceLibsMeta,
+  };
 }

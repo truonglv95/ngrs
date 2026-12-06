@@ -13,11 +13,18 @@ import {
 const { NgrsProgram, purgeMemory } = ngrsCompiler;
 import { parse as parseJsonc } from 'jsonc-parser';
 import { lookup as lookupMimeType } from 'mrmime';
-import * as viteNamespace from 'vite';
-import { createLogger as createViteLogger, createServer } from 'vite';
 
-const isRolldownVite =
-  'rolldownVersion' in viteNamespace && Boolean(viteNamespace.rolldownVersion);
+let createViteLogger = null;
+let createServer = null;
+let isRolldownVite = false;
+
+async function ensureViteRuntimeLoaded() {
+  if (createServer) return;
+  const viteMod = await import('vite');
+  createViteLogger = viteMod.createLogger;
+  createServer = viteMod.createServer;
+  isRolldownVite = 'rolldownVersion' in viteMod && Boolean(viteMod.rolldownVersion);
+}
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { transformIndexHtmlContent } from '../../index-html.mjs';
 import { loadProxyConfiguration } from '../../proxy.mjs';
@@ -1432,7 +1439,9 @@ function createDevServerAppBundler({
     },
     touchComponentChunkForHmr(compiler, changedResourceFile) {
       if (!compiler || !changedResourceFile || chunkMeta.size === 0) return;
-      const owners = compiler.getAffectedComponentsForResource?.(changedResourceFile) || [];
+      const owners = /\.[cm]?tsx?$/i.test(changedResourceFile)
+        ? [changedResourceFile]
+        : compiler.getAffectedComponentsForResource?.(changedResourceFile) || [];
       for (const owner of owners) {
         const normOwner = toPosixPath(path.resolve(appOptions.workspaceRoot, owner));
         let displayFile = moduleToChunk.get(normOwner) ?? moduleToChunk.get(toPosixPath(owner));
@@ -1445,7 +1454,8 @@ function createDevServerAppBundler({
         }
         const meta = displayFile ? chunkMeta.get(displayFile) : chunkMeta.get('main.js');
         if (meta) {
-          const updatedJs = compiler.getEmittedCode?.(owner) || '';
+          const updatedJs =
+            compiler.getEmittedJs?.(owner) || compiler.getEmittedCode?.(owner) || '';
           const h = createHash('sha1').update(meta.hash).update('\0').update(updatedJs).digest('hex');
           meta.hash = h;
         }
@@ -2034,6 +2044,112 @@ export async function startDevServer(
     logger.warn('Component HMR has been enabled, see https://angular.dev/hmr for more info.');
   }
 
+  // Native Zero-Vite Bun Dev-Server path (`"bundler": "bun"` or `--bun`)
+  if (
+    (serveOptions.bundler === 'bun' || appOptions.bundler === 'bun') &&
+    typeof globalThis.Bun !== 'undefined'
+  ) {
+    let serveAngularWithBun;
+    try {
+      ({ serveAngularWithBun } = await import('@ngrs/bun/dev-server'));
+    } catch {
+      const fallbackUrl = new URL('../../../../bun/src/dev-server.mjs', import.meta.url);
+      ({ serveAngularWithBun } = await import(fallbackUrl.href));
+    }
+
+    const proxyEntries = serveOptions.proxyConfig
+      ? await loadProxyConfiguration(serveOptions.proxyConfig, appOptions.workspaceRoot)
+      : [];
+
+    const mappedStyles = (appOptions.globalStyles || []).flatMap((b) =>
+      (b.files || []).map((f) => ({
+        input: f,
+        bundleName: b.name,
+        inject: b.initial !== false,
+      })),
+    );
+    const mappedScripts = (appOptions.globalScripts || []).flatMap((b) =>
+      (b.files || []).map((f) => ({
+        input: f,
+        bundleName: b.name,
+        inject: b.initial !== false,
+      })),
+    );
+    const resolvedIndexInput = appOptions.indexHtmlOptions?.input || appOptions.indexHtml;
+
+    const bunStarted = await serveAngularWithBun({
+      workspaceRoot: appOptions.workspaceRoot,
+      projectRoot: appOptions.projectRoot,
+      tsconfig: appOptions.tsconfigPath || appOptions.tsConfig,
+      browser: appOptions.browserEntry || appOptions.browser,
+      index: resolvedIndexInput ? { input: resolvedIndexInput } : false,
+      polyfills: appOptions.polyfills,
+      styles: mappedStyles,
+      scripts: mappedScripts,
+      assets: appOptions.assets,
+      ssr: Boolean(appOptions.ssr || appOptions.outputMode === 'server'),
+      serverEntry: appOptions.serverEntry || appOptions.ssrEntry,
+      styleIncludePaths: appOptions.stylePreprocessorOptions?.includePaths,
+      fileReplacements: appOptions.fileReplacements,
+      externalDependencies: appOptions.externalDependencies,
+      define: { ...(appOptions.define || {}), ...(serveOptions.define || {}) },
+      headers: serveOptions.headers,
+      port: serveOptions.port,
+      host: serveOptions.host,
+      ssl: serveOptions.ssl,
+      sslKey: serveOptions.sslKey,
+      sslCert: serveOptions.sslCert,
+      servePath: serveOptions.servePath,
+      baseHref: appOptions.baseHref,
+      hmr: serveOptions.hmr,
+      liveReload: serveOptions.liveReload,
+      watch: serveOptions.watch,
+      sourceMap: Boolean(appOptions.sourceMap?.scripts ?? appOptions.sourceMap ?? true),
+      typeCheck: serveOptions.typeCheck,
+      fast: serveOptions.fast ?? appOptions.fast,
+      checkers: serveOptions.checkers ?? appOptions.checkers,
+      maxMemory: serveOptions.maxMemory ?? appOptions.maxMemory,
+      proxyEntries,
+      externalAliasMap: extensions?.externalAliasMap,
+      customFetch: extensions?.customFetch,
+      transformIndexHtml: extensions?.transformIndexHtml,
+      onWatchUpdate(evt) {
+        if (evt.kind === 'hmr') {
+          logger.info('Component update sent to client(s).');
+        } else if (evt.kind === 'full-reload') {
+          logger.info('Page reload sent to client(s).');
+        }
+        extensions?._onWatchBuildResult?.({
+          success: evt.success,
+          port: bunStarted.port,
+          baseUrl: bunStarted.baseUrl,
+        });
+      },
+    });
+
+    if (bunStarted.diagnostics?.length) {
+      const { warnings, errors } = formatEsbuildDiagnostics(bunStarted.diagnostics, {
+        rootDir: appOptions.workspaceRoot,
+        colors,
+      });
+      if (warnings.length > 0) logger.warn(warnings.join('\n'));
+      if (errors.length > 0) logger.error(errors.join('\n'));
+    }
+
+    const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(3);
+    logger.info(`\nApplication bundle generation complete. [${elapsedSec} seconds]\n`);
+    logger.info(`  ➜  Local (Bun):   ${bunStarted.baseUrl}`);
+
+    return {
+      success: bunStarted.success,
+      port: bunStarted.port,
+      baseUrl: bunStarted.baseUrl,
+      server: bunStarted.server,
+    };
+  }
+
+  await ensureViteRuntimeLoaded();
+
   let activeCompiler = null;
   let initialDiagnostics = [];
   let globalStyleDiagnostics = [];
@@ -2340,6 +2456,7 @@ export async function startDevServer(
         fs.existsSync(resolvedDevTsconfig)
       ) {
         const prewarmProgramOptions = {
+          workspaceRoot: appOptions.workspaceRoot,
           fileReplacements: (appOptions.fileReplacements || []).map((entry) => ({
             replace: path.resolve(appOptions.workspaceRoot, entry.replace),
             with: path.resolve(appOptions.workspaceRoot, entry.with),

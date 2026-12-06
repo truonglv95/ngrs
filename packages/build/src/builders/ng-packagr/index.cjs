@@ -1,18 +1,13 @@
 'use strict';
 
-const { createBuilder } = (() => {
-  try {
-    return require('@angular-devkit/architect');
-  } catch {
-    return {
-      createBuilder(fn) {
-        return fn;
-      },
-    };
-  }
-})();
+const { createCjsBuilder } = require('../../architect-compat.cjs');
 
-module.exports = createBuilder(async function* (options, context) {
+async function* executeNgPackagrProxy(options, context) {
   const mod = await import('./index.mjs');
   yield* mod.executeNgPackagrBuilder(options, context);
-});
+}
+
+const builder = createCjsBuilder(executeNgPackagrProxy);
+builder.executeNgPackagrBuilder = executeNgPackagrProxy;
+
+module.exports = builder;

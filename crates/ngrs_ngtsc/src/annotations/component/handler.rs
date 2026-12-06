@@ -133,6 +133,10 @@ pub struct ComponentHandlerOptions {
     pub is_core: bool,
     pub strict_ctor_deps: bool,
     pub root_dirs: Vec<String>,
+    /// Extended root directories (including symlink `realpath`s and `workspace_root`) used to
+    /// compute clean project-relative HMR IDs and `ɵsetClassDebugInfo` paths across monorepo
+    /// libraries (`libs/*`), sub-tsconfigs (`.storybook`), and symlinked source directories.
+    pub hmr_root_dirs: Vec<String>,
     pub use_case_sensitive_file_names: bool,
     pub default_preserve_whitespaces: bool,
     pub i18n_use_external_ids: bool,
@@ -155,6 +159,7 @@ pub struct ComponentHandlerOptions {
     pub emit_declaration_only: bool,
     pub legacy_optional_chaining: bool,
     pub enable_css_var_namespacing: bool,
+    pub enable_dom_only: bool,
     pub enable_template_source_locations: bool,
 }
 
@@ -164,6 +169,7 @@ impl Default for ComponentHandlerOptions {
             is_core: false,
             strict_ctor_deps: false,
             root_dirs: vec!["/".to_owned()],
+            hmr_root_dirs: Vec::new(),
             use_case_sensitive_file_names: true,
             default_preserve_whitespaces: false,
             i18n_use_external_ids: true,
@@ -186,12 +192,22 @@ impl Default for ComponentHandlerOptions {
             emit_declaration_only: false,
             legacy_optional_chaining: false,
             enable_css_var_namespacing: false,
+            enable_dom_only: true,
             enable_template_source_locations: false,
         }
     }
 }
 
 impl ComponentHandlerOptions {
+    #[inline]
+    fn effective_hmr_root_dirs(&self) -> &[String] {
+        if self.hmr_root_dirs.is_empty() {
+            &self.root_dirs
+        } else {
+            &self.hmr_root_dirs
+        }
+    }
+
     fn extract_template_options(&self) -> ExtractTemplateOptions {
         ExtractTemplateOptions {
             use_poisoned_data: self.use_poisoned_data,
@@ -1051,7 +1067,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
 
         let class_debug_info = extract_class_debug_info(
             node,
-            &self.options.root_dirs,
+            self.options.effective_hmr_root_dirs(),
             |p| self.canonical_file_name(p),
             self.options.forbid_orphan_rendering,
         );
@@ -1498,13 +1514,14 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                     &mut eagerly_used,
                     &mut diagnostics,
                 );
-                data.has_directive_dependencies = pre_has_dir_deps.unwrap_or_else(|| {
-                    !analysis.meta.directive.is_standalone
-                        || resolved_deps.all_dependencies.iter().any(|dep| {
-                            matches!(dep.kind(), MetaKind::Directive | MetaKind::NgModule)
-                                && resolved_deps.whole_template_used.contains(&dep.ref_().node)
-                        })
-                });
+                data.has_directive_dependencies = !self.options.enable_dom_only
+                    || pre_has_dir_deps.unwrap_or_else(|| {
+                        !analysis.meta.directive.is_standalone
+                            || resolved_deps.all_dependencies.iter().any(|dep| {
+                                matches!(dep.kind(), MetaKind::Directive | MetaKind::NgModule)
+                                    && resolved_deps.whole_template_used.contains(&dep.ref_().node)
+                            })
+                    });
             } else {
                 data.has_directive_dependencies = true;
             }
@@ -1700,7 +1717,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 self.reflector,
                 self.evaluator,
                 |p| self.canonical_file_name(p),
-                &self.options.root_dirs,
+                self.options.effective_hmr_root_dirs(),
                 &def,
                 &hmr_fac,
                 &defer,
@@ -1796,7 +1813,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 self.reflector,
                 self.evaluator,
                 |p| self.canonical_file_name(p),
-                &self.options.root_dirs,
+                self.options.effective_hmr_root_dirs(),
                 &def,
                 &hmr_fac,
                 &defer,
@@ -1892,7 +1909,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 self.reflector,
                 self.evaluator,
                 |p| self.canonical_file_name(p),
-                &self.options.root_dirs,
+                self.options.effective_hmr_root_dirs(),
                 &def,
                 &hmr_fac,
                 &defer,
@@ -1971,7 +1988,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
                 self.reflector,
                 self.evaluator,
                 |p| self.canonical_file_name(p),
-                &self.options.root_dirs,
+                self.options.effective_hmr_root_dirs(),
                 &def,
                 &hmr_fac,
                 &defer,
@@ -5552,7 +5569,7 @@ fn analyze_component_parallel_worker<H: ReflectionHost + ?Sized>(
 
     let class_debug_info = extract_class_debug_info(
         node,
-        &options.root_dirs,
+        options.effective_hmr_root_dirs(),
         canonical_fn,
         options.forbid_orphan_rendering,
     );

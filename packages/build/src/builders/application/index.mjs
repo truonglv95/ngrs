@@ -1844,6 +1844,7 @@ export async function executeApplicationBuild(
             with: path.resolve(appOptions.workspaceRoot, entry.with),
           })),
           hmr: false,
+          workspaceRoot: appOptions.workspaceRoot,
           sourceMap: Boolean(appOptions.sourceMap.scripts),
           compilationMode: 'full',
           emitDts: false,
@@ -2385,13 +2386,6 @@ export async function executeApplicationBuild(
         );
         if (shouldBuildServer) {
           await mkdir(outputOptions.serverDir, { recursive: true });
-          const {
-            viteBuild: srvViteBuild,
-            isRolldownVite: srvIsRolldown,
-            angular: srvAngular,
-          } = await loadViteAndPlugin();
-          const srvBundlerKey = srvIsRolldown ? 'rolldownOptions' : 'rollupOptions';
-
           // Build multi-entry server map (`main.server.mjs`, `server.mjs`, `app.routes.server.mjs`)
           const serverInputs = {};
           const primaryServer = appOptions.serverEntry || appOptions.ssrEntry;
@@ -2409,61 +2403,82 @@ export async function executeApplicationBuild(
             serverInputs['app.routes.server'] = appOptions.serverRoutesEntry;
           }
 
-          const serverBuildOut = await srvViteBuild({
-            configFile: false,
-            envDir: false,
-            root: appOptions.workspaceRoot,
-            mode: appOptions.optimization.scripts ? 'production' : 'development',
-            logLevel: 'silent',
-            publicDir: false,
-            define: {
-              ...defineMap,
-              ngServerMode: 'true',
-            },
-            resolve: {
-              preserveSymlinks: appOptions.preserveSymlinks,
-              alias: appOptions.fileReplacements.map((r) => ({
-                find: r.replace,
-                replacement: r.with,
-              })),
-            },
-            plugins: [
-              createAngularSsrManifestPlugin(),
-              ...srvAngular({
-                tsconfig: appOptions.tsconfigPath,
-                workspaceRoot: appOptions.workspaceRoot,
-                fileReplacements: appOptions.fileReplacements,
-                hmr: false,
-                sourceMap: appOptions.sourceMap.scripts,
-                inlineStyleLanguage: appOptions.inlineStyleLanguage,
-                stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
-                jit: !appOptions.aot,
-                useRolldown: srvIsRolldown,
-                optimizeForBundling: Boolean(
-                  appOptions.optimization.scripts &&
-                    appOptions.aot !== false &&
-                    !isBundlingOptimizationDisabledByEnv(),
-                ),
-                suppressViteDiagnosticsLog: true,
-                onDiagnostics: recordDiagnostics,
-              }),
-            ],
-            build: {
-              ssr: true,
-              outDir: outputOptions.serverDir,
-              emptyOutDir: false,
-              target: 'es2022',
-              minify: false,
-              sourcemap: appOptions.sourceMap.scripts,
-              [srvBundlerKey]: {
-                input: serverInputs,
-                output: {
-                  format: 'es',
-                  entryFileNames: '[name].mjs',
+          let serverBuildOut;
+          if (useBunNativeBundler) {
+            serverBuildOut = await executeBunNativeServerBuild({
+              appOptions,
+              serverOutDir: outputOptions.serverDir,
+              serverInputs,
+              defineMap,
+              resolvedTsconfig,
+              programOpts,
+              recordDiagnostics,
+              compilerErrors,
+            });
+          } else {
+            const {
+              viteBuild: srvViteBuild,
+              isRolldownVite: srvIsRolldown,
+              angular: srvAngular,
+            } = await loadViteAndPlugin();
+            const srvBundlerKey = srvIsRolldown ? 'rolldownOptions' : 'rollupOptions';
+
+            serverBuildOut = await srvViteBuild({
+              configFile: false,
+              envDir: false,
+              root: appOptions.workspaceRoot,
+              mode: appOptions.optimization.scripts ? 'production' : 'development',
+              logLevel: 'silent',
+              publicDir: false,
+              define: {
+                ...defineMap,
+                ngServerMode: 'true',
+              },
+              resolve: {
+                preserveSymlinks: appOptions.preserveSymlinks,
+                alias: appOptions.fileReplacements.map((r) => ({
+                  find: r.replace,
+                  replacement: r.with,
+                })),
+              },
+              plugins: [
+                createAngularSsrManifestPlugin(),
+                ...srvAngular({
+                  tsconfig: appOptions.tsconfigPath,
+                  workspaceRoot: appOptions.workspaceRoot,
+                  fileReplacements: appOptions.fileReplacements,
+                  hmr: false,
+                  sourceMap: appOptions.sourceMap.scripts,
+                  inlineStyleLanguage: appOptions.inlineStyleLanguage,
+                  stylePreprocessorOptions: appOptions.stylePreprocessorOptions,
+                  jit: !appOptions.aot,
+                  useRolldown: srvIsRolldown,
+                  optimizeForBundling: Boolean(
+                    appOptions.optimization.scripts &&
+                      appOptions.aot !== false &&
+                      !isBundlingOptimizationDisabledByEnv(),
+                  ),
+                  suppressViteDiagnosticsLog: true,
+                  onDiagnostics: recordDiagnostics,
+                }),
+              ],
+              build: {
+                ssr: true,
+                outDir: outputOptions.serverDir,
+                emptyOutDir: false,
+                target: 'es2022',
+                minify: false,
+                sourcemap: appOptions.sourceMap.scripts,
+                [srvBundlerKey]: {
+                  input: serverInputs,
+                  output: {
+                    format: 'es',
+                    entryFileNames: '[name].mjs',
+                  },
                 },
               },
-            },
-          });
+            });
+          }
 
           const srvResults = Array.isArray(serverBuildOut) ? serverBuildOut : [serverBuildOut];
           const srvClassified = classifyBundlerOutputs(
@@ -2842,6 +2857,15 @@ export async function* buildApplication(options = {}, context = {}, extensions) 
 export const applicationBuilder = createBuilder(buildApplication);
 export default applicationBuilder;
 
+async function loadNgrsBunHelpers() {
+  try {
+    return await import('@ngrs/bun');
+  } catch {
+    const fallbackUrl = new URL('../../../../bun/src/index.mjs', import.meta.url);
+    return import(fallbackUrl.href);
+  }
+}
+
 async function executeBunNativeBrowserBuild({
   appOptions,
   browserOutDir,
@@ -2855,10 +2879,26 @@ async function executeBunNativeBrowserBuild({
   recordDiagnostics,
   compilerErrors,
 }) {
-  const opened = prewarmedCompilerPromise
-    ? await prewarmedCompilerPromise
-    : NgrsProgram.open(resolvedTsconfig, programOpts);
+  const [
+    {
+      loadTsconfigPathMappings,
+      registerOptionalPeerFallbackOnLoad,
+      resolveExternalSymlinkPeer,
+      resolveTsconfigPathAlias,
+    },
+    opened,
+  ] = await Promise.all([
+    loadNgrsBunHelpers(),
+    prewarmedCompilerPromise
+      ? prewarmedCompilerPromise
+      : Promise.resolve().then(() => NgrsProgram.open(resolvedTsconfig, programOpts)),
+  ]);
+  let realWorkspaceRoot = appOptions.workspaceRoot;
+  try {
+    realWorkspaceRoot = fs.realpathSync(appOptions.workspaceRoot);
+  } catch {}
 
+  const pathMappings = loadTsconfigPathMappings(resolvedTsconfig);
   const stageDir = path.join(
     appOptions.workspaceRoot,
     '.angular',
@@ -2895,9 +2935,6 @@ async function executeBunNativeBrowserBuild({
     appOptions.fileReplacements.map((r) => [r.replace, r.with]),
   );
 
-  // Snapshot emitted JS into a plain Map BEFORE joining `finishDeferredTypecheckAsync()` so
-  // `Bun.build` `onLoad` runs with zero N-API calls and never conflicts with `&mut self` borrow
-  // while the background Rust typecheck OS thread executes concurrently!
   const emittedCodeMap = new Map();
   for (const f of opened.getAllEmittedFiles()) {
     if (!f.js) continue;
@@ -2917,6 +2954,14 @@ async function executeBunNativeBrowserBuild({
     } catch {}
   }
 
+  const externalExactSet = new Set();
+  const externalPrefixes = [];
+  for (const ext of appOptions.externalDependencies || []) {
+    if (ext.endsWith('/*')) externalPrefixes.push(ext.slice(0, -1));
+    else externalExactSet.add(ext);
+  }
+  const isExternalSpec = (spec) =>
+    externalExactSet.has(spec) || externalPrefixes.some((p) => spec.startsWith(p));
   let bunRes;
   let deferredDiags;
   try {
@@ -2932,13 +2977,7 @@ async function executeBunNativeBrowserBuild({
       external: appOptions.externalDependencies || [],
       naming: {
         entry: hashBundles ? '[name]-[hash].[ext]' : '[name].[ext]',
-        chunk: appOptions.namedChunks
-          ? hashBundles
-            ? '[name]-[hash].[ext]'
-            : '[name].[ext]'
-          : hashBundles
-            ? 'chunk-[hash].[ext]'
-            : 'chunk-[name].[ext]',
+        chunk: appOptions.namedChunks ? '[name]-[hash].[ext]' : 'chunk-[hash].[ext]',
         asset: hashMedia
           ? `${outputOptions.media}/[name]-[hash].[ext]`
           : `${outputOptions.media}/[name].[ext]`,
@@ -2947,64 +2986,104 @@ async function executeBunNativeBrowserBuild({
         {
           name: 'ngrs-bun-app-builder',
           setup(build) {
+            registerOptionalPeerFallbackOnLoad(build);
+            build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+              if (isExternalSpec(args.path)) {
+                return { path: args.path, external: true };
+              }
+              if (pathMappings.length > 0) {
+                const aliased = resolveTsconfigPathAlias(args.path, pathMappings);
+                if (aliased) {
+                  return { path: replacementMap.get(aliased) || aliased };
+                }
+              }
+              return resolveExternalSymlinkPeer(args, appOptions.workspaceRoot, realWorkspaceRoot);
+            });
             if (replacementMap.size > 0) {
-              build.onResolve({ filter: /\.[cm]?tsx?$/ }, (args) => {
+              build.onResolve({ filter: /\.[cm]?tsx?$|^\.\.?\// }, (args) => {
                 const abs = path.isAbsolute(args.path)
                   ? args.path
                   : path.resolve(
                       args.importer ? path.dirname(args.importer) : appOptions.workspaceRoot,
                       args.path,
                     );
-                const mapped = replacementMap.get(abs);
-                return mapped ? { path: mapped } : undefined;
+                for (const ext of ['', '.ts', '.mts', '.js', '.mjs']) {
+                  const mapped = replacementMap.get(abs + ext);
+                  if (mapped) return { path: mapped };
+                }
+                return undefined;
               });
             }
             build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
               if (args.path.includes('/node_modules/') || args.path.includes('\\node_modules\\')) {
                 return undefined;
               }
-              const code = emittedCodeMap.get(args.path);
-              if (code !== undefined) {
-                return { contents: code, loader: 'js' };
+              let code =
+                emittedCodeMap.get(args.path) ??
+                opened.getEmittedModule?.(args.path)?.code ??
+                opened.getEmittedCode?.(args.path);
+              if (code === undefined || code === null) {
+                try {
+                  const real = fs.realpathSync(args.path);
+                  if (real !== args.path) {
+                    code =
+                      emittedCodeMap.get(real) ??
+                      opened.getEmittedModule?.(real)?.code ??
+                      opened.getEmittedCode?.(real);
+                  }
+                } catch {}
+              }
+              if (code !== undefined && code !== null) {
+                return { contents: code, loader: 'ts' };
               }
               return undefined;
             });
+            // Links Partial-Ivy APF packages in `node_modules`, `file://` symlinks, and `dist/*` libs
             build.onLoad(
-              { filter: /node_modules[\\/].*(?:\.mjs|fesm20\d\d[\\/].*\.js)$/ },
+              { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
               async (args) => {
-              const raw = await readFile(args.path, 'utf8');
-              if (!raw.includes('ɵɵngDeclare') && !needsLinking(args.path, raw)) {
-                return { contents: raw, loader: 'js' };
-              }
-              const cacheKey = createHash('sha1')
-                .update(`${COMPILER_CACHE_VERSION}:${optimizeForBundling ? 1 : 0}:`)
-                .update(raw)
-                .digest('hex');
-              const cacheFile = path.join(linkerCacheDir, `${cacheKey}.js`);
-              if (fs.existsSync(cacheFile)) {
-                return { contents: await readFile(cacheFile, 'utf8'), loader: 'js' };
-              }
-              const linked =
-                typeof linkFileAsync === 'function'
-                  ? await linkFileAsync(args.path, raw, {
-                      sourceMapping: false,
-                      optimizeForBundling,
-                    })
-                  : linkFile(args.path, raw, {
-                      sourceMapping: false,
-                      optimizeForBundling,
-                    });
-              await mkdir(linkerCacheDir, { recursive: true }).catch(() => {});
-              await writeFile(cacheFile, linked.code, 'utf8').catch(() => {});
-              return { contents: linked.code, loader: 'js' };
-            });
+                if (args.path.startsWith(stageDir)) return undefined;
+                const raw = await readFile(args.path, 'utf8');
+                if (
+                  !raw.includes('ɵɵngDeclare') &&
+                  !raw.includes('\\u0275\\u0275ngDeclare') &&
+                  !needsLinking(args.path, raw)
+                ) {
+                  return undefined;
+                }
+                const cacheKey = createHash('sha1')
+                  .update(`${COMPILER_CACHE_VERSION}:${optimizeForBundling ? 1 : 0}:`)
+                  .update(raw)
+                  .digest('hex');
+                const cacheFile = path.join(linkerCacheDir, `${cacheKey}.js`);
+                if (fs.existsSync(cacheFile)) {
+                  return { contents: await readFile(cacheFile, 'utf8'), loader: 'js' };
+                }
+                const linked =
+                  typeof linkFileAsync === 'function'
+                    ? await linkFileAsync(args.path, raw, {
+                        sourceMapping: false,
+                        optimizeForBundling,
+                      })
+                    : linkFile(args.path, raw, {
+                        sourceMapping: false,
+                        optimizeForBundling,
+                      });
+                await mkdir(linkerCacheDir, { recursive: true }).catch(() => {});
+                await writeFile(cacheFile, linked.code, 'utf8').catch(() => {});
+                return { contents: linked.code, loader: 'js' };
+              },
+            );
           },
         },
       ],
     });
-    deferredDiags = programOpts.deferTypecheck
-      ? await opened.finishDeferredTypecheckAsync()
-      : opened.getDiagnostics();
+    if (programOpts.deferTypecheck) {
+      opened.startDeferredTypecheck?.();
+      deferredDiags = await opened.finishDeferredTypecheckAsync();
+    } else {
+      deferredDiags = opened.getDiagnostics();
+    }
   } catch (bunErr) {
     if (Array.isArray(bunErr?.errors) && bunErr.errors.length > 0) {
       for (const item of bunErr.errors) {
@@ -3065,5 +3144,251 @@ async function executeBunNativeBrowserBuild({
     }
   }
 
+  return { output };
+}
+
+async function executeBunNativeServerBuild({
+  appOptions,
+  serverOutDir,
+  serverInputs,
+  defineMap,
+  resolvedTsconfig,
+  programOpts,
+  recordDiagnostics,
+  compilerErrors,
+}) {
+  const {
+    loadTsconfigPathMappings,
+    registerOptionalPeerFallbackOnLoad,
+    resolveExternalSymlinkPeer,
+    resolveTsconfigPathAlias,
+  } = await loadNgrsBunHelpers();
+  let realWorkspaceRoot = appOptions.workspaceRoot;
+  try {
+    realWorkspaceRoot = fs.realpathSync(appOptions.workspaceRoot);
+  } catch {}
+  const pathMappings = loadTsconfigPathMappings(resolvedTsconfig);
+  const stageDir = path.join(
+    appOptions.workspaceRoot,
+    '.angular',
+    'cache',
+    'ngrs-bun-entries',
+    `${appOptions.projectName || 'app'}-server`,
+  );
+  await mkdir(stageDir, { recursive: true });
+
+  // Synthetic server tsconfig so `NgrsProgram` compiles `main.server.ts`, `server.ts`, and `app.routes.server.ts`
+  // even when `tsconfig.app.json` has `"files": ["src/main.ts"]`.
+  const synthServerTsconfig = path.join(stageDir, 'tsconfig.server.json');
+  const allRootFiles = [
+    ...new Set([appOptions.browserEntry, ...Object.values(serverInputs)].filter(Boolean)),
+  ];
+  await writeFile(
+    synthServerTsconfig,
+    JSON.stringify(
+      {
+        extends: toPosixPath(path.relative(stageDir, resolvedTsconfig)),
+        files: allRootFiles.map((f) => toPosixPath(path.relative(stageDir, f))),
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  const serverProgram = await NgrsProgram.openAsync(synthServerTsconfig, {
+    ...programOpts,
+    deferTypecheck: false,
+    oneShot: true,
+  });
+
+  const emittedCodeMap = new Map();
+  for (const f of serverProgram.getAllEmittedFiles()) {
+    if (!f.js) continue;
+    const abs = path.resolve(appOptions.workspaceRoot, f.path);
+    const tsStem = abs.replace(/\.[cm]?js$/, '');
+    for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+      emittedCodeMap.set(`${tsStem}${ext}`, f.js);
+    }
+    try {
+      const realDir = fs.realpathSync(path.dirname(tsStem));
+      const realStem = path.join(realDir, path.basename(tsStem));
+      if (realStem !== tsStem) {
+        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+          emittedCodeMap.set(`${realStem}${ext}`, f.js);
+        }
+      }
+    } catch {}
+  }
+
+  const entrypoints = [];
+  for (const [stemName, absTarget] of Object.entries(serverInputs)) {
+    const proxyEntry = path.join(stageDir, `${stemName}.ts`);
+    await writeFile(
+      proxyEntry,
+      `export * from ${JSON.stringify(toPosixPath(absTarget))};\nimport * as __m from ${JSON.stringify(toPosixPath(absTarget))};\nexport default __m.default;\n`,
+      'utf8',
+    );
+    entrypoints.push(proxyEntry);
+  }
+
+  const linkerCacheDir = path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-linker');
+  const optimizeForBundling = Boolean(
+    appOptions.optimization.scripts && appOptions.aot !== false,
+  );
+  const replacementMap = new Map(
+    appOptions.fileReplacements.map((r) => [r.replace, r.with]),
+  );
+
+  const bunRes = await globalThis.Bun.build({
+    entrypoints,
+    outdir: serverOutDir,
+    target: 'node',
+    format: 'esm',
+    splitting: entrypoints.length > 1,
+    minify: false,
+    sourcemap: appOptions.sourceMap.scripts ? 'external' : 'none',
+    define: {
+      ...defineMap,
+      ngServerMode: 'true',
+    },
+    external: [
+      'express',
+      ...(appOptions.externalDependencies || []),
+    ],
+    naming: {
+      entry: '[name].mjs',
+      chunk: 'chunk-[hash].mjs',
+      asset: 'media/[name]-[hash].[ext]',
+    },
+    plugins: [
+      {
+        name: 'ngrs-bun-ssr-server-builder',
+        setup(build) {
+          registerOptionalPeerFallbackOnLoad(build);
+          build.onResolve({ filter: /^(?:\.\/)?angular-app(?:-engine)?-manifest(?:\.mjs)?$/ }, (args) => {
+            const clean = args.path.replace(/^\.\//, '').replace(/\.mjs$/, '');
+            return { path: `./${clean}.mjs`, external: true };
+          });
+          build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+            if (pathMappings.length > 0) {
+              const aliased = resolveTsconfigPathAlias(args.path, pathMappings);
+              if (aliased) {
+                return { path: replacementMap.get(aliased) || aliased };
+              }
+            }
+            return resolveExternalSymlinkPeer(args, appOptions.workspaceRoot, realWorkspaceRoot);
+          });
+          if (replacementMap.size > 0) {
+            build.onResolve({ filter: /\.[cm]?tsx?$|^\.\.?\// }, (args) => {
+              const abs = path.isAbsolute(args.path)
+                ? args.path
+                : path.resolve(
+                    args.importer ? path.dirname(args.importer) : appOptions.workspaceRoot,
+                    args.path,
+                  );
+              for (const ext of ['', '.ts', '.mts', '.js', '.mjs']) {
+                const mapped = replacementMap.get(abs + ext);
+                if (mapped) return { path: mapped };
+              }
+              return undefined;
+            });
+          }
+          build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
+            if (
+              args.path.startsWith(stageDir) ||
+              args.path.includes('/node_modules/') ||
+              args.path.includes('\\node_modules\\')
+            ) {
+              return undefined;
+            }
+            let code =
+              emittedCodeMap.get(args.path) ??
+              serverProgram.getEmittedModule?.(args.path)?.code ??
+              serverProgram.getEmittedCode?.(args.path);
+            if (code === undefined || code === null) {
+              try {
+                const real = fs.realpathSync(args.path);
+                if (real !== args.path) {
+                  code =
+                    emittedCodeMap.get(real) ??
+                    serverProgram.getEmittedModule?.(real)?.code ??
+                    serverProgram.getEmittedCode?.(real);
+                }
+              } catch {}
+            }
+            if (code !== undefined && code !== null) {
+              return { contents: code, loader: 'ts' };
+            }
+            return undefined;
+          });
+          build.onLoad(
+            { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
+            async (args) => {
+              if (args.path.startsWith(stageDir)) return undefined;
+              const raw = await readFile(args.path, 'utf8');
+              if (
+                !raw.includes('ɵɵngDeclare') &&
+                !raw.includes('\\u0275\\u0275ngDeclare') &&
+                !needsLinking(args.path, raw)
+              ) {
+                return undefined;
+              }
+              const cacheKey = createHash('sha1')
+                .update(`${COMPILER_CACHE_VERSION}:${optimizeForBundling ? 1 : 0}:`)
+                .update(raw)
+                .digest('hex');
+              const cacheFile = path.join(linkerCacheDir, `${cacheKey}.js`);
+              if (fs.existsSync(cacheFile)) {
+                return { contents: await readFile(cacheFile, 'utf8'), loader: 'js' };
+              }
+              const linked =
+                typeof linkFileAsync === 'function'
+                  ? await linkFileAsync(args.path, raw, {
+                      sourceMapping: false,
+                      optimizeForBundling,
+                    })
+                  : linkFile(args.path, raw, {
+                      sourceMapping: false,
+                      optimizeForBundling,
+                    });
+              await mkdir(linkerCacheDir, { recursive: true }).catch(() => {});
+              await writeFile(cacheFile, linked.code, 'utf8').catch(() => {});
+              return { contents: linked.code, loader: 'js' };
+            },
+          );
+        },
+      },
+    ],
+  });
+
+  if (typeof purgeMemory === 'function') {
+    purgeMemory();
+  }
+  recordDiagnostics(serverProgram.getDiagnostics?.() || []);
+  if (!bunRes.success) {
+    for (const log of bunRes.logs || []) {
+      compilerErrors.push(log.message || String(log));
+    }
+    throw new Error(compilerErrors.join('\n') || 'Bun.build() server SSR build failed.');
+  }
+
+  const output = [];
+  for (const artifact of bunRes.outputs || []) {
+    const relFileName = toPosixPath(path.relative(serverOutDir, artifact.path));
+    if (relFileName.endsWith('.map')) continue;
+    if (artifact.kind === 'entry-point' || artifact.kind === 'chunk') {
+      const code = await artifact.text();
+      output.push({
+        type: 'chunk',
+        fileName: relFileName,
+        name: path.basename(relFileName, path.extname(relFileName)),
+        isEntry: artifact.kind === 'entry-point',
+        isDynamicEntry: artifact.kind === 'chunk',
+        code,
+        moduleIds: [],
+      });
+    }
+  }
   return { output };
 }

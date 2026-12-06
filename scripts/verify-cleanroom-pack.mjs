@@ -308,6 +308,10 @@ DemoDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: '14.0.0', version: '21.0
         '-e',
         `import('@ngrs/bun').then(async (bunMod) => {
           if (typeof bunMod.buildAngularWithBun !== 'function') throw new Error('missing buildAngularWithBun');
+          const bunDev = await import('@ngrs/bun/dev-server');
+          if (typeof bunDev.serveAngularWithBun !== 'function') throw new Error('missing serveAngularWithBun');
+          const mfMod = await import('@ngrs/module-federation/builders/dev-server');
+          if (typeof mfMod.serveFederation !== 'function') throw new Error('missing serveFederation');
           const viteTesting = await import('@ngrs/vite/testing');
           if (typeof viteTesting.shallowComponent !== 'function') throw new Error('missing shallowComponent');
         });`,
