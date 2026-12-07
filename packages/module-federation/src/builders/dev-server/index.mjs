@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   createConsoleLogger,
+  interpolateNxTokens,
   loadWorkspace,
   normalizeApplicationOptions,
   parseTargetString,
@@ -25,23 +26,71 @@ import { bundleExposedModules } from '../build/index.mjs';
  * `/@ngrs/exposed/<file>.js`, and cross-origin SSE `/@ngrs/mf-hmr` notifications for Shell reload.
  */
 export async function* serveFederation(options = {}, context = {}) {
-  const workspaceRoot = context?.workspaceRoot || options?.workspaceRoot || process.cwd();
-  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose));
+  const workspaceRoot = path.resolve(
+    context?.workspaceRoot || context?.root || options?.workspaceRoot || process.cwd(),
+  );
+  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose ?? context?.isVerbose));
 
-  const loaded = await loadWorkspace(workspaceRoot);
+  const loaded = context?.projectsConfigurations?.projects
+    ? {
+        workspaceRoot,
+        workspace: {
+          version: context.projectsConfigurations.version ?? 2,
+          defaultProject: context.nxJsonConfiguration?.defaultProject,
+          projects: context.projectsConfigurations.projects,
+          nxJson: context.nxJsonConfiguration,
+          _workspaceRoot: workspaceRoot,
+        },
+      }
+    : await loadWorkspace(workspaceRoot);
   const projectName = resolveProjectName(
     loaded.workspace,
-    context?.target?.project || options?.project,
+    context?.target?.project || context?.projectName || options?.project,
   );
+  const serveProjectMeta = loaded.workspace.projects[projectName] || {};
+  const serveTargets = serveProjectMeta.architect || serveProjectMeta.targets || {};
+  const serveTargetName = context?.target?.target || context?.targetName || 'serve';
+  const requestedConfig =
+    context?.target?.configuration || context?.configurationName || options?.configuration;
+  const baseServeTargetOpts = serveTargets[serveTargetName]
+    ? resolveTargetOptions(
+        loaded.workspace,
+        {
+          project: projectName,
+          target: serveTargetName,
+          ...(requestedConfig ? { configuration: requestedConfig } : {}),
+        },
+        'development',
+      )
+    : {};
+  const effectiveServeOpts = interpolateNxTokens(
+    {
+      ...baseServeTargetOpts,
+      ...options,
+    },
+    {
+      projectRoot: serveProjectMeta.root ?? '',
+      projectName,
+      workspaceRoot: loaded.workspaceRoot,
+    },
+  );
+
   const buildTargetSpec = parseTargetString(
-    options.buildTarget || `${projectName}:build`,
+    effectiveServeOpts.buildTarget || `${projectName}:build`,
     projectName,
     'build',
   );
   const targetProjectMeta = loaded.workspace.projects[buildTargetSpec.project] || {};
   const targets = targetProjectMeta.architect || targetProjectMeta.targets || {};
   const resolvedBuildOpts = targets[buildTargetSpec.target]
-    ? resolveTargetOptions(loaded.workspace, buildTargetSpec, 'development')
+    ? interpolateNxTokens(
+        resolveTargetOptions(loaded.workspace, buildTargetSpec, 'development'),
+        {
+          projectRoot: targetProjectMeta.root ?? '',
+          projectName: buildTargetSpec.project,
+          workspaceRoot: loaded.workspaceRoot,
+        },
+      )
     : {};
 
   const appOptions = normalizeApplicationOptions(
@@ -59,20 +108,21 @@ export async function* serveFederation(options = {}, context = {}) {
   const { config: fedConfig } = await loadFederationConfig(
     loaded.workspaceRoot,
     appOptions.projectRoot,
-    options.federationConfig,
+    effectiveServeOpts.federationConfig,
   );
   const sharedMap = resolveSharedDependencies(fedConfig, {
     workspaceRoot: loaded.workspaceRoot,
     projectRoot: appOptions.projectRoot,
+    tsconfigPath: appOptions.tsconfigPath,
   });
   const sharedSpecs = Object.keys(sharedMap);
   const remoteName = fedConfig.name || projectName;
   const hasExposes = Object.keys(fedConfig.exposes || {}).length > 0;
 
   const effectiveBundler =
-    options.bundler === 'vite'
+    effectiveServeOpts.bundler === 'vite'
       ? 'vite'
-      : options.bundler === 'bun' || options.bun || appOptions.bundler === 'bun'
+      : effectiveServeOpts.bundler === 'bun' || effectiveServeOpts.bun || appOptions.bundler === 'bun'
         ? 'bun'
         : undefined;
 
@@ -530,12 +580,12 @@ export async function* serveFederation(options = {}, context = {}) {
   };
 
   const serveOpts = {
-    ...options,
+    ...effectiveServeOpts,
     headers: {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
       'Access-Control-Allow-Headers': '*',
-      ...(options.headers || {}),
+      ...(effectiveServeOpts.headers || {}),
     },
   };
 

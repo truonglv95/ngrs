@@ -252,9 +252,9 @@ fn find_declaring_scope(ancestors: &[P<Node>], name: &str) -> Option<P<Node>> {
         } else if scope_node.kind() == Kind::CaseBlock {
             for &clause in scope_node.as_case_block().clauses().nodes() {
                 let stmts = match clause.kind() {
-                    Kind::CaseClause | Kind::DefaultClause => {
-                        clause.as_case_or_default_clause().statements().nodes()
-                    }
+                    Kind::CaseClause | Kind::DefaultClause => clause
+                        .case_or_default_clause_data()
+                        .map_or(&[][..], |d| d.statements().nodes()),
                     _ => &[],
                 };
                 if statements_declare_lexical_name(stmts, name) {

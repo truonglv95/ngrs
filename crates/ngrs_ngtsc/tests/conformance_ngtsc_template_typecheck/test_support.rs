@@ -3056,6 +3056,9 @@ fn transform_ts_to_js_for_sourcemap(
             }),
             content_mapper_extension_rewrites:
                 outputpaths::OutputPathsHost::content_mapper_extension_rewrites(program),
+            content_mapper_extension_for_file_name: Some(Rc::new(move |file_name| {
+                program.content_mapper_extension_for_file_name(file_name)
+            })),
             use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
         };
 

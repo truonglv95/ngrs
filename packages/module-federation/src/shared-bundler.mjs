@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { prepareBundlerTsconfig } from '@ngrs/vite';
 
 const localRequire = createRequire(import.meta.url);
 const {
@@ -324,19 +325,23 @@ export async function bundleWorkspaceLibrary({
   }
 
   const rd = rolldownMod || (await loadRolldown(workspaceRoot));
+  const bundlerTsconfig =
+    meta.tsconfigPath && fs.existsSync(meta.tsconfigPath)
+      ? prepareBundlerTsconfig(meta.tsconfigPath)
+      : undefined;
   let bundle = null;
   try {
     bundle = await rd.rolldown({
       cwd: workspaceRoot,
       input: meta.entryPath,
       platform: 'browser',
+      tsconfig: bundlerTsconfig ?? false,
       external: otherSharedSet.size > 0 ? (id) => otherSharedSet.has(id) : undefined,
       onLog(level, log, defaultHandler) {
         if (level === 'error') defaultHandler(level, log);
       },
       resolve: {
-        tsconfigFilename:
-          meta.tsconfigPath && fs.existsSync(meta.tsconfigPath) ? meta.tsconfigPath : undefined,
+        tsconfigFilename: bundlerTsconfig,
         conditionNames: ['es2022', 'es2015', 'module', 'import', 'browser', modeEnv, 'default'],
         mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
       },

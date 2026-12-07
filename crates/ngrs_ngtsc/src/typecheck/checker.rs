@@ -1890,7 +1890,8 @@ where
                 crate::worker_pool().install(|| {
                     rayon::join(
                         || {
-                            tc_program.for_each_checker_group(&tc_sfs, |checker, idx, _| {
+                            let group_ctx = TsCompilerContext::default();
+                            tc_program.for_each_checker_group(&group_ctx, &tc_sfs, |checker, idx, _| {
                                 tsrs_ast::use_id_blocks();
                                 let sf = files[idx];
                                 let checker_addr = std::ptr::from_ref(checker) as usize;
@@ -2088,7 +2089,8 @@ where
             crate::worker_pool().install(|| {
                 let (_, vals) = rayon::join(
                     || {
-                        tc_program.for_each_checker_group(&group_anchors, |checker, idx, _| {
+                        let group_ctx = TsCompilerContext::default();
+                        tc_program.for_each_checker_group(&group_ctx, &group_anchors, |checker, idx, _| {
                             tsrs_ast::use_id_blocks();
                             let orig_sf = files[idx];
                             let tc_sf = tc_sfs[idx];

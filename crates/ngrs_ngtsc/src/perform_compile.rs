@@ -708,6 +708,65 @@ fn normalize_legacy_ts5_base_url_and_paths(
         }
     }
 
+    // Legacy TypeScript 5 parity: when `typeRoots` (e.g. `["node_modules/@types"]`) AND `types`
+    // (e.g. `["@angular/localize"]`, `["vitest/globals"]`) are both explicitly configured, TS 5
+    // falls back to resolving non-`@types/*` entries from `node_modules/<pkg>`, whereas TS 7
+    // strictly searches only `typeRoots` (`TS2688`). Because `types` is explicitly `Some(...)`,
+    // appending enclosing `node_modules` directories after `typeRoots` only resolves the explicitly
+    // requested `types` entries without auto-scanning all packages in `node_modules`.
+    if let (Some(roots), Some(types)) = (&mut ts_options.type_roots, &ts_options.types)
+        && !types.is_empty()
+    {
+        let mut extra_at_types_roots: Vec<String> = Vec::new();
+        let mut extra_nm_roots: Vec<String> = Vec::new();
+        for root in roots.iter() {
+            let norm = root.replace('\\', "/");
+            let trimmed = norm.trim_end_matches('/');
+            if let Some(parent_nm) = trimmed.strip_suffix("/@types")
+                && !parent_nm.is_empty()
+                && !roots
+                    .iter()
+                    .any(|r| r.replace('\\', "/").trim_end_matches('/') == parent_nm)
+                && !extra_nm_roots.iter().any(|r| r == parent_nm)
+            {
+                extra_nm_roots.push(parent_nm.to_owned());
+            }
+        }
+        let mut cur = AbsoluteFsPath::new_unchecked(default_base_path.to_owned());
+        loop {
+            let cand_at_types = fs.resolve(&[cur.as_str(), "node_modules/@types"]);
+            let cand_at_norm = cand_at_types.as_str().replace('\\', "/");
+            let cand_at_trimmed = cand_at_norm.trim_end_matches('/');
+            if fs.exists(&cand_at_types)
+                && !roots
+                    .iter()
+                    .any(|r| r.replace('\\', "/").trim_end_matches('/') == cand_at_trimmed)
+                && !extra_at_types_roots.iter().any(|r| r == cand_at_trimmed)
+            {
+                extra_at_types_roots.push(cand_at_trimmed.to_owned());
+            }
+
+            let cand_nm = fs.resolve(&[cur.as_str(), "node_modules"]);
+            let cand_norm = cand_nm.as_str().replace('\\', "/");
+            let cand_trimmed = cand_norm.trim_end_matches('/');
+            if fs.exists(&cand_nm)
+                && !roots
+                    .iter()
+                    .any(|r| r.replace('\\', "/").trim_end_matches('/') == cand_trimmed)
+                && !extra_nm_roots.iter().any(|r| r == cand_trimmed)
+            {
+                extra_nm_roots.push(cand_trimmed.to_owned());
+            }
+            let parent = fs.dirname_str(cur.as_str());
+            if parent.is_empty() || parent == cur.as_str() {
+                break;
+            }
+            cur = AbsoluteFsPath::new_unchecked(parent);
+        }
+        roots.extend(extra_at_types_roots);
+        roots.extend(extra_nm_roots);
+    }
+
     errors.retain(|d| {
         if matches!(d.code, 5090 | 5101 | 5102 | 5103 | 5107 | 5108) {
             return false;

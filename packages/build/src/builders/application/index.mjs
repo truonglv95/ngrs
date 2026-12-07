@@ -4,7 +4,7 @@ import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { formatEsbuildDiagnostics } from '@ngrs/vite';
+import { formatEsbuildDiagnostics, prepareBundlerTsconfig } from '@ngrs/vite';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
 import { applyI18nLocalizeBuilds } from '../../i18n-localize.mjs';
@@ -29,6 +29,7 @@ import {
   withProgress,
 } from '../../stats-table.mjs';
 import {
+  interpolateNxTokens,
   isSubDirectory,
   loadWorkspace,
   normalizeApplicationOptions,
@@ -1474,12 +1475,16 @@ async function executeDirectRolldownBrowserBuild({
   const modeEnv = appOptions.optimization.scripts ? 'production' : 'development';
   const defaultConditions = ['es2022', 'es2015', 'module', 'import', 'browser', modeEnv, 'default'];
 
+  const bundlerTsconfig = fs.existsSync(resolvedTsconfig)
+    ? prepareBundlerTsconfig(resolvedTsconfig)
+    : undefined;
   let bundle = null;
   try {
     bundle = await rolldownMod.rolldown({
       cwd: appOptions.workspaceRoot,
       input: entryInputs,
       platform: 'browser',
+      tsconfig: bundlerTsconfig ?? false,
       external: externalPatterns.length > 0 ? externalPatterns : undefined,
       moduleTypes: DIRECT_STATIC_ASSET_MODULE_TYPES,
       onLog(level, log, defaultHandler) {
@@ -1489,7 +1494,7 @@ async function executeDirectRolldownBrowserBuild({
       },
       resolve: {
         symlinks: !appOptions.preserveSymlinks,
-        tsconfigFilename: fs.existsSync(resolvedTsconfig) ? resolvedTsconfig : undefined,
+        tsconfigFilename: bundlerTsconfig,
         alias: hasAliasEntries ? aliasRecord : undefined,
         conditionNames: appOptions.conditions?.length ? appOptions.conditions : defaultConditions,
         mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
@@ -2754,14 +2759,26 @@ export async function executeApplicationBuild(
  * `@ngrs/build:browser-esbuild`, `@ngrs/build:browser`).
  */
 export async function* buildApplication(options = {}, context = {}, extensions) {
-  const workspaceRoot = context?.workspaceRoot || options?.workspaceRoot || process.cwd();
-  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose));
+  const workspaceRoot = path.resolve(
+    context?.workspaceRoot || context?.root || options?.workspaceRoot || process.cwd(),
+  );
+  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose ?? context?.isVerbose));
 
-  let projectName = context?.target?.project || options?.project;
+  let projectName = context?.target?.project || context?.projectName || options?.project;
   let projectMetadata = {};
   let loadedWorkspace = null;
 
-  if (context?.getProjectMetadata && projectName) {
+  if (context?.projectsConfigurations?.projects) {
+    loadedWorkspace = {
+      version: context.projectsConfigurations.version ?? 2,
+      defaultProject: context.nxJsonConfiguration?.defaultProject,
+      projects: context.projectsConfigurations.projects,
+      nxJson: context.nxJsonConfiguration,
+      _workspaceRoot: workspaceRoot,
+    };
+    projectName = resolveProjectName(loadedWorkspace, projectName);
+    projectMetadata = loadedWorkspace.projects[projectName] || {};
+  } else if (context?.getProjectMetadata && projectName) {
     projectMetadata = await context.getProjectMetadata(projectName);
   } else {
     try {
@@ -2777,11 +2794,12 @@ export async function* buildApplication(options = {}, context = {}, extensions) 
   let effectiveOptions = { ...(options || {}) };
   delete effectiveOptions.workspaceRoot;
   delete effectiveOptions.project;
-  const requestedConfig = context?.target?.configuration || effectiveOptions.configuration;
+  const requestedConfig =
+    context?.target?.configuration || context?.configurationName || effectiveOptions.configuration;
   delete effectiveOptions.configuration;
 
   if (!effectiveOptions.tsConfig) {
-    const targetName = context?.target?.target || 'build';
+    const targetName = context?.target?.target || context?.targetName || 'build';
     const targetSpec = {
       project: projectName,
       target: targetName,
@@ -2811,6 +2829,12 @@ export async function* buildApplication(options = {}, context = {}, extensions) 
       }
     }
   }
+
+  effectiveOptions = interpolateNxTokens(effectiveOptions, {
+    projectRoot: projectMetadata.root ?? '',
+    projectName,
+    workspaceRoot,
+  });
 
   const normalized = normalizeApplicationOptions(
     effectiveOptions,

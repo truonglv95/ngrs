@@ -244,6 +244,7 @@ pub fn emit_program_with_before_transformers<F>(
                     emit_resolver: Some(resolver),
                     get_emit_module_format_of_file: Rc::new(move |_| module_kind),
                     content_mapper_extension_rewrites: Vec::new(),
+                    content_mapper_extension_for_file_name: None,
                     use_case_sensitive_file_names: host.use_case_sensitive_file_names(),
                 };
 

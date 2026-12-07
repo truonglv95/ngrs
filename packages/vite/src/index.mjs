@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as viteNamespace from 'vite';
@@ -340,6 +341,227 @@ const IGNORED_BASEURL_DIRS = new Set([
   'e2e',
 ]);
 
+const DTS_PATH_RE = /\.d\.[cm]?ts$/i;
+
+function isDtsOnlyRuntimeTarget(absTarget) {
+  if (DTS_PATH_RE.test(absTarget)) {
+    return true;
+  }
+  if (absTarget.includes('*')) {
+    return false;
+  }
+  // Reject extensionless targets that only exist as `.d.ts` on disk (no `.ts`/`.js`/`.mjs` counterpart)
+  const runtimeExts = ['', '.ts', '.tsx', '.mts', '.mjs', '.js', '.cjs'];
+  for (const ext of runtimeExts) {
+    const cand = ext ? `${absTarget}${ext}` : absTarget;
+    try {
+      if (!DTS_PATH_RE.test(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return false;
+      }
+    } catch {}
+  }
+  for (const dtsExt of ['.d.ts', '.d.mts', '.d.cts']) {
+    try {
+      if (fs.existsSync(`${absTarget}${dtsExt}`) && fs.statSync(`${absTarget}${dtsExt}`).isFile()) {
+        return true;
+      }
+    } catch {}
+  }
+  // Reject `node_modules/<pkg>/<subpath>` directory targets that have neither `package.json` nor `index.{js,mjs,ts}`
+  // so modern APF `exports`-only subpaths (like `ngx-bootstrap/datepicker`) fall through to `package.json` `exports`.
+  const posixTarget = toPosixPath(absTarget);
+  if (posixTarget.includes('/node_modules/')) {
+    try {
+      if (fs.existsSync(absTarget) && fs.statSync(absTarget).isDirectory()) {
+        if (!fs.existsSync(path.join(absTarget, 'package.json'))) {
+          const hasIdx = ['index.mjs', 'index.js', 'index.cjs', 'index.ts', 'index.mts'].some((idx) =>
+            fs.existsSync(path.join(absTarget, idx)),
+          );
+          if (!hasIdx) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+  }
+  return false;
+}
+
+/** @type {Map<string, { sig: string, outPath: string }>} */
+const bundlerTsconfigCache = new Map();
+
+/**
+ * Returns a Rolldown/bundler-safe `tsconfig.json` path for `tsconfigFile`.
+ *
+ * Legacy enterprise `tsconfig.base.json` files (authored for `moduleResolution: "node"`) often map
+ * npm secondary entry points (`@angular/common/http`, `@angular/core/rxjs-interop`,
+ * `ngx-bootstrap/datepicker`, `@ng-bootstrap/ng-bootstrap/*`) in `compilerOptions.paths` directly
+ * to `.d.ts` files inside `node_modules`. Passing such a `tsconfig` directly to Rolldown's
+ * `oxc_resolver` causes runtime JS imports to resolve to `.d.ts` declaration files instead of the
+ * package's runtime `fesm2022/*.mjs` exports.
+ *
+ * When no `.d.ts` `paths` targets exist in the `extends` chain, returns `absTsconfig` unchanged.
+ * Otherwise, writes a deterministic flattened `tsconfig` in `os.tmpdir()` with `.d.ts`-only `paths`
+ * targets stripped while keeping all workspace library `.ts` `paths` mappings intact.
+ *
+ * @param {string | undefined | null} tsconfigFile
+ * @returns {string | undefined}
+ */
+export function prepareBundlerTsconfig(tsconfigFile) {
+  if (!tsconfigFile) return undefined;
+  const absRoot = path.resolve(tsconfigFile);
+  if (!fs.existsSync(absRoot)) return undefined;
+
+  /** @type {Array<{ file: string, dir: string, mtimeMs: number, size: number, compilerOptions: Record<string, any> }>} */
+  const chain = [];
+  const visited = new Set();
+
+  const collectChain = (cfgPath) => {
+    const abs = path.resolve(cfgPath);
+    if (visited.has(abs) || !fs.existsSync(abs)) return;
+    visited.add(abs);
+    let st;
+    let parsed;
+    try {
+      st = fs.statSync(abs);
+      const rawText = fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '');
+      parsed = JSON.parse(stripJsoncForTsconfig(rawText));
+    } catch {
+      return;
+    }
+    if (parsed?.extends) {
+      const extList = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
+      for (const ext of extList) {
+        if (typeof ext !== 'string') continue;
+        const extCand = resolveExtendedTsconfigPath(abs, ext);
+        if (extCand) {
+          collectChain(extCand);
+        }
+      }
+    }
+    chain.push({
+      file: abs,
+      dir: path.dirname(abs),
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      compilerOptions:
+        parsed?.compilerOptions && typeof parsed.compilerOptions === 'object'
+          ? parsed.compilerOptions
+          : {},
+    });
+  };
+
+  collectChain(absRoot);
+  if (chain.length === 0) return absRoot;
+
+  const sig = chain.map((c) => `${c.file}:${c.mtimeMs}:${c.size}`).join('|');
+  const cached = bundlerTsconfigCache.get(absRoot);
+  if (cached && cached.sig === sig && (cached.outPath === absRoot || fs.existsSync(cached.outPath))) {
+    return cached.outPath;
+  }
+
+  // Merge `compilerOptions` from base -> leaf following TypeScript `extends` semantics
+  const mergedOpts = {};
+  let effectiveBaseDir = chain[chain.length - 1].dir;
+  let pathsOwnerBaseDir = null;
+  let effectiveRawPaths = null;
+
+  for (const item of chain) {
+    const opts = item.compilerOptions;
+    for (const [k, v] of Object.entries(opts)) {
+      if (k === 'baseUrl' || k === 'paths' || k === 'outDir' || k === 'rootDir' || k === 'rootDirs' || k === 'typeRoots') {
+        continue;
+      }
+      mergedOpts[k] = v;
+    }
+    if (typeof opts.baseUrl === 'string' && opts.baseUrl.length > 0) {
+      effectiveBaseDir = path.resolve(item.dir, opts.baseUrl);
+    }
+    if (opts.paths && typeof opts.paths === 'object') {
+      effectiveRawPaths = opts.paths;
+      pathsOwnerBaseDir =
+        typeof opts.baseUrl === 'string' && opts.baseUrl.length > 0
+          ? path.resolve(item.dir, opts.baseUrl)
+          : effectiveBaseDir || item.dir;
+    }
+  }
+
+  if (!effectiveRawPaths) {
+    bundlerTsconfigCache.set(absRoot, { sig, outPath: absRoot });
+    return absRoot;
+  }
+
+  const pathsBase = pathsOwnerBaseDir || effectiveBaseDir;
+  const sanitizedPaths = {};
+  let strippedAny = false;
+
+  for (const [pattern, rawTargets] of Object.entries(effectiveRawPaths)) {
+    if (!Array.isArray(rawTargets)) continue;
+    const keptTargets = [];
+    for (const rawTarget of rawTargets) {
+      if (typeof rawTarget !== 'string') continue;
+      const expanded = rawTarget.replace(/\$\{configDir\}/g, chain[chain.length - 1].dir);
+      const absTarget = path.resolve(pathsBase, expanded);
+      if (isDtsOnlyRuntimeTarget(absTarget)) {
+        strippedAny = true;
+        continue;
+      }
+      let rel = toPosixPath(path.relative(effectiveBaseDir, absTarget));
+      if (!rel.startsWith('.') && !path.isAbsolute(rel)) {
+        rel = `./${rel}`;
+      }
+      keptTargets.push(rel);
+    }
+    if (keptTargets.length > 0) {
+      sanitizedPaths[pattern] = keptTargets;
+    } else if (rawTargets.length > 0) {
+      strippedAny = true;
+    }
+  }
+
+  if (!strippedAny) {
+    bundlerTsconfigCache.set(absRoot, { sig, outPath: absRoot });
+    return absRoot;
+  }
+
+  const rawModRes = String(mergedOpts.moduleResolution || '').toLowerCase();
+  if (!rawModRes || rawModRes === 'node' || rawModRes === 'node10' || rawModRes === 'classic') {
+    mergedOpts.moduleResolution = 'bundler';
+  }
+
+  const sanitizedJson = JSON.stringify(
+    {
+      compilerOptions: {
+        ...mergedOpts,
+        baseUrl: toPosixPath(effectiveBaseDir),
+        paths: sanitizedPaths,
+      },
+    },
+    null,
+    2,
+  );
+
+  const hash = crypto
+    .createHash('sha1')
+    .update(absRoot)
+    .update('\0')
+    .update(sanitizedJson)
+    .digest('hex')
+    .slice(0, 16);
+  const outDir = path.join(os.tmpdir(), 'ngrs-bundler-tsconfig');
+  const outPath = path.join(outDir, `tsconfig-${hash}.json`);
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    if (!fs.existsSync(outPath)) {
+      fs.writeFileSync(outPath, sanitizedJson, 'utf8');
+    }
+    bundlerTsconfigCache.set(absRoot, { sig, outPath });
+    return outPath;
+  } catch {
+    return absRoot;
+  }
+}
+
 function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
   const absFile = path.resolve(tsconfigFile);
   if (visited.has(absFile) || !fs.existsSync(absFile)) {
@@ -382,6 +604,11 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
   if (rawPaths && typeof rawPaths === 'object') {
     for (const [pattern, targets] of Object.entries(rawPaths)) {
       if (!Array.isArray(targets) || targets.length === 0) continue;
+      const resolvedTargets = targets
+        .filter((t) => typeof t === 'string')
+        .map((t) => path.resolve(baseDir, t.replace(/\$\{configDir\}/g, configDir)))
+        .filter((absTarget) => !isDtsOnlyRuntimeTarget(absTarget));
+      if (resolvedTargets.length === 0) continue;
       const starIdx = pattern.indexOf('*');
       ownPaths.push({
         pattern,
@@ -389,9 +616,7 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
         isBaseUrlFallback: false,
         prefix: starIdx === -1 ? pattern : pattern.slice(0, starIdx),
         suffix: starIdx === -1 ? '' : pattern.slice(starIdx + 1),
-        targets: targets
-          .filter((t) => typeof t === 'string')
-          .map((t) => path.resolve(baseDir, t.replace(/\$\{configDir\}/g, configDir))),
+        targets: resolvedTargets,
       });
     }
   }
@@ -429,10 +654,13 @@ function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
 }
 
 function resolveCandidateModuleTarget(absCandidate) {
+  if (DTS_PATH_RE.test(absCandidate)) {
+    return null;
+  }
   const fileExts = ['', '.ts', '.tsx', '.mts', '.mjs', '.js'];
   for (const ext of fileExts) {
     const withExt = ext ? `${absCandidate}${ext}` : absCandidate;
-    if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
+    if (!DTS_PATH_RE.test(withExt) && fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
       return toPosixPath(withExt);
     }
   }

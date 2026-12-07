@@ -167,8 +167,9 @@ impl ReflectionBackend for ParallelProgramBackend {
     }
 }
 
-/// Cached zero-checker module export resolution entry: `(decl_node, has_runtime_value_decl)`.
-type CachedModuleExport = Option<(P<Node>, bool)>;
+/// Cached zero-checker module export resolution entry:
+/// `(decl_node, has_runtime_value_decl, via_external_dts_module)`.
+type CachedModuleExport = Option<(P<Node>, bool, Option<String>)>;
 
 /// Multi-thread-safe view of a [`Program`]-backed [`TypeScriptReflectionHost`].
 pub type ParallelProgramReflectionHost = TypeScriptReflectionHost<'static, ParallelProgramBackend>;
@@ -393,8 +394,8 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
             return None;
         }
         let cache_key = (target_sf, exported_name.to_owned());
-        if let Some(&cached) = self.module_export_cache.read().unwrap().get(&cache_key) {
-            return cached;
+        if let Some(cached) = self.module_export_cache.read().unwrap().get(&cache_key) {
+            return cached.clone();
         }
 
         if target_sf.statements().nodes().iter().any(|&s| {
@@ -419,7 +420,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                                 !tsrs_ast::is_shorthand_property_assignment(d)
                                     && !tsrs_ast::is_export_specifier(d)
                             });
-                        resolved_out = decl_opt.map(|d| (d, has_val));
+                        resolved_out = decl_opt.map(|d| (d, has_val, None));
                     }
                 } else if exp_sym.declarations().len() == 1
                     && tsrs_ast::is_export_specifier(exp_sym.declarations()[0])
@@ -444,12 +445,27 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                                 && res.is_resolved()
                                 && let Some(sub_sf) = program.get_source_file(res.resolved_file_name)
                             {
-                                resolved_out = self.resolve_module_export_zero_checker(
-                                    program,
-                                    sub_sf,
-                                    orig_name,
-                                    depth + 1,
-                                );
+                                let spec_text = mod_spec.text();
+                                let crossed_ext = !target_sf.is_declaration_file()
+                                    && sub_sf.is_declaration_file()
+                                    && !spec_text.is_empty()
+                                    && !spec_text.starts_with('.')
+                                    && !spec_text.starts_with('/')
+                                    && sub_sf.file_name().replace('\\', "/").contains("/node_modules/");
+                                resolved_out = self
+                                    .resolve_module_export_zero_checker(
+                                        program,
+                                        sub_sf,
+                                        orig_name,
+                                        depth + 1,
+                                    )
+                                    .map(|(d, hv, deeper)| {
+                                        (
+                                            d,
+                                            hv,
+                                            deeper.or_else(|| crossed_ext.then(|| spec_text.to_owned())),
+                                        )
+                                    });
                             }
                         } else if let Some(local_sym) =
                             target_sf.locals().and_then(|loc| (*loc).get(orig_name))
@@ -464,7 +480,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                                             !tsrs_ast::is_shorthand_property_assignment(d)
                                                 && !tsrs_ast::is_export_specifier(d)
                                         });
-                                    resolved_out = decl_opt.map(|d| (d, has_val));
+                                    resolved_out = decl_opt.map(|d| (d, has_val, None));
                                 }
                             } else if local_sym.declarations().len() == 1
                                 && tsrs_ast::is_import_specifier(local_sym.declarations()[0])
@@ -497,12 +513,32 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                                         && let Some(sub_sf) =
                                             program.get_source_file(res.resolved_file_name)
                                     {
-                                        resolved_out = self.resolve_module_export_zero_checker(
-                                            program,
-                                            sub_sf,
-                                            imp_orig,
-                                            depth + 1,
-                                        );
+                                        let spec_text = mod_spec.text();
+                                        let crossed_ext = !target_sf.is_declaration_file()
+                                            && sub_sf.is_declaration_file()
+                                            && !spec_text.is_empty()
+                                            && !spec_text.starts_with('.')
+                                            && !spec_text.starts_with('/')
+                                            && sub_sf
+                                                .file_name()
+                                                .replace('\\', "/")
+                                                .contains("/node_modules/");
+                                        resolved_out = self
+                                            .resolve_module_export_zero_checker(
+                                                program,
+                                                sub_sf,
+                                                imp_orig,
+                                                depth + 1,
+                                            )
+                                            .map(|(d, hv, deeper)| {
+                                                (
+                                                    d,
+                                                    hv,
+                                                    deeper.or_else(|| {
+                                                        crossed_ext.then(|| spec_text.to_owned())
+                                                    }),
+                                                )
+                                            });
                                     }
                                 }
                             }
@@ -526,14 +562,25 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                             program.get_resolved_module_from_module_specifier(prog_target, mod_spec)
                         && res.is_resolved()
                         && let Some(sub_sf) = program.get_source_file(res.resolved_file_name)
-                        && let Some(found) = self.resolve_module_export_zero_checker(
+                        && let Some((d, hv, deeper)) = self.resolve_module_export_zero_checker(
                             program,
                             sub_sf,
                             exported_name,
                             depth + 1,
                         )
                     {
-                        resolved_out = Some(found);
+                        let spec_text = mod_spec.text();
+                        let crossed_ext = !target_sf.is_declaration_file()
+                            && sub_sf.is_declaration_file()
+                            && !spec_text.is_empty()
+                            && !spec_text.starts_with('.')
+                            && !spec_text.starts_with('/')
+                            && sub_sf.file_name().replace('\\', "/").contains("/node_modules/");
+                        resolved_out = Some((
+                            d,
+                            hv,
+                            deeper.or_else(|| crossed_ext.then(|| spec_text.to_owned())),
+                        ));
                         break;
                     }
                 }
@@ -544,7 +591,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
             self.module_export_cache
                 .write()
                 .unwrap()
-                .insert(cache_key, resolved_out);
+                .insert(cache_key, resolved_out.clone());
         }
         resolved_out
     }
@@ -618,16 +665,23 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
             return None;
         }
         let target_sf = program.get_source_file(resolved.resolved_file_name)?;
-        let (decl_node, _) =
+        let (decl_node, _, via_ext_mod) =
             self.resolve_module_export_zero_checker(program, target_sf, &exported_name, 0)?;
         let imp = Import {
             name: exported_name,
             from: mod_spec.text().to_owned(),
             node: import_decl,
         };
+        let via_module = if !target_sf.is_declaration_file()
+            && let Some(ext_pkg) = via_ext_mod
+        {
+            Some(ViaModule::Module(ext_pkg))
+        } else {
+            compute_via_module(decl_node, Some(id), Some(&imp))
+        };
         Some(Declaration {
             node: decl_node,
-            via_module: compute_via_module(decl_node, Some(id), Some(&imp)),
+            via_module,
             identity: None,
         })
     }
@@ -712,7 +766,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                         if resolved.is_resolved()
                             && let Some(target_sf) =
                                 program.get_source_file(resolved.resolved_file_name)
-                            && let Some((val_decl, true)) = self.resolve_module_export_zero_checker(
+                            && let Some((val_decl, true, _)) = self.resolve_module_export_zero_checker(
                                 program,
                                 target_sf,
                                 exported_name,
@@ -761,7 +815,7 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                         if resolved.is_resolved()
                             && let Some(target_sf) =
                                 program.get_source_file(resolved.resolved_file_name)
-                            && let Some((val_decl, true)) = self.resolve_module_export_zero_checker(
+                            && let Some((val_decl, true, _)) = self.resolve_module_export_zero_checker(
                                 program,
                                 target_sf,
                                 right.text(),
@@ -1489,14 +1543,14 @@ impl<B: ReflectionBackend> ReflectionHost for TypeScriptReflectionHost<'_, B> {
                     let mut all_ok = true;
                     for export_symbol in exports_table.values() {
                         let name = export_symbol.name();
-                        if let Some((decl_node, _)) =
+                        if let Some((decl_node, _, via_ext_mod)) =
                             self.resolve_module_export_zero_checker(program, sf, name, 0)
                         {
                             fast_map.insert(
                                 name.to_string(),
                                 Declaration {
                                     node: decl_node,
-                                    via_module: None,
+                                    via_module: via_ext_mod.map(ViaModule::Module),
                                     identity: None,
                                 },
                             );
@@ -1969,9 +2023,30 @@ fn compute_via_module(
         }
     }
 
-    import_info
-        .filter(|imp| !imp.from.is_empty() && !imp.from.starts_with('.'))
-        .map(|imp| ViaModule::Module(imp.from.clone()))
+    if let Some(imp) = import_info {
+        if !imp.from.is_empty() && !imp.from.starts_with('.') {
+            return Some(ViaModule::Module(imp.from.clone()));
+        }
+        if imp.from.starts_with('.')
+            && let Some(decl_sf) = tsrs_ast::get_source_file_of_node(declaration)
+            && decl_sf.is_declaration_file()
+            && decl_sf.file_name().replace('\\', "/").contains("/node_modules/")
+            && original_id
+                .and_then(tsrs_ast::get_source_file_of_node)
+                .is_none_or(|orig_sf| {
+                    !orig_sf.is_declaration_file()
+                        && !orig_sf.file_name().replace('\\', "/").contains("/node_modules/")
+                })
+            && let Some(inferred_pkg) =
+                crate::imports::emitter::infer_package_specifier_from_node_modules_dts(
+                    decl_sf.file_name(),
+                )
+        {
+            return Some(ViaModule::Module(inferred_pkg));
+        }
+    }
+
+    None
 }
 
 fn syntactic_signature_count(node: P<Node>) -> usize {

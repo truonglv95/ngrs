@@ -363,7 +363,7 @@ mod tests {
             );
             let mut prog_opts = ProgramOptions::new(P::new(parsed_config), tsrs_host);
             prog_opts.single_threaded = tsrs_core::Tristate::True;
-            let program = tsrs_compiler::new_program(prog_opts);
+            let program = tsrs_compiler::new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled");
 
             let app_sf =
                 get_source_file_or_error(program, &absolute_from("/project/src/app.ts")).unwrap();

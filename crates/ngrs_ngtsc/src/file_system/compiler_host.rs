@@ -604,7 +604,7 @@ impl NgtscCompilerHost {
         let mut opts = ProgramOptions::new(config, self.tsrs_host());
         opts.single_threaded = self.options.single_threaded;
         opts.checker_regions = true;
-        tsrs_compiler::new_program(opts)
+        tsrs_compiler::new_program(&tsrs_core::Context::background(), opts).expect("background Context cannot be canceled")
     }
 
     /// Creates a single-threaded `tsrs_compiler::Program` (avoids spawning multi-hundred-MB
@@ -613,7 +613,7 @@ impl NgtscCompilerHost {
         let mut opts = ProgramOptions::new(config, self.tsrs_host());
         opts.single_threaded = tsrs_core::Tristate::True;
         opts.checker_regions = true;
-        tsrs_compiler::new_program(opts)
+        tsrs_compiler::new_program(&tsrs_core::Context::background(), opts).expect("background Context cannot be canceled")
     }
 }
 

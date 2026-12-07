@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import {
   createConsoleLogger,
   executeApplicationBuild,
+  interpolateNxTokens,
   loadWorkspace,
   normalizeApplicationOptions,
   parseTargetString,
@@ -16,6 +17,7 @@ import {
   resolveTargetOptions,
   translateLocalizedCode,
 } from '@ngrs/build';
+import { prepareBundlerTsconfig } from '@ngrs/vite';
 import {
   filterUnusedSharedDependencies,
   loadFederationConfig,
@@ -271,6 +273,9 @@ export async function bundleExposedModules({
   }
 
   const rolldownMod = await loadRolldown(appOptions.workspaceRoot);
+  const bundlerTsconfig = fs.existsSync(resolvedTsconfig)
+    ? prepareBundlerTsconfig(resolvedTsconfig)
+    : undefined;
   let bundle = null;
 
   try {
@@ -278,12 +283,13 @@ export async function bundleExposedModules({
       cwd: appOptions.workspaceRoot,
       input: inputMap,
       platform: 'browser',
+      tsconfig: bundlerTsconfig ?? false,
       external: sharedSpecSet.size > 0 ? (id) => sharedSpecSet.has(id) : undefined,
       onLog(level, log, defaultHandler) {
         if (level === 'error') defaultHandler(level, log);
       },
       resolve: {
-        tsconfigFilename: fs.existsSync(resolvedTsconfig) ? resolvedTsconfig : undefined,
+        tsconfigFilename: bundlerTsconfig,
         conditionNames: [
           'es2022',
           'es2015',
@@ -366,13 +372,26 @@ export async function bundleExposedModules({
  * Builds an Angular Native Federation Host or Remote application using `@ngrs/build` + Rolldown.
  */
 export async function buildFederation(options = {}, context = {}) {
-  const workspaceRoot = context?.workspaceRoot || options?.workspaceRoot || process.cwd();
-  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose));
+  const workspaceRoot = path.resolve(
+    context?.workspaceRoot || context?.root || options?.workspaceRoot || process.cwd(),
+  );
+  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose ?? context?.isVerbose));
 
-  const loaded = await loadWorkspace(workspaceRoot);
+  const loaded = context?.projectsConfigurations?.projects
+    ? {
+        workspaceRoot,
+        workspace: {
+          version: context.projectsConfigurations.version ?? 2,
+          defaultProject: context.nxJsonConfiguration?.defaultProject,
+          projects: context.projectsConfigurations.projects,
+          nxJson: context.nxJsonConfiguration,
+          _workspaceRoot: workspaceRoot,
+        },
+      }
+    : await loadWorkspace(workspaceRoot);
   const projectName = resolveProjectName(
     loaded.workspace,
-    context?.target?.project || options?.project,
+    context?.target?.project || context?.projectName || options?.project,
   );
   const projectMetadata = loaded.workspace.projects[projectName] || {};
 
@@ -380,8 +399,9 @@ export async function buildFederation(options = {}, context = {}) {
   if (typeof options.target === 'string' && options.target.trim()) {
     targetSpec = parseTargetString(options.target.trim(), projectName, 'build');
   } else {
-    const targetName = context?.target?.target || 'build';
-    const configuration = context?.target?.configuration || options?.configuration;
+    const targetName = context?.target?.target || context?.targetName || 'build';
+    const configuration =
+      context?.target?.configuration || context?.configurationName || options?.configuration;
     targetSpec = {
       project: projectName,
       target: targetName,
@@ -395,10 +415,18 @@ export async function buildFederation(options = {}, context = {}) {
     ? resolveTargetOptions(loaded.workspace, targetSpec, 'production')
     : {};
 
-  const rawAppOpts = {
-    ...workspaceTargetOpts,
-    ...options,
-  };
+  const mergedTargetOpts = interpolateNxTokens(
+    {
+      ...workspaceTargetOpts,
+      ...options,
+    },
+    {
+      projectRoot: targetProjectMeta.root ?? '',
+      projectName: targetSpec.project,
+      workspaceRoot: loaded.workspaceRoot,
+    },
+  );
+  const rawAppOpts = { ...mergedTargetOpts };
   delete rawAppOpts.workspaceRoot;
   delete rawAppOpts.project;
   delete rawAppOpts.configuration;
@@ -416,11 +444,12 @@ export async function buildFederation(options = {}, context = {}) {
   const { config: fedConfig } = await loadFederationConfig(
     loaded.workspaceRoot,
     appOptions.projectRoot,
-    options.federationConfig,
+    mergedTargetOpts.federationConfig,
   );
   let sharedMap = resolveSharedDependencies(fedConfig, {
     workspaceRoot: loaded.workspaceRoot,
     projectRoot: appOptions.projectRoot,
+    tsconfigPath: appOptions.tsconfigPath,
   });
   if (fedConfig.features?.ignoreUnusedDeps) {
     sharedMap = filterUnusedSharedDependencies(

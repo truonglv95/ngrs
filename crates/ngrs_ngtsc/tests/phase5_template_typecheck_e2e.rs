@@ -846,7 +846,7 @@ export class ProfileHeaderComponent {
     ));
     let mut prog_opts = ProgramOptions::new(cmd, ts_host);
     prog_opts.single_threaded = Tristate::True;
-    let raw_program = new_program(prog_opts);
+    let raw_program = new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled");
 
     let app_sf = raw_program
         .get_source_file("/src/app.ts")

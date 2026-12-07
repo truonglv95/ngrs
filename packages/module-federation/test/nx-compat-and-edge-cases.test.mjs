@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  discoverTsconfigSharedMappings,
   loadFederationConfig,
   resolveSharedDependencies,
   shareAll,
@@ -841,6 +842,568 @@ runInInjectionContext(ref.injector, () => { takeUntilDestroyed(); });
     const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular/cache'));
     assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildFederation honors direct Nx ExecutorContext (targetName: build-mf-ngrs, {projectRoot} tokens) and ignores node_modules .d.ts paths overrides in tsconfig.base.json under shareAll + sharedMappings', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-nx-dts-paths-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/common/types'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/common/fesm2022'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'libs/shared-ui/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'apps/approval-log-remote-app/src'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({
+        name: 'nx-mf-dts-repo',
+        private: true,
+        dependencies: {
+          '@angular/core': '21.2.0',
+          '@angular/common': '21.2.0',
+        },
+      }),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.2.0',
+        typings: './index.d.ts',
+        module: './index.mjs',
+        exports: { '.': { types: './index.d.ts', default: './index.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(opts: any): ClassDecorator;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export function ɵɵdefineComponent(def) { return def; }
+export function ɵsetClassMetadata() {}
+export function ɵsetClassDebugInfo() {}
+export function ɵɵdomElementStart() {}
+export function ɵɵdomElementEnd() {}
+export function ɵɵelementStart() {}
+export function ɵɵelementEnd() {}
+export function ɵɵtext() {}
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/package.json'),
+      JSON.stringify({
+        name: '@angular/common',
+        version: '21.2.0',
+        exports: {
+          '.': { types: './types/common.d.ts', default: './fesm2022/common.mjs' },
+          './http': { types: './types/http.d.ts', default: './fesm2022/http.mjs' },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/_module-chunk.d.ts'),
+      `export declare class HttpHeaders {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/common.d.ts'),
+      `export declare class CommonModule {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/http.d.ts'),
+      `import { HttpHeaders } from './_module-chunk.js';
+export declare class HttpClient { headers: HttpHeaders; }
+export { HttpHeaders };
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/fesm2022/common.mjs'),
+      `export class CommonModule {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/fesm2022/http.mjs'),
+      `export class HttpHeaders {}
+export class HttpClient { constructor() { this.headers = new HttpHeaders(); } }
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'libs/shared-ui/src/index.ts'),
+      `export const SHARED_UI_TAG = 'approval-ui-v1';\n`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/src/index.html'),
+      `<!doctype html><html><body><app-remote></app-remote></body></html>\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/src/remote-entry.ts'),
+      `import { Component } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { SHARED_UI_TAG } from '@tcb/shared-ui';
+
+@Component({
+  selector: 'app-remote',
+  standalone: true,
+  template: \`<div>Remote</div>\`,
+})
+export class RemoteEntryComponent {
+  http = new HttpClient();
+  tag = SHARED_UI_TAG;
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/src/main.ts'),
+      `import { RemoteEntryComponent } from './remote-entry';
+export const booted = new RemoteEntryComponent();
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.base.json'),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            baseUrl: '.',
+            target: 'ES2022',
+            module: 'ES2022',
+            moduleResolution: 'node',
+            experimentalDecorators: true,
+            paths: {
+              '@angular/common/http': ['node_modules/@angular/common/types/http.d.ts'],
+              '@tcb/shared-ui': ['libs/shared-ui/src/index.ts'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/tsconfig.app.json'),
+      JSON.stringify(
+        {
+          extends: '../../tsconfig.base.json',
+          files: ['src/main.ts', 'src/remote-entry.ts'],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const fedConfigModUrl = path.resolve(PKG_DIR, 'src/index.mjs').replace(/\\/g, '/');
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/federation.config.mjs'),
+      `import { withNativeFederation, shareAll } from '${fedConfigModUrl}';
+export default withNativeFederation({
+  name: 'approval-log-remote-app',
+  exposes: {
+    './Module': './apps/approval-log-remote-app/src/remote-entry.ts',
+  },
+  shared: {
+    ...shareAll({ singleton: true, strictVersion: true, requiredVersion: 'auto' }),
+  },
+  sharedMappings: true,
+});
+`,
+      'utf8',
+    );
+
+    // Confirm `resolveSharedDependencies` treats `@angular/common/http` as an npm package (NOT a `.d.ts` workspace lib)
+    // while discovering `@tcb/shared-ui` as a genuine workspace library!
+    const sharedMap = resolveSharedDependencies(
+      withNativeFederation({
+        shared: shareAll(),
+        sharedMappings: true,
+      }),
+      {
+        workspaceRoot: tmpDir,
+        projectRoot: path.join(tmpDir, 'apps/approval-log-remote-app'),
+        tsconfigPath: path.join(tmpDir, 'apps/approval-log-remote-app/tsconfig.app.json'),
+      },
+    );
+    assert.equal(Boolean(sharedMap['@angular/common/http']?.isWorkspaceLib), false);
+    assert.equal(Boolean(sharedMap['@tcb/shared-ui']?.isWorkspaceLib), true);
+
+    const nxContext = {
+      root: tmpDir,
+      projectName: 'approval-log-remote-app',
+      targetName: 'build-mf-ngrs',
+      projectsConfigurations: {
+        version: 2,
+        projects: {
+          'approval-log-remote-app': {
+            root: 'apps/approval-log-remote-app',
+            sourceRoot: 'apps/approval-log-remote-app/src',
+            projectType: 'application',
+            targets: {
+              build: {
+                executor: '@nx/angular:webpack-browser',
+                options: { tsConfig: 'apps/approval-log-remote-app/INVALID.json' },
+              },
+              'build-mf-ngrs': {
+                executor: '@ngrs/module-federation:build',
+                options: {
+                  browser: '{projectRoot}/src/main.ts',
+                  index: '{projectRoot}/src/index.html',
+                  tsConfig: '{projectRoot}/tsconfig.app.json',
+                  outputPath: 'dist/{projectName}',
+                  federationConfig: '{projectRoot}/federation.config.mjs',
+                  optimization: false,
+                  progress: false,
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const res = await buildFederation({}, nxContext);
+    assert.equal(res.success, true, `buildFederation failed: ${JSON.stringify(res.errors)}`);
+
+    const remoteEntryRaw = await fs.readFile(
+      path.join(tmpDir, 'dist/approval-log-remote-app/browser/remoteEntry.json'),
+      'utf8',
+    );
+    const remoteEntry = JSON.parse(remoteEntryRaw);
+    assert.equal(remoteEntry.name, 'approval-log-remote-app');
+    assert.ok(remoteEntry.exposes.some((e) => e.key === './Module'));
+    assert.ok(remoteEntry.shared.some((s) => s.packageName === '@angular/common/http'));
+    assert.ok(remoteEntry.shared.some((s) => s.packageName === '@tcb/shared-ui'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('serveFederation honors direct Nx ExecutorContext (serve-mf-ngrs -> build-ngrs), bundles workspace shared libs importing .d.ts-aliased packages, and discoverTsconfigSharedMappings handles multi-level extends & wildcards', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-mf-serve-nx-dts-'));
+  let closeServer = null;
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/common/types'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/common/fesm2022'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'libs/shared-ui/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'libs/feature-card/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'legacy-libs/parent-only/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'apps/approval-log-remote-app/src'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({
+        name: 'nx-mf-serve-dts-repo',
+        private: true,
+        dependencies: {
+          '@angular/core': '21.2.0',
+          '@angular/common': '21.2.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.2.0',
+        typings: './index.d.ts',
+        module: './index.mjs',
+        exports: { '.': { types: './index.d.ts', default: './index.mjs' } },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(opts: any): ClassDecorator;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export function ɵɵdefineComponent(def) { return def; }
+export function ɵsetClassMetadata() {}
+export function ɵsetClassDebugInfo() {}
+export function ɵɵdomElementStart() {}
+export function ɵɵdomElementEnd() {}
+export function ɵɵelementStart() {}
+export function ɵɵelementEnd() {}
+export function ɵɵtext() {}
+export function ɵɵreplaceMetadata() {}
+export function ɵɵgetReplaceMetadataURL() { return ''; }
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/package.json'),
+      JSON.stringify({
+        name: '@angular/common',
+        version: '21.2.0',
+        exports: {
+          '.': { types: './types/common.d.ts', default: './fesm2022/common.mjs' },
+          './http': { types: './types/http.d.ts', default: './fesm2022/http.mjs' },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/_module-chunk.d.ts'),
+      `export declare class HttpHeaders {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/common.d.ts'),
+      `export declare class CommonModule {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/http.d.ts'),
+      `import { HttpHeaders } from './_module-chunk.js';
+export declare class HttpClient { ping(): string; headers?: HttpHeaders; }
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/fesm2022/common.mjs'),
+      `export class CommonModule {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/fesm2022/http.mjs'),
+      `export class HttpHeaders {}
+export class HttpClient { ping() { return 'http-live-ok'; } }
+`,
+      'utf8',
+    );
+
+    // Workspace shared library `@tcb/shared-ui` ITSELF imports `@angular/common/http`
+    // (exercising `bundleWorkspaceLib` in `shared-bundler.mjs` with `prepareBundlerTsconfig`)!
+    await fs.writeFile(
+      path.join(tmpDir, 'libs/shared-ui/src/index.ts'),
+      `import { HttpClient } from '@angular/common/http';
+export function runSharedPing() {
+  return new HttpClient().ping();
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'libs/feature-card/src/index.ts'),
+      `export const CARD_NAME = 'approval-card';\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'legacy-libs/parent-only/src/index.ts'),
+      `export const PARENT_ONLY = true;\n`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/src/index.html'),
+      `<!doctype html><html><head></head><body><app-remote-live></app-remote-live></body></html>\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/src/remote-entry.ts'),
+      `import { Component } from '@angular/core';
+import { runSharedPing } from '@tcb/shared-ui';
+import { CARD_NAME } from '@tcb/feature-card';
+
+@Component({
+  selector: 'app-remote-live',
+  standalone: true,
+  template: '<div>Live Remote</div>',
+})
+export class LiveRemoteComponent {
+  ping = runSharedPing();
+  card = CARD_NAME;
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/src/main.ts'),
+      `import { LiveRemoteComponent } from './remote-entry';
+export const live = new LiveRemoteComponent();
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.base.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'node',
+          experimentalDecorators: true,
+          paths: {
+            '@angular/common/http': ['node_modules/@angular/common/types/http.d.ts'],
+            '@tcb/parent-only': ['legacy-libs/parent-only/src/index.ts'],
+            '@tcb/*': ['libs/*/src/index.ts'],
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    // Multi-level `extends`: `tsconfig.app.ngrs.json` -> `tsconfig.app.json` -> `tsconfig.base.json`
+    // where `tsconfig.app.ngrs.json` overrides `paths` (keeping `@angular/common/http` `.d.ts` + `@tcb/*`, dropping `@tcb/parent-only`)
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/tsconfig.app.json'),
+      JSON.stringify({
+        extends: '../../tsconfig.base.json',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/tsconfig.app.ngrs.json'),
+      JSON.stringify({
+        extends: ['./tsconfig.app.json'],
+        compilerOptions: {
+          paths: {
+            '@angular/common/http': ['node_modules/@angular/common/types/http.d.ts'],
+            '@tcb/*': ['libs/*/src/index.ts'],
+          },
+        },
+        files: ['src/main.ts', 'src/remote-entry.ts'],
+      }),
+      'utf8',
+    );
+
+    // 1. Unit assertions on `discoverTsconfigSharedMappings` multi-level extends + wildcard + `.d.ts` exclusion
+    const discovered = discoverTsconfigSharedMappings(tmpDir, {
+      tsconfigPath: 'apps/approval-log-remote-app/tsconfig.app.ngrs.json',
+      sharedMappings: true,
+    });
+    assert.equal('@angular/common/http' in discovered, false);
+    assert.equal('@tcb/parent-only' in discovered, false);
+    assert.equal(Boolean(discovered['@tcb/shared-ui']?.isWorkspaceLib), true);
+    assert.equal(Boolean(discovered['@tcb/feature-card']?.isWorkspaceLib), true);
+
+    // 2. Live `serveFederation` via direct Nx `ExecutorContext` (`serve-mf-ngrs` -> `build-ngrs`)
+    const fedConfigModUrl = path.resolve(PKG_DIR, 'src/index.mjs').replace(/\\/g, '/');
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/approval-log-remote-app/federation.config.mjs'),
+      `import { withNativeFederation, shareAll } from '${fedConfigModUrl}';
+export default withNativeFederation({
+  name: 'approval-log-remote-app',
+  exposes: {
+    './Module': './apps/approval-log-remote-app/src/remote-entry.ts',
+  },
+  shared: {
+    ...shareAll({ singleton: true, strictVersion: true, requiredVersion: 'auto' }),
+  },
+  sharedMappings: ['@tcb/shared-ui', '@tcb/feature-card'],
+});
+`,
+      'utf8',
+    );
+
+    const nxServeMfContext = {
+      root: tmpDir,
+      projectName: 'approval-log-remote-app',
+      targetName: 'serve-mf-ngrs',
+      projectsConfigurations: {
+        version: 2,
+        projects: {
+          'approval-log-remote-app': {
+            root: 'apps/approval-log-remote-app',
+            sourceRoot: 'apps/approval-log-remote-app/src',
+            projectType: 'application',
+            targets: {
+              // Broken legacy `build` and `serve` targets to prove `serve-mf-ngrs` & `build-ngrs` are selected!
+              build: {
+                executor: '@nx/angular:webpack-browser',
+                options: { tsConfig: 'apps/approval-log-remote-app/BROKEN_WEBPACK.json' },
+              },
+              serve: {
+                executor: '@nx/angular:dev-server',
+                options: { buildTarget: 'approval-log-remote-app:build' },
+              },
+              'build-ngrs': {
+                executor: '@ngrs/build:application',
+                options: {
+                  browser: '{projectRoot}/src/main.ts',
+                  index: '{projectRoot}/src/index.html',
+                  tsConfig: '{projectRoot}/tsconfig.app.ngrs.json',
+                  outputPath: 'dist/{projectName}',
+                },
+              },
+              'serve-mf-ngrs': {
+                executor: '@ngrs/module-federation:dev-server',
+                options: {
+                  buildTarget: '{projectName}:build-ngrs',
+                  federationConfig: '{projectRoot}/federation.config.mjs',
+                  bundler: 'vite',
+                  port: 0,
+                  watch: false,
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    for await (const out of serveFederation({}, nxServeMfContext)) {
+      closeServer = out.close;
+      assert.equal(out.success, true);
+      assert.ok(out.remoteEntryUrl.endsWith('/remoteEntry.json'));
+
+      const entryRes = await fetch(out.remoteEntryUrl);
+      assert.equal(entryRes.status, 200);
+      const manifest = await entryRes.json();
+      assert.equal(manifest.name, 'approval-log-remote-app');
+
+      // Fetch lazy dev shared bundles for BOTH `@angular/common/http` and workspace lib `@tcb/shared-ui`!
+      const httpShared = manifest.shared.find((s) => s.packageName === '@angular/common/http');
+      const uiShared = manifest.shared.find((s) => s.packageName === '@tcb/shared-ui');
+      const exposedMod = manifest.exposes.find((e) => e.key === './Module');
+      assert.ok(httpShared && uiShared && exposedMod);
+
+      const httpJsRes = await fetch(new URL(httpShared.outFileName, out.baseUrl));
+      assert.equal(httpJsRes.status, 200);
+      const httpJs = await httpJsRes.text();
+      assert.ok(httpJs.includes('http-live-ok'));
+
+      const uiJsRes = await fetch(new URL(uiShared.outFileName, out.baseUrl));
+      assert.equal(uiJsRes.status, 200);
+      const uiJs = await uiJsRes.text();
+      assert.ok(uiJs.includes('runSharedPing'));
+      assert.equal(uiJs.includes('types/http.d.ts'), false);
+
+      const expJsRes = await fetch(new URL(exposedMod.outFileName, out.baseUrl));
+      assert.equal(expJsRes.status, 200);
+      const expJs = await expJsRes.text();
+      assert.ok(expJs.includes('LiveRemoteComponent'));
+      break;
+    }
+  } finally {
+    if (closeServer) await closeServer();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

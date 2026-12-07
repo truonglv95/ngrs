@@ -20,16 +20,54 @@ const {
 } = napi;
 
 const LINKER_CACHE_VERSION = 'ngrs-bun-ivy-v1';
+const DTS_TARGET_RE = /\.d\.[cm]?ts$/i;
+
+function isBunDtsOnlyTarget(absTarget) {
+  if (DTS_TARGET_RE.test(absTarget)) return true;
+  if (absTarget.includes('*')) return false;
+  for (const ext of ['', '.ts', '.tsx', '.mts', '.mjs', '.js', '.cjs']) {
+    const cand = ext ? `${absTarget}${ext}` : absTarget;
+    try {
+      if (!DTS_TARGET_RE.test(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return false;
+      }
+    } catch {}
+  }
+  for (const dtsExt of ['.d.ts', '.d.mts', '.d.cts']) {
+    try {
+      if (fs.existsSync(`${absTarget}${dtsExt}`) && fs.statSync(`${absTarget}${dtsExt}`).isFile()) {
+        return true;
+      }
+    } catch {}
+  }
+  if (absTarget.replace(/\\/g, '/').includes('/node_modules/')) {
+    try {
+      if (fs.existsSync(absTarget) && fs.statSync(absTarget).isDirectory()) {
+        if (!fs.existsSync(path.join(absTarget, 'package.json'))) {
+          const hasIdx = ['index.mjs', 'index.js', 'index.cjs', 'index.ts', 'index.mts'].some((idx) =>
+            fs.existsSync(path.join(absTarget, idx)),
+          );
+          if (!hasIdx) return true;
+        }
+      }
+    } catch {}
+  }
+  return false;
+}
 
 /**
  * Walks the `tsconfig` `extends` chain (e.g. `tsconfig.app.json` -> `tsconfig.base.json`) and
  * extracts resolved `compilerOptions.paths` mappings for `Bun.build` / `Bun.plugin` `onResolve`.
+ *
+ * Follows TypeScript `extends` semantics (a child `compilerOptions.paths` replaces ancestor `paths`,
+ * while inheriting `baseUrl` when omitted in the child) and strips `.d.ts`-only `node_modules`
+ * overrides so runtime JS bundling resolves packages through `package.json` `exports`.
  */
 export function loadTsconfigPathMappings(tsconfigPath) {
-  /** @type {Array<{ prefix: string, suffix: string, wildcard: boolean, targets: string[] }>} */
-  const entries = [];
+  /** @type {Array<{ dir: string, baseUrl?: string, paths?: Record<string, unknown> }>} */
+  const chain = [];
   const seen = new Set();
-  let cur = tsconfigPath;
+  let cur = tsconfigPath ? path.resolve(tsconfigPath) : null;
 
   while (cur && !seen.has(cur) && fs.existsSync(cur)) {
     seen.add(cur);
@@ -40,42 +78,81 @@ export function loadTsconfigPathMappings(tsconfigPath) {
       break;
     }
     const curDir = path.dirname(cur);
-    const baseUrlDir = parsed?.compilerOptions?.baseUrl
-      ? path.resolve(curDir, parsed.compilerOptions.baseUrl)
-      : curDir;
-    const rawPaths = parsed?.compilerOptions?.paths;
-    if (rawPaths && typeof rawPaths === 'object') {
-      for (const [pattern, rawTargets] of Object.entries(rawPaths)) {
-        if (!Array.isArray(rawTargets) || rawTargets.length === 0) continue;
-        const starIdx = pattern.indexOf('*');
-        const wildcard = starIdx !== -1;
-        const prefix = wildcard ? pattern.slice(0, starIdx) : pattern;
-        const suffix = wildcard ? pattern.slice(starIdx + 1) : '';
-        if (entries.some((e) => e.prefix === prefix && e.suffix === suffix && e.wildcard === wildcard)) {
-          continue; // Child tsconfig overrides parent
-        }
-        entries.push({
-          prefix,
-          suffix,
-          wildcard,
-          targets: rawTargets
-            .filter((t) => typeof t === 'string')
-            .map((t) => path.resolve(baseUrlDir, t)),
-        });
-      }
-    }
+    const opts = parsed?.compilerOptions || {};
+    chain.push({
+      dir: curDir,
+      baseUrl: typeof opts.baseUrl === 'string' && opts.baseUrl.length > 0 ? opts.baseUrl : undefined,
+      paths: opts.paths && typeof opts.paths === 'object' ? opts.paths : undefined,
+    });
 
     const ext = parsed?.extends;
-    if (typeof ext === 'string' && ext.trim()) {
-      const cand = path.resolve(curDir, ext.trim());
-      cur = fs.existsSync(cand)
-        ? cand
-        : fs.existsSync(`${cand}.json`)
-          ? `${cand}.json`
-          : null;
+    const extSpec = Array.isArray(ext) ? ext[ext.length - 1] : ext;
+    if (typeof extSpec === 'string' && extSpec.trim()) {
+      const trimmed = extSpec.trim();
+      if (trimmed.startsWith('.') || path.isAbsolute(trimmed)) {
+        const cand = path.resolve(curDir, trimmed);
+        cur = fs.existsSync(cand) && fs.statSync(cand).isFile()
+          ? cand
+          : fs.existsSync(`${cand}.json`)
+            ? `${cand}.json`
+            : fs.existsSync(path.join(cand, 'tsconfig.json'))
+              ? path.join(cand, 'tsconfig.json')
+              : null;
+      } else {
+        try {
+          const req = createRequire(cur);
+          cur = req.resolve(trimmed);
+        } catch {
+          const cand = path.resolve(curDir, trimmed.endsWith('.json') ? trimmed : `${trimmed}.json`);
+          cur = fs.existsSync(cand) ? cand : null;
+        }
+      }
     } else {
       cur = null;
     }
+  }
+
+  // Evaluate from base -> leaf (`chain.reverse()`) so inherited `baseUrl` applies when a child
+  // overrides `paths` without repeating `baseUrl`, and child `paths` replaces ancestor `paths`.
+  chain.reverse();
+  let effectiveBaseDir = chain.length > 0 ? chain[chain.length - 1].dir : process.cwd();
+  let activePaths = null;
+  let activePathsBaseDir = effectiveBaseDir;
+
+  for (const item of chain) {
+    if (item.baseUrl) {
+      effectiveBaseDir = path.resolve(item.dir, item.baseUrl);
+    }
+    if (item.paths) {
+      activePaths = item.paths;
+      activePathsBaseDir = item.baseUrl ? path.resolve(item.dir, item.baseUrl) : effectiveBaseDir || item.dir;
+    }
+  }
+
+  /** @type {Array<{ prefix: string, suffix: string, wildcard: boolean, targets: string[] }>} */
+  const entries = [];
+  if (!activePaths) {
+    return entries;
+  }
+
+  const leafDir = chain.length > 0 ? chain[chain.length - 1].dir : activePathsBaseDir;
+  for (const [pattern, rawTargets] of Object.entries(activePaths)) {
+    if (!Array.isArray(rawTargets) || rawTargets.length === 0) continue;
+    const resolvedTargets = rawTargets
+      .filter((t) => typeof t === 'string')
+      .map((t) => path.resolve(activePathsBaseDir, t.replace(/\$\{configDir\}/g, leafDir)))
+      .filter((absTarget) => !isBunDtsOnlyTarget(absTarget));
+    if (resolvedTargets.length === 0) continue;
+    const starIdx = pattern.indexOf('*');
+    const wildcard = starIdx !== -1;
+    const prefix = wildcard ? pattern.slice(0, starIdx) : pattern;
+    const suffix = wildcard ? pattern.slice(starIdx + 1) : '';
+    entries.push({
+      prefix,
+      suffix,
+      wildcard,
+      targets: resolvedTargets,
+    });
   }
 
   return entries;
@@ -378,6 +455,9 @@ export function resolveTsconfigPathAlias(specifier, mappings) {
 }
 
 function probeResolvedFile(candidateBase) {
+  if (DTS_TARGET_RE.test(candidateBase)) {
+    return null;
+  }
   for (const cand of [
     candidateBase,
     `${candidateBase}.ts`,
@@ -391,7 +471,7 @@ function probeResolvedFile(candidateBase) {
     path.join(candidateBase, 'index.mjs'),
   ]) {
     try {
-      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      if (!DTS_TARGET_RE.test(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
         return cand;
       }
     } catch {}

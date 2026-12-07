@@ -200,6 +200,10 @@ export function share(record = {}) {
 }
 
 function resolveSingleTsEntry(candidateBase) {
+  const posixBase = candidateBase.replace(/\\/g, '/');
+  if (posixBase.includes('/node_modules/') || /\.d\.[cm]?ts$/i.test(posixBase)) {
+    return null;
+  }
   const fileCandidates = [
     candidateBase,
     `${candidateBase}.ts`,
@@ -209,7 +213,7 @@ function resolveSingleTsEntry(candidateBase) {
     path.join(candidateBase, 'src', 'index.ts'),
   ];
   for (const f of fileCandidates) {
-    if (fs.existsSync(f) && fs.statSync(f).isFile()) {
+    if (!/\.d\.[cm]?ts$/i.test(f) && fs.existsSync(f) && fs.statSync(f).isFile()) {
       return f;
     }
   }
@@ -384,23 +388,65 @@ export function discoverTsconfigSharedMappings(
     return {};
   }
 
-  let parsed;
-  try {
-    parsed = parseJsonc(fs.readFileSync(foundTsconfig, 'utf8'));
-  } catch {
-    return {};
+  // Walk `extends` chain from base -> leaf so passing `tsconfig.app.json` (or `tsconfig.app.ngrs.json`)
+  // inherits `baseUrl` and `paths` from `tsconfig.base.json` while honoring child `paths` overrides.
+  const chain = [];
+  const seenCfg = new Set();
+  let curCfg = foundTsconfig;
+  while (curCfg && !seenCfg.has(curCfg) && fs.existsSync(curCfg)) {
+    seenCfg.add(curCfg);
+    let parsedCfg;
+    try {
+      parsedCfg = parseJsonc(fs.readFileSync(curCfg, 'utf8'));
+    } catch {
+      break;
+    }
+    const cfgDir = path.dirname(curCfg);
+    const cOpts = parsedCfg?.compilerOptions || {};
+    chain.push({
+      file: curCfg,
+      dir: cfgDir,
+      baseUrl: typeof cOpts.baseUrl === 'string' && cOpts.baseUrl.length > 0 ? cOpts.baseUrl : undefined,
+      paths: cOpts.paths && typeof cOpts.paths === 'object' ? cOpts.paths : undefined,
+    });
+    const ext = parsedCfg?.extends;
+    const extSpec = Array.isArray(ext) ? ext[ext.length - 1] : ext;
+    if (typeof extSpec === 'string' && extSpec.trim()) {
+      const trimmed = extSpec.trim();
+      const cand = path.resolve(cfgDir, trimmed);
+      curCfg =
+        fs.existsSync(cand) && fs.statSync(cand).isFile()
+          ? cand
+          : fs.existsSync(`${cand}.json`)
+            ? `${cand}.json`
+            : fs.existsSync(path.join(cand, 'tsconfig.json'))
+              ? path.join(cand, 'tsconfig.json')
+              : null;
+    } else {
+      curCfg = null;
+    }
   }
 
-  const compilerOpts = parsed?.compilerOptions || {};
-  const pathsMap = compilerOpts.paths;
+  chain.reverse();
+  let baseDir = path.dirname(foundTsconfig);
+  let pathsMap = null;
+  let pathsOwnerTsconfig = foundTsconfig;
+  for (const item of chain) {
+    if (item.baseUrl) {
+      baseDir = path.resolve(item.dir, item.baseUrl);
+    }
+    if (item.paths) {
+      pathsMap = item.paths;
+      pathsOwnerTsconfig = item.file;
+      if (item.baseUrl) {
+        baseDir = path.resolve(item.dir, item.baseUrl);
+      }
+    }
+  }
   if (!pathsMap || typeof pathsMap !== 'object') {
     return {};
   }
-
-  const tsconfigDir = path.dirname(foundTsconfig);
-  const baseDir = compilerOpts.baseUrl
-    ? path.resolve(tsconfigDir, compilerOpts.baseUrl)
-    : tsconfigDir;
+  foundTsconfig = pathsOwnerTsconfig;
 
   const resolvedMappings = {};
   const opts = { singleton: defaultSingleton, strictVersion: defaultStrictVersion };
@@ -496,7 +542,10 @@ export function withNativeFederation(config = {}) {
  * discovering Angular secondary entry points) into a normalized map:
  *   `pkgSpecifier -> { singleton, strictVersion, requiredVersion, version, packageInfo }`
  */
-export function resolveSharedDependencies(federationConfig, { workspaceRoot, projectRoot }) {
+export function resolveSharedDependencies(
+  federationConfig,
+  { workspaceRoot, projectRoot, tsconfigPath } = {},
+) {
   const skipList = Array.isArray(federationConfig?.skip)
     ? federationConfig.skip
     : DEFAULT_SKIP_LIST;
@@ -614,6 +663,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
   if (explicitWorkspaceCandidates.length > 0) {
     const requestedSpecs = explicitWorkspaceCandidates.map((c) => c.spec);
     const matchedLibs = discoverTsconfigSharedMappings(workspaceRoot, {
+      tsconfigPath,
       sharedMappings: requestedSpecs,
       skipList,
     });
@@ -636,6 +686,7 @@ export function resolveSharedDependencies(federationConfig, { workspaceRoot, pro
   // Optional `sharedMappings` (`['@myorg/auth', '@myorg/core/*']` or `true`)
   if (federationConfig?.sharedMappings) {
     const workspaceLibs = discoverTsconfigSharedMappings(workspaceRoot, {
+      tsconfigPath,
       sharedMappings: federationConfig.sharedMappings,
       skipList,
     });

@@ -1962,6 +1962,7 @@ fn erase_types_for_linker_emit(sf: P<SourceFile>, emit_context: P<EmitContext>) 
         emit_resolver: None,
         get_emit_module_format_of_file: Rc::new(|_| tsrs_core::ModuleKind::ES_NEXT),
         content_mapper_extension_rewrites: Vec::new(),
+        content_mapper_extension_for_file_name: None,
         use_case_sensitive_file_names: true,
     };
     if let Some(type_eraser) = tsrs_transformers::tstransforms::new_type_eraser_transformer(&tx_opts)

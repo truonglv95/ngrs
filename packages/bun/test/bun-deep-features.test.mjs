@@ -44,7 +44,11 @@ async function writeMinimalAngularCore(tmpDir, extraRuntimeCode = '') {
       'export declare function Directive(m: any): ClassDecorator;',
       'export declare function Pipe(m: any): ClassDecorator;',
       'export declare function Injectable(m?: any): ClassDecorator;',
+      'export declare function NgModule(m: any): ClassDecorator;',
+      'export declare function Input(m?: any): PropertyDecorator;',
       'export declare function signal<T>(v: T): () => T;',
+      'export type ɵɵDirectiveDeclaration<T, Selector, ExportAs, Inputs, Outputs, Queries, HostDirectives, IsStandalone, Unused> = unknown;',
+      'export type ɵɵNgModuleDeclaration<T, Declarations, Imports, Exports> = unknown;',
     ].join('\n'),
     'utf8',
   );
@@ -56,16 +60,25 @@ async function writeMinimalAngularCore(tmpDir, extraRuntimeCode = '') {
       'export function Directive() { return () => {}; }',
       'export function Pipe() { return () => {}; }',
       'export function Injectable() { return () => {}; }',
+      'export function NgModule() { return () => {}; }',
+      'export function Input() { return () => {}; }',
       'export function signal(v) { return () => v; }',
       'export const ɵɵdefineComponent = (d) => d;',
       'export const ɵɵdefineDirective = (d) => d;',
       'export const ɵɵdefinePipe = (d) => d;',
       'export const ɵɵdefineInjectable = (d) => d;',
+      'export const ɵɵdefineNgModule = (d) => d;',
+      'export const ɵɵdefineInjector = (d) => d;',
+      'export const ɵɵsetNgModuleScope = () => {};',
       'export const ɵɵdefineFactory = (d) => d;',
       'export const ɵɵdomElementStart = () => ɵɵdomElementStart;',
       'export const ɵɵdomElementEnd = () => ɵɵdomElementEnd;',
+      'export const ɵɵdomElement = () => ɵɵdomElement;',
+      'export const ɵɵdomProperty = () => ɵɵdomProperty;',
       'export const ɵɵelementStart = () => ɵɵelementStart;',
       'export const ɵɵelementEnd = () => ɵɵelementEnd;',
+      'export const ɵɵelement = () => ɵɵelement;',
+      'export const ɵɵproperty = () => ɵɵproperty;',
       'export const ɵɵtext = () => {};',
       'export const ɵɵtextInterpolate1 = () => {};',
       'export const ɵɵadvance = () => {};',
@@ -996,6 +1009,331 @@ describe('useDefineForClassFields: false + hoisted vi.mock(importOriginal)', () 
       0,
       `bun test failed for useDefineForClassFields: false + vi.mock:\n${run.stderr}\n${run.stdout}`,
     );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@ngrs/bun loadTsconfigPathMappings, resolveTsconfigPathAlias, and buildAngularWithBun strip .d.ts-only paths, honor child paths replacement with inherited baseUrl, and bundle wrapper re-exports cleanly', async (t) => {
+  const {
+    buildAngularWithBun,
+    loadTsconfigPathMappings,
+    resolveTsconfigPathAlias,
+  } = await import('../src/index.mjs');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-dts-paths-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'libs/ui/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'libs/other/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'vendor/mixed'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/common/types'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/common/fesm2022'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/localize/types'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@types/dummy'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/ngx-bootstrap/datepicker/types'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/ngx-bootstrap/datepicker/fesm2022'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(tmpDir, 'apps/remote/src'), { recursive: true });
+
+    await writeMinimalAngularCore(tmpDir);
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'bun-dts-repo', private: true, type: 'module' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'libs/ui/src/wrapper.ts'),
+      `export { BsDatepickerModule, BsDatepickerConfig } from 'ngx-bootstrap/datepicker';\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'libs/ui/src/index.ts'),
+      `import { Component, Input, NgModule } from '@angular/core';
+import { BsDatepickerConfig, BsDatepickerModule } from './wrapper';
+
+@Component({
+  selector: 'app-bun-dp',
+  standalone: false,
+  template: '<input bsDatepicker [bsConfig]="bsConfig" />',
+})
+export class BunDpComponent {
+  @Input() bsConfig: Partial<BsDatepickerConfig> = new BsDatepickerConfig();
+}
+
+@NgModule({
+  declarations: [BunDpComponent],
+  imports: [BsDatepickerModule],
+  exports: [BunDpComponent, BsDatepickerModule],
+})
+export class BunDpModule {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'libs/other/src/index.ts'),
+      `export const OTHER_LIB = 'other-ok';\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'vendor/mixed/mod.d.ts'),
+      `export declare const VENDOR_VAL: string;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'vendor/mixed/mod.mjs'),
+      `export const VENDOR_VAL = 'vendor-mjs-ok';\n`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/package.json'),
+      JSON.stringify({
+        name: '@angular/common',
+        version: '21.2.0',
+        exports: {
+          './http': { types: './types/http.d.ts', default: './fesm2022/http.mjs' },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/_module-chunk.d.ts'),
+      `export declare class HttpContext {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/types/http.d.ts'),
+      `import { HttpContext } from './_module-chunk.js';
+export declare class HttpClient { tag: string; ctx?: HttpContext; }
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/common/fesm2022/http.mjs'),
+      `export class HttpClient { constructor() { this.tag = 'bun-http-ok'; } }\n`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/localize/package.json'),
+      JSON.stringify({
+        name: '@angular/localize',
+        version: '21.2.0',
+        typings: './types/localize.d.ts',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/localize/types/localize.d.ts'),
+      `declare global { const $localize: any; }\nexport {};\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@types/dummy/index.d.ts'),
+      `declare const __DUMMY_BUN__: boolean;\n`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/ngx-bootstrap/package.json'),
+      JSON.stringify({
+        name: 'ngx-bootstrap',
+        version: '21.2.0',
+        exports: {
+          './datepicker': {
+            types: './datepicker/types/ngx-bootstrap-datepicker.d.ts',
+            default: './datepicker/fesm2022/ngx-bootstrap-datepicker.mjs',
+          },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(
+        tmpDir,
+        'node_modules/ngx-bootstrap/datepicker/types/ngx-bootstrap-datepicker.d.ts',
+      ),
+      `import * as i0 from '@angular/core';
+declare class BsDatepickerConfig {
+  mode: string;
+  static ɵfac: any;
+  static ɵprov: any;
+}
+declare class BsDatepickerDirective {
+  bsConfig?: Partial<BsDatepickerConfig>;
+  static ɵfac: any;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<BsDatepickerDirective, '[bsDatepicker]', never, { 'bsConfig': { 'alias': 'bsConfig'; 'required': false; } }, {}, never, never, true, never>;
+}
+declare class BsDatepickerModule {
+  static ɵfac: any;
+  static ɵmod: i0.ɵɵNgModuleDeclaration<BsDatepickerModule, never, [typeof BsDatepickerDirective], [typeof BsDatepickerDirective]>;
+  static ɵinj: any;
+}
+export { BsDatepickerConfig, BsDatepickerDirective, BsDatepickerModule };
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(
+        tmpDir,
+        'node_modules/ngx-bootstrap/datepicker/fesm2022/ngx-bootstrap-datepicker.mjs',
+      ),
+      `import * as i0 from '@angular/core';
+export class BsDatepickerConfig { constructor() { this.mode = 'bun-datepicker-ok'; } }
+export class BsDatepickerDirective {
+  static ɵdir = i0.ɵɵdefineDirective({ type: BsDatepickerDirective, selectors: [['', 'bsDatepicker', '']], inputs: { bsConfig: 'bsConfig' }, standalone: true });
+}
+export class BsDatepickerModule {
+  static ɵmod = i0.ɵɵdefineNgModule({ type: BsDatepickerModule });
+}
+`,
+      'utf8',
+    );
+
+    const baseTsconfig = path.join(tmpDir, 'tsconfig.base.json');
+    await fs.writeFile(
+      baseTsconfig,
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'node',
+          experimentalDecorators: true,
+          typeRoots: ['node_modules/@types'],
+          paths: {
+            '@angular/common/http': ['node_modules/@angular/common/types/http.d.ts'],
+            '@angular/common/http-extless': ['node_modules/@angular/common/types/http'],
+            'ngx-bootstrap/datepicker': ['node_modules/ngx-bootstrap/datepicker'],
+            '@vendor/mixed': ['vendor/mixed/mod.d.ts', 'vendor/mixed/mod.mjs'],
+            '@tcb/ui': ['libs/ui/src/index.ts'],
+            '@tcb/legacy-parent-only': ['libs/other/src/index.ts'],
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const inheritedAppTsconfig = path.join(tmpDir, 'apps/remote/tsconfig.app.json');
+    await fs.writeFile(
+      inheritedAppTsconfig,
+      JSON.stringify({
+        extends: '../../tsconfig.base.json',
+        compilerOptions: {
+          types: ['@angular/localize'],
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+
+    // 1. Unit assertions on `loadTsconfigPathMappings` & `resolveTsconfigPathAlias` (runs directly in Node!)
+    const inheritedMappings = loadTsconfigPathMappings(inheritedAppTsconfig);
+    assert.equal(resolveTsconfigPathAlias('@angular/common/http', inheritedMappings), null);
+    assert.equal(resolveTsconfigPathAlias('@angular/common/http-extless', inheritedMappings), null);
+    assert.equal(resolveTsconfigPathAlias('ngx-bootstrap/datepicker', inheritedMappings), null);
+    assert.equal(
+      resolveTsconfigPathAlias('@vendor/mixed', inheritedMappings),
+      path.join(tmpDir, 'vendor/mixed/mod.mjs'),
+    );
+    assert.equal(
+      resolveTsconfigPathAlias('@tcb/ui', inheritedMappings),
+      path.join(tmpDir, 'libs/ui/src/index.ts'),
+    );
+
+    // Direct `.d.ts` target passed into `resolveTsconfigPathAlias` must NEVER match!
+    assert.equal(
+      resolveTsconfigPathAlias('manual-dts', [
+        {
+          prefix: 'manual-dts',
+          suffix: '',
+          wildcard: false,
+          targets: [path.join(tmpDir, 'node_modules/@angular/common/types/http.d.ts')],
+        },
+      ]),
+      null,
+    );
+
+    // Child overriding `paths` without repeating `baseUrl` must replace parent `paths` (not merge `@tcb/legacy-parent-only`)
+    const childOverrideTsconfig = path.join(tmpDir, 'apps/remote/tsconfig.child.json');
+    await fs.writeFile(
+      childOverrideTsconfig,
+      JSON.stringify({
+        extends: ['../../tsconfig.base.json'],
+        compilerOptions: {
+          paths: {
+            '@tcb/ui': ['libs/ui/src/index.ts'],
+          },
+        },
+      }),
+      'utf8',
+    );
+    const childMappings = loadTsconfigPathMappings(childOverrideTsconfig);
+    assert.equal(resolveTsconfigPathAlias('@tcb/legacy-parent-only', childMappings), null);
+    assert.equal(
+      resolveTsconfigPathAlias('@tcb/ui', childMappings),
+      path.join(tmpDir, 'libs/ui/src/index.ts'),
+    );
+
+    // 2. Full `Bun.build` (`buildAngularWithBun`) end-to-end execution under Bun runtime
+    const bunBin = resolveBunBinary();
+    if (!bunBin) {
+      t.skip('Bun binary not installed on this machine');
+      return;
+    }
+
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/remote/src/main.ts'),
+      `import { HttpClient } from '@angular/common/http';
+import { BsDatepickerConfig } from 'ngx-bootstrap/datepicker';
+import { BunDpComponent, BunDpModule } from '@tcb/ui';
+import { VENDOR_VAL } from '@vendor/mixed';
+
+const dp = new BunDpComponent();
+const http = new HttpClient();
+const directCfg = new BsDatepickerConfig();
+if (dp.bsConfig.mode !== 'bun-datepicker-ok') throw new Error('Bad dp.bsConfig.mode');
+if (http.tag !== 'bun-http-ok') throw new Error('Bad http.tag');
+if (directCfg.mode !== 'bun-datepicker-ok') throw new Error('Bad directCfg.mode');
+if (VENDOR_VAL !== 'vendor-mjs-ok') throw new Error('Bad VENDOR_VAL');
+console.log('BUN_DTS_PATHS_E2E_OK', Boolean(BunDpModule));
+`,
+      'utf8',
+    );
+
+    const bunIndexUrl = path.join(BUN_SRC_DIR, 'index.mjs').replace(/\\/g, '/');
+    const buildRunner = path.join(tmpDir, 'run-bun-build.mjs');
+    await fs.writeFile(
+      buildRunner,
+      `import { buildAngularWithBun } from '${bunIndexUrl}';
+import path from 'node:path';
+const root = ${JSON.stringify(tmpDir)};
+const res = await buildAngularWithBun({
+  workspaceRoot: root,
+  tsconfig: path.join(root, 'apps/remote/tsconfig.app.json'),
+  entrypoints: [path.join(root, 'apps/remote/src/main.ts')],
+  outdir: path.join(root, 'dist-bun'),
+  minify: false,
+});
+if (!res.success) {
+  console.error(res.logs);
+  process.exit(1);
+}
+await import(path.join(root, 'dist-bun/main.js'));
+`,
+      'utf8',
+    );
+
+    const bunRun = spawnSync(bunBin, [buildRunner], { cwd: tmpDir, encoding: 'utf8' });
+    assert.equal(
+      bunRun.status,
+      0,
+      `buildAngularWithBun with .d.ts paths failed:\n${bunRun.stderr}\n${bunRun.stdout}`,
+    );
+    assert.ok(bunRun.stdout.includes('BUN_DTS_PATHS_E2E_OK true'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

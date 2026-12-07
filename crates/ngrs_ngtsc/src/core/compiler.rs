@@ -3770,7 +3770,7 @@ impl NgCompiler {
                             }
                             Ok(())
                         };
-                        Some(tc_prog.emit(
+                        tc_prog.emit(
                             &Context::default(),
                             &EmitOptions {
                                 target_source_files: Some(mapped_dts_targets),
@@ -3778,7 +3778,7 @@ impl NgCompiler {
                                 force_emit: true,
                                 write_file: Some(&capture_fn),
                             },
-                        ))
+                        )
                     } else {
                         None
                     };
@@ -3861,8 +3861,9 @@ impl NgCompiler {
                                     .expect("verified above")
                             })
                             .collect();
+                        let group_ctx = Context::default();
                         tc_prog.bind_source_files();
-                        tc_prog.for_each_checker_group(&tc_sfs, |checker, group_idx, _| {
+                        tc_prog.for_each_checker_group(&group_ctx, &tc_sfs, |checker, group_idx, _| {
                             tsrs_ast::use_id_blocks();
                             let p = &checker_items[group_idx].1;
                             let js_sf = lower_transformed_sf_with_checker(
@@ -3877,8 +3878,9 @@ impl NgCompiler {
                     } else {
                         let orig_sfs: Vec<P<SourceFile>> =
                             checker_items.iter().map(|(_, p)| p.orig_sf).collect();
+                        let group_ctx = Context::default();
                         program.bind_source_files();
-                        program.for_each_checker_group(&orig_sfs, |checker, group_idx, _| {
+                        program.for_each_checker_group(&group_ctx, &orig_sfs, |checker, group_idx, _| {
                             tsrs_ast::use_id_blocks();
                             let p = &checker_items[group_idx].1;
                             let js_sf = lower_transformed_sf_with_checker(
@@ -4202,8 +4204,9 @@ impl NgCompiler {
                                         .expect("verified above")
                                 })
                                 .collect();
+                            let group_ctx = Context::default();
                             tc_prog.bind_source_files();
-                            tc_prog.for_each_checker_group(&tc_sfs, |checker, group_idx, _| {
+                            tc_prog.for_each_checker_group(&group_ctx, &tc_sfs, |checker, group_idx, _| {
                                 tsrs_ast::use_id_blocks();
                                 let orig_idx = checker_indices[group_idx];
                                 let p = &pending_js_emits[orig_idx];
@@ -4221,8 +4224,9 @@ impl NgCompiler {
                                 .iter()
                                 .map(|&idx| pending_js_emits[idx].orig_sf)
                                 .collect();
+                            let group_ctx = Context::default();
                             program.bind_source_files();
-                            program.for_each_checker_group(&orig_sfs, |checker, group_idx, _| {
+                            program.for_each_checker_group(&group_ctx, &orig_sfs, |checker, group_idx, _| {
                                 tsrs_ast::use_id_blocks();
                                 let orig_idx = checker_indices[group_idx];
                                 let p = &pending_js_emits[orig_idx];
@@ -4574,15 +4578,17 @@ impl NgCompiler {
                 None => (self.program, files_to_emit),
             };
 
-            let ts_emit_res = dts_prog.emit(
-                &Context::default(),
-                &EmitOptions {
-                    target_source_files: Some(target_files),
-                    emit_only: EmitOnly::EmitOnlyDts,
-                    force_emit: true,
-                    write_file: Some(&capture_fn),
-                },
-            );
+            let ts_emit_res = dts_prog
+                .emit(
+                    &Context::default(),
+                    &EmitOptions {
+                        target_source_files: Some(target_files),
+                        emit_only: EmitOnly::EmitOnlyDts,
+                        force_emit: true,
+                        write_file: Some(&capture_fn),
+                    },
+                )
+                .expect("background Context cannot be canceled");
             log_phase("  04d_emit_ts_dts_raw", &mut emit_t);
 
             for &ts_diag in &ts_emit_res.diagnostics {
@@ -5444,7 +5450,7 @@ impl NgCompiler {
                     let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..batch_files.len())
                         .map(|_| Mutex::new(Vec::new()))
                         .collect();
-                    tc_prog.for_each_checker_group(&batch_files, |checker, idx, file| {
+                    tc_prog.for_each_checker_group(&ctx, &batch_files, |checker, idx, file| {
                         tsrs_ast::use_id_blocks();
                         let sem =
                             tc_prog.get_semantic_diagnostics_with_checker(&ctx, checker, file);
@@ -5528,7 +5534,7 @@ impl NgCompiler {
                 let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..uncached_orig.len())
                     .map(|_| Mutex::new(Vec::new()))
                     .collect();
-                program.for_each_checker_group(&uncached_orig, |checker, idx, file| {
+                program.for_each_checker_group(&ctx, &uncached_orig, |checker, idx, file| {
                     tsrs_ast::use_id_blocks();
                     let sem = program.get_semantic_diagnostics_with_checker(&ctx, checker, file);
                     *slots[idx].lock().unwrap() =
@@ -5565,7 +5571,7 @@ impl NgCompiler {
             let slots: Vec<Mutex<Vec<P<tsrs_ast::Diagnostic>>>> = (0..shim_sfs.len())
                 .map(|_| Mutex::new(Vec::new()))
                 .collect();
-            tc_prog.for_each_checker_group(&shim_sfs, |checker, idx, file| {
+            tc_prog.for_each_checker_group(&ctx, &shim_sfs, |checker, idx, file| {
                 tsrs_ast::use_id_blocks();
                 let sem = tc_prog.get_semantic_diagnostics_with_checker(&ctx, checker, file);
                 *slots[idx].lock().unwrap() =
@@ -6094,6 +6100,9 @@ fn lower_user_sf_fast_es2022(
             tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
                 program,
             ),
+        content_mapper_extension_for_file_name: Some(Rc::new(move |file_name| {
+            program.content_mapper_extension_for_file_name(file_name)
+        })),
         use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
     };
 
@@ -6175,6 +6184,9 @@ fn lower_transformed_sf_syntactic(
             tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
                 program,
             ),
+        content_mapper_extension_for_file_name: Some(Rc::new(move |file_name| {
+            program.content_mapper_extension_for_file_name(file_name)
+        })),
         use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
     };
 
@@ -6245,6 +6257,9 @@ fn lower_transformed_sf_with_checker(
                 tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
                     program,
                 ),
+            content_mapper_extension_for_file_name: Some(Rc::new(move |file_name| {
+                program.content_mapper_extension_for_file_name(file_name)
+            })),
             use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
         };
 

@@ -81,7 +81,7 @@ pub fn create_vfs_program(
     let mut prog_opts = ProgramOptions::new(cmd, host);
     prog_opts.single_threaded = Tristate::True;
     prog_opts.canonical_diagnostics = false;
-    new_program(prog_opts)
+    new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled")
 }
 
 /// Emits JS (via [`emit_transformed_js_with_program`] after running custom AST pre-transformers)
@@ -105,15 +105,17 @@ pub fn emit_file_with_pre_transformed_sf(
             }
             Ok(())
         };
-        let dts_res = program.emit(
-            &Context::default(),
-            &EmitOptions {
-                target_source_files: Some(vec![original_sf]),
-                emit_only: EmitOnly::EmitOnlyDts,
-                force_emit: true,
-                write_file: Some(&write_cb),
-            },
-        );
+        let dts_res = program
+            .emit(
+                &Context::default(),
+                &EmitOptions {
+                    target_source_files: Some(vec![original_sf]),
+                    emit_only: EmitOnly::EmitOnlyDts,
+                    force_emit: true,
+                    write_file: Some(&write_cb),
+                },
+            )
+            .expect("background Context cannot be canceled");
         for &d in &dts_res.diagnostics {
             diagnostics.push(NgDiagnostic::from_ts_diagnostic(d));
         }
@@ -229,7 +231,7 @@ pub fn make_program(
     let mut prog_opts = ProgramOptions::new(cmd, host.tsrs_host());
     prog_opts.single_threaded = Tristate::True;
     prog_opts.canonical_diagnostics = false;
-    let program = new_program(prog_opts);
+    let program = new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled");
 
     if check_for_errors {
         let ctx = Context::default();

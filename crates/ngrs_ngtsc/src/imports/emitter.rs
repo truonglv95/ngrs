@@ -22,9 +22,9 @@ use crate::diagnostics::{
     ErrorCode, FatalDiagnosticError, NgDiagnostic, make_diagnostic_chain, make_related_information,
 };
 use crate::file_system::{
-    LogicalFileSystem, LogicalProjectPath, absolute_from_source_file, dirname,
-    is_file_system_configured, posix_dirname, posix_relative, posix_resolve, relative,
-    strip_extension, to_relative_import, to_relative_import_str,
+    AbsoluteFsPath, LogicalFileSystem, LogicalProjectPath, absolute_from_source_file, dirname,
+    get_file_system, is_file_system_configured, posix_dirname, posix_relative, posix_resolve,
+    relative, strip_extension, to_relative_import, to_relative_import_str,
 };
 use crate::reflection::{DeclarationNode, ReflectionHost};
 use crate::util::typescript::{
@@ -692,7 +692,13 @@ impl<R: ReflectionHost, L: Borrow<LogicalFileSystem>> ReferenceEmitStrategy
             if dest_sf.is_declaration_file()
                 && import_flags.contains(ImportFlags::AllowRelativeDtsImports)
             {
-                return Some(emit_relative_path(ref_, context, dest_sf, &self.reflector));
+                return Some(emit_relative_path(
+                    ref_,
+                    context,
+                    dest_sf,
+                    &self.reflector,
+                    import_flags,
+                ));
             }
 
             return Some(ReferenceEmitResult::Failed(FailedEmitResult::new(
@@ -770,12 +776,130 @@ impl<R: ReflectionHost> ReferenceEmitStrategy for RelativePathStrategy<R> {
         &self,
         ref_: &Reference,
         context: P<SourceFile>,
-        _import_flags: ImportFlags,
+        import_flags: ImportFlags,
     ) -> Option<ReferenceEmitResult> {
         let dest_sf =
             get_source_file(ref_.node).expect("Reference node must belong to a SourceFile");
-        Some(emit_relative_path(ref_, context, dest_sf, &self.reflector))
+        Some(emit_relative_path(
+            ref_,
+            context,
+            dest_sf,
+            &self.reflector,
+            import_flags,
+        ))
     }
+}
+
+fn read_text_file_any_fs(path_str: &str) -> Option<String> {
+    if is_file_system_configured()
+        && let Ok(text) = get_file_system().read_file(&AbsoluteFsPath::new_unchecked(path_str))
+    {
+        return Some(text);
+    }
+    std::fs::read_to_string(path_str).ok()
+}
+
+fn json_export_value_mentions_dts(val: &serde_json::Value, rel_dts: &str) -> bool {
+    match val {
+        serde_json::Value::String(s) => {
+            let norm = if s.starts_with("./") {
+                s.as_str()
+            } else {
+                s.trim_start_matches('/')
+            };
+            norm == rel_dts || format!("./{norm}") == rel_dts
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|item| json_export_value_mentions_dts(item, rel_dts)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .any(|item| json_export_value_mentions_dts(item, rel_dts)),
+        _ => false,
+    }
+}
+
+/// Maps a declaration file path inside `.../node_modules/<pkg>/.../*.d.ts` back to its owning
+/// npm package entry-point specifier (e.g. `"ngx-bootstrap/datepicker"`, `"@angular/common/http"`)
+/// so runtime JS emit never generates an unresolvable relative path into `node_modules/.../*.d.ts`.
+pub(crate) fn infer_package_specifier_from_node_modules_dts(dts_file_path: &str) -> Option<String> {
+    let norm = dts_file_path.replace('\\', "/");
+    let nm_marker = "/node_modules/";
+    let nm_idx = norm.rfind(nm_marker)?;
+    let nm_base = &norm[..nm_idx + nm_marker.len()];
+    let after_nm = &norm[nm_idx + nm_marker.len()..];
+
+    let (pkg_name, rel_inside_pkg) = if after_nm.starts_with('@') {
+        let mut parts = after_nm.splitn(3, '/');
+        let scope = parts.next()?;
+        let name = parts.next()?;
+        let rest = parts.next()?;
+        (format!("{scope}/{name}"), rest)
+    } else {
+        let mut parts = after_nm.splitn(2, '/');
+        let name = parts.next()?;
+        let rest = parts.next()?;
+        (name.to_owned(), rest)
+    };
+
+    if pkg_name.is_empty() || rel_inside_pkg.is_empty() {
+        return None;
+    }
+
+    let pkg_root = format!("{nm_base}{pkg_name}");
+    let rel_dts = format!("./{rel_inside_pkg}");
+
+    if let Some(pkg_raw) = read_text_file_any_fs(&format!("{pkg_root}/package.json"))
+        && let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&pkg_raw)
+    {
+        if let Some(exports_obj) = pkg_json.get("exports").and_then(serde_json::Value::as_object) {
+            if let Some(root_exp) = exports_obj.get(".")
+                && json_export_value_mentions_dts(root_exp, &rel_dts)
+            {
+                return Some(pkg_name);
+            }
+            for (sub_key, sub_val) in exports_obj {
+                if sub_key == "." || sub_key.contains('*') || !sub_key.starts_with("./") {
+                    continue;
+                }
+                if json_export_value_mentions_dts(sub_val, &rel_dts) {
+                    return Some(format!("{pkg_name}/{}", &sub_key[2..]));
+                }
+            }
+        }
+        for field in ["types", "typings"] {
+            if let Some(t) = pkg_json.get(field).and_then(serde_json::Value::as_str) {
+                let norm_t = if t.starts_with("./") {
+                    t.to_owned()
+                } else {
+                    format!("./{}", t.trim_start_matches('/'))
+                };
+                if norm_t == rel_dts {
+                    return Some(pkg_name);
+                }
+            }
+        }
+    }
+
+    // Check secondary `<sub_dir>/package.json` (classic APF secondary entry-point layout)
+    let mut cur_rel_dir = rel_inside_pkg
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir);
+    while !cur_rel_dir.is_empty() {
+        let sub_pkg_path = format!("{pkg_root}/{cur_rel_dir}/package.json");
+        if let Some(sub_raw) = read_text_file_any_fs(&sub_pkg_path)
+            && serde_json::from_str::<serde_json::Value>(&sub_raw).is_ok()
+        {
+            return Some(format!("{pkg_name}/{cur_rel_dir}"));
+        }
+        cur_rel_dir = cur_rel_dir.rsplit_once('/').map_or("", |(dir, _)| dir);
+    }
+
+    if rel_inside_pkg == "index.d.ts" {
+        return Some(pkg_name);
+    }
+
+    None
 }
 
 fn emit_relative_path(
@@ -783,8 +907,21 @@ fn emit_relative_path(
     context: P<SourceFile>,
     dest_sf: P<SourceFile>,
     reflector: &(impl ReflectionHost + ?Sized),
+    import_flags: ImportFlags,
 ) -> ReferenceEmitResult {
-    let module_name = if is_file_system_configured() {
+    let inferred_pkg_spec = if !import_flags.contains(ImportFlags::AllowRelativeDtsImports)
+        && dest_sf.is_declaration_file()
+        && !context.is_declaration_file()
+        && !context.file_name().replace('\\', "/").contains("/node_modules/")
+    {
+        infer_package_specifier_from_node_modules_dts(dest_sf.file_name())
+    } else {
+        None
+    };
+
+    let module_name = if let Some(pkg_spec) = inferred_pkg_spec {
+        pkg_spec
+    } else if is_file_system_configured() {
         let from_dir = dirname(&absolute_from_source_file(&context));
         let to_abs = absolute_from_source_file(&dest_sf);
         let rel = relative(from_dir.as_str(), to_abs.as_str());
@@ -943,5 +1080,110 @@ impl<T: ReflectionHost + ?Sized> ReflectionHost for &T {
 
     fn get_adjacent_name_of_class(&self, clazz: &crate::reflection::ClassDeclaration) -> P<Node> {
         (**self).get_adjacent_name_of_class(clazz)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_package_specifier_from_node_modules_dts;
+    use crate::file_system::testing::{MockOsKind, init_mock_file_system};
+    use crate::file_system::AbsoluteFsPath;
+
+    #[test]
+    fn infers_scoped_unscoped_exports_typings_secondary_pkg_nested_nm_and_windows_paths() {
+        let fs = init_mock_file_system(MockOsKind::Unix, None);
+
+        fs.ensure_dir(&AbsoluteFsPath::new_unchecked(
+            "/ws/node_modules/@angular/common/types",
+        ))
+        .unwrap();
+        fs.write_file(
+            &AbsoluteFsPath::new_unchecked("/ws/node_modules/@angular/common/package.json"),
+            b"{\"name\":\"@angular/common\",\"exports\":{\".\":{\"types\":\"./types/common.d.ts\"},\"./http\":{\"types\":\"./types/http.d.ts\"}}}",
+            false,
+        )
+        .unwrap();
+
+        fs.ensure_dir(&AbsoluteFsPath::new_unchecked(
+            "/ws/node_modules/ngx-bootstrap/datepicker/types",
+        ))
+        .unwrap();
+        fs.write_file(
+            &AbsoluteFsPath::new_unchecked("/ws/node_modules/ngx-bootstrap/package.json"),
+            b"{\"name\":\"ngx-bootstrap\",\"exports\":{\"./datepicker\":{\"types\":\"./datepicker/types/ngx-bootstrap-datepicker.d.ts\"}}}",
+            false,
+        )
+        .unwrap();
+
+        fs.ensure_dir(&AbsoluteFsPath::new_unchecked(
+            "/ws/node_modules/@angular/localize/types",
+        ))
+        .unwrap();
+        fs.write_file(
+            &AbsoluteFsPath::new_unchecked("/ws/node_modules/@angular/localize/package.json"),
+            b"{\"name\":\"@angular/localize\",\"typings\":\"types/localize.d.ts\"}",
+            false,
+        )
+        .unwrap();
+
+        fs.ensure_dir(&AbsoluteFsPath::new_unchecked(
+            "/ws/node_modules/@ng-bootstrap/ng-bootstrap/datepicker",
+        ))
+        .unwrap();
+        fs.write_file(
+            &AbsoluteFsPath::new_unchecked(
+                "/ws/node_modules/@ng-bootstrap/ng-bootstrap/datepicker/package.json",
+            ),
+            b"{\"name\":\"@ng-bootstrap/ng-bootstrap/datepicker\",\"typings\":\"./datepicker.d.ts\"}",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                "/ws/node_modules/@angular/common/types/common.d.ts"
+            ),
+            Some("@angular/common".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                "/ws/node_modules/@angular/common/types/http.d.ts"
+            ),
+            Some("@angular/common/http".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                "/ws/node_modules/ngx-bootstrap/datepicker/types/ngx-bootstrap-datepicker.d.ts"
+            ),
+            Some("ngx-bootstrap/datepicker".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                "/ws/node_modules/@angular/localize/types/localize.d.ts"
+            ),
+            Some("@angular/localize".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                "/ws/node_modules/@ng-bootstrap/ng-bootstrap/datepicker/datepicker.d.ts"
+            ),
+            Some("@ng-bootstrap/ng-bootstrap/datepicker".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                "/ws/packages/sub/node_modules/nested-pkg/index.d.ts"
+            ),
+            Some("nested-pkg".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts(
+                r"C:\ws\node_modules\@scope\win-pkg\index.d.ts"
+            ),
+            Some("@scope/win-pkg".to_owned())
+        );
+        assert_eq!(
+            infer_package_specifier_from_node_modules_dts("/ws/libs/ui/src/index.d.ts"),
+            None
+        );
     }
 }

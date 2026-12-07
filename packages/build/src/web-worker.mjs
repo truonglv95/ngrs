@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { prepareBundlerTsconfig } from '@ngrs/vite';
 
 const WORKER_URL_RE =
   /(new\s+(?:Worker|SharedWorker)\s*\(\s*new\s+URL\s*\(\s*)(['"])([^'"]+)\2(\s*,\s*import\.meta\.url\s*\))/g;
@@ -40,12 +41,13 @@ export function createAngularWebWorkerPlugin({
 }) {
   /** @type {Map<string, { fileName: string, code: string }>} */
   const builtWorkers = new Map();
-  const effectiveTsconfig =
+  const rawTsconfig =
     webWorkerTsConfig && fs.existsSync(webWorkerTsConfig)
       ? webWorkerTsConfig
       : tsconfigPath && fs.existsSync(tsconfigPath)
         ? tsconfigPath
         : undefined;
+  const effectiveTsconfig = rawTsconfig ? prepareBundlerTsconfig(rawTsconfig) : undefined;
 
   return {
     name: 'ngrs:angular-web-worker',
@@ -76,6 +78,7 @@ export function createAngularWebWorkerPlugin({
               cwd: workspaceRoot,
               input: absWorkerFile,
               platform: 'browser',
+              tsconfig: effectiveTsconfig ?? false,
               resolve: {
                 tsconfigFilename: effectiveTsconfig,
                 conditionNames: ['es2022', 'module', 'import', 'browser', 'default'],

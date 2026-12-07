@@ -921,9 +921,9 @@ impl ProgramDriver for TsCreateProgramDriver {
         prog_opts.checker_diagnostic_regions = true;
         prog_opts.checker_recycling = !should_be_single_threaded;
         prog_opts.regions = Some(Arc::new(tsrs_compiler::ProgramRegions::default()));
-        prog_opts.reuse_synthetic_imports = true;
 
-        let new_prog = new_program(prog_opts);
+        let new_prog = new_program(&tsrs_core::Context::background(), prog_opts)
+            .expect("background Context cannot be canceled");
         tagging_host.post_program_creation_cleanup();
         if !self.reuse_original_source_files {
             untag_all_ts_files(old_program);

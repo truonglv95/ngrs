@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/bun",
-  "version": "0.3.23",
+  "version": "0.3.24",
   "description": "Ultra-fast Bun 1.4+ integration for Angular powered by @ngrs/compiler (Rust): Bun.build bundler plugin (3x faster than Rolldown), native bun test runner (30-50x faster than Vitest), and zero-copy Bun.serve SSR adapter",
   "license": "MIT",
   "type": "module",
@@ -48,7 +48,7 @@
     "README.md"
   ],
   "dependencies": {
-    "@ngrs/compiler": "0.3.23",
+    "@ngrs/compiler": "0.3.24",
     "jsonc-parser": "^3.3.1"
   },
   "engines": {

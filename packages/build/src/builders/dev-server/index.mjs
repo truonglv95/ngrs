@@ -8,6 +8,7 @@ import {
   angular,
   discoverLocalLinkedPackages,
   formatEsbuildDiagnostics,
+  prepareBundlerTsconfig,
 } from '@ngrs/vite';
 
 const { NgrsProgram, purgeMemory } = ngrsCompiler;
@@ -37,6 +38,7 @@ import {
   withProgress,
 } from '../../stats-table.mjs';
 import {
+  interpolateNxTokens,
   loadWorkspace,
   normalizeApplicationOptions,
   normalizeDevServerOptions,
@@ -1027,10 +1029,14 @@ function createDevServerAppBundler({
 
     let bundle = null;
     try {
+      const bundlerTsconfig = fs.existsSync(resolvedTsconfig)
+        ? prepareBundlerTsconfig(resolvedTsconfig)
+        : undefined;
       bundle = await rolldownMod.rolldown({
         cwd: appOptions.workspaceRoot,
         input: entryInputs,
         platform: 'browser',
+        tsconfig: bundlerTsconfig ?? false,
         treeshake: false,
         experimental: {
           incrementalBuild: true,
@@ -1042,7 +1048,7 @@ function createDevServerAppBundler({
         },
         resolve: {
           symlinks: !appOptions.preserveSymlinks,
-          tsconfigFilename: fs.existsSync(resolvedTsconfig) ? resolvedTsconfig : undefined,
+          tsconfigFilename: bundlerTsconfig,
           alias: hasAliasEntries ? aliasRecord : undefined,
           conditionNames: appOptions.conditions?.length ? appOptions.conditions : defaultConditions,
           mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
@@ -3389,13 +3395,26 @@ export async function startDevServer(
  * (`@ngrs/build:dev-server`).
  */
 export async function* executeDevServerBuilder(options = {}, context = {}, extensions) {
-  const workspaceRoot = context?.workspaceRoot || options?.workspaceRoot || process.cwd();
-  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose));
+  const workspaceRoot = path.resolve(
+    context?.workspaceRoot || context?.root || options?.workspaceRoot || process.cwd(),
+  );
+  const logger = context?.logger || createConsoleLogger(Boolean(options?.verbose ?? context?.isVerbose));
 
-  const loaded = await loadWorkspace(workspaceRoot);
+  const loaded = context?.projectsConfigurations?.projects
+    ? {
+        workspaceRoot,
+        workspace: {
+          version: context.projectsConfigurations.version ?? 2,
+          defaultProject: context.nxJsonConfiguration?.defaultProject,
+          projects: context.projectsConfigurations.projects,
+          nxJson: context.nxJsonConfiguration,
+          _workspaceRoot: workspaceRoot,
+        },
+      }
+    : await loadWorkspace(workspaceRoot);
   const projectName = resolveProjectName(
     loaded.workspace,
-    context?.target?.project || options?.project,
+    context?.target?.project || context?.projectName || options?.project,
   );
   const projectMetadata = loaded.workspace.projects[projectName] || {};
   const targets = projectMetadata.architect || projectMetadata.targets || {};
@@ -3403,11 +3422,12 @@ export async function* executeDevServerBuilder(options = {}, context = {}, exten
   const overrides = { ...(options || {}) };
   delete overrides.workspaceRoot;
   delete overrides.project;
-  const requestedConfig = context?.target?.configuration || overrides.configuration;
+  const requestedConfig =
+    context?.target?.configuration || context?.configurationName || overrides.configuration;
   delete overrides.configuration;
 
   let baseServeOpts = {};
-  const targetName = context?.target?.target || 'serve';
+  const targetName = context?.target?.target || context?.targetName || 'serve';
   if (targets[targetName]) {
     const serveConfigs = targets[targetName].configurations || {};
     if (requestedConfig && !serveConfigs[requestedConfig]) {
@@ -3436,10 +3456,17 @@ export async function* executeDevServerBuilder(options = {}, context = {}, exten
     };
   }
 
-  const mergedServeOpts = {
-    ...baseServeOpts,
-    ...overrides,
-  };
+  const mergedServeOpts = interpolateNxTokens(
+    {
+      ...baseServeOpts,
+      ...overrides,
+    },
+    {
+      projectRoot: projectMetadata.root ?? '',
+      projectName,
+      workspaceRoot: loaded.workspaceRoot,
+    },
+  );
 
   const normalizedServe = normalizeDevServerOptions(
     mergedServeOpts,

@@ -1970,6 +1970,7 @@ pub fn emit_ivy_js(
         emit_resolver: None,
         get_emit_module_format_of_file: Rc::new(|_| ModuleKind::ES_NEXT),
         content_mapper_extension_rewrites: Vec::new(),
+        content_mapper_extension_for_file_name: None,
         use_case_sensitive_file_names: true,
     };
 
@@ -2124,6 +2125,9 @@ pub fn emit_transformed_js_with_program(
                     tsrs_tsoptions::outputpaths::OutputPathsHost::content_mapper_extension_rewrites(
                         program,
                     ),
+                content_mapper_extension_for_file_name: Some(Rc::new(move |file_name| {
+                    program.content_mapper_extension_for_file_name(file_name)
+                })),
                 use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
             };
 

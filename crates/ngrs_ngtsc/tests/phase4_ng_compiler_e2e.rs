@@ -275,7 +275,7 @@ fn setup_compiler_in_mock_fs(
     let mut prog_opts = ProgramOptions::new(cmd, host.delegate().tsrs_host());
     prog_opts.single_threaded = Tristate::True;
     prog_opts.canonical_diagnostics = false;
-    let program = tsrs_compiler::new_program(prog_opts);
+    let program = tsrs_compiler::new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled");
 
     let adapter = host.create_adapter(program, &options);
     let compiler = NgCompiler::new(program, Box::new(adapter), options);

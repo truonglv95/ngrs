@@ -807,7 +807,7 @@ fn run_instruction_compile_mode(
     let mut prog_opts = ProgramOptions::new(cmd, ngtsc_host.tsrs_host());
     prog_opts.single_threaded = Tristate::True;
     prog_opts.canonical_diagnostics = false;
-    let verify_prog = new_program(prog_opts);
+    let verify_prog = new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled");
 
     let ctx = TsContext::default();
     let mut diags = Vec::new();

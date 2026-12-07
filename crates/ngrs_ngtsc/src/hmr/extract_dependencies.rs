@@ -182,7 +182,7 @@ pub fn is_top_level_identifier_reference(identifier: P<Node>) -> bool {
         Kind::DoStatement => parent.as_do_statement().expression() == node,
         Kind::WhileStatement => parent.as_while_statement().expression() == node,
         Kind::SwitchStatement => parent.as_switch_statement().expression() == node,
-        Kind::CaseClause => parent.as_case_or_default_clause().expression() == Some(node),
+        Kind::CaseClause => parent.expression() == Some(node),
         Kind::ThrowStatement => parent.as_throw_statement().expression() == node,
         Kind::ExpressionWithTypeArguments => {
             parent.as_expression_with_type_arguments().expression() == node

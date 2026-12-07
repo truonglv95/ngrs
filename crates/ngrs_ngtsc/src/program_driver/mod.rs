@@ -66,7 +66,7 @@ mod tests {
         let host = new_compiler_host("/", fs, &bundled::default_lib_path(), None, None, None);
         let mut prog_opts = ProgramOptions::new(cmd, host);
         prog_opts.single_threaded = Tristate::True;
-        new_program(prog_opts)
+        new_program(&tsrs_core::Context::background(), prog_opts).expect("background Context cannot be canceled")
     }
 
     #[test]
