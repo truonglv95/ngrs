@@ -25,6 +25,7 @@ jobs:
   build-napi:
     name: Build @ngrs/${{ matrix.npm_dir }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -106,6 +107,7 @@ jobs:
     name: Cleanroom Tarball Smoke Test (${{ matrix.os }})
     needs: build-napi
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       matrix:
         include:

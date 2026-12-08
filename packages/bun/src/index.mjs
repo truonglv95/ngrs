@@ -18,6 +18,7 @@ const {
   needsLinking,
   linkFile,
   linkFileAsync,
+  linkFileCachedAsync,
   compileSass,
   diskCacheGet,
   diskCacheSet,
@@ -491,13 +492,29 @@ function probeResolvedFile(candidateBase) {
  * under `.angular/cache/ngrs-linker`.
  */
 export async function linkAngularPackageFile(filePath, rawCode, options = {}) {
-  if (!rawCode || (!rawCode.includes('ɵɵngDeclare') && !needsLinking(filePath, rawCode))) {
+  if (!rawCode) {
     return rawCode;
   }
 
   const cacheDir = options.cacheDir || null;
   const optimize = Boolean(options.optimizeForBundling);
   const linkerJitMode = Boolean(options.linkerJitMode);
+  const linkerOpts = {
+    sourceMapping: false,
+    linkerJitMode,
+    optimizeForBundling: optimize,
+    enableCssVarNamespacing: false,
+  };
+
+  if (typeof linkFileCachedAsync === 'function') {
+    const res = await linkFileCachedAsync(cacheDir || '', filePath || '', rawCode, linkerOpts);
+    return res?.linked && res.code ? res.code : rawCode;
+  }
+
+  if (!rawCode.includes('ɵɵngDeclare') && !needsLinking(filePath, rawCode)) {
+    return rawCode;
+  }
+
   let cacheKey = null;
 
   if (cacheDir) {
@@ -513,12 +530,6 @@ export async function linkAngularPackageFile(filePath, rawCode, options = {}) {
     }
   }
 
-  const linkerOpts = {
-    sourceMapping: false,
-    linkerJitMode,
-    optimizeForBundling: optimize,
-    enableCssVarNamespacing: false,
-  };
   const res =
     typeof linkFileAsync === 'function'
       ? await linkFileAsync(filePath, rawCode, linkerOpts)
@@ -644,43 +655,23 @@ export function angularBunPlugin(options = {}) {
         });
       }
 
-      // Snapshot all emitted JS into a fast JS Map (1 N-API call total, zero borrow conflict, handles macOS realpath!)
-      const emittedCodeMap = new Map();
-      for (const f of activeProgram.getAllEmittedFiles()) {
-        if (!f.js) continue;
-        const abs = path.resolve(workspaceRoot, f.path);
-        const tsStem = abs.replace(/\.[cm]?js$/, '');
-        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-          emittedCodeMap.set(`${tsStem}${ext}`, f.js);
-        }
-        try {
-          const realDir = fs.realpathSync(path.dirname(tsStem));
-          const realStem = path.join(realDir, path.basename(tsStem));
-          if (realStem !== tsStem) {
-            for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-              emittedCodeMap.set(`${realStem}${ext}`, f.js);
-            }
-          }
-        } catch {}
-      }
+      const wantSourceMap = Boolean(options.sourceMap);
+      const lookupEmitted = (filePath) =>
+        wantSourceMap
+          ? activeProgram.getEmittedJs?.(filePath) ?? activeProgram.getEmittedCode?.(filePath)
+          : activeProgram.getEmittedCode?.(filePath) ?? activeProgram.getEmittedJs?.(filePath);
 
       // 1. Project TypeScript Angular components, directives, pipes, services
       build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
         if (args.path.includes('/node_modules/') || args.path.includes('\\node_modules\\')) {
           return undefined;
         }
-        let emitted =
-          emittedCodeMap.get(args.path) ??
-          activeProgram.getEmittedModule?.(args.path)?.code ??
-          activeProgram.getEmittedCode?.(args.path);
+        let emitted = lookupEmitted(args.path);
         if (emitted === null || emitted === undefined) {
           try {
             const real = fs.realpathSync(args.path);
             if (real !== args.path) {
-              emitted =
-                emittedCodeMap.get(real) ??
-                activeProgram.getEmittedModule?.(real)?.code ??
-                activeProgram.getEmittedCode?.(real);
+              emitted = lookupEmitted(real);
             }
           } catch {}
         }
@@ -697,6 +688,21 @@ export function angularBunPlugin(options = {}) {
       build.onLoad(
         { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
         async (args) => {
+          if (typeof linkFileCachedAsync === 'function') {
+            const res = await linkFileCachedAsync(linkerCacheDir, args.path, null, {
+              sourceMapping: false,
+              linkerJitMode: false,
+              optimizeForBundling,
+              enableCssVarNamespacing: false,
+            });
+            if (!res?.linked) {
+              return undefined;
+            }
+            return {
+              contents: res.code,
+              loader: 'js',
+            };
+          }
           const raw = await readFile(args.path, 'utf8');
           if (
             !raw.includes('ɵɵngDeclare') &&
@@ -771,6 +777,16 @@ export function angularLinkerBunPlugin(options = {}) {
       build.onLoad(
         { filter: /(?:\.mjs|(?:fesm20\d\d|esm20\d\d)[\\/].*\.js|node_modules[\\/].*\.js)$/ },
         async (args) => {
+          if (typeof linkFileCachedAsync === 'function') {
+            const res = await linkFileCachedAsync(linkerCacheDir, args.path, null, {
+              sourceMapping: false,
+              linkerJitMode: false,
+              optimizeForBundling,
+              enableCssVarNamespacing: false,
+            });
+            if (!res?.linked) return undefined;
+            return { contents: res.code, loader: 'js' };
+          }
           const raw = await readFile(args.path, 'utf8');
           if (
             !raw.includes('ɵɵngDeclare') &&

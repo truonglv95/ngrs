@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use indexmap::IndexSet;
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tsrs_ast::{
     ExternalModuleIndicatorOptions, Kind, Node as TsNode, SourceFileParseOptions,
@@ -562,24 +563,65 @@ impl LspWorkspaceSession {
             }
         }
 
-        // B. Universal `node_modules` package entrypoint scanner (supports ALL Angular libraries!)
+        // B. Universal `node_modules` package entrypoint scanner (parallelized across Rayon cores!)
         let nm_dir = root.join("node_modules");
         if let Ok(entries) = std::fs::read_dir(&nm_dir) {
+            let mut candidates: Vec<(PathBuf, String)> = Vec::new();
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
+                if name.starts_with('.')
+                    || matches!(
+                        name.as_str(),
+                        "@types"
+                            | "@babel"
+                            | "@esbuild"
+                            | "@rollup"
+                            | "@rolldown"
+                            | "@typescript-eslint"
+                            | "typescript"
+                            | "eslint"
+                            | "vite"
+                            | "rolldown"
+                            | "webpack"
+                            | "rxjs"
+                            | "zone.js"
+                            | "tslib"
+                    )
+                {
                     continue;
                 }
                 let path = ent.path();
                 if name.starts_with('@') {
                     if let Ok(scoped_entries) = std::fs::read_dir(&path) {
                         for sub in scoped_entries.flatten() {
-                            let pkg_spec = format!("{name}/{}", sub.file_name().to_string_lossy());
-                            scan_npm_package_dir(&sub.path(), &pkg_spec, &mut discovered);
+                            let sub_name = sub.file_name().to_string_lossy().into_owned();
+                            if sub_name.starts_with('.') {
+                                continue;
+                            }
+                            let pkg_spec = format!("{name}/{sub_name}");
+                            candidates.push((sub.path(), pkg_spec));
                         }
                     }
                 } else {
-                    scan_npm_package_dir(&path, &name, &mut discovered);
+                    candidates.push((path, name));
+                }
+            }
+
+            if !candidates.is_empty() {
+                let scanned_batches: Vec<Vec<DirectiveSymbol>> = crate::worker_pool().install(|| {
+                    candidates
+                        .par_iter()
+                        .map(|(pkg_dir, pkg_spec)| {
+                            let _id_guard = tsrs_ast::use_id_blocks();
+                            let mut local = Vec::new();
+                            scan_npm_package_dir(pkg_dir, pkg_spec, &mut local);
+                            tsrs_core::ptr::release_own_arena();
+                            local
+                        })
+                        .collect()
+                });
+                for batch in scanned_batches {
+                    discovered.extend(batch);
                 }
             }
         }
@@ -1028,42 +1070,60 @@ fn scan_ts_barrel_exports(
 }
 
 fn scan_npm_package_dir(pkg_dir: &Path, pkg_spec: &str, out: &mut Vec<DirectiveSymbol>) {
+    let mut visited_dts: FxHashSet<PathBuf> = FxHashSet::default();
     // Check root `package.json` + secondary entry points (e.g. `@angular/common/http`, `@angular/material/button`)
     let root_pkg_json = pkg_dir.join("package.json");
-    if let Ok(raw) = std::fs::read_to_string(&root_pkg_json)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        if let Some(dts_rel) = val
-            .get("typings")
-            .or_else(|| val.get("types"))
-            .and_then(|v| v.as_str())
+    if let Ok(raw) = std::fs::read_to_string(&root_pkg_json) {
+        // Fast pre-filter: skip full npm packages whose `package.json` has dependency blocks
+        // without any Angular / APF / FESM markers (while still scanning minimal synthetic test fixtures).
+        let has_dep_blocks = raw.contains("\"dependencies\"")
+            || raw.contains("\"peerDependencies\"")
+            || raw.contains("\"devDependencies\"");
+        if has_dep_blocks
+            && !pkg_spec.starts_with("@angular/")
+            && !raw.contains("@angular/")
+            && !raw.contains("fesm20")
+            && !raw.contains("esm20")
+            && !raw.contains("ng-packagr")
+            && !raw.contains("ngPackage")
         {
-            let dts_path = pkg_dir.join(dts_rel);
-            scan_dts_file_with_ast(&dts_path, pkg_spec, out, 0);
-        } else if pkg_dir.join("index.d.ts").is_file() {
-            scan_dts_file_with_ast(&pkg_dir.join("index.d.ts"), pkg_spec, out, 0);
+            return;
         }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(dts_rel) = val
+                .get("typings")
+                .or_else(|| val.get("types"))
+                .and_then(|v| v.as_str())
+            {
+                let dts_path = pkg_dir.join(dts_rel);
+                scan_dts_file_with_ast(&dts_path, pkg_spec, out, &mut visited_dts, 0);
+            } else if pkg_dir.join("index.d.ts").is_file() {
+                scan_dts_file_with_ast(&pkg_dir.join("index.d.ts"), pkg_spec, out, &mut visited_dts, 0);
+            }
 
-        // Also check `exports` map for secondary entry points (`./http`, `./testing`, etc.)
-        if let Some(exports_obj) = val.get("exports").and_then(|e| e.as_object()) {
-            for (subkey, subval) in exports_obj {
-                if subkey == "." || subkey == "./package.json" || subkey.contains('*') {
-                    continue;
-                }
-                let types_rel = subval
-                    .get("types")
-                    .or_else(|| subval.get("typings"))
-                    .and_then(|v| v.as_str());
-                if let Some(rel) = types_rel
-                    && let Some(sub_suffix) = subkey.strip_prefix("./")
-                {
-                    let sub_spec = format!("{pkg_spec}/{sub_suffix}");
-                    scan_dts_file_with_ast(&pkg_dir.join(rel), &sub_spec, out, 0);
+            // Also check `exports` map for secondary entry points (`./http`, `./testing`, etc.)
+            if let Some(exports_obj) = val.get("exports").and_then(|e| e.as_object()) {
+                for (subkey, subval) in exports_obj {
+                    if subkey == "." || subkey == "./package.json" || subkey.contains('*') {
+                        continue;
+                    }
+                    let types_rel = subval
+                        .get("types")
+                        .or_else(|| subval.get("typings"))
+                        .and_then(|v| v.as_str());
+                    if let Some(rel) = types_rel
+                        && let Some(sub_suffix) = subkey.strip_prefix("./")
+                    {
+                        let sub_spec = format!("{pkg_spec}/{sub_suffix}");
+                        scan_dts_file_with_ast(&pkg_dir.join(rel), &sub_spec, out, &mut visited_dts, 0);
+                    }
                 }
             }
+            return;
         }
-    } else if pkg_dir.join("index.d.ts").is_file() {
-        scan_dts_file_with_ast(&pkg_dir.join("index.d.ts"), pkg_spec, out, 0);
+    }
+    if pkg_dir.join("index.d.ts").is_file() {
+        scan_dts_file_with_ast(&pkg_dir.join("index.d.ts"), pkg_spec, out, &mut visited_dts, 0);
     }
 }
 
@@ -1071,21 +1131,20 @@ fn scan_dts_file_with_ast(
     dts_path: &Path,
     pkg_spec: &str,
     out: &mut Vec<DirectiveSymbol>,
+    visited_dts: &mut FxHashSet<PathBuf>,
     depth: usize,
 ) {
-    if depth > 3 {
+    if depth > 3 || !visited_dts.insert(dts_path.to_path_buf()) {
         return;
     }
     let Ok(text) = std::fs::read_to_string(dts_path) else {
         return;
     };
-    if !text.contains("ɵdir")
-        && !text.contains("ɵcmp")
-        && !text.contains("ɵpipe")
-        && !text.contains("ɵmod")
-        && !text.contains("export *")
-        && !text.contains("export {")
-    {
+    let has_ivy_defs = text.contains("ɵdir")
+        || text.contains("ɵcmp")
+        || text.contains("ɵpipe")
+        || text.contains("ɵmod");
+    if !has_ivy_defs && !text.contains("export *") && !text.contains("export {") {
         return;
     }
     let path_str = dts_path.to_string_lossy().into_owned();
@@ -1100,7 +1159,9 @@ fn scan_dts_file_with_ast(
     );
     sf.is_declaration_file.set(true);
 
-    extract_dts_ivy_symbols_ast(sf, &path_str, pkg_spec, out);
+    if has_ivy_defs {
+        extract_dts_ivy_symbols_ast(sf, &path_str, pkg_spec, out);
+    }
 
     // Follow `export * from './...'` or `export { ... } from './...'` inside `.d.ts` barrels
     if let Some(parent) = dts_path.parent() {
@@ -1111,7 +1172,7 @@ fn scan_dts_file_with_ast(
                 && let Some(next_dts) = resolve_ts_entry_file(&parent.join(spec.text()))
                 && next_dts.to_string_lossy().ends_with(".d.ts")
             {
-                scan_dts_file_with_ast(&next_dts, pkg_spec, out, depth + 1);
+                scan_dts_file_with_ast(&next_dts, pkg_spec, out, visited_dts, depth + 1);
             }
         }
     }

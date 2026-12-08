@@ -169,7 +169,7 @@ ${
 `;
     fs.writeFileSync(fedConfigPath, configContent, 'utf8');
     createdFiles.push(fedConfigPath);
-    logger.log(`Created ${path.relative(workspaceRoot, fedConfigPath)}`);
+    logger.log(`Created ${path.relative(workspaceRoot, fedConfigPath).replace(/\\/g, '/')}`);
   }
 
   // 2. For Host / Shell: create federation.manifest.json if missing
@@ -193,7 +193,7 @@ ${
     if (!fs.existsSync(manifestPath)) {
       fs.writeFileSync(manifestPath, JSON.stringify(remotesMap, null, 2) + '\n', 'utf8');
       createdFiles.push(manifestPath);
-      logger.log(`Created ${path.relative(workspaceRoot, manifestPath)}`);
+      logger.log(`Created ${path.relative(workspaceRoot, manifestPath).replace(/\\/g, '/')}`);
     }
   }
 
@@ -223,7 +223,7 @@ ${initCall}
 `;
     fs.writeFileSync(mainPath, newMain, 'utf8');
     logger.log(
-      `Updated ${path.relative(workspaceRoot, mainPath)} and created ${path.relative(workspaceRoot, bootstrapPath)}`,
+      `Updated ${path.relative(workspaceRoot, mainPath).replace(/\\/g, '/')} and created ${path.relative(workspaceRoot, bootstrapPath).replace(/\\/g, '/')}`,
     );
   }
 
@@ -275,7 +275,7 @@ ${initCall}
     );
     fs.writeFileSync(nxProject.projectJsonPath, updated, 'utf8');
     logger.log(
-      `Updated ${path.relative(workspaceRoot, nxProject.projectJsonPath)} for "${projectName}" (${normalizedType}, port ${resolvedPort})`,
+      `Updated ${path.relative(workspaceRoot, nxProject.projectJsonPath).replace(/\\/g, '/')} for "${projectName}" (${normalizedType}, port ${resolvedPort})`,
     );
   }
 

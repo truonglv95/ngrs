@@ -85,6 +85,28 @@ use tsrs_core::{
 };
 use tsrs_tsoptions::outputpaths::{self, ForceEmitPaths};
 
+/// Strips Windows `\\?\` (or `//?/`) verbatim prefixes produced by `std::fs::canonicalize`
+/// so canonical paths always match Node.js, Vite, Rolldown, and Bun drive paths (`C:/...`).
+pub(crate) fn strip_windows_verbatim_str(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    s
+}
+
+pub(crate) fn strip_windows_verbatim_path(p: PathBuf) -> PathBuf {
+    if let Some(s) = p.to_str() {
+        let stripped = strip_windows_verbatim_str(s);
+        if stripped.len() != s.len() {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
 #[cfg(not(any(feature = "system-alloc", miri)))]
 #[global_allocator]
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
@@ -231,6 +253,15 @@ pub struct EmittedModule {
     pub map: Option<String>,
 }
 
+/// Emitted `.d.ts` declaration file returned by [`NgrsProgram::get_all_emitted_dts_files`]
+/// without cloning JavaScript or Base64-encoding source maps across N-API.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedDtsFile {
+    pub path: String,
+    pub dts: String,
+}
+
 /// Full compilation output returned by [`transform_angular_files`] and [`compile_project_on_disk`].
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +289,7 @@ pub struct LinkerOptions {
     pub unknown_declaration_version_handling: Option<String>,
     pub optimize_for_bundling: Option<bool>,
     pub enable_css_var_namespacing: Option<bool>,
+    pub cache_dir: Option<String>,
 }
 
 /// Output of [`compile_sass_with_deps`].
@@ -315,6 +347,7 @@ pub struct NgrsProgramOptions {
     pub max_memory: Option<String>,
     pub fast: Option<bool>,
     pub use_define_for_class_fields: Option<bool>,
+    pub extra_root_names: Option<Vec<String>>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].

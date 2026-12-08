@@ -8,7 +8,7 @@
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
@@ -19,8 +19,29 @@ const KIND_PUT: u8 = 0x01;
 const KIND_DELETE: u8 = 0x02;
 const MAX_KEY_BYTES: usize = 64 * 1024;
 const MAX_VAL_BYTES: usize = 512 * 1024 * 1024;
+const EAGER_INLINE_VAL_BYTES: usize = 4 * 1024;
 const COMPACT_MIN_DEAD_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_LIVE_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Clone)]
+enum CacheEntry {
+    InMemory(Arc<[u8]>),
+    OnDisk {
+        val_offset: u64,
+        val_len: u32,
+        checksum: u64,
+    },
+}
+
+impl CacheEntry {
+    #[inline]
+    fn val_len(&self) -> usize {
+        match self {
+            Self::InMemory(b) => b.len(),
+            Self::OnDisk { val_len, .. } => *val_len as usize,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceCacheStats {
@@ -42,7 +63,7 @@ pub struct DetailedDiskCacheStats {
 
 #[derive(Default)]
 struct CacheInner {
-    entries: IndexMap<String, Arc<[u8]>>,
+    entries: IndexMap<String, CacheEntry>,
     live_bytes: usize,
     dead_bytes: usize,
     synced_len: u64,
@@ -208,6 +229,7 @@ impl NativeDiskCache {
         let file_path = resolve_cache_bin_path(dir_or_root);
         let canon_key = if let Some(parent) = file_path.parent() {
             fs::canonicalize(parent)
+                .map(crate::strip_windows_verbatim_path)
                 .map(|p| p.join("ngrs-cache.bin"))
                 .unwrap_or_else(|_| file_path.clone())
         } else {
@@ -232,68 +254,129 @@ impl NativeDiskCache {
         Arc::clone(guard.entry(canon_key).or_insert(instance))
     }
 
-    fn parse_slice_into(buf: &[u8], state: &mut CacheInner) {
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            if pos + FILE_MAGIC.len() <= buf.len() && &buf[pos..pos + FILE_MAGIC.len()] == FILE_MAGIC
-            {
-                pos += FILE_MAGIC.len();
-                continue;
-            }
-            // Need at least 1 (sync) + 1 (kind) + 4 (key_len) + 4 (val_len) + 8 (checksum) = 18 bytes
-            if pos + 18 > buf.len() || buf[pos] != RECORD_SYNC {
+    fn parse_reader_into(file: File, start_offset: u64, file_len: u64, state: &mut CacheInner) {
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut pos = start_offset;
+        let mut header = [0u8; 18];
+        let mut key_buf = Vec::with_capacity(256);
+
+        while pos < file_len {
+            // Check for 8-byte `NGRSC001` file header magic at offset 0 (or concatenated segments).
+            if pos + (FILE_MAGIC.len() as u64) <= file_len {
+                let mut first = [0u8; 1];
+                if reader.read_exact(&mut first).is_err() {
+                    break;
+                }
+                if first[0] == FILE_MAGIC[0] {
+                    let mut rest_magic = [0u8; 7];
+                    if reader.read_exact(&mut rest_magic).is_ok()
+                        && rest_magic == FILE_MAGIC[1..]
+                    {
+                        pos += FILE_MAGIC.len() as u64;
+                        continue;
+                    }
+                    break;
+                }
+                if first[0] != RECORD_SYNC || pos + 18 > file_len {
+                    break;
+                }
+                header[0] = RECORD_SYNC;
+                if reader.read_exact(&mut header[1..18]).is_err() {
+                    break;
+                }
+            } else {
                 break;
             }
-            let kind = buf[pos + 1];
+
+            let kind = header[1];
             if kind != KIND_PUT && kind != KIND_DELETE {
                 break;
             }
-            let key_len = u32::from_le_bytes([buf[pos + 2], buf[pos + 3], buf[pos + 4], buf[pos + 5]])
-                as usize;
-            let val_len = u32::from_le_bytes([buf[pos + 6], buf[pos + 7], buf[pos + 8], buf[pos + 9]])
-                as usize;
+            let key_len =
+                u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
+            let val_len =
+                u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
             if key_len > MAX_KEY_BYTES || val_len > MAX_VAL_BYTES {
                 break;
             }
             let checksum = u64::from_le_bytes([
-                buf[pos + 10],
-                buf[pos + 11],
-                buf[pos + 12],
-                buf[pos + 13],
-                buf[pos + 14],
-                buf[pos + 15],
-                buf[pos + 16],
-                buf[pos + 17],
+                header[10], header[11], header[12], header[13], header[14], header[15], header[16],
+                header[17],
             ]);
-            let record_end = match (pos + 18).checked_add(key_len).and_then(|n| n.checked_add(val_len))
-            {
-                Some(end) if end <= buf.len() => end,
-                _ => break, // Truncated tail record — stop cleanly
+            let Some(val_offset) = pos.checked_add(18).and_then(|n| n.checked_add(key_len as u64))
+            else {
+                break;
             };
-            let key_bytes = &buf[pos + 18..pos + 18 + key_len];
-            let val_bytes = &buf[pos + 18 + key_len..record_end];
-            if fnv1a_64_record(kind, key_bytes, val_bytes) != checksum {
-                break; // Corrupted tail record — stop cleanly
+            let Some(record_end) = val_offset.checked_add(val_len as u64) else {
+                break;
+            };
+            if record_end > file_len {
+                break; // Truncated tail record — stop cleanly
             }
-            if let Ok(key_str) = std::str::from_utf8(key_bytes) {
+
+            key_buf.resize(key_len, 0);
+            if reader.read_exact(&mut key_buf).is_err() {
+                break;
+            }
+
+            // Small payloads (<= 4 KiB) are already inside the 64 KiB BufReader buffer — verify &
+            // retain immediately. Large payloads (e.g. multi-MB `program` / `linker` blobs) stay
+            // lazy on disk via O(1) `seek_relative` until actually requested!
+            let entry_opt = if val_len <= EAGER_INLINE_VAL_BYTES || kind == KIND_DELETE {
+                let mut val_buf = vec![0u8; val_len];
+                if reader.read_exact(&mut val_buf).is_err() {
+                    break;
+                }
+                if fnv1a_64_record(kind, &key_buf, &val_buf) != checksum {
+                    break; // Corrupted tail record — stop cleanly
+                }
+                Some(CacheEntry::InMemory(Arc::from(val_buf)))
+            } else {
+                if reader.seek_relative(val_len as i64).is_err() {
+                    break;
+                }
+                Some(CacheEntry::OnDisk {
+                    val_offset,
+                    val_len: val_len as u32,
+                    checksum,
+                })
+            };
+
+            if let (Ok(key_str), Some(entry)) = (std::str::from_utf8(&key_buf), entry_opt) {
                 let record_wire_len = 18 + key_len + val_len;
                 if kind == KIND_PUT {
-                    let arc_val: Arc<[u8]> = Arc::from(val_bytes);
                     if let Some(prev) = state.entries.shift_remove(key_str) {
-                        let prev_wire = 18 + key_len + prev.len();
+                        let prev_wire = 18 + key_len + prev.val_len();
                         state.live_bytes = state.live_bytes.saturating_sub(prev_wire);
                         state.dead_bytes += prev_wire;
                     }
-                    state.entries.insert(key_str.to_owned(), arc_val);
+                    state.entries.insert(key_str.to_owned(), entry);
                     state.live_bytes += record_wire_len;
                 } else if let Some(prev) = state.entries.shift_remove(key_str) {
-                    let prev_wire = 18 + key_len + prev.len();
+                    let prev_wire = 18 + key_len + prev.val_len();
                     state.live_bytes = state.live_bytes.saturating_sub(prev_wire);
                     state.dead_bytes += prev_wire + record_wire_len;
                 }
             }
             pos = record_end;
         }
+    }
+
+    fn read_on_disk_value(
+        file_path: &Path,
+        full_key: &str,
+        val_offset: u64,
+        val_len: u32,
+        checksum: u64,
+    ) -> Option<Arc<[u8]>> {
+        let mut f = File::open(file_path).ok()?;
+        f.seek(SeekFrom::Start(val_offset)).ok()?;
+        let mut buf = vec![0u8; val_len as usize];
+        f.read_exact(&mut buf).ok()?;
+        if fnv1a_64_record(KIND_PUT, full_key.as_bytes(), &buf) != checksum {
+            return None;
+        }
+        Some(Arc::from(buf))
     }
 
     pub fn sync_from_disk(&self) {
@@ -318,39 +401,74 @@ impl NativeDiskCache {
             return;
         }
 
-        // Incremental tail read if file strictly grew!
+        // Incremental tail scan if file strictly grew!
         if w.synced_len > 0 && disk_len > w.synced_len {
             if let Ok(mut f) = File::open(&self.file_path)
                 && f.seek(SeekFrom::Start(w.synced_len)).is_ok()
             {
-                let mut tail = Vec::with_capacity((disk_len - w.synced_len) as usize);
-                if f.read_to_end(&mut tail).is_ok() {
-                    Self::parse_slice_into(&tail, &mut w);
-                    w.synced_len = disk_len;
-                    w.synced_mtime_ns = disk_mtime_ns;
-                    return;
-                }
+                let start = w.synced_len;
+                Self::parse_reader_into(f, start, disk_len, &mut w);
+                w.synced_len = disk_len;
+                w.synced_mtime_ns = disk_mtime_ns;
+                return;
             }
         }
 
-        // Full reload (initial open or after atomic compaction by another process)
-        if let Ok(bytes) = fs::read(&self.file_path) {
+        // Full header-index reload (skips reading >4 KiB payloads via O(1) seek_relative!)
+        if let Ok(f) = File::open(&self.file_path) {
             let mut fresh = CacheInner::default();
-            Self::parse_slice_into(&bytes, &mut fresh);
+            Self::parse_reader_into(f, 0, disk_len, &mut fresh);
             fresh.synced_len = disk_len;
             fresh.synced_mtime_ns = disk_mtime_ns;
             *w = fresh;
         }
     }
 
+    fn lookup_entry(&self, full_key: &str) -> Option<Arc<[u8]>> {
+        let lazy_spec = {
+            let r = self.inner.read().unwrap();
+            match r.entries.get(full_key)? {
+                CacheEntry::InMemory(arc) => return Some(Arc::clone(arc)),
+                CacheEntry::OnDisk {
+                    val_offset,
+                    val_len,
+                    checksum,
+                } => (*val_offset, *val_len, *checksum),
+            }
+        };
+
+        let arc = Self::read_on_disk_value(
+            &self.file_path,
+            full_key,
+            lazy_spec.0,
+            lazy_spec.1,
+            lazy_spec.2,
+        )?;
+
+        let mut w = self.inner.write().unwrap();
+        if let Some(slot) = w.entries.get_mut(full_key)
+            && matches!(
+                slot,
+                CacheEntry::OnDisk {
+                    val_offset,
+                    checksum,
+                    ..
+                } if *val_offset == lazy_spec.0 && *checksum == lazy_spec.2
+            )
+        {
+            *slot = CacheEntry::InMemory(Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
     pub fn get_bytes(&self, namespace: &str, key: &str) -> Option<Arc<[u8]>> {
         let full_key = composite_key(namespace, key);
-        if let Some(hit) = self.inner.read().unwrap().entries.get(&full_key) {
-            return Some(Arc::clone(hit));
+        if let Some(hit) = self.lookup_entry(&full_key) {
+            return Some(hit);
         }
         // Check if another worker process appended since our last sync
         self.sync_from_disk();
-        self.inner.read().unwrap().entries.get(&full_key).cloned()
+        self.lookup_entry(&full_key)
     }
 
     pub fn get_string(&self, namespace: &str, key: &str) -> Option<String> {
@@ -417,7 +535,7 @@ impl NativeDiskCache {
                     if full_key.len() > MAX_KEY_BYTES || v.len() > MAX_VAL_BYTES {
                         continue;
                     }
-                    if let Some(existing) = w.entries.get(&full_key)
+                    if let Some(CacheEntry::InMemory(existing)) = w.entries.get(&full_key)
                         && existing.as_ref() == v
                     {
                         continue;
@@ -425,11 +543,12 @@ impl NativeDiskCache {
                     Self::encode_put_record(&mut wire_buf, &full_key, v);
                     let record_wire = 18 + full_key.len() + v.len();
                     if let Some(prev) = w.entries.shift_remove(&full_key) {
-                        let prev_wire = 18 + full_key.len() + prev.len();
+                        let prev_wire = 18 + full_key.len() + prev.val_len();
                         w.live_bytes = w.live_bytes.saturating_sub(prev_wire);
                         w.dead_bytes += prev_wire;
                     }
-                    w.entries.insert(full_key, Arc::from(v));
+                    w.entries
+                        .insert(full_key, CacheEntry::InMemory(Arc::from(v)));
                     w.live_bytes += record_wire;
                 }
 
@@ -447,7 +566,7 @@ impl NativeDiskCache {
                         if idx + 1 == total_entries && projected_live <= max_live {
                             break;
                         }
-                        let ew = 18 + ek.len() + ev.len();
+                        let ew = 18 + ek.len() + ev.val_len();
                         projected_live = projected_live.saturating_sub(ew);
                         evicted_bytes += ew;
                         drop_count += 1;
@@ -506,12 +625,46 @@ impl NativeDiskCache {
         .replace(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-', "_");
         let tmp_path = parent.join(tmp_name);
 
+        // Materialize any surviving lazy `OnDisk` entries before replacing `self.file_path`.
+        let pending_disk_reads: Vec<(String, u64, u32, u64)> = {
+            let r = self.inner.read().unwrap();
+            r.entries
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    CacheEntry::OnDisk {
+                        val_offset,
+                        val_len,
+                        checksum,
+                    } => Some((k.clone(), *val_offset, *val_len, *checksum)),
+                    CacheEntry::InMemory(_) => None,
+                })
+                .collect()
+        };
+        if !pending_disk_reads.is_empty() {
+            let mut loaded_pairs = Vec::with_capacity(pending_disk_reads.len());
+            for (k, off, len, csum) in pending_disk_reads {
+                if let Some(arc) = Self::read_on_disk_value(&self.file_path, &k, off, len, csum) {
+                    loaded_pairs.push((k, arc));
+                }
+            }
+            let mut w = self.inner.write().unwrap();
+            for (k, arc) in loaded_pairs {
+                if let Some(slot) = w.entries.get_mut(&k)
+                    && matches!(slot, CacheEntry::OnDisk { .. })
+                {
+                    *slot = CacheEntry::InMemory(arc);
+                }
+            }
+        }
+
         let snapshot_bytes = {
             let r = self.inner.read().unwrap();
             let mut buf = Vec::with_capacity(FILE_MAGIC.len() + r.live_bytes);
             buf.extend_from_slice(FILE_MAGIC);
             for (k, v) in &r.entries {
-                Self::encode_put_record(&mut buf, k, v);
+                if let CacheEntry::InMemory(bytes) = v {
+                    Self::encode_put_record(&mut buf, k, bytes);
+                }
             }
             buf
         };
@@ -549,7 +702,7 @@ impl NativeDiskCache {
                 w.live_bytes = w
                     .entries
                     .iter()
-                    .map(|(k, v)| 18 + k.len() + v.len())
+                    .map(|(k, v)| 18 + k.len() + v.val_len())
                     .sum();
                 w.entries.is_empty()
             };
@@ -597,7 +750,7 @@ impl NativeDiskCache {
             let ns = full_key
                 .split_once('\0')
                 .map_or("<default>", |(prefix, _)| prefix);
-            let wire_bytes = (18 + full_key.len() + val.len()) as u64;
+            let wire_bytes = (18 + full_key.len() + val.val_len()) as u64;
             let slot = by_ns.entry(ns.to_owned()).or_insert((0, 0));
             slot.0 += 1;
             slot.1 += wire_bytes;
@@ -692,6 +845,48 @@ mod tests {
         assert_eq!(cache.get_bytes("ns", "key_0"), None, "oldest key_0 must be evicted");
         assert_eq!(cache.get_bytes("ns", "key_1"), None, "oldest key_1 must be evicted");
         assert!(cache.get_bytes("ns", "key_5").is_some(), "newest key_5 must be retained");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_on_disk_index_skips_large_blobs_until_requested_and_survives_compaction() {
+        let dir = make_temp_cache_dir("lazy_large_blob");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let cache = NativeDiskCache::open_for(&dir_str);
+
+        let large_blob: Vec<u8> = (0..32_768).map(|i| (i % 251) as u8).collect();
+        cache.set_bytes("program", "big_snap", &large_blob);
+        cache.set_bytes("lint", "small_rep", b"{\"ok\":true}");
+
+        // Simulate a fresh cold process opening the existing `ngrs-cache.bin` from disk.
+        let fresh = NativeDiskCache {
+            file_path: resolve_cache_bin_path(&dir_str),
+            inner: RwLock::new(CacheInner::default()),
+            write_lock: Mutex::new(()),
+        };
+        fresh.sync_from_disk();
+
+        // Large >4 KiB `program` blob is indexed lazily as `OnDisk`, while small `lint` is inline!
+        {
+            let r = fresh.inner.read().unwrap();
+            assert!(matches!(
+                r.entries.get("program\0big_snap"),
+                Some(CacheEntry::OnDisk { .. })
+            ));
+            assert!(matches!(
+                r.entries.get("lint\0small_rep"),
+                Some(CacheEntry::InMemory(_))
+            ));
+        }
+
+        // Compaction materializes surviving `OnDisk` entries cleanly, and subsequent `get_bytes` matches 1:1.
+        let compacted = fresh.compact();
+        assert_eq!(compacted.entry_count, 2);
+        assert_eq!(
+            fresh.get_bytes("program", "big_snap").as_deref(),
+            Some(large_blob.as_slice())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

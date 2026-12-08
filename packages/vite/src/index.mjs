@@ -2609,12 +2609,25 @@ export function angularCompilerPlugin(options = {}) {
       }
 
       if (env.command === 'serve') {
-        const allowDirs = new Set([rootDir, process.cwd(), ...linkedPkgs.allowDirs]);
+        const allowDirs = new Set([
+          rootDir,
+          ...(userConfig.root ? [path.resolve(userConfig.root)] : []),
+          process.cwd(),
+          ...linkedPkgs.allowDirs,
+          ...(Array.isArray(userConfig?.server?.fs?.allow) ? userConfig.server.fs.allow : []),
+        ]);
         for (const d of [...allowDirs]) {
           try {
             allowDirs.add(fs.realpathSync(d));
           } catch {
             // Ignore missing realpath
+          }
+          try {
+            if (typeof fs.realpathSync.native === 'function') {
+              allowDirs.add(fs.realpathSync.native(d));
+            }
+          } catch {
+            // Ignore missing native realpath
           }
         }
         const existingHotUpdateEnvs = userConfig?.server?.hotUpdateEnvironments;

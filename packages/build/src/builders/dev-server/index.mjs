@@ -805,8 +805,17 @@ async function collectDevServerInitialStats(
   return browserStats;
 }
 
-function createAngularViteCustomLogger(logger, verbose = false, clearScreen = false) {
+const ANSI_ESCAPE_RE = /\x1B\[[0-9;]*m/g;
+
+function createAngularViteCustomLogger(
+  logger,
+  verbose = false,
+  clearScreen = false,
+  colors = true,
+) {
   const base = createViteLogger('info', { allowClearScreen: clearScreen });
+  const sanitize = (msg) =>
+    !colors && typeof msg === 'string' ? msg.replace(ANSI_ESCAPE_RE, '') : msg;
   const isInternalViteChatter = (msg) => {
     const plain = String(msg);
     return (
@@ -825,21 +834,21 @@ function createAngularViteCustomLogger(logger, verbose = false, clearScreen = fa
       if (!verbose && isInternalViteChatter(msg)) {
         return;
       }
-      logger.info(msg);
+      logger.info(sanitize(msg));
     },
     warn(msg) {
       base.hasWarned = true;
-      logger.warn(msg);
+      logger.warn(sanitize(msg));
     },
     warnOnce(msg) {
       if (!verbose && isInternalViteChatter(msg)) {
         return;
       }
       base.hasWarned = true;
-      logger.warn(msg);
+      logger.warn(sanitize(msg));
     },
     error(msg) {
-      logger.error(msg);
+      logger.error(sanitize(msg));
     },
     clearScreen(type) {
       if (clearScreen) {
@@ -2609,6 +2618,7 @@ export async function startDevServer(
         logger,
         Boolean(serveOptions.verbose),
         clearScreen,
+        colors,
       );
 
       const viteServer = await createServer({
@@ -3122,6 +3132,7 @@ export async function startDevServer(
       // `stylePreprocessorOptions.includePaths`) are watched by chokidar even when `/@ngrs/entry.js`
       // bundles `.ts` modules without per-file Vite `transform()` requests.
       if (serveOptions.watch !== false && typeof viteServer.watcher?.add === 'function') {
+        const isLinuxInotify = process.platform === 'linux';
         const posixWsRoot = toPosixPath(path.resolve(appOptions.workspaceRoot)).replace(/\/+$/, '');
         const extraWatchDirs = new Set();
         const maybeWatchDir = (rawPath) => {
@@ -3130,8 +3141,8 @@ export async function startDevServer(
           const posixAbs = toPosixPath(abs);
           if (
             posixAbs.includes('/node_modules/') ||
-            posixAbs === posixWsRoot ||
-            posixAbs.startsWith(`${posixWsRoot}/`)
+            (!isLinuxInotify &&
+              (posixAbs === posixWsRoot || posixAbs.startsWith(`${posixWsRoot}/`)))
           ) {
             return;
           }
@@ -3140,13 +3151,17 @@ export async function startDevServer(
           const posixDir = toPosixPath(dir);
           if (
             !posixDir.includes('/node_modules/') &&
-            posixDir !== posixWsRoot &&
-            !posixDir.startsWith(`${posixWsRoot}/`) &&
+            (isLinuxInotify ||
+              (posixDir !== posixWsRoot && !posixDir.startsWith(`${posixWsRoot}/`))) &&
             fs.existsSync(dir)
           ) {
             extraWatchDirs.add(dir);
           }
         };
+        if (isLinuxInotify && appOptions.projectSourceRoot) {
+          maybeWatchDir(appOptions.projectSourceRoot);
+          maybeWatchDir(appOptions.browserEntry);
+        }
         for (const incDir of appOptions.stylePreprocessorOptions?.includePaths || []) {
           maybeWatchDir(incDir);
         }
@@ -3158,6 +3173,12 @@ export async function startDevServer(
         }
         if (extraWatchDirs.size > 0) {
           viteServer.watcher.add([...extraWatchDirs]);
+          if (isLinuxInotify && typeof viteServer.watcher.once === 'function') {
+            await Promise.race([
+              new Promise((resolve) => viteServer.watcher.once('ready', resolve)),
+              new Promise((resolve) => setTimeout(resolve, 120)),
+            ]);
+          }
         }
       }
 

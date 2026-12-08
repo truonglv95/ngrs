@@ -688,24 +688,23 @@ test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) c
   assert.equal(failedBuild.success, false);
   assert.ok(failedBuild.budgetResults.some((b) => b.severity === 'error'));
 
-  // 5. Verify native `bins/ngrs` CLI delegation (`ngrs build`)
+  // 5. Verify `ngrs` CLI delegation (`bins/ngrs` when compiled locally, or `packages/build/bin/ngrs.mjs` in N-API-only CI/smoke-test runs)
+  const nativeExeName = process.platform === 'win32' ? 'ngrs.exe' : 'ngrs';
   const nativeNgrsCandidates = [
-    path.resolve(REPO_ROOT, 'target', 'release', 'ngrs'),
-    path.resolve(REPO_ROOT, 'target', 'debug', 'ngrs'),
+    path.resolve(REPO_ROOT, 'target', 'release', nativeExeName),
+    path.resolve(REPO_ROOT, 'target', 'debug', nativeExeName),
   ];
   const nativeNgrs = nativeNgrsCandidates.find((p) => fs.existsSync(p));
-  assert.ok(nativeNgrs, 'Expected native bins/ngrs binary in target/{debug,release}/ngrs');
+  const jsNgrsBin = path.resolve(REPO_ROOT, 'packages', 'build', 'bin', 'ngrs.mjs');
+  const runNgrsCli = (args) =>
+    nativeNgrs
+      ? execFileAsync(nativeNgrs, args, { cwd: dir })
+      : execFileAsync(process.execPath, [jsNgrsBin, ...args], { cwd: dir });
 
-  const { stdout: serveHelpOut } = await execFileAsync(nativeNgrs, ['serve', '--help'], {
-    cwd: dir,
-  });
+  const { stdout: serveHelpOut } = await runNgrsCli(['serve', '--help']);
   assert.match(serveHelpOut, /SERVE OPTIONS/);
 
-  const { stdout: nativeBuildOut } = await execFileAsync(
-    nativeNgrs,
-    ['build', 'legacy-app', '-c', 'production'],
-    { cwd: dir },
-  );
+  const { stdout: nativeBuildOut } = await runNgrsCli(['build', 'legacy-app', '-c', 'production']);
   assert.match(nativeBuildOut, /Application bundle generation complete/);
   const legacyMainJs = await readFile(
     path.join(dir, 'dist', 'legacy-app', 'browser', 'main.js'),
@@ -1310,9 +1309,18 @@ export async function startVitest(mode, cliFilters, cliOptions, viteServerOverri
   assert.match(initCompilerCode, /zone\.js\/testing/);
 });
 
-test('Dev-server (`@ngrs/build:dev-server`) matches `@angular/build` terminal output, code frames, warnings, and failed-to-clean recovery', async (t) => {
+test(
+  'Dev-server (`@ngrs/build:dev-server`) matches `@angular/build` terminal output, code frames, warnings, and failed-to-clean recovery',
+  { timeout: 45_000 },
+  async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-serve-terminal-parity-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  let activeClose = null;
+  t.after(async () => {
+    if (activeClose) {
+      await activeClose().catch(() => {});
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
 
   await createAngularWorkspaceFixture(dir);
 
@@ -1426,6 +1434,7 @@ export class AppComponent {
     },
   )) {
     if (!wsHooked && srv.server?.ws?.send) {
+      activeClose = () => srv.close();
       wsHooked = true;
       const origSend = srv.server.ws.send.bind(srv.server.ws);
       srv.server.ws.send = (...args) => {
@@ -1649,12 +1658,14 @@ export class AppComponent {
         0,
         'Must not send full-reload over Vite error overlay',
       );
+      activeClose = null;
       await srv.close();
       break;
     }
   }
   assert.equal(step, 6);
-});
+},
+);
 
 test('Production build & unit-test regression suite: JSDoc-typed .mjs linking, CSS @import + media/ url() bundling, inject:false names, modulepreload, 3rdpartylicenses.txt, vitest-base.config.ts, and optional happy-dom/jsdom peers (Issues #1, #4, #6, #7, #9, #12)', async (t) => {
   const { findExternalVitestConfig } = await import('../src/builders/unit-test/index.mjs');
@@ -1954,7 +1965,7 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
 
   // 4. V8 Precise Coverage parity test against `@angular/compiler-cli` on a component with external template, output/click listener, comments, and constructor
   const ngModPath = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
+    __dirname,
     '../../../benchmarks/node_modules/@angular/compiler-cli/bundles/index.js',
   );
   if (fs.existsSync(ngModPath)) {

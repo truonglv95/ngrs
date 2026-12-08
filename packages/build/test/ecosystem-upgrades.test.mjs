@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   discoverStaticRoutesFromSource,
   generateAngularArtifact,
@@ -747,7 +748,7 @@ export class KitBadgeComponent { theme = KIT_THEME; }
     }
 
     // Test `ngrs cache info --json` and `ngrs cache clean --json`
-    const ngrsBin = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../bin/ngrs.mjs');
+    const ngrsBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/ngrs.mjs');
     const infoOut = spawnSync(process.execPath, [ngrsBin, 'cache', 'info', '--json'], {
       cwd: tmpDir,
       encoding: 'utf8',
@@ -764,6 +765,235 @@ export class KitBadgeComponent { theme = KIT_THEME; }
     assert.equal(cleanOut.status, 0, cleanOut.stderr);
     const parsedClean = JSON.parse(cleanOut.stdout);
     assert.equal(parsedClean.action, 'clean');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Native performance bridges: NGRSNAP2 binary snapshot restore, extraRootNames, getAllEmittedDtsFiles, and linkFileCached stat/disk hits', async () => {
+  const { createRequire } = await import('node:module');
+  const localReq = createRequire(import.meta.url);
+  const { NgrsProgram, linkFileCached, linkFileCachedAsync, diskCacheStats } =
+    localReq('@ngrs/compiler');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-perf-bridges-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.0.0', typings: './index.d.ts' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(opts: any): any;\nexport interface ɵɵComponentDeclaration<A, B, C, D, E, F, G, H, I = any> {}\nexport declare const ɵɵngDeclareComponent: any;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          declaration: true,
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-perf', standalone: true, template: '<p>Perf</p>' })
+export class PerfComponent {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/extra.server.ts'),
+      `export const SERVER_BOOT_FLAG = 'SSR_SINGLE_PASS';\n`,
+      'utf8',
+    );
+
+    const programOpts = {
+      workspaceRoot: tmpDir,
+      emitDts: true,
+      oneShot: true,
+      extraRootNames: [path.join(tmpDir, 'src/extra.server.ts')],
+    };
+
+    const coldProg = await NgrsProgram.openAsync(path.join(tmpDir, 'tsconfig.json'), programOpts);
+    assert.equal(coldProg.isRestoredFromDiskCache(), false);
+    const extraCode = coldProg.getEmittedCode(path.join(tmpDir, 'src/extra.server.ts'));
+    assert.ok(extraCode && extraCode.includes('SSR_SINGLE_PASS'));
+
+    const dtsFiles = coldProg.getAllEmittedDtsFiles();
+    assert.equal(dtsFiles.length, 2);
+    assert.ok(dtsFiles.some((f) => f.dts.includes('PerfComponent')));
+    assert.ok(dtsFiles.some((f) => f.dts.includes('SERVER_BOOT_FLAG')));
+
+    // Second open restores directly from NGRSNAP2 binary snapshot inside lazy NativeDiskCache!
+    const warmProg = await NgrsProgram.openAsync(path.join(tmpDir, 'tsconfig.json'), programOpts);
+    assert.equal(warmProg.isRestoredFromDiskCache(), true);
+    assert.equal(warmProg.getAllEmittedDtsFiles().length, 2);
+    assert.ok(
+      warmProg.getEmittedCode(path.join(tmpDir, 'src/extra.server.ts'))?.includes('SSR_SINGLE_PASS'),
+    );
+
+    // Test linkFileCached / linkFileCachedAsync with source=null stat hit
+    const partialPkgPath = path.join(tmpDir, 'node_modules/fake-lib.mjs');
+    await fs.writeFile(
+      partialPkgPath,
+      `import * as i0 from '@angular/core';
+export class FakeCmp {}
+FakeCmp.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: FakeCmp, deps: [], target: i0.ɵɵFactoryTarget.Component });
+FakeCmp.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "21.0.0", type: FakeCmp, isStandalone: true, selector: "fake-cmp", ngImport: i0, template: "<b>Hi</b>", isInline: true });
+`,
+      'utf8',
+    );
+
+    const cacheDir = path.join(tmpDir, '.angular/cache');
+    const firstLink = linkFileCached(cacheDir, partialPkgPath, null, {
+      sourceMapping: false,
+      optimizeForBundling: true,
+    });
+    assert.equal(firstLink.linked, true);
+    assert.ok(firstLink.code.includes('ɵɵdefineComponent'));
+
+    const secondLink = await linkFileCachedAsync(cacheDir, partialPkgPath, null, {
+      sourceMapping: false,
+      optimizeForBundling: true,
+    });
+    assert.equal(secondLink.linked, true);
+    assert.equal(secondLink.code, firstLink.code);
+
+    const stats = diskCacheStats(tmpDir);
+    assert.ok(stats.namespaces.some((n) => n.namespace === 'program'));
+    assert.ok(stats.namespaces.some((n) => n.namespace === 'linker-v2'));
+    assert.deepEqual(await fs.readdir(cacheDir), ['ngrs-cache.bin']);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Unified single-pass NgrsProgram + concurrent Direct Rolldown SSR Server build compiles unlisted server entry and keeps .angular/cache pure', async () => {
+  const { buildApplication } = await import('../src/index.mjs');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-unified-ssr-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core/fesm2022'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        module: './fesm2022/core.mjs',
+        typings: './index.d.ts',
+        exports: {
+          '.': { types: './index.d.ts', default: './fesm2022/core.mjs' },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(opts: any): any;\nexport interface ɵɵComponentDeclaration<A, B, C, D, E, F, G, H, I = any> {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/fesm2022/core.mjs'),
+      `export function Component() { return (t) => t; }\nexport function ɵɵdefineComponent(d) { return d; }\nexport function ɵɵelementStart() {}\nexport function ɵɵelementEnd() {}\nexport function ɵɵtext() {}\n`,
+      'utf8',
+    );
+
+    // Notice tsconfig.app.json ONLY lists `src/main.ts` — `src/server.ts` is injected via unified `extraRootNames`!
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          webapp: {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  outputPath: 'dist/webapp',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  server: 'src/server.ts',
+                  tsConfig: 'tsconfig.app.json',
+                  ssr: true,
+                  prerender: { routes: ['/', '/pricing'] },
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      `<!doctype html><html><head><base href="/"></head><body><app-root></app-root></body></html>\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/shared.ts'),
+      `export const APP_TAG = 'UNIFIED_ROLLED_SSR';\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { Component } from '@angular/core';
+import { APP_TAG } from './shared';
+@Component({ selector: 'app-root', standalone: true, template: '<h1>Unified SSR</h1>' })
+export class AppComponent { tag = APP_TAG; }
+console.log(AppComponent);
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/server.ts'),
+      `import { APP_TAG } from './shared';
+export async function renderRoute(url: string, indexHtml: string): Promise<string> {
+  return indexHtml.replace('<app-root></app-root>', '<app-root>' + APP_TAG + ':' + url + '</app-root>');
+}
+`,
+      'utf8',
+    );
+
+    const gen = buildApplication({ workspaceRoot: tmpDir, project: 'webapp', progress: false });
+    const { value: res } = await gen.next();
+    await gen.return();
+
+    assert.equal(res.success, true);
+    const pricingHtml = await fs.readFile(
+      path.join(tmpDir, 'dist/webapp/browser/pricing/index.html'),
+      'utf8',
+    );
+    assert.match(pricingHtml, /UNIFIED_ROLLED_SSR:\/pricing/);
+
+    const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular/cache'));
+    assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

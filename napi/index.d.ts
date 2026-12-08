@@ -74,6 +74,11 @@ export declare class NgrsProgram {
    * cloning JS or Base64 source-map payloads across N-API.
    */
   getEmittedSourcePaths(): Array<string>
+  /**
+   * Returns only emitted `.d.ts` declaration files without cloning JavaScript or
+   * Base64-encoding source maps across N-API (used by `@ngrs/build:ng-packagr`).
+   */
+  getAllEmittedDtsFiles(): Array<EmittedDtsFile>
   /** Returns all currently cached emitted JavaScript / `.d.ts` files for the project. */
   getAllEmittedFiles(): Array<EmittedFile>
   /** Returns diagnostics from the most recent compilation (`open` or `rebuild`). */
@@ -223,6 +228,15 @@ export interface DiskCacheStats {
   namespaces: Array<DiskCacheNamespaceStats>
 }
 
+/**
+ * Emitted `.d.ts` declaration file returned by [`NgrsProgram::get_all_emitted_dts_files`]
+ * without cloning JavaScript or Base64-encoding source maps across N-API.
+ */
+export interface EmittedDtsFile {
+  path: string
+  dts: string
+}
+
 /** Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file. */
 export interface EmittedFile {
   path: string
@@ -302,6 +316,7 @@ export interface LinkerOptions {
   unknownDeclarationVersionHandling?: string
   optimizeForBundling?: boolean
   enableCssVarNamespacing?: boolean
+  cacheDir?: string
 }
 
 /**
@@ -314,6 +329,15 @@ export declare function linkFile(path: string, source: string, options?: LinkerO
 
 /** Asynchronous worker-pool variant of [`link_file`] returning `Promise<LinkResult>`. */
 export declare function linkFileAsync(path: string, source: string, options?: LinkerOptions | undefined | null): Promise<LinkResult>
+
+/**
+ * Fast native-cached Partial-Ivy linker: checks `(size, mtime_ns)` -> in-memory Rust cache ->
+ * `ngrs-cache.bin` (`linker-v2`) without hashing or copying multi-MB `.mjs` payloads in JS.
+ */
+export declare function linkFileCached(cacheDir: string, path: string, source?: string | undefined | null, options?: LinkerOptions | undefined | null): LinkResult
+
+/** Asynchronous worker-pool variant of [`link_file_cached`] returning `Promise<LinkResult>`. */
+export declare function linkFileCachedAsync(cacheDir: string, path: string, source?: string | undefined | null, options?: LinkerOptions | undefined | null): Promise<LinkResult>
 
 /**
  * Links a batch of `.js`/`.mjs` files in parallel across all CPU cores via Rayon using
@@ -438,6 +462,7 @@ export interface NgrsProgramOptions {
   maxMemory?: string
   fast?: boolean
   useDefineForClassFields?: boolean
+  extraRootNames?: Array<string>
 }
 
 /** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */

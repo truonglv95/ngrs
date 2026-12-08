@@ -45,7 +45,9 @@ use crate::diagnostics::{
 };
 
 pub use overlay_fs::{OverlayFileSystem, fs_path_to_uri, uri_to_fs_path};
-use overlay_fs::{apply_incremental_text_edit, offset_to_lsp_position};
+use overlay_fs::{
+    apply_incremental_text_edit, canonical_overlay_key, normalize_key, offset_to_lsp_position,
+};
 use session::LspWorkspaceSession;
 
 // ============================================================================
@@ -96,6 +98,7 @@ pub fn write_lsp_message<W: Write>(writer: &mut W, payload: &Value) -> std::io::
 pub struct AngularLanguageServer {
     session: LspWorkspaceSession,
     published_uris: HashSet<String>,
+    client_uris: HashMap<String, String>,
     shutdown_requested: bool,
 }
 
@@ -104,8 +107,30 @@ impl AngularLanguageServer {
         Self {
             session: LspWorkspaceSession::new(Arc::new(OverlayFileSystem::new())),
             published_uris: HashSet::new(),
+            client_uris: HashMap::new(),
             shutdown_requested: false,
         }
+    }
+
+    fn remember_client_uri(&mut self, abs_path: &str, client_uri: &str) {
+        self.client_uris
+            .insert(normalize_key(abs_path), client_uri.to_owned());
+        if let Some(canon) = canonical_overlay_key(abs_path) {
+            self.client_uris.insert(canon, client_uri.to_owned());
+        }
+    }
+
+    fn resolve_uri_for_path(&self, path: &str) -> String {
+        let norm = normalize_key(path);
+        if let Some(u) = self.client_uris.get(&norm) {
+            return u.clone();
+        }
+        if let Some(canon) = canonical_overlay_key(path)
+            && let Some(u) = self.client_uris.get(&canon)
+        {
+            return u.clone();
+        }
+        fs_path_to_uri(path)
     }
 
     pub fn run_stdio<R: BufRead, W: Write>(
@@ -196,6 +221,7 @@ impl AngularLanguageServer {
                         )
                         && let Some(abs) = uri_to_fs_path(uri)
                     {
+                        self.remember_client_uri(&abs, uri);
                         self.session.fs.set_overlay(&abs, text.to_owned());
                         self.publish_diagnostics_for(&abs, writer)?;
                     }
@@ -209,6 +235,7 @@ impl AngularLanguageServer {
                             params.get("contentChanges").and_then(Value::as_array)
                         && let Some(abs) = uri_to_fs_path(uri)
                     {
+                        self.remember_client_uri(&abs, uri);
                         let mut current = self.session.fs.get_text(&abs).unwrap_or_default();
                         for change in changes {
                             let Some(new_text) = change.get("text").and_then(Value::as_str) else {
@@ -398,7 +425,7 @@ impl AngularLanguageServer {
     ) -> std::io::Result<()> {
         let diagnostics = self.session.check_file(abs_file);
         let mut by_uri: HashMap<String, Vec<Value>> = HashMap::new();
-        by_uri.entry(fs_path_to_uri(abs_file)).or_default();
+        by_uri.entry(self.resolve_uri_for_path(abs_file)).or_default();
 
         for diag in &diagnostics {
             if let Some((uri, lsp_diag)) = self.ng_diagnostic_to_lsp(diag) {
@@ -484,7 +511,7 @@ impl AngularLanguageServer {
             lsp_diag["tags"] = Value::Array(tags.into_iter().map(Value::from).collect());
         }
 
-        Some((fs_path_to_uri(file_name), lsp_diag))
+        Some((self.resolve_uri_for_path(file_name), lsp_diag))
     }
 }
 

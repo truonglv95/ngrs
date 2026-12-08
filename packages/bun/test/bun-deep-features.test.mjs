@@ -339,7 +339,11 @@ export class ExtDir {
 
     // Symlink `app/node_modules/@ext/ui-lib` -> `../../external-ui-lib`
     await fs.mkdir(path.join(appDir, 'node_modules', '@ext'), { recursive: true });
-    await fs.symlink(extLibDir, path.join(appDir, 'node_modules', '@ext', 'ui-lib'), 'dir');
+    await fs.symlink(
+      extLibDir,
+      path.join(appDir, 'node_modules', '@ext', 'ui-lib'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
 
     await fs.writeFile(
       path.join(appDir, 'tsconfig.json'),

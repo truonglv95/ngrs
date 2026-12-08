@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   discoverTsconfigSharedMappings,
   loadFederationConfig,
@@ -1014,7 +1014,7 @@ export const booted = new RemoteEntryComponent();
       'utf8',
     );
 
-    const fedConfigModUrl = path.resolve(PKG_DIR, 'src/index.mjs').replace(/\\/g, '/');
+    const fedConfigModUrl = pathToFileURL(path.resolve(PKG_DIR, 'src/index.mjs')).href;
     await fs.writeFile(
       path.join(tmpDir, 'apps/approval-log-remote-app/federation.config.mjs'),
       `import { withNativeFederation, shareAll } from '${fedConfigModUrl}';
@@ -1305,7 +1305,7 @@ export const live = new LiveRemoteComponent();
     assert.equal(Boolean(discovered['@tcb/feature-card']?.isWorkspaceLib), true);
 
     // 2. Live `serveFederation` via direct Nx `ExecutorContext` (`serve-mf-ngrs` -> `build-ngrs`)
-    const fedConfigModUrl = path.resolve(PKG_DIR, 'src/index.mjs').replace(/\\/g, '/');
+    const fedConfigModUrl = pathToFileURL(path.resolve(PKG_DIR, 'src/index.mjs')).href;
     await fs.writeFile(
       path.join(tmpDir, 'apps/approval-log-remote-app/federation.config.mjs'),
       `import { withNativeFederation, shareAll } from '${fedConfigModUrl}';

@@ -556,12 +556,12 @@ export function normalizeAssetPatterns(
       }
 
       const globPattern = isDirectory ? '**/*' : path.basename(assetPath);
-      const input = isDirectory ? assetPath : path.dirname(assetPath);
+      const input = toPosixPath(isDirectory ? assetPath : path.dirname(assetPath));
       const isProjectPublicDir =
         isDirectory && path.resolve(resolvedProjectRoot, 'public') === resolvedAssetPath;
       const output = isProjectPublicDir
         ? ''
-        : path.relative(root, path.resolve(resolvedWorkspaceRoot, input));
+        : toPosixPath(path.relative(root, path.resolve(resolvedWorkspaceRoot, input)));
 
       normalized = { glob: globPattern, input, output };
     } else {
@@ -570,14 +570,19 @@ export function normalizeAssetPatterns(
           `The ${assetPattern.input} asset path must be within the workspace root.`,
         );
       }
-      const cleanOut = (assetPattern.output ?? '').replace(/^\/+/, '');
+      const cleanOut = toPosixPath(assetPattern.output ?? '').replace(/^\/+/, '');
       normalized = {
         ...assetPattern,
-        output: cleanOut === '.' ? '' : path.normalize(cleanOut === '' ? '' : cleanOut),
+        input: toPosixPath(assetPattern.input),
+        output: cleanOut === '.' || cleanOut === '' ? '' : toPosixPath(path.posix.normalize(cleanOut)),
       };
     }
 
-    if (normalized.output === '..' || normalized.output.startsWith(`..${path.sep}`)) {
+    if (
+      normalized.output === '..' ||
+      normalized.output.startsWith('../') ||
+      normalized.output.startsWith(`..${path.sep}`)
+    ) {
       throw new Error('An asset cannot be written to a location outside of the output path.');
     }
     if (normalized.output === '.') {

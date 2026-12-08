@@ -17,10 +17,15 @@ jobs:
   rust:
     name: Rust Clippy & Workspace Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -29,6 +34,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Ensure upstream Angular compliance fixtures
+        run: ./scripts/upstream-sync.sh ensure angular
 
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets
@@ -39,6 +47,7 @@ jobs:
   e2e:
     name: E2E & Cleanroom Pack (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

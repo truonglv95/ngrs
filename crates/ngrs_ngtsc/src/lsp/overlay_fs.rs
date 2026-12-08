@@ -28,15 +28,25 @@ impl OverlayFileSystem {
 
     pub fn set_overlay(&self, abs_path: &str, content: String) {
         let norm = normalize_key(abs_path);
+        let canon = canonical_overlay_key(abs_path);
         if let Ok(mut map) = self.overlays.write() {
+            if let Some(c) = canon
+                && c != norm
+            {
+                map.insert(c, content.clone());
+            }
             map.insert(norm, content);
         }
     }
 
     pub fn remove_overlay(&self, abs_path: &str) {
         let norm = normalize_key(abs_path);
+        let canon = canonical_overlay_key(abs_path);
         if let Ok(mut map) = self.overlays.write() {
             map.remove(&norm);
+            if let Some(c) = canon {
+                map.remove(&c);
+            }
         }
     }
 
@@ -49,17 +59,38 @@ impl OverlayFileSystem {
 
     pub fn get_text(&self, abs_path: &str) -> Option<String> {
         let norm = normalize_key(abs_path);
-        if let Ok(map) = self.overlays.read()
-            && let Some(text) = map.get(&norm)
-        {
-            return Some(text.clone());
+        if let Ok(map) = self.overlays.read() {
+            if let Some(text) = map.get(&norm) {
+                return Some(text.clone());
+            }
+            if let Some(c) = canonical_overlay_key(abs_path)
+                && let Some(text) = map.get(&c)
+            {
+                return Some(text.clone());
+            }
         }
         std::fs::read_to_string(abs_path).ok()
     }
 }
 
+fn strip_verbatim_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    s
+}
+
+pub fn canonical_overlay_key(abs_path: &str) -> Option<String> {
+    std::fs::canonicalize(abs_path)
+        .ok()
+        .map(|p| normalize_key(&p.to_string_lossy()))
+}
+
 pub fn normalize_key(path: &str) -> String {
-    path.replace('\\', "/")
+    strip_verbatim_prefix(path).replace('\\', "/")
 }
 
 impl PathManipulation for OverlayFileSystem {
@@ -206,11 +237,28 @@ pub fn uri_to_fs_path(uri: &str) -> Option<String> {
 }
 
 pub fn fs_path_to_uri(path: &str) -> String {
-    let norm = path.replace('\\', "/");
-    if norm.starts_with('/') {
-        format!("file://{norm}")
+    let norm = normalize_key(path);
+    let mut encoded = String::with_capacity(norm.len() + 8);
+    for (idx, b) in norm.bytes().enumerate() {
+        // Preserve Windows drive colon `C:/...` unencoded at index 1 while encoding special URL bytes
+        if idx == 1 && b == b':' {
+            encoded.push(':');
+            continue;
+        }
+        match b {
+            b'%' => encoded.push_str("%25"),
+            b' ' => encoded.push_str("%20"),
+            b'#' => encoded.push_str("%23"),
+            b'?' => encoded.push_str("%3F"),
+            #[cfg(windows)]
+            b'~' => encoded.push_str("%7E"),
+            _ => encoded.push(b as char),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{norm}")
+        format!("file:///{encoded}")
     }
 }
 

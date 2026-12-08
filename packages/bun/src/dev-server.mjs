@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
@@ -22,7 +23,26 @@ const { NgrsProgram, bundleGlobalStyle, compileSassWithDeps, purgeMemory } = nap
 
 const HMR_WS_PATH = '/@ngrs/hmr-ws';
 const HMR_CLIENT_PATH = '/@ngrs/hmr-client.js';
+const VENDOR_URL_PREFIX = '/@ngrs-vendor/';
 const ANGULAR_HMR_COMPONENT_PATH = '/@ng/component';
+
+const CORE_DEV_VENDOR_SPECIFIERS = [
+  '@angular/core',
+  '@angular/core/rxjs-interop',
+  '@angular/core/primitives/signals',
+  '@angular/core/primitives/event-dispatch',
+  '@angular/common',
+  '@angular/common/http',
+  '@angular/platform-browser',
+  '@angular/platform-browser/animations',
+  '@angular/platform-browser/animations/async',
+  '@angular/animations',
+  '@angular/animations/browser',
+  '@angular/router',
+  '@angular/forms',
+  'rxjs',
+  'rxjs/operators',
+];
 
 function toPosix(p) {
   return p.replace(/\\/g, '/');
@@ -118,9 +138,20 @@ function buildBrowserHmrClientScript(wsPath) {
 
 function injectDevHtmlAssets(
   rawHtml,
-  { urlPrefix, hasPolyfills, injectedStyleNames, injectedScriptNames, hmr },
+  { urlPrefix, hasPolyfills, injectedStyleNames, injectedScriptNames, hmr, importMapJson },
 ) {
   let html = rawHtml;
+  if (importMapJson && !/<script\b[^>]*type=["']importmap["']/i.test(html)) {
+    const importMapTag = `<script type="importmap">${importMapJson}</script>`;
+    const firstScriptIdx = html.search(/<script\b/i);
+    if (firstScriptIdx !== -1) {
+      html = `${html.slice(0, firstScriptIdx)}${importMapTag}\n  ${html.slice(firstScriptIdx)}`;
+    } else if (/<\/head>/i.test(html)) {
+      html = html.replace(/<\/head>/i, `  ${importMapTag}\n</head>`);
+    } else {
+      html = `${importMapTag}\n${html}`;
+    }
+  }
   const headTags = [];
   if (hmr !== false) {
     headTags.push(`<script type="module" src="${urlPrefix}${HMR_CLIENT_PATH}"></script>`);
@@ -194,12 +225,27 @@ function normalizeScriptEntries(scripts, workspaceRoot) {
   return entries;
 }
 
-function registerPathVariants(map, filePath, value) {
-  const variants = new Set([path.normalize(filePath)]);
+function normalizeVariantKey(p) {
+  const clean = toPosix(path.normalize(String(p)))
+    .replace(/^\/\/\?\//, '');
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
+}
+
+function collectPathVariantKeys(filePath) {
+  const keys = new Set([normalizeVariantKey(filePath)]);
   try {
-    variants.add(path.normalize(fs.realpathSync(filePath)));
+    keys.add(normalizeVariantKey(fs.realpathSync(filePath)));
   } catch {}
-  for (const key of variants) {
+  try {
+    if (typeof fs.realpathSync.native === 'function') {
+      keys.add(normalizeVariantKey(fs.realpathSync.native(filePath)));
+    }
+  } catch {}
+  return keys;
+}
+
+function registerPathVariants(map, filePath, value) {
+  for (const key of collectPathVariantKeys(filePath)) {
     let set = map.get(key);
     if (!set) {
       set = new Set();
@@ -210,14 +256,11 @@ function registerPathVariants(map, filePath, value) {
 }
 
 function lookupPathVariants(map, filePath) {
-  const norm = path.normalize(filePath);
-  const direct = map.get(norm);
-  if (direct) return direct;
-  try {
-    return map.get(path.normalize(fs.realpathSync(filePath)));
-  } catch {
-    return undefined;
+  for (const key of collectPathVariantKeys(filePath)) {
+    const hit = map.get(key);
+    if (hit) return hit;
   }
+  return undefined;
 }
 
 function stripAngularGeneratedMetadata(jsCode) {
@@ -351,10 +394,23 @@ export async function serveAngularWithBun(options = {}) {
     with: path.resolve(workspaceRoot, r.with || r.replaceWith),
   }));
 
-  const cacheRoot = path.join(workspaceRoot, '.angular', 'cache', `.tmp-bun-dev-${process.pid}`);
+  const cacheRoot = path.join(
+    os.tmpdir(),
+    `ngrs-bun-dev-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+  );
   const linkerCacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-linker');
 
-  // Prepare optional polyfills entrypoint file once on disk (`['zone.js']`, etc.)
+  const resolvedServerEntry = options.serverEntry
+    ? path.resolve(workspaceRoot, options.serverEntry)
+    : null;
+  const hasAutoDevSsr = Boolean(
+    options.ssr &&
+      !options.ssrRenderHtml &&
+      resolvedServerEntry &&
+      fs.existsSync(resolvedServerEntry),
+  );
+
+  // Prepare optional polyfills entrypoint file once in OS temp dir (`['zone.js']`, etc.)
   const polyfillsList = Array.isArray(options.polyfills)
     ? options.polyfills
     : typeof options.polyfills === 'string' && options.polyfills
@@ -374,58 +430,213 @@ export async function serveAngularWithBun(options = {}) {
     await writeFile(polyfillsEntryPath, `${polyLines.join('\n')}\n`, 'utf8');
   }
 
-  // 1. Open incremental multi-core Rust `NgrsProgram`
-  const wantTypeCheck = options.typeCheck !== false;
-  const program = await NgrsProgram.openAsync(tsconfig, {
+  const pathMappings = loadTsconfigPathMappings(tsconfig);
+  const externalExactSet = new Set();
+  const externalPrefixes = [];
+  for (const ext of options.externalDependencies || []) {
+    if (ext.endsWith('/*')) externalPrefixes.push(ext.slice(0, -1));
+    else externalExactSet.add(ext);
+  }
+  const isExternalSpec = (spec) =>
+    externalExactSet.has(spec) || externalPrefixes.some((p) => spec.startsWith(p));
+
+  const linkerPlugin = angularLinkerBunPlugin({
     workspaceRoot,
-    hmr: enableHmr,
-    sourceMap: options.sourceMap !== false,
-    emitDts: false,
-    deferTypecheck: wantTypeCheck,
-    trackResources: true,
-    emitOnError: true,
-    fileReplacements,
-    ...(styleIncludePaths.length > 0 ? { styleIncludePaths } : {}),
-    ...(options.fast ? { fast: true } : {}),
-    ...(options.checkers ? { checkers: options.checkers } : {}),
-    ...(options.maxMemory ? { maxMemory: options.maxMemory } : {}),
+    cacheDir: linkerCacheDir,
+    optimizeForBundling: false,
   });
+
+  // Pre-bundle core `@angular/*` & `rxjs` vendor chunks into memory concurrently with `NgrsProgram.openAsync`!
+  const memoryVendorBundles = new Map();
+  const vendorUrlMap = new Map();
+  let vendorImportMapJson = '';
+
+  async function prebundleCoreVendorsInMemory() {
+    if (
+      options.prebundleVendor === false ||
+      (options.externalAliasMap instanceof Map && options.externalAliasMap.size > 0)
+    ) {
+      return;
+    }
+    let wsReq;
+    try {
+      wsReq = createRequire(path.join(workspaceRoot, '__ngrs_vendor_resolve__.js'));
+    } catch {
+      return;
+    }
+    const vendorStageDir = path.join(cacheRoot, 'vendor-entries');
+    const resolvedEntries = [];
+    for (const spec of CORE_DEV_VENDOR_SPECIFIERS) {
+      if (isExternalSpec(spec)) continue;
+      if (options.externalAliasMap instanceof Map && options.externalAliasMap.has(spec)) continue;
+      if (pathMappings.length > 0 && resolveTsconfigPathAlias(spec, pathMappings)) continue;
+      let targetFile;
+      try {
+        targetFile = wsReq.resolve(spec);
+      } catch {
+        continue;
+      }
+      if (
+        !targetFile ||
+        /\.d\.[cm]?ts$/i.test(targetFile) ||
+        (!targetFile.includes('/node_modules/') && !targetFile.includes('\\node_modules\\')) ||
+        !fs.existsSync(targetFile)
+      ) {
+        continue;
+      }
+      const slug = spec.replace(/^@/, '').replace(/[^a-zA-Z0-9_-]+/g, '-');
+      resolvedEntries.push({ spec, slug, targetFile });
+    }
+    if (resolvedEntries.length === 0) return;
+
+    await mkdir(vendorStageDir, { recursive: true });
+    const entrypoints = [];
+    for (const item of resolvedEntries) {
+      let hasDefault = false;
+      try {
+        const srcHead = await readFile(item.targetFile, 'utf8');
+        hasDefault = /\bexport\s+(?:default\b|\{[^}]*\bdefault\b)/.test(srcHead);
+      } catch {}
+      const proxyFile = path.join(vendorStageDir, `${item.slug}.js`);
+      const posixTarget = toPosix(item.targetFile);
+      const code = hasDefault
+        ? `export * from ${JSON.stringify(posixTarget)};\nexport { default } from ${JSON.stringify(posixTarget)};\n`
+        : `export * from ${JSON.stringify(posixTarget)};\n`;
+      await writeFile(proxyFile, code, 'utf8');
+      entrypoints.push(proxyFile);
+    }
+
+    try {
+      const res = await globalThis.Bun.build({
+        entrypoints,
+        splitting: true,
+        format: 'esm',
+        target: 'browser',
+        minify: false,
+        sourcemap: 'none',
+        naming: {
+          entry: '[name].js',
+          chunk: 'chunk-[hash].js',
+          asset: 'asset-[name]-[hash].[ext]',
+        },
+        define: {
+          ngDevMode: 'true',
+          ngJitMode: 'false',
+          ...(options.define || {}),
+        },
+        plugins: [linkerPlugin],
+      });
+      if (!res.success) return;
+
+      for (const artifact of res.outputs) {
+        const base = path.posix.basename(toPosix(artifact.path));
+        memoryVendorBundles.set(`${VENDOR_URL_PREFIX}${base}`, artifact);
+      }
+      const importsObj = {};
+      for (const item of resolvedEntries) {
+        const relKey = `${VENDOR_URL_PREFIX}${item.slug}.js`;
+        if (memoryVendorBundles.has(relKey)) {
+          const browserUrl = `${urlPrefix}${relKey}`;
+          vendorUrlMap.set(item.spec, browserUrl);
+          importsObj[item.spec] = browserUrl;
+        }
+      }
+      if (Object.keys(importsObj).length > 0) {
+        vendorImportMapJson = JSON.stringify({ imports: importsObj });
+      }
+    } catch {
+      memoryVendorBundles.clear();
+      vendorUrlMap.clear();
+      vendorImportMapJson = '';
+    }
+  }
+
+  // 1. Open incremental multi-core Rust `NgrsProgram` concurrently with vendor pre-bundling!
+  const wantTypeCheck = options.typeCheck !== false;
+  const [program] = await Promise.all([
+    NgrsProgram.openAsync(tsconfig, {
+      workspaceRoot,
+      hmr: enableHmr,
+      sourceMap: options.sourceMap !== false,
+      emitDts: false,
+      deferTypecheck: wantTypeCheck,
+      trackResources: true,
+      emitOnError: true,
+      fileReplacements,
+      ...(hasAutoDevSsr ? { extraRootNames: [resolvedServerEntry] } : {}),
+      ...(styleIncludePaths.length > 0 ? { styleIncludePaths } : {}),
+      ...(options.fast ? { fast: true } : {}),
+      ...(options.checkers ? { checkers: options.checkers } : {}),
+      ...(options.maxMemory ? { maxMemory: options.maxMemory } : {}),
+    }),
+    prebundleCoreVendorsInMemory(),
+  ]);
 
   if (wantTypeCheck) {
     program.startDeferredTypecheck();
   }
 
-  const pathMappings = loadTsconfigPathMappings(tsconfig);
   const emittedMap = new Map();
   const activeHmrUpdates = new Map();
   const partialToCompStyles = new Map();
+  const wantDevSourceMap = options.sourceMap !== false;
+
+  function rewriteDevHmrMeta(code) {
+    if (enableHmr && typeof code === 'string' && code.includes('import.meta.hot')) {
+      return code.replace(/\bimport\.meta\.hot\b/g, 'globalThis.__ngrsBunHot');
+    }
+    return code;
+  }
+
+  function cacheEmittedEntry(filePath, rawCode) {
+    const norm = path.normalize(filePath);
+    if (norm.endsWith('.d.ts') || typeof rawCode !== 'string') return;
+    const code = rewriteDevHmrMeta(rawCode);
+    const tsStem = norm.replace(/\.(?:[cm]?js|[cm]?tsx?)$/, '');
+    for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+      emittedMap.set(`${tsStem}${ext}`, code);
+    }
+    try {
+      const realDir = fs.realpathSync(path.dirname(tsStem));
+      const realStem = path.join(realDir, path.basename(tsStem));
+      if (realStem !== tsStem) {
+        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+          emittedMap.set(`${realStem}${ext}`, code);
+        }
+      }
+    } catch {}
+  }
 
   function ingestEmittedFiles(files) {
     for (const f of files || []) {
-      const norm = path.normalize(f.path);
-      if (norm.endsWith('.d.ts')) continue;
-      let code = f.js ?? f.content;
-      if (typeof code !== 'string') continue;
-      if (enableHmr && code.includes('import.meta.hot')) {
-        code = code.replace(/\bimport\.meta\.hot\b/g, 'globalThis.__ngrsBunHot');
-      }
-      const tsStem = norm.replace(/\.(?:[cm]?js|[cm]?tsx?)$/, '');
-      for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-        emittedMap.set(`${tsStem}${ext}`, code);
-      }
-      try {
-        const realDir = fs.realpathSync(path.dirname(tsStem));
-        const realStem = path.join(realDir, path.basename(tsStem));
-        if (realStem !== tsStem) {
-          for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-            emittedMap.set(`${realStem}${ext}`, code);
-          }
-        }
-      } catch {}
+      cacheEmittedEntry(f.path, f.js ?? f.content);
     }
   }
 
-  ingestEmittedFiles(program.getAllEmittedFiles());
+  function getDevEmittedJs(filePath) {
+    const norm = path.normalize(filePath);
+    const hit = emittedMap.get(norm);
+    if (hit !== undefined) return hit;
+    let raw = wantDevSourceMap
+      ? program.getEmittedJs?.(norm) ?? program.getEmittedCode?.(norm)
+      : program.getEmittedCode?.(norm) ?? program.getEmittedJs?.(norm);
+    if (raw === null || raw === undefined) {
+      try {
+        const real = fs.realpathSync(norm);
+        if (real !== norm) {
+          raw = wantDevSourceMap
+            ? program.getEmittedJs?.(real) ?? program.getEmittedCode?.(real)
+            : program.getEmittedCode?.(real) ?? program.getEmittedJs?.(real);
+        }
+      } catch {}
+    }
+    if (typeof raw === 'string') {
+      const rewritten = rewriteDevHmrMeta(raw);
+      emittedMap.set(norm, rewritten);
+      return rewritten;
+    }
+    return undefined;
+  }
 
   // Seed initial HMR modules & track external `.scss` component partials
   for (const resPath of program.getAllResources?.() || []) {
@@ -639,14 +850,6 @@ export async function serveAngularWithBun(options = {}) {
     fileReplacements.map((r) => [path.normalize(r.replace), path.normalize(r.with)]),
   );
 
-  const externalExactSet = new Set();
-  const externalPrefixes = [];
-  for (const ext of options.externalDependencies || []) {
-    if (ext.endsWith('/*')) externalPrefixes.push(ext.slice(0, -1));
-    else externalExactSet.add(ext);
-  }
-  const isExternalSpec = (spec) =>
-    externalExactSet.has(spec) || externalPrefixes.some((p) => spec.startsWith(p));
   const inMemoryAngularPlugin = {
     name: 'ngrs-bun-dev-angular',
     setup(build) {
@@ -661,6 +864,12 @@ export async function serveAngularWithBun(options = {}) {
         build.onResolve({ filter: /^[^./\\]/ }, (args) =>
           isExternalSpec(args.path) ? { path: args.path, external: true } : undefined,
         );
+      }
+      if (vendorUrlMap.size > 0) {
+        build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+          const prebundledUrl = vendorUrlMap.get(args.path);
+          return prebundledUrl ? { path: prebundledUrl, external: true } : undefined;
+        });
       }
       if (pathMappings.length > 0) {
         build.onResolve({ filter: /^[^./\\]/ }, (args) => {
@@ -683,8 +892,7 @@ export async function serveAngularWithBun(options = {}) {
         if (args.path.includes('/node_modules/') || args.path.includes('\\node_modules\\')) {
           return undefined;
         }
-        const norm = path.normalize(args.path);
-        const code = emittedMap.get(norm);
+        const code = getDevEmittedJs(args.path);
         if (code !== undefined) {
           return { contents: code, loader: 'ts' };
         }
@@ -692,12 +900,6 @@ export async function serveAngularWithBun(options = {}) {
       });
     },
   };
-
-  const linkerPlugin = angularLinkerBunPlugin({
-    workspaceRoot,
-    cacheDir: linkerCacheDir,
-    optimizeForBundling: false,
-  });
 
   async function rebuildBundlesInMemory() {
     const entrypoints = [browserEntry, ...(polyfillsEntryPath ? [polyfillsEntryPath] : [])];
@@ -794,15 +996,6 @@ export async function serveAngularWithBun(options = {}) {
       : '<!doctype html><html><head><meta charset="utf-8"><base href="/"></head><body><app-root></app-root></body></html>';
 
   // Optional automatic Live Dev-Server SSR (`options.ssr && options.serverEntry`)
-  const resolvedServerEntry = options.serverEntry
-    ? path.resolve(workspaceRoot, options.serverEntry)
-    : null;
-  const hasAutoDevSsr = Boolean(
-    options.ssr &&
-      !options.ssrRenderHtml &&
-      resolvedServerEntry &&
-      fs.existsSync(resolvedServerEntry),
-  );
   let ssrBuildSeq = 0;
   let ssrDirty = true;
   let cachedSsrRenderFn = null;
@@ -816,39 +1009,38 @@ export async function serveAngularWithBun(options = {}) {
     if (ssrDirty || !cachedSsrRenderFn) {
       const ssrStageDir = path.join(cacheRoot, 'dev-ssr');
       await mkdir(ssrStageDir, { recursive: true });
-      const synthTsconfig = path.join(ssrStageDir, 'tsconfig.dev-ssr.json');
-      await writeFile(
-        synthTsconfig,
-        JSON.stringify(
-          {
-            extends: toPosix(path.relative(ssrStageDir, tsconfig)),
-            files: [
-              toPosix(path.relative(ssrStageDir, browserEntry)),
-              toPosix(path.relative(ssrStageDir, resolvedServerEntry)),
-            ],
-          },
-          null,
-          2,
-        ),
-        'utf8',
-      );
-      const ssrProg = await NgrsProgram.openAsync(synthTsconfig, {
-        hmr: false,
-        sourceMap: false,
-        emitDts: false,
-        skipTypecheck: true,
-        oneShot: true,
-        fileReplacements,
-        ...(styleIncludePaths.length > 0 ? { styleIncludePaths } : {}),
-      });
-      const ssrEmitted = new Map();
-      for (const f of ssrProg.getAllEmittedFiles()) {
-        if (!f.js) continue;
-        const norm = path.normalize(f.path);
-        const stem = norm.replace(/\.(?:[cm]?js|[cm]?tsx?)$/, '');
-        for (const ext of ['.ts', '.mts', '.tsx', '.js', '.mjs']) {
-          ssrEmitted.set(`${stem}${ext}`, f.js);
-        }
+      // Reuse the live unified `program` when `extraRootNames` compiled `resolvedServerEntry`,
+      // falling back to a one-shot synthetic tsconfig only on legacy N-API binaries.
+      let ssrLookupProgram = program;
+      if (
+        (program.getEmittedCode?.(resolvedServerEntry) ??
+          program.getEmittedJs?.(resolvedServerEntry)) == null
+      ) {
+        const synthTsconfig = path.join(ssrStageDir, 'tsconfig.dev-ssr.json');
+        await writeFile(
+          synthTsconfig,
+          JSON.stringify(
+            {
+              extends: toPosix(path.relative(ssrStageDir, tsconfig)),
+              files: [
+                toPosix(path.relative(ssrStageDir, browserEntry)),
+                toPosix(path.relative(ssrStageDir, resolvedServerEntry)),
+              ],
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        ssrLookupProgram = await NgrsProgram.openAsync(synthTsconfig, {
+          hmr: false,
+          sourceMap: false,
+          emitDts: false,
+          skipTypecheck: true,
+          oneShot: true,
+          fileReplacements,
+          ...(styleIncludePaths.length > 0 ? { styleIncludePaths } : {}),
+        });
       }
       const seq = ++ssrBuildSeq;
       const outName = `main-server-${seq}.mjs`;
@@ -877,17 +1069,19 @@ export async function serveAngularWithBun(options = {}) {
                 }
                 const norm = path.normalize(args.path);
                 let c =
-                  ssrEmitted.get(norm) ??
-                  ssrProg.getEmittedModule?.(norm)?.code ??
-                  ssrProg.getEmittedCode?.(norm);
+                  ssrLookupProgram === program
+                    ? getDevEmittedJs(norm)
+                    : ssrLookupProgram.getEmittedCode?.(norm) ??
+                      ssrLookupProgram.getEmittedJs?.(norm);
                 if (c === undefined || c === null) {
                   try {
                     const real = fs.realpathSync(norm);
                     if (real !== norm) {
                       c =
-                        ssrEmitted.get(real) ??
-                        ssrProg.getEmittedModule?.(real)?.code ??
-                        ssrProg.getEmittedCode?.(real);
+                        ssrLookupProgram === program
+                          ? getDevEmittedJs(real)
+                          : ssrLookupProgram.getEmittedCode?.(real) ??
+                            ssrLookupProgram.getEmittedJs?.(real);
                     }
                   } catch {}
                 }
@@ -997,6 +1191,20 @@ export async function serveAngularWithBun(options = {}) {
         });
       }
 
+      // 4d-0. Pre-bundled immutable vendor chunks (`/@ngrs-vendor/angular-core.js`, `/@ngrs-vendor/chunk-*.js`)
+      if (pathname.startsWith(VENDOR_URL_PREFIX)) {
+        const vendorBlob = memoryVendorBundles.get(pathname);
+        if (vendorBlob) {
+          return new Response(vendorBlob, {
+            headers: {
+              'Content-Type': 'application/javascript; charset=utf-8',
+              'Cache-Control': 'public, max-age=31536000, immutable',
+              ...customHeaders,
+            },
+          });
+        }
+      }
+
       // 4d. In-memory JS bundles (`/@ngrs/main.js`, `/@ngrs/polyfills.js`, `/@ngrs/chunk-*.js`)
       if (pathname.startsWith('/@ngrs/')) {
         if (bundleDirty) {
@@ -1085,6 +1293,7 @@ export async function serveAngularWithBun(options = {}) {
           injectedStyleNames,
           injectedScriptNames,
           hmr: enableHmr,
+          importMapJson: vendorImportMapJson,
         });
         if (typeof options.transformIndexHtml === 'function') {
           html = await options.transformIndexHtml(html, pathname);
@@ -1175,7 +1384,7 @@ export async function serveAngularWithBun(options = {}) {
         const norm = path.normalize(f);
         if (/\.[cm]?tsx?$/i.test(norm) && !norm.endsWith('.d.ts')) {
           tsChangedFiles.push(norm);
-          prevStrippedTsByFile.set(norm, stripAngularGeneratedMetadata(emittedMap.get(norm)));
+          prevStrippedTsByFile.set(norm, stripAngularGeneratedMetadata(getDevEmittedJs(norm)));
           rebuildTargets.add(norm);
         } else if (/\.html$/i.test(norm)) {
           const owners = program.getOwnersForResource(norm) || [];
@@ -1233,7 +1442,7 @@ export async function serveAngularWithBun(options = {}) {
           const hmrIds = getHmrIdsWithRealpath(program, tsFile);
           if (hmrIds.length === 0) return false;
           const prevBody = prevStrippedTsByFile.get(tsFile);
-          const nextBody = stripAngularGeneratedMetadata(emittedMap.get(tsFile));
+          const nextBody = stripAngularGeneratedMetadata(getDevEmittedJs(tsFile));
           return prevBody !== '' && prevBody === nextBody;
         });
 
@@ -1365,11 +1574,9 @@ export async function serveAngularWithBun(options = {}) {
       } catch {}
     }
     server.stop(true);
-    if (polyfillsEntryPath) {
-      try {
-        fs.rmSync(cacheRoot, { recursive: true, force: true });
-      } catch {}
-    }
+    try {
+      fs.rmSync(cacheRoot, { recursive: true, force: true });
+    } catch {}
     for (const cb of closeListeners) {
       try {
         cb();

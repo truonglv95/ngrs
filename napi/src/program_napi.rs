@@ -651,6 +651,21 @@ impl NgrsProgram {
         self.source_to_output_path.keys().cloned().collect()
     }
 
+    /// Returns only emitted `.d.ts` declaration files without cloning JavaScript or
+    /// Base64-encoding source maps across N-API (used by `@ngrs/build:ng-packagr`).
+    #[napi]
+    pub fn get_all_emitted_dts_files(&self) -> Vec<EmittedDtsFile> {
+        self.emitted_dts_by_output_path
+            .iter()
+            .filter_map(|(out_path, dts_opt)| {
+                dts_opt.as_ref().map(|dts| EmittedDtsFile {
+                    path: out_path.clone(),
+                    dts: dts.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Returns all currently cached emitted JavaScript / `.d.ts` files for the project.
     #[napi]
     pub fn get_all_emitted_files(&self) -> Vec<EmittedFile> {
@@ -2465,16 +2480,15 @@ impl NgrsProgram {
         let Some(raw_bytes) = cache.get_bytes("program", &self.program_cache_key) else {
             return false;
         };
-        let Ok(mut snapshot) = serde_json::from_slice::<PersistedProgramSnapshot>(&raw_bytes)
-        else {
+        let Some(mut snapshot) = decode_persisted_program_snapshot(&raw_bytes) else {
             return false;
         };
         if snapshot.root_names != self.cached_config.root_names {
             return false;
         }
 
-        let mut healed = false;
-        for stamp in &mut snapshot.watched_files {
+        let healed = std::sync::atomic::AtomicBool::new(false);
+        let check_stamp = |stamp: &mut WatchedFileStamp| -> bool {
             let Some((cur_secs, cur_nanos, cur_size)) = stat_mtime_and_size(&stamp.path) else {
                 return false;
             };
@@ -2482,7 +2496,7 @@ impl NgrsProgram {
                 && cur_nanos == stamp.mtime_nanos
                 && cur_size == stamp.size
             {
-                continue;
+                return true;
             }
             if cur_size == stamp.size
                 && let Some(ref expected_hash) = stamp.hash128
@@ -2491,13 +2505,24 @@ impl NgrsProgram {
             {
                 stamp.mtime_secs = cur_secs;
                 stamp.mtime_nanos = cur_nanos;
-                healed = true;
-                continue;
+                healed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return true;
             }
+            false
+        };
+
+        let all_valid = if snapshot.watched_files.len() >= 32 {
+            use rayon::prelude::*;
+            ngrs_ngtsc::worker_pool().install(|| snapshot.watched_files.par_iter_mut().all(check_stamp))
+        } else {
+            snapshot.watched_files.iter_mut().all(check_stamp)
+        };
+        if !all_valid {
             return false;
         }
 
-        if healed && let Ok(updated_bytes) = serde_json::to_vec(&snapshot) {
+        if healed.load(std::sync::atomic::Ordering::Relaxed) {
+            let updated_bytes = encode_persisted_program_snapshot(&snapshot);
             cache.set_bytes("program", &self.program_cache_key, &updated_bytes);
         }
 
@@ -3102,8 +3127,26 @@ pub(crate) fn load_project_configuration(
         .filter(|s| !s.is_empty())
         .map(|s| fs.resolve(&[s]).into_string())
         .or_else(|| detect_workspace_root_for_tsconfig(tsconfig_path, fs.as_ref()));
-    if let Some(ws_root) = effective_ws_root {
-        config.ng_options.workspace_root = Some(ws_root);
+    if let Some(ref ws_root) = effective_ws_root {
+        config.ng_options.workspace_root = Some(ws_root.clone());
+    }
+
+    if let Some(ref extras) = project_options.extra_root_names {
+        let base_dir = effective_ws_root.as_deref().unwrap_or(".");
+        for raw_extra in extras {
+            let trimmed = raw_extra.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resolved = if fs.is_rooted(trimmed) {
+                fs.resolve(&[trimmed]).into_string()
+            } else {
+                fs.resolve(&[base_dir, trimmed]).into_string()
+            };
+            if !config.root_names.contains(&resolved) {
+                config.root_names.push(resolved);
+            }
+        }
     }
 
     if let Some(mode_str) = project_options.compilation_mode.as_deref() {
@@ -3312,16 +3355,246 @@ pub(crate) fn compute_program_cache_key(
     ])
 }
 
+const SNAPSHOT_BIN_MAGIC: &[u8; 8] = b"NGRSNAP2";
+
+fn bin_put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn bin_put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn bin_put_str(out: &mut Vec<u8>, s: &str) {
+    bin_put_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn bin_put_opt_str(out: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            out.push(1);
+            bin_put_str(out, s);
+        }
+        None => out.push(0),
+    }
+}
+
+fn bin_put_str_vec(out: &mut Vec<u8>, list: &[String]) {
+    bin_put_u32(out, list.len() as u32);
+    for s in list {
+        bin_put_str(out, s);
+    }
+}
+
+struct BinCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinCursor<'a> {
+    fn new(buf: &'a [u8], pos: usize) -> Self {
+        Self { buf, pos }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let end = self.pos.checked_add(4)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let end = self.pos.checked_add(8)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.read_u32()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let bytes = self.read_bytes()?;
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+
+    fn read_opt_str(&mut self) -> Option<Option<String>> {
+        match self.read_u8()? {
+            0 => Some(None),
+            1 => self.read_str().map(Some),
+            _ => None,
+        }
+    }
+
+    fn read_str_vec(&mut self) -> Option<Vec<String>> {
+        let count = self.read_u32()? as usize;
+        if count > 1_000_000 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            out.push(self.read_str()?);
+        }
+        Some(out)
+    }
+}
+
+pub(crate) fn encode_persisted_program_snapshot(snap: &PersistedProgramSnapshot) -> Vec<u8> {
+    let approx_js_bytes: usize = snap
+        .files
+        .iter()
+        .map(|f| {
+            64 + f.sf_name.len()
+                + f.js_out_path.len()
+                + f.js.len()
+                + f.map_json.as_ref().map_or(0, String::len)
+                + f.dts.as_ref().map_or(0, String::len)
+        })
+        .sum();
+    let mut out = Vec::with_capacity(256 + approx_js_bytes);
+    out.extend_from_slice(SNAPSHOT_BIN_MAGIC);
+
+    bin_put_str_vec(&mut out, &snap.root_names);
+
+    bin_put_u32(&mut out, snap.files.len() as u32);
+    for f in &snap.files {
+        bin_put_str(&mut out, &f.sf_name);
+        bin_put_str(&mut out, &f.js_out_path);
+        bin_put_str(&mut out, &f.js);
+        bin_put_opt_str(&mut out, f.map_json.as_deref());
+        bin_put_opt_str(&mut out, f.dts.as_deref());
+        bin_put_str_vec(&mut out, &f.resources);
+        bin_put_str_vec(&mut out, &f.hmr_ids);
+    }
+
+    bin_put_u32(&mut out, snap.extra_outputs.len() as u32);
+    for e in &snap.extra_outputs {
+        bin_put_str(&mut out, &e.path);
+        bin_put_str(&mut out, &e.js);
+        bin_put_opt_str(&mut out, e.dts.as_deref());
+    }
+
+    bin_put_u32(&mut out, snap.compiled_styles.len() as u32);
+    for cs in &snap.compiled_styles {
+        bin_put_str(&mut out, &cs.path);
+        bin_put_str(&mut out, &cs.css);
+        bin_put_str_vec(&mut out, &cs.partials);
+    }
+
+    let diag_json = serde_json::to_vec(&snap.diagnostics).unwrap_or_else(|_| b"[]".to_vec());
+    bin_put_u32(&mut out, diag_json.len() as u32);
+    out.extend_from_slice(&diag_json);
+
+    bin_put_u32(&mut out, snap.watched_files.len() as u32);
+    for wf in &snap.watched_files {
+        bin_put_str(&mut out, &wf.path);
+        bin_put_u64(&mut out, wf.mtime_secs);
+        bin_put_u32(&mut out, wf.mtime_nanos);
+        bin_put_u64(&mut out, wf.size);
+        bin_put_opt_str(&mut out, wf.hash128.as_deref());
+    }
+
+    out
+}
+
+pub(crate) fn decode_persisted_program_snapshot(raw: &[u8]) -> Option<PersistedProgramSnapshot> {
+    if !raw.starts_with(SNAPSHOT_BIN_MAGIC) {
+        return serde_json::from_slice::<PersistedProgramSnapshot>(raw).ok();
+    }
+    let mut cur = BinCursor::new(raw, SNAPSHOT_BIN_MAGIC.len());
+    let root_names = cur.read_str_vec()?;
+
+    let files_len = cur.read_u32()? as usize;
+    if files_len > 1_000_000 {
+        return None;
+    }
+    let mut files = Vec::with_capacity(files_len.min(4096));
+    for _ in 0..files_len {
+        files.push(PersistedEmittedSource {
+            sf_name: cur.read_str()?,
+            js_out_path: cur.read_str()?,
+            js: cur.read_str()?,
+            map_json: cur.read_opt_str()?,
+            dts: cur.read_opt_str()?,
+            resources: cur.read_str_vec()?,
+            hmr_ids: cur.read_str_vec()?,
+        });
+    }
+
+    let extra_len = cur.read_u32()? as usize;
+    if extra_len > 1_000_000 {
+        return None;
+    }
+    let mut extra_outputs = Vec::with_capacity(extra_len.min(1024));
+    for _ in 0..extra_len {
+        extra_outputs.push(EmittedFile {
+            path: cur.read_str()?,
+            js: cur.read_str()?,
+            dts: cur.read_opt_str()?,
+        });
+    }
+
+    let styles_len = cur.read_u32()? as usize;
+    if styles_len > 1_000_000 {
+        return None;
+    }
+    let mut compiled_styles = Vec::with_capacity(styles_len.min(1024));
+    for _ in 0..styles_len {
+        compiled_styles.push(PersistedCompiledStyle {
+            path: cur.read_str()?,
+            css: cur.read_str()?,
+            partials: cur.read_str_vec()?,
+        });
+    }
+
+    let diag_bytes = cur.read_bytes()?;
+    let diagnostics: Vec<NgrsDiagnostic> = serde_json::from_slice(diag_bytes).ok()?;
+
+    let watched_len = cur.read_u32()? as usize;
+    if watched_len > 1_000_000 {
+        return None;
+    }
+    let mut watched_files = Vec::with_capacity(watched_len.min(4096));
+    for _ in 0..watched_len {
+        watched_files.push(WatchedFileStamp {
+            path: cur.read_str()?,
+            mtime_secs: cur.read_u64()?,
+            mtime_nanos: cur.read_u32()?,
+            size: cur.read_u64()?,
+            hash128: cur.read_opt_str()?,
+        });
+    }
+
+    Some(PersistedProgramSnapshot {
+        root_names,
+        files,
+        extra_outputs,
+        compiled_styles,
+        diagnostics,
+        watched_files,
+    })
+}
+
 pub(crate) fn finalize_and_persist_snapshot(
     pending: PendingProgramSnapshot,
     diagnostics: &[NgrsDiagnostic],
 ) {
-    let mut watched_files: Vec<WatchedFileStamp> =
-        Vec::with_capacity(pending.candidate_watch_paths.len());
-    for raw_p in pending.candidate_watch_paths {
-        let Some((mtime_secs, mtime_nanos, size)) = stat_mtime_and_size(&raw_p) else {
-            return;
-        };
+    let stamp_one = |raw_p: String| -> Option<WatchedFileStamp> {
+        let (mtime_secs, mtime_nanos, size) = stat_mtime_and_size(&raw_p)?;
         let norm_p = normalize_forward_slashes(&raw_p);
         let hash128 = if !norm_p.contains("/node_modules/") && size <= 4 * 1024 * 1024 {
             std::fs::read(&raw_p)
@@ -3330,14 +3603,34 @@ pub(crate) fn finalize_and_persist_snapshot(
         } else {
             None
         };
-        watched_files.push(WatchedFileStamp {
+        Some(WatchedFileStamp {
             path: raw_p,
             mtime_secs,
             mtime_nanos,
             size,
             hash128,
-        });
-    }
+        })
+    };
+
+    let watched_opt: Option<Vec<WatchedFileStamp>> = if pending.candidate_watch_paths.len() >= 32 {
+        use rayon::prelude::*;
+        ngrs_ngtsc::worker_pool().install(|| {
+            pending
+                .candidate_watch_paths
+                .into_par_iter()
+                .map(stamp_one)
+                .collect()
+        })
+    } else {
+        pending
+            .candidate_watch_paths
+            .into_iter()
+            .map(stamp_one)
+            .collect()
+    };
+    let Some(watched_files) = watched_opt else {
+        return;
+    };
 
     let snapshot = PersistedProgramSnapshot {
         root_names: pending.root_names,
@@ -3347,13 +3640,12 @@ pub(crate) fn finalize_and_persist_snapshot(
         diagnostics: diagnostics.to_vec(),
         watched_files,
     };
-    if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-        disk_cache::NativeDiskCache::open_for(&pending.cache_root_dir).set_bytes(
-            "program",
-            &pending.program_cache_key,
-            &bytes,
-        );
-    }
+    let bytes = encode_persisted_program_snapshot(&snapshot);
+    disk_cache::NativeDiskCache::open_for(&pending.cache_root_dir).set_bytes(
+        "program",
+        &pending.program_cache_key,
+        &bytes,
+    );
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3767,8 +4059,13 @@ pub(crate) fn canonicalize_with_existing_ancestor(
     path: &AbsoluteFsPath,
     os_fs: &OsFileSystem,
 ) -> AbsoluteFsPath {
+    if let Ok(real_pb) = std::fs::canonicalize(path.as_str()) {
+        let clean = crate::strip_windows_verbatim_path(real_pb);
+        return os_fs.resolve(&[&clean.to_string_lossy()]);
+    }
     if let Ok(real) = os_fs.realpath(path) {
-        return real;
+        let clean = crate::strip_windows_verbatim_str(real.as_str());
+        return os_fs.resolve(&[clean]);
     }
     let mut current = path.clone();
     let mut tail_segments: Vec<String> = Vec::new();
@@ -3780,8 +4077,18 @@ pub(crate) fn canonicalize_with_existing_ancestor(
         }
         tail_segments.push(base);
         current = parent;
+        if let Ok(real_pb) = std::fs::canonicalize(current.as_str()) {
+            let mut rebuilt = crate::strip_windows_verbatim_path(real_pb)
+                .to_string_lossy()
+                .into_owned();
+            for seg in tail_segments.iter().rev() {
+                rebuilt = os_fs.join_str(&rebuilt, &[seg.as_str()]);
+            }
+            return os_fs.resolve(&[rebuilt.as_str()]);
+        }
         if let Ok(real_ancestor) = os_fs.realpath(&current) {
-            let mut rebuilt = real_ancestor.into_string();
+            let mut rebuilt =
+                crate::strip_windows_verbatim_str(real_ancestor.as_str()).to_owned();
             for seg in tail_segments.iter().rev() {
                 rebuilt = os_fs.join_str(&rebuilt, &[seg.as_str()]);
             }
@@ -3801,7 +4108,8 @@ pub(crate) fn strip_query_and_hash(raw: &str) -> &str {
 }
 
 pub(crate) fn normalize_forward_slashes(path: &str) -> String {
-    let forward = path.replace('\\', "/");
+    let stripped = crate::strip_windows_verbatim_str(path);
+    let forward = stripped.replace('\\', "/");
     if forward.len() > 1 {
         forward.trim_end_matches('/').to_owned()
     } else {

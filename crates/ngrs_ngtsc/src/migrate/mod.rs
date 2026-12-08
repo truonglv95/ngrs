@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ngrs_compiler::render3::r3_ast::{Element, Node, Template, TemplateAttr};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tsrs_ast::{
     Kind, SourceFile, is_array_literal_expression, is_call_expression, is_constructor_declaration,
@@ -149,33 +150,116 @@ fn collect_pass_edits(
             })
             .collect();
 
+        let unvisited_sfs: Vec<P<SourceFile>> = source_files
+            .into_iter()
+            .filter(|sf| visited_files.insert(sf.file_name().to_owned()))
+            .collect();
+
         if pass == "standalone" {
-            let unvisited_sfs: Vec<P<SourceFile>> = source_files
-                .into_iter()
-                .filter(|sf| visited_files.insert(sf.file_name().to_owned()))
-                .collect();
             migrate_project_standalone(&unvisited_sfs, &mut edits_by_file);
             continue;
         }
 
-        for sf in source_files {
-            let file_path = sf.file_name().to_owned();
-            if !visited_files.insert(file_path.clone()) {
-                continue;
+        if pass == "inject" {
+            let local_maps: Vec<HashMap<String, Vec<(usize, usize, String)>>> =
+                crate::worker_pool().install(|| {
+                    unvisited_sfs
+                        .par_iter()
+                        .map(|&sf| {
+                            let _id_guard = tsrs_ast::use_id_blocks();
+                            let mut local = HashMap::new();
+                            for cls in collect_classes_in_sf(sf) {
+                                migrate_class_constructor_inject(sf, &cls, &mut local);
+                            }
+                            local
+                        })
+                        .collect()
+                });
+            for local in local_maps {
+                for (file, edits) in local {
+                    edits_by_file.entry(file).or_default().extend(edits);
+                }
             }
+            continue;
+        }
+
+        if pass == "signal-outputs" {
+            let mut directive_classes: Vec<(P<SourceFile>, ClassDeclaration)> = Vec::new();
+            for &sf in &unvisited_sfs {
+                for cls in collect_classes_in_sf(sf) {
+                    if matches!(
+                        compiler.get_meta(&cls),
+                        Some(CompiledClassMetadata::Directive(_))
+                    ) {
+                        directive_classes.push((sf, cls));
+                    }
+                }
+            }
+            let force = opts.force;
+            let local_maps: Vec<HashMap<String, Vec<(usize, usize, String)>>> =
+                crate::worker_pool().install(|| {
+                    directive_classes
+                        .par_iter()
+                        .map(|(sf, cls)| {
+                            let _id_guard = tsrs_ast::use_id_blocks();
+                            let mut local = HashMap::new();
+                            migrate_directive_class_signal_outputs(*sf, cls, force, &mut local);
+                            local
+                        })
+                        .collect()
+                });
+            for local in local_maps {
+                for (file, edits) in local {
+                    edits_by_file.entry(file).or_default().extend(edits);
+                }
+            }
+            continue;
+        }
+
+        if pass == "control-flow" || pass == "self-closing-tags" {
+            let mut templates: Vec<(String, String, Arc<[Node]>)> = Vec::new();
+            for &sf in &unvisited_sfs {
+                for cls in collect_classes_in_sf(sf) {
+                    if let Some(tpl) = resolve_class_template(&mut compiler, sf, &cls) {
+                        templates.push(tpl);
+                    }
+                }
+            }
+            let is_cf = pass == "control-flow";
+            let local_maps: Vec<HashMap<String, Vec<(usize, usize, String)>>> =
+                crate::worker_pool().install(|| {
+                    templates
+                        .par_iter()
+                        .map(|(tpl_file, tpl_text, nodes)| {
+                            let mut local = HashMap::new();
+                            if is_cf {
+                                collect_control_flow_edits(nodes, tpl_file, tpl_text, &mut local);
+                            } else {
+                                collect_self_closing_tag_edits(nodes, tpl_file, tpl_text, &mut local);
+                            }
+                            local
+                        })
+                        .collect()
+                });
+            for local in local_maps {
+                for (file, edits) in local {
+                    edits_by_file.entry(file).or_default().extend(edits);
+                }
+            }
+            continue;
+        }
+
+        // Pre-warm whole-program template shims once across Rayon cores for signal-inputs / signal-queries.
+        if let Some(&first_sf) = unvisited_sfs.first() {
+            let _ = compiler
+                .get_diagnostics_for_file_with_mode(first_sf.file_name(), OptimizeFor::WholeProgram);
+        }
+
+        for sf in unvisited_sfs {
             for cls in collect_classes_in_sf(sf) {
                 match pass {
                     "signal-inputs" => {
                         migrate_class_signal_inputs(
-                            &mut compiler,
-                            sf,
-                            &cls,
-                            opts.force,
-                            &mut edits_by_file,
-                        );
-                    }
-                    "signal-outputs" => {
-                        migrate_class_signal_outputs(
                             &mut compiler,
                             sf,
                             &cls,
@@ -189,25 +273,6 @@ fn collect_pass_edits(
                             sf,
                             &cls,
                             opts.force,
-                            &mut edits_by_file,
-                        );
-                    }
-                    "inject" => {
-                        migrate_class_constructor_inject(sf, &cls, &mut edits_by_file);
-                    }
-                    "control-flow" => {
-                        migrate_class_template_control_flow(
-                            &mut compiler,
-                            sf,
-                            &cls,
-                            &mut edits_by_file,
-                        );
-                    }
-                    "self-closing-tags" => {
-                        migrate_class_self_closing_tags(
-                            &mut compiler,
-                            sf,
-                            &cls,
                             &mut edits_by_file,
                         );
                     }
@@ -353,19 +418,12 @@ fn extract_event_emitter_type_arg(raw: &str) -> Option<String> {
     None
 }
 
-fn migrate_class_signal_outputs(
-    compiler: &mut NgCompiler,
+fn migrate_directive_class_signal_outputs(
     sf: P<SourceFile>,
     cls: &ClassDeclaration,
     force: bool,
     edits_by_file: &mut HashMap<String, Vec<(usize, usize, String)>>,
 ) {
-    if !matches!(
-        compiler.get_meta(cls),
-        Some(CompiledClassMetadata::Directive(_))
-    ) {
-        return;
-    }
     let reflector = TypeScriptReflectionHost::syntactic();
     let src = sf.text();
     let ts_file = sf.file_name().to_owned();
@@ -1416,18 +1474,6 @@ fn contains_bare_identifier_in_body(body: P<tsrs_ast::Node>, target_name: &str) 
     found
 }
 
-fn migrate_class_template_control_flow(
-    compiler: &mut NgCompiler,
-    sf: P<SourceFile>,
-    cls: &ClassDeclaration,
-    edits_by_file: &mut HashMap<String, Vec<(usize, usize, String)>>,
-) {
-    let Some((tpl_file, tpl_text, nodes)) = resolve_class_template(compiler, sf, cls) else {
-        return;
-    };
-    collect_control_flow_edits(&nodes, &tpl_file, &tpl_text, edits_by_file);
-}
-
 fn collect_control_flow_edits(
     nodes: &[Node],
     tpl_file: &str,
@@ -1669,16 +1715,12 @@ fn try_rewrite_ng_switch_element(
     None
 }
 
-fn migrate_class_self_closing_tags(
-    compiler: &mut NgCompiler,
-    sf: P<SourceFile>,
-    cls: &ClassDeclaration,
+fn collect_self_closing_tag_edits(
+    nodes: &[Node],
+    tpl_file: &str,
+    tpl_text: &str,
     edits_by_file: &mut HashMap<String, Vec<(usize, usize, String)>>,
 ) {
-    let Some((tpl_file, tpl_text, nodes)) = resolve_class_template(compiler, sf, cls) else {
-        return;
-    };
-
     fn walk(
         nodes: &[Node],
         tpl_file: &str,
@@ -1728,7 +1770,7 @@ fn migrate_class_self_closing_tags(
         }
     }
 
-    walk(&nodes, &tpl_file, &tpl_text, edits_by_file);
+    walk(nodes, tpl_file, tpl_text, edits_by_file);
 }
 
 fn resolve_class_template(
@@ -1753,7 +1795,7 @@ fn resolve_class_template(
     };
     let nodes = compiler
         .get_template_type_checker()
-        .get_template(cls, OptimizeFor::SingleFile)?;
+        .get_template(cls, OptimizeFor::WholeProgram)?;
     Some((tpl_file, tpl_text, nodes))
 }
 

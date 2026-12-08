@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ngrs_compiler::expression_parser::ast::AST;
 use ngrs_compiler::render3::r3_ast::{Element, Node, Template};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tsrs_ast::{
     Kind, SourceFile, is_array_literal_expression, is_call_expression, is_identifier,
@@ -20,7 +21,7 @@ use tsrs_ast::{
 use tsrs_core::P;
 
 use crate::core::{CompiledClassMetadata, NgCompiler, NgCompilerHost};
-use crate::diagnostics::NgDiagnosticCategory;
+use crate::diagnostics::{NgDiagnostic, NgDiagnosticCategory};
 use crate::file_system::{FileSystem, OsFileSystem};
 use crate::lsp::overlay_fs::offset_to_lsp_position;
 use crate::lsp::refactorings::ensure_core_named_import;
@@ -848,192 +849,70 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
             })
             .collect();
 
-        for sf in source_files {
+        let unvisited_sfs: Vec<P<SourceFile>> = source_files
+            .into_iter()
+            .filter(|sf| checked_files_set.insert(sf.file_name().to_owned()))
+            .collect();
+
+        // Phase A: Extract whole-program template diagnostics (batching TCB + CheckerPool across
+        // Rayon cores once!) and directive template ASTs before parallel rule evaluation.
+        let mut file_bundles: Vec<FileLintBundle> = Vec::with_capacity(unvisited_sfs.len());
+        for sf in unvisited_sfs {
             let file_path = sf.file_name().to_owned();
-            if !checked_files_set.insert(file_path.clone()) {
-                continue;
-            }
-            let sf_text = sf.text();
-            suppression_cache
-                .entry(file_path.clone())
-                .or_insert_with(|| SuppressionMap::from_source(sf_text));
-
-            // 1. Check compiler extended template diagnostics (NG8113 unused standalone imports + extended warnings)
-            let unused_sev =
-                effective_severity("unused-standalone-imports", &effective_opts.rule_overrides);
-            let mut unused_by_array: BTreeMap<(usize, usize), (tsrs_core::P<tsrs_ast::Node>, HashSet<String>, u32)> =
-                BTreeMap::new();
-            let mut removed_import_idents: HashMap<String, u32> = HashMap::new();
-
-            for ng_diag in
-                compiler.get_diagnostics_for_file_with_mode(&file_path, OptimizeFor::SingleFile)
-            {
-                let is_ng8113 = ng_diag.code == -998113 || ng_diag.code == 8113;
-                if !is_ng8113 && ng_diag.category != NgDiagnosticCategory::Warning {
-                    continue;
-                }
-                if is_ng8113 && unused_sev == RuleSeverity::Off {
-                    continue;
-                }
-
-                let diag_file = ng_diag
-                    .file
-                    .map(|sf_d| sf_d.file_name().to_owned())
-                    .or_else(|| ng_diag.file_name.clone())
-                    .unwrap_or_else(|| file_path.clone());
-                let text = if diag_file == file_path {
-                    sf_text.to_owned()
-                } else {
-                    std::fs::read_to_string(&diag_file).unwrap_or_else(|_| sf_text.to_owned())
-                };
-                let sup = suppression_cache
-                    .entry(diag_file.clone())
-                    .or_insert_with(|| SuppressionMap::from_source(&text));
-
-                let start_off = ng_diag.start.unwrap_or(0) as usize;
-                let pos = offset_to_lsp_position(&text, start_off);
-                let line_1 = pos.0 + 1;
-
-                let (rule_id, sev) = if is_ng8113 {
-                    (
-                        "@angular-eslint/unused-standalone-imports".to_owned(),
-                        unused_sev,
-                    )
-                } else {
-                    let abs_code = ng_diag.code.unsigned_abs() % 10000;
-                    let mapped = match abs_code {
-                        8101 => "template/banana-in-box".to_owned(),
-                        8102 => "template/no-nullish-coalescing-not-nullable".to_owned(),
-                        8107 => "template/no-optional-chain-not-nullable".to_owned(),
-                        other => format!("angular-compiler/NG{other}"),
-                    };
-                    let s = effective_severity(&mapped, &effective_opts.rule_overrides);
-                    if s == RuleSeverity::Off {
-                        continue;
-                    }
-                    (
-                        if mapped.starts_with("template/") {
-                            format!("@angular-eslint/{mapped}")
-                        } else {
-                            mapped
-                        },
-                        s,
-                    )
-                };
-
-                if sup.is_suppressed(line_1, &rule_id) {
-                    continue;
-                }
-
-                let mut fixable = None;
-                if is_ng8113
-                    && diag_file == file_path
-                    && let Some(target_node) = find_tightest_node(sf, start_off as u32)
-                {
-                    if is_array_literal_expression(target_node) {
-                        if let (Some(arr_s), Some(arr_e)) = (
-                            node_start(target_node, Some(sf)),
-                            target_node.end().source_offset(),
-                        ) {
-                            fixable = Some(true);
-                            if effective_opts.fix {
-                                let entry = unused_by_array
-                                    .entry((arr_s as usize, arr_e as usize))
-                                    .or_insert_with(|| (target_node, HashSet::new(), line_1));
-                                for &el in target_node.as_array_literal_expression().elements.nodes()
-                                {
-                                    if is_identifier(el)
-                                        && let Some(el_s) = node_start(el, Some(sf))
-                                    {
-                                        let el_line =
-                                            offset_to_lsp_position(sf_text, el_s as usize).0 + 1;
-                                        if !sup.is_suppressed(el_line, &rule_id) {
-                                            let ident = el.text().to_owned();
-                                            removed_import_idents
-                                                .entry(ident.clone())
-                                                .or_insert(el_line);
-                                            entry.1.insert(ident);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if is_identifier(target_node)
-                        && let Some(parent) = target_node.parent()
-                        && is_array_literal_expression(parent)
-                        && let (Some(arr_s), Some(arr_e)) =
-                            (node_start(parent, Some(sf)), parent.end().source_offset())
-                    {
-                        fixable = Some(true);
-                        if effective_opts.fix {
-                            let ident = target_node.text().to_owned();
-                            removed_import_idents.entry(ident.clone()).or_insert(line_1);
-                            unused_by_array
-                                .entry((arr_s as usize, arr_e as usize))
-                                .or_insert_with(|| (parent, HashSet::new(), line_1))
-                                .1
-                                .insert(ident);
-                        }
-                    }
-                }
-
-                diagnostics.push(LintDiagnostic {
-                    file: diag_file,
-                    line: line_1,
-                    column: pos.1 + 1,
-                    severity: sev,
-                    rule: rule_id,
-                    message: ng_diag.message_text.to_string(),
-                    fixable,
-                });
-            }
-
-            if effective_opts.fix && !unused_by_array.is_empty() {
-                for ((arr_s, arr_e), (arr_node, drop_names, first_line)) in unused_by_array {
-                    if drop_names.is_empty() {
-                        continue;
-                    }
-                    let elems = arr_node.as_array_literal_expression().elements.nodes();
-                    let kept: Vec<&str> = elems
-                        .iter()
-                        .copied()
-                        .filter(|&el| !(is_identifier(el) && drop_names.contains(el.text())))
-                        .filter_map(|el| {
-                            let s = node_start(el, Some(sf))? as usize;
-                            let e = el.end().source_offset()? as usize;
-                            sf_text.get(s..e).map(str::trim)
+            let ng_diags =
+                compiler.get_diagnostics_for_file_with_mode(&file_path, OptimizeFor::WholeProgram);
+            let raw_classes = collect_classes_in_sf(sf);
+            let mut classes = Vec::with_capacity(raw_classes.len());
+            for cls in raw_classes {
+                let preloaded_tpl = if matches!(
+                    compiler.get_meta(&cls),
+                    Some(CompiledClassMetadata::Directive(_))
+                ) {
+                    compiler
+                        .get_directive_resources(&cls)
+                        .and_then(|res| res.template)
+                        .and_then(|tpl_decl| {
+                            let ext_path = if is_external_resource(&tpl_decl) {
+                                Some(tpl_decl.path.as_ref()?.as_str().to_owned())
+                            } else {
+                                None
+                            };
+                            let nodes = compiler
+                                .get_template_type_checker()
+                                .get_template(&cls, OptimizeFor::WholeProgram)?;
+                            Some((ext_path, nodes))
                         })
-                        .collect();
-                    pending_fixes.push(RawByteFix {
-                        file: file_path.clone(),
-                        start: arr_s,
-                        end: arr_e,
-                        replacement: format!("[{}]", kept.join(", ")),
-                        rule: "@angular-eslint/unused-standalone-imports".to_owned(),
-                        diag_line: first_line,
-                    });
-                }
-                collect_unused_es_import_fixes(
-                    sf,
-                    &file_path,
-                    sf_text,
-                    &removed_import_idents,
-                    &mut pending_fixes,
-                );
+                } else {
+                    None
+                };
+                classes.push((cls, preloaded_tpl));
             }
+            file_bundles.push(FileLintBundle {
+                sf,
+                file_path,
+                ng_diags,
+                classes,
+            });
+        }
 
-            // 2. Check TypeScript classes & templates
-            for cls in collect_classes_in_sf(sf) {
-                lint_class_and_template(
-                    &mut compiler,
-                    sf,
-                    &cls,
-                    &effective_opts,
-                    &mut diagnostics,
-                    &mut pending_fixes,
-                    &mut checked_files_set,
-                    &mut suppression_cache,
-                );
+        // Phase B: Run TS AST rules, SuppressionMap parsing, NG81xx mapping/fixes, and HTML r3_ast
+        // template rules in parallel across all CPU cores on `crate::worker_pool()`.
+        let per_file_outcomes: Vec<FileLintOutcome> = crate::worker_pool().install(|| {
+            file_bundles
+                .par_iter()
+                .map(|bundle| {
+                    let _id_guard = tsrs_ast::use_id_blocks();
+                    lint_single_file_bundle(bundle, &effective_opts)
+                })
+                .collect()
+        });
+
+        for outcome in per_file_outcomes {
+            diagnostics.extend(outcome.diagnostics);
+            pending_fixes.extend(outcome.fixes);
+            checked_files_set.extend(outcome.extra_checked_files);
+            for (k, v) in outcome.suppressions {
+                suppression_cache.entry(k).or_insert(v);
             }
         }
     }
@@ -1090,9 +969,218 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
     }
 }
 
+struct FileLintBundle {
+    sf: P<SourceFile>,
+    file_path: String,
+    ng_diags: Vec<NgDiagnostic>,
+    classes: Vec<(ClassDeclaration, Option<(Option<String>, Arc<[Node]>)>)>,
+}
+
+struct FileLintOutcome {
+    diagnostics: Vec<LintDiagnostic>,
+    fixes: Vec<RawByteFix>,
+    extra_checked_files: HashSet<String>,
+    suppressions: HashMap<String, SuppressionMap>,
+}
+
+fn lint_single_file_bundle(bundle: &FileLintBundle, effective_opts: &LintOptions) -> FileLintOutcome {
+    let sf = bundle.sf;
+    let file_path = &bundle.file_path;
+    let sf_text = sf.text();
+    let mut diagnostics = Vec::new();
+    let mut pending_fixes = Vec::new();
+    let mut extra_checked_files = HashSet::new();
+    let mut suppression_cache: HashMap<String, SuppressionMap> = HashMap::new();
+    suppression_cache.insert(file_path.clone(), SuppressionMap::from_source(sf_text));
+
+    // 1. Check compiler extended template diagnostics (NG8113 unused standalone imports + extended warnings)
+    let unused_sev =
+        effective_severity("unused-standalone-imports", &effective_opts.rule_overrides);
+    let mut unused_by_array: BTreeMap<
+        (usize, usize),
+        (tsrs_core::P<tsrs_ast::Node>, HashSet<String>, u32),
+    > = BTreeMap::new();
+    let mut removed_import_idents: HashMap<String, u32> = HashMap::new();
+
+    for ng_diag in &bundle.ng_diags {
+        let is_ng8113 = ng_diag.code == -998113 || ng_diag.code == 8113;
+        if !is_ng8113 && ng_diag.category != NgDiagnosticCategory::Warning {
+            continue;
+        }
+        if is_ng8113 && unused_sev == RuleSeverity::Off {
+            continue;
+        }
+
+        let diag_file = ng_diag
+            .file
+            .map(|sf_d| sf_d.file_name().to_owned())
+            .or_else(|| ng_diag.file_name.clone())
+            .unwrap_or_else(|| file_path.clone());
+        let text = if &diag_file == file_path {
+            sf_text.to_owned()
+        } else {
+            std::fs::read_to_string(&diag_file).unwrap_or_else(|_| sf_text.to_owned())
+        };
+        let sup = suppression_cache
+            .entry(diag_file.clone())
+            .or_insert_with(|| SuppressionMap::from_source(&text));
+
+        let start_off = ng_diag.start.unwrap_or(0) as usize;
+        let pos = offset_to_lsp_position(&text, start_off);
+        let line_1 = pos.0 + 1;
+
+        let (rule_id, sev) = if is_ng8113 {
+            (
+                "@angular-eslint/unused-standalone-imports".to_owned(),
+                unused_sev,
+            )
+        } else {
+            let abs_code = ng_diag.code.unsigned_abs() % 10000;
+            let mapped = match abs_code {
+                8101 => "template/banana-in-box".to_owned(),
+                8102 => "template/no-nullish-coalescing-not-nullable".to_owned(),
+                8107 => "template/no-optional-chain-not-nullable".to_owned(),
+                other => format!("angular-compiler/NG{other}"),
+            };
+            let s = effective_severity(&mapped, &effective_opts.rule_overrides);
+            if s == RuleSeverity::Off {
+                continue;
+            }
+            (
+                if mapped.starts_with("template/") {
+                    format!("@angular-eslint/{mapped}")
+                } else {
+                    mapped
+                },
+                s,
+            )
+        };
+
+        if sup.is_suppressed(line_1, &rule_id) {
+            continue;
+        }
+
+        let mut fixable = None;
+        if is_ng8113
+            && &diag_file == file_path
+            && let Some(target_node) = find_tightest_node(sf, start_off as u32)
+        {
+            if is_array_literal_expression(target_node) {
+                if let (Some(arr_s), Some(arr_e)) = (
+                    node_start(target_node, Some(sf)),
+                    target_node.end().source_offset(),
+                ) {
+                    fixable = Some(true);
+                    if effective_opts.fix {
+                        let entry = unused_by_array
+                            .entry((arr_s as usize, arr_e as usize))
+                            .or_insert_with(|| (target_node, HashSet::new(), line_1));
+                        for &el in target_node.as_array_literal_expression().elements.nodes() {
+                            if is_identifier(el)
+                                && let Some(el_s) = node_start(el, Some(sf))
+                            {
+                                let el_line =
+                                    offset_to_lsp_position(sf_text, el_s as usize).0 + 1;
+                                if !sup.is_suppressed(el_line, &rule_id) {
+                                    let ident = el.text().to_owned();
+                                    removed_import_idents
+                                        .entry(ident.clone())
+                                        .or_insert(el_line);
+                                    entry.1.insert(ident);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if is_identifier(target_node)
+                && let Some(parent) = target_node.parent()
+                && is_array_literal_expression(parent)
+                && let (Some(arr_s), Some(arr_e)) =
+                    (node_start(parent, Some(sf)), parent.end().source_offset())
+            {
+                fixable = Some(true);
+                if effective_opts.fix {
+                    let ident = target_node.text().to_owned();
+                    removed_import_idents.entry(ident.clone()).or_insert(line_1);
+                    unused_by_array
+                        .entry((arr_s as usize, arr_e as usize))
+                        .or_insert_with(|| (parent, HashSet::new(), line_1))
+                        .1
+                        .insert(ident);
+                }
+            }
+        }
+
+        diagnostics.push(LintDiagnostic {
+            file: diag_file,
+            line: line_1,
+            column: pos.1 + 1,
+            severity: sev,
+            rule: rule_id,
+            message: ng_diag.message_text.to_string(),
+            fixable,
+        });
+    }
+
+    if effective_opts.fix && !unused_by_array.is_empty() {
+        for ((arr_s, arr_e), (arr_node, drop_names, first_line)) in unused_by_array {
+            if drop_names.is_empty() {
+                continue;
+            }
+            let elems = arr_node.as_array_literal_expression().elements.nodes();
+            let kept: Vec<&str> = elems
+                .iter()
+                .copied()
+                .filter(|&el| !(is_identifier(el) && drop_names.contains(el.text())))
+                .filter_map(|el| {
+                    let s = node_start(el, Some(sf))? as usize;
+                    let e = el.end().source_offset()? as usize;
+                    sf_text.get(s..e).map(str::trim)
+                })
+                .collect();
+            pending_fixes.push(RawByteFix {
+                file: file_path.clone(),
+                start: arr_s,
+                end: arr_e,
+                replacement: format!("[{}]", kept.join(", ")),
+                rule: "@angular-eslint/unused-standalone-imports".to_owned(),
+                diag_line: first_line,
+            });
+        }
+        collect_unused_es_import_fixes(
+            sf,
+            file_path,
+            sf_text,
+            &removed_import_idents,
+            &mut pending_fixes,
+        );
+    }
+
+    // 2. Check TypeScript classes & preloaded templates
+    for (cls, preloaded_tpl) in &bundle.classes {
+        lint_class_and_template(
+            preloaded_tpl.as_ref(),
+            sf,
+            cls,
+            effective_opts,
+            &mut diagnostics,
+            &mut pending_fixes,
+            &mut extra_checked_files,
+            &mut suppression_cache,
+        );
+    }
+
+    FileLintOutcome {
+        diagnostics,
+        fixes: pending_fixes,
+        extra_checked_files,
+        suppressions: suppression_cache,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lint_class_and_template(
-    compiler: &mut NgCompiler,
+    preloaded_tpl: Option<&(Option<String>, Arc<[Node]>)>,
     sf: P<SourceFile>,
     cls: &ClassDeclaration,
     opts: &LintOptions,
@@ -1355,45 +1443,24 @@ fn lint_class_and_template(
     }
 
     // 3. Template rules (inline + external `.html`)
-    if !matches!(
-        compiler.get_meta(cls),
-        Some(CompiledClassMetadata::Directive(_))
-    ) {
-        return;
-    }
-
-    let Some(res) = compiler.get_directive_resources(cls) else {
-        return;
-    };
-    let Some(tpl_decl) = res.template.as_ref() else {
+    let Some((ext_tpl_path, nodes)) = preloaded_tpl else {
         return;
     };
 
-    let (tpl_file, tpl_text) = if is_external_resource(tpl_decl) {
-        let Some(p) = tpl_decl.path.as_ref() else {
-            return;
-        };
-        let path_str = p.as_str().to_owned();
+    let (tpl_file, tpl_text) = if let Some(path_str) = ext_tpl_path {
         checked_files.insert(path_str.clone());
-        let Ok(txt) = std::fs::read_to_string(&path_str) else {
+        let Ok(txt) = std::fs::read_to_string(path_str) else {
             return;
         };
         suppression_cache
             .entry(path_str.clone())
             .or_insert_with(|| SuppressionMap::from_source(&txt));
-        (path_str, txt)
+        (path_str.clone(), txt)
     } else {
         (file_path.clone(), src.to_owned())
     };
 
-    let Some(nodes) = compiler
-        .get_template_type_checker()
-        .get_template(cls, OptimizeFor::SingleFile)
-    else {
-        return;
-    };
-
-    lint_template_nodes(&nodes, &tpl_file, &tpl_text, opts, diagnostics, fixes);
+    lint_template_nodes(nodes, &tpl_file, &tpl_text, opts, diagnostics, fixes);
 }
 
 fn lint_template_nodes(

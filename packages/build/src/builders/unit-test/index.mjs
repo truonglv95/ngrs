@@ -3,7 +3,7 @@ import { readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { formatDiagnostics } from '@ngrs/vite';
 import { angularTesting, resolveVitestScratchCacheDir } from '@ngrs/vite/testing';
 import { parse as parseJsonc } from 'jsonc-parser';
@@ -413,7 +413,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     const { spawnSync } = await import('node:child_process');
     const preloadCandidates = [
       resolveFromDirs('@ngrs/bun/preload', searchDirs),
-      path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../../bun/src/preload.mjs'),
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../bun/src/preload.mjs'),
     ].filter(Boolean);
     const preloadPath = preloadCandidates.find((p) => fs.existsSync(p));
     if (!preloadPath) {

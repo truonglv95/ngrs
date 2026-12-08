@@ -732,16 +732,30 @@ const started = await serveAngularWithBun({
 try {
   assert.equal(started.success, true, JSON.stringify(started.errors));
 
-  // 1. SPA HTML + injected scripts/styles
+  // 1. SPA HTML + injected scripts/styles + pre-bundled vendor importmap
   const html = await (await fetch(\`http://127.0.0.1:\${started.port}/orders/42\`)).text();
   assert.equal(html.includes('/@ngrs/hmr-client.js'), true);
   assert.equal(html.includes('/styles.css'), true);
   assert.equal(html.includes('/@ngrs/main.js'), true);
+  assert.equal(html.includes('type="importmap"'), true);
+  assert.equal(html.includes('/@ngrs-vendor/angular-core.js'), true);
 
-  // 2. In-memory JS bundle + HMR hook
+  // 1b. Immutable pre-bundled vendor chunk & pure .angular/cache (no .tmp-bun-dev-* directories)
+  const vendorRes = await fetch(\`http://127.0.0.1:\${started.port}/@ngrs-vendor/angular-core.js\`);
+  assert.equal(vendorRes.status, 200);
+  assert.equal((vendorRes.headers.get('cache-control') || '').includes('immutable'), true);
+  const vendorJs = await vendorRes.text();
+  assert.equal(vendorJs.includes('ɵɵdefineComponent'), true);
+
+  const angularCachePath = path.join(${JSON.stringify(tmpDir)}, '.angular/cache');
+  const cacheItems = await fs.readdir(angularCachePath).catch(() => []);
+  assert.equal(cacheItems.some((n) => n.startsWith('.tmp-bun-dev')), false);
+
+  // 2. In-memory JS bundle + HMR hook + externalized pre-bundled vendor URL
   const mainJs = await (await fetch(\`http://127.0.0.1:\${started.port}/@ngrs/main.js\`)).text();
   assert.equal(mainJs.includes('Initial-Bun-Dev'), true);
   assert.equal(mainJs.includes('__ngrsBunHot'), true);
+  assert.equal(mainJs.includes('/@ngrs-vendor/angular-core.js'), true);
 
   // 3. Global SCSS bundle & static asset
   const css1 = await (await fetch(\`http://127.0.0.1:\${started.port}/styles.css\`)).text();

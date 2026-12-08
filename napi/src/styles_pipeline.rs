@@ -36,7 +36,8 @@ pub struct GlobalStyleBundleInput {
 }
 
 fn to_posix_string(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let lossy = path.to_string_lossy();
+    crate::strip_windows_verbatim_str(&lossy).replace('\\', "/")
 }
 
 fn resolve_entry_file(raw_file: &str, workspace_root: &Path, project_root: &Path) -> PathBuf {
@@ -245,9 +246,13 @@ fn resolve_css_import_specifier(
 }
 
 fn relative_posix_path(from_dir: &Path, to_file: &Path) -> Option<String> {
-    let from_abs = std::fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.to_path_buf());
+    let from_abs = std::fs::canonicalize(from_dir)
+        .map(crate::strip_windows_verbatim_path)
+        .unwrap_or_else(|_| from_dir.to_path_buf());
     let to_abs = if let Some(parent) = to_file.parent() {
-        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let canon_parent = std::fs::canonicalize(parent)
+            .map(crate::strip_windows_verbatim_path)
+            .unwrap_or_else(|_| parent.to_path_buf());
         match to_file.file_name() {
             Some(name) => canon_parent.join(name),
             None => to_file.to_path_buf(),
@@ -701,8 +706,9 @@ fn inline_css_imports_in_text(
             continue;
         };
 
-        let canon =
-            std::fs::canonicalize(&resolved.file_path).unwrap_or_else(|_| resolved.file_path.clone());
+        let canon = std::fs::canonicalize(&resolved.file_path)
+            .map(crate::strip_windows_verbatim_path)
+            .unwrap_or_else(|_| resolved.file_path.clone());
         if !visited.insert(canon.clone()) {
             continue;
         }

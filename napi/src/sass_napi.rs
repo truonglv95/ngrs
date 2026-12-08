@@ -45,7 +45,7 @@ impl SharedSassFsCache {
         if let Some(hit) = self.canon.read().unwrap().get(path) {
             return Ok(hit.clone());
         }
-        let real = std::fs::canonicalize(path)?;
+        let real = crate::strip_windows_verbatim_path(std::fs::canonicalize(path)?);
         self.canon
             .write()
             .unwrap()
@@ -395,7 +395,7 @@ impl TrackingSassFs {
                 let canon_res = if let Some(c) = shared_cache {
                     c.canonicalize_cached(dir)
                 } else {
-                    std::fs::canonicalize(dir)
+                    std::fs::canonicalize(dir).map(crate::strip_windows_verbatim_path)
                 };
                 if let Ok(canon) = canon_res {
                     push_unique_path(&mut dirs, canon);
@@ -416,7 +416,7 @@ impl TrackingSassFs {
             let res = if let Some(c) = shared_cache {
                 c.canonicalize_cached(cur)
             } else {
-                std::fs::canonicalize(cur)
+                std::fs::canonicalize(cur).map(crate::strip_windows_verbatim_path)
             };
             if let Ok(mut real) = res {
                 for comp in suffix.into_iter().rev() {
@@ -606,7 +606,9 @@ impl grass_compiler::Fs for TrackingSassFs {
             c.canonicalize_cached(path)
                 .unwrap_or_else(|_| path.to_path_buf())
         } else {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            std::fs::canonicalize(path)
+                .map(crate::strip_windows_verbatim_path)
+                .unwrap_or_else(|_| path.to_path_buf())
         };
         self.record_import_dir(resolved.parent());
         if self.track_partials || self.shared_cache.is_none() {
@@ -643,7 +645,7 @@ impl grass_compiler::Fs for TrackingSassFs {
                 c.canonicalize_cached(path)
             }
         } else {
-            std::fs::canonicalize(path)
+            std::fs::canonicalize(path).map(crate::strip_windows_verbatim_path)
         };
         if let Ok(ref real) = canon {
             self.record_import_dir(real.parent());

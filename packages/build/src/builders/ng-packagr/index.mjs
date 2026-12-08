@@ -35,27 +35,14 @@ async function bundleLibraryFesmWithBun({
   entryFile,
   fesmDir,
   epFesmName,
-  workspaceRoot,
   sourceMap,
 }) {
-  const emittedCodeMap = new Map();
-  for (const f of compiler.getAllEmittedFiles()) {
-    if (!f.js) continue;
-    const abs = path.resolve(workspaceRoot, f.path);
-    const stem = abs.replace(/\.[cm]?js$/, '');
-    for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-      emittedCodeMap.set(`${stem}${ext}`, f.js);
-    }
-    try {
-      const realDir = fs.realpathSync(path.dirname(stem));
-      const realStem = path.join(realDir, path.basename(stem));
-      if (realStem !== stem) {
-        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-          emittedCodeMap.set(`${realStem}${ext}`, f.js);
-        }
-      }
-    } catch {}
-  }
+  const lookupEmitted = (filePath) =>
+    sourceMap
+      ? compiler.getEmittedJs(filePath)
+      : typeof compiler.getEmittedCode === 'function'
+        ? compiler.getEmittedCode(filePath)
+        : compiler.getEmittedJs(filePath);
 
   const res = await globalThis.Bun.build({
     entrypoints: [entryFile],
@@ -77,8 +64,16 @@ async function bundleLibraryFesmWithBun({
             return { path: args.path, external: true };
           });
           build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
-            const code = emittedCodeMap.get(path.normalize(args.path));
-            if (code !== undefined) {
+            let code = lookupEmitted(args.path);
+            if (code === null || code === undefined) {
+              try {
+                const real = fs.realpathSync(args.path);
+                if (real !== args.path) {
+                  code = lookupEmitted(real);
+                }
+              } catch {}
+            }
+            if (code !== null && code !== undefined) {
               return { contents: code, loader: 'js' };
             }
             return undefined;
@@ -950,7 +945,11 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     } catch {}
 
     const emittedDtsMap = new Map();
-    for (const emitted of compiler.getAllEmittedFiles()) {
+    const emittedDtsList =
+      typeof compiler.getAllEmittedDtsFiles === 'function'
+        ? compiler.getAllEmittedDtsFiles()
+        : compiler.getAllEmittedFiles();
+    for (const emitted of emittedDtsList) {
       if (!emitted.dts) continue;
       const absOut = path.resolve(workspaceRoot, emitted.path);
       const matchedBase = absOut.startsWith(rawSourceBaseDir)

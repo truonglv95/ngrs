@@ -305,12 +305,13 @@ test('toArchitectContext interpolates {projectRoot}/{projectName}/{workspaceRoot
       '@ngrs/nx:application',
     );
 
+    const posixTmp = tmpDir.replace(/\\/g, '/');
     assert.equal(adapted.projectName, 'portal');
-    assert.equal(adapted.options.customOut, `${tmpDir}/artifacts/portal`);
+    assert.equal(adapted.options.customOut, `${posixTmp}/artifacts/portal`);
     assert.equal(adapted.options.entryRef, 'apps/portal/src/main.ts');
     assert.equal(adapted.options.browser, 'apps/portal/src/main.ts');
     // Inherited from nx.json targetDefaults!
-    assert.equal(adapted.options.outputPath, `${tmpDir}/dist/apps/portal`);
+    assert.equal(adapted.options.outputPath, `${posixTmp}/dist/apps/portal`);
 
     adapted.logger.info('hello-nx');
     assert.deepEqual(infoLogs, ['hello-nx']);
