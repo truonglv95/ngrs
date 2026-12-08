@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+
+const realpathNative =
+  typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -831,7 +834,8 @@ export function discoverLocalLinkedPackages(searchDirs = []) {
     allowDirs.add(rawDir);
     let realDir = rawDir;
     try {
-      realDir = fs.realpathSync(rawDir);
+      allowDirs.add(fs.realpathSync(rawDir));
+      realDir = realpathNative(rawDir);
       allowDirs.add(realDir);
     } catch {
       // Keep rawDir
@@ -1352,7 +1356,7 @@ function installNativeViteSassInterceptor(config, getContextOptions) {
       const normSelf = toPosixPath(cleanFilename);
       let canonSelf = normSelf;
       try {
-        canonSelf = toPosixPath(fs.realpathSync(cleanFilename));
+        canonSelf = toPosixPath(realpathNative(cleanFilename));
       } catch {
         // Ignore virtual or non-existent entry paths (e.g. inline <style lang="scss">)
       }
@@ -2115,23 +2119,21 @@ export function angularCompilerPlugin(options = {}) {
   function resolveWorkspaceFileCandidates(rawFilePath) {
     const abs = path.resolve(rawFilePath);
     const out = [abs, toPosixPath(abs)];
+    const pushUnique = (p) => {
+      if (p && !out.includes(p)) out.push(p);
+      const posix = p ? toPosixPath(p) : '';
+      if (posix && !out.includes(posix)) out.push(posix);
+    };
     try {
-      const realAbs = fs.realpathSync(abs);
-      if (!out.includes(realAbs)) out.push(realAbs);
-      const realPosix = toPosixPath(realAbs);
-      if (!out.includes(realPosix)) out.push(realPosix);
-      const realRoot = fs.realpathSync(workspaceRoot);
+      pushUnique(fs.realpathSync(abs));
+      const realAbs = realpathNative(abs);
+      pushUnique(realAbs);
+      const realRoot = realpathNative(workspaceRoot);
       if (realRoot !== workspaceRoot) {
         if (realAbs.startsWith(realRoot + path.sep)) {
-          const mapped = path.join(workspaceRoot, realAbs.slice(realRoot.length));
-          if (!out.includes(mapped)) out.push(mapped);
-          const mappedPosix = toPosixPath(mapped);
-          if (!out.includes(mappedPosix)) out.push(mappedPosix);
+          pushUnique(path.join(workspaceRoot, realAbs.slice(realRoot.length)));
         } else if (abs.startsWith(workspaceRoot + path.sep)) {
-          const mappedReal = path.join(realRoot, abs.slice(workspaceRoot.length));
-          if (!out.includes(mappedReal)) out.push(mappedReal);
-          const mappedRealPosix = toPosixPath(mappedReal);
-          if (!out.includes(mappedRealPosix)) out.push(mappedRealPosix);
+          pushUnique(path.join(realRoot, abs.slice(workspaceRoot.length)));
         }
       }
     } catch {
@@ -2195,6 +2197,10 @@ export function angularCompilerPlugin(options = {}) {
         const realNorm = toPosixPath(fs.realpathSync(norm));
         if (realNorm !== norm) {
           fileContentSnapshots.set(realNorm, snap);
+        }
+        const nativeNorm = toPosixPath(realpathNative(norm));
+        if (nativeNorm !== norm && nativeNorm !== realNorm) {
+          fileContentSnapshots.set(nativeNorm, snap);
         }
       } catch {
         // Ignore missing realpath
@@ -2517,14 +2523,19 @@ export function angularCompilerPlugin(options = {}) {
     }
 
     for (const owner of ownerFiles) {
-      const candidates = [owner, toPosixPath(owner)];
+      const candidateSet = new Set([owner, toPosixPath(owner)]);
       try {
-        candidates.push(toPosixPath(fs.realpathSync(owner)));
+        const realOwner = fs.realpathSync(owner);
+        candidateSet.add(realOwner);
+        candidateSet.add(toPosixPath(realOwner));
+        const nativeOwner = realpathNative(owner);
+        candidateSet.add(nativeOwner);
+        candidateSet.add(toPosixPath(nativeOwner));
       } catch {
         // Ignore missing realpath
       }
       for (const graph of graphs) {
-        for (const cand of candidates) {
+        for (const cand of candidateSet) {
           const mods = graph.getModulesByFile(cand);
           if (!mods) continue;
           for (const mod of mods) {

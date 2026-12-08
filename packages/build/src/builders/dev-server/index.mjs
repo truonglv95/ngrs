@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
+
+const realpathNative =
+  typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import * as ngrsCompiler from '@ngrs/compiler';
@@ -930,7 +933,7 @@ function createDevServerAppBundler({
   const posixWsRoot = toPosixPath(path.resolve(appOptions.workspaceRoot)).replace(/\/+$/, '');
   let canonWsRoot = posixWsRoot;
   try {
-    canonWsRoot = toPosixPath(fs.realpathSync(appOptions.workspaceRoot)).replace(/\/+$/, '');
+    canonWsRoot = toPosixPath(realpathNative(appOptions.workspaceRoot)).replace(/\/+$/, '');
   } catch {
     // Ignore missing realpath
   }
@@ -941,7 +944,7 @@ function createDevServerAppBundler({
     if (hit !== undefined) return hit;
     let real = posix;
     try {
-      real = toPosixPath(fs.realpathSync(absPath));
+      real = toPosixPath(realpathNative(absPath));
     } catch {
       real = posix;
     }
@@ -1462,7 +1465,9 @@ function createDevServerAppBundler({
         let displayFile = moduleToChunk.get(normOwner) ?? moduleToChunk.get(toPosixPath(owner));
         if (!displayFile) {
           try {
-            displayFile = moduleToChunk.get(toPosixPath(fs.realpathSync(normOwner)));
+            displayFile =
+              moduleToChunk.get(toPosixPath(realpathNative(normOwner))) ??
+              moduleToChunk.get(toPosixPath(fs.realpathSync(normOwner)));
           } catch {
             // Ignore missing realpath
           }
@@ -2265,8 +2270,8 @@ export async function startDevServer(
           filesToWatch.push(abs);
         }
         try {
-          const canon = toPosixPath(fs.realpathSync(abs));
-          this.watchedFiles.add(canon);
+          this.watchedFiles.add(toPosixPath(fs.realpathSync(abs)));
+          this.watchedFiles.add(toPosixPath(realpathNative(abs)));
         } catch {
           // Ignore missing realpath
         }
@@ -2299,7 +2304,10 @@ export async function startDevServer(
       const norm = toPosixPath(path.resolve(filePath));
       if (this.watchedFiles.has(norm)) return true;
       try {
-        return this.watchedFiles.has(toPosixPath(fs.realpathSync(filePath)));
+        return (
+          this.watchedFiles.has(toPosixPath(realpathNative(filePath))) ||
+          this.watchedFiles.has(toPosixPath(fs.realpathSync(filePath)))
+        );
       } catch {
         return false;
       }
@@ -2422,6 +2430,7 @@ export async function startDevServer(
       for (const d of [...allowDirs]) {
         try {
           allowDirs.add(fs.realpathSync(d));
+          allowDirs.add(realpathNative(d));
         } catch {
           // Ignore missing realpath
         }
@@ -3106,19 +3115,44 @@ export async function startDevServer(
           watch:
             serveOptions.watch === false
               ? null
-              : {
-                  ignored: [
-                    '**/node_modules/**',
-                    '**/.git/**',
-                    '**/.angular/**',
-                    '**/.nx/**',
-                    '**/dist/**',
-                    '**/out-tsc/**',
-                    '**/coverage/**',
-                    '**/tmp/**',
-                  ],
-                  ...(serveOptions.poll ? { usePolling: true, interval: serveOptions.poll } : {}),
-                },
+              : (() => {
+                  const isWin = process.platform === 'win32';
+                  const normCmp = (s) => (isWin ? s.toLowerCase() : s);
+                  const wsPrefix = normCmp(
+                    `${toPosixPath(path.resolve(appOptions.workspaceRoot)).replace(/\/+$/, '')}/`,
+                  );
+                  let wsCanonPrefix = wsPrefix;
+                  try {
+                    wsCanonPrefix = normCmp(
+                      `${toPosixPath(realpathNative(appOptions.workspaceRoot)).replace(/\/+$/, '')}/`,
+                    );
+                  } catch {
+                    // Ignore missing realpath
+                  }
+                  const WS_IGNORED_SEG_RE = /(?:^|\/)(?:\.angular|\.nx|dist|out-tsc|coverage|tmp)(?:\/|$)/;
+                  return {
+                    ignored: [
+                      '**/node_modules/**',
+                      '**/.git/**',
+                      '**/.angular/**',
+                      '**/.nx/**',
+                      (watchedPath) => {
+                        const posix = toPosixPath(String(watchedPath));
+                        const cmp = normCmp(posix);
+                        let rel = '';
+                        if (cmp.startsWith(wsPrefix)) {
+                          rel = posix.slice(wsPrefix.length);
+                        } else if (cmp.startsWith(wsCanonPrefix)) {
+                          rel = posix.slice(wsCanonPrefix.length);
+                        } else {
+                          return false;
+                        }
+                        return WS_IGNORED_SEG_RE.test(rel);
+                      },
+                    ],
+                    ...(serveOptions.poll ? { usePolling: true, interval: serveOptions.poll } : {}),
+                  };
+                })(),
           fs: {
             allow: [...allowDirs],
           },
