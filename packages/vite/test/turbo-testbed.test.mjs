@@ -350,6 +350,46 @@ test('Standalone CI-safe TurboCompilerFacade & shallowComponent contract (zero e
   });
   assert.deepEqual(injDef, { providers: ['P1'] });
 
+  // Zero-eval Partial-Ivy declaration fast paths (`compileFactoryDeclaration`, `compileInjectorDeclaration`,
+  // `compileNgModuleDeclaration`, `compileInjectableDeclaration`) without loading `@angular/compiler`
+  class FastSvc {}
+  const fastFac = facade.compileFactoryDeclaration({}, 'svc.js', { type: FastSvc, deps: [] });
+  assert.ok(fastFac() instanceof FastSvc);
+  FastSvc.ɵfac = fastFac;
+
+  const fastInj = facade.compileInjectableDeclaration(
+    { ɵɵdefineInjectable: (d) => d },
+    'svc.js',
+    { type: FastSvc, providedIn: 'root' },
+  );
+  assert.equal(fastInj.token, FastSvc);
+  assert.equal(fastInj.providedIn, 'root');
+  assert.ok(fastInj.factory() instanceof FastSvc);
+
+  const fastInjDecl = facade.compileInjectorDeclaration(
+    { ɵɵdefineInjector: (d) => d },
+    'mod.js',
+    { type: FastSvc, providers: ['P2'], imports: ['M1'] },
+  );
+  assert.deepEqual(fastInjDecl, { providers: ['P2'], imports: ['M1'] });
+
+  const forwardClosure = () => ['DirA'];
+  let registeredId = null;
+  const fastModDecl = facade.compileNgModuleDeclaration(
+    {
+      ɵɵdefineNgModule: (d) => d,
+      ɵɵregisterNgModuleType: (_t, id) => {
+        registeredId = id;
+      },
+    },
+    'mod.js',
+    { type: FastSvc, imports: forwardClosure, exports: ['DirA'], id: 'fast-mod' },
+  );
+  assert.equal(fastModDecl.type, FastSvc);
+  assert.equal(fastModDecl.imports, forwardClosure);
+  assert.deepEqual(fastModDecl.exports, ['DirA']);
+  assert.equal(registeredId, 'fast-mod');
+
   class ChildA {
     static ɵcmp = { type: ChildA, selectors: [['app-a']] };
   }

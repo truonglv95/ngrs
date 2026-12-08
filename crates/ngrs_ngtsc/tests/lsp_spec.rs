@@ -1132,3 +1132,80 @@ fn lsp_all_five_codefixes_and_signal_input_and_query_refactorings() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn lsp_monorepo_evicts_lru_inactive_subprojects_while_pinning_open_overlays() {
+    use ngrs_ngtsc::lsp::overlay_fs::OverlayFileSystem;
+    use ngrs_ngtsc::lsp::session::LspWorkspaceSession;
+    use serde_json::json;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-lru-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("index.d.ts"),
+        "export declare function Component(m: any): ClassDecorator;\n",
+    )
+    .unwrap();
+
+    for name in ["app-a", "app-b", "app-c", "app-d"] {
+        let pdir = tmp_dir.join("apps").join(name);
+        fs::create_dir_all(pdir.join("src")).unwrap();
+        fs::write(
+            pdir.join("tsconfig.app.json"),
+            r#"{"compilerOptions":{"target":"ES2022","module":"ES2022","moduleResolution":"bundler","experimentalDecorators":true},"files":["src/app.ts"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("src/app.ts"),
+            format!(
+                "import {{ Component }} from '@angular/core';\n@Component({{ selector: '{name}-root', standalone: true, template: '<div>{name}</div>' }})\nexport class AppComp {{}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let overlay_fs = Arc::new(OverlayFileSystem::new());
+    let mut session = LspWorkspaceSession::new(overlay_fs.clone());
+    session.set_workspace_root(tmp_dir.clone());
+    session.update_config(&json!({ "ngrs": { "lsp": { "maxActiveProjects": 2 } } }));
+
+    let file_a = tmp_dir.join("apps/app-a/src/app.ts");
+    let file_b = tmp_dir.join("apps/app-b/src/app.ts");
+    let file_c = tmp_dir.join("apps/app-c/src/app.ts");
+    let file_d = tmp_dir.join("apps/app-d/src/app.ts");
+
+    overlay_fs.set_overlay(
+        &file_a.to_string_lossy(),
+        fs::read_to_string(&file_a).unwrap(),
+    );
+
+    let _ = session.check_file(&file_a.to_string_lossy());
+    assert_eq!(session.active_project_count(), 1);
+
+    let _ = session.check_file(&file_b.to_string_lossy());
+    assert_eq!(session.active_project_count(), 2);
+
+    let _ = session.check_file(&file_c.to_string_lossy());
+    assert_eq!(session.active_project_count(), 2);
+
+    let _ = session.check_file(&file_d.to_string_lossy());
+    assert_eq!(session.active_project_count(), 2);
+
+    overlay_fs.remove_overlay(&file_a.to_string_lossy());
+    session.update_config(&json!({ "ngrs": { "lsp": { "maxActiveProjects": 1 } } }));
+    assert_eq!(session.active_project_count(), 1);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

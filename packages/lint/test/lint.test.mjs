@@ -478,3 +478,175 @@ export class ProfileComponent {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('@ngrs/lint auto-discovers .eslintrc.json & eslint.config.mjs, honors eslint-disable comments, fixes unused-standalone-imports, caches incrementally, and runs signal-outputs & standalone codemods', async () => {
+  const tmpDir = await createLintWorkspace('ngrs-lint-eslint-cache-');
+  try {
+    // 1. `.eslintrc.json` with JSONC comments disables `prefer-on-push` and elevates `unused-standalone-imports` to error
+    await fs.writeFile(
+      path.join(tmpDir, '.eslintrc.json'),
+      `{
+  // Auto-discovered workspace ESLint rules
+  "overrides": [
+    {
+      "files": ["*.ts"],
+      "rules": {
+        "@angular-eslint/prefer-on-push-component-change-detection": "off",
+        "@angular-eslint/unused-standalone-imports": ["error"],
+      }
+    }
+  ]
+}
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/used-pill.component.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-used-pill', standalone: true, template: '<span>Pill</span>' })
+export class UsedPillComponent {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/unused-pill.component.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-unused-pill', standalone: true, template: '<span>Unused</span>' })
+export class UnusedPillComponent {}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/page.component.html'),
+      `<!-- eslint-disable-next-line @angular-eslint/template/alt-text -->
+<img src="/suppressed-banner.png">
+<app-used-pill />
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/page.component.ts'),
+      `import { Component, EventEmitter, Output } from '@angular/core';
+import { UsedPillComponent } from './used-pill.component';
+import { UnusedPillComponent } from './unused-pill.component';
+
+@Component({
+  selector: 'app-page',
+  standalone: true,
+  imports: [UsedPillComponent, UnusedPillComponent],
+  templateUrl: './page.component.html'
+})
+export class PageComponent {
+  // eslint-disable-next-line @angular-eslint/no-output-native -- backward compat
+  @Output() click = new EventEmitter<void>();
+}
+`,
+      'utf8',
+    );
+
+    // Cold lint run: `prefer-on-push` off via .eslintrc.json, `alt-text` & `no-output-native` suppressed via eslint-disable,
+    // only `unused-standalone-imports` reported as `error`!
+    const cold = lintAngularProject({ workspaceRoot: tmpDir });
+    assert.equal(cold.cached, false);
+    assert.equal(
+      cold.diagnostics.some((d) => d.rule.includes('prefer-on-push')),
+      false,
+      '.eslintrc.json rule=off must disable prefer-on-push',
+    );
+    assert.equal(
+      cold.diagnostics.some((d) => d.rule.includes('alt-text')),
+      false,
+      'HTML eslint-disable-next-line must suppress alt-text',
+    );
+    assert.equal(
+      cold.diagnostics.some((d) => d.rule.includes('no-output-native')),
+      false,
+      'TS eslint-disable-next-line must suppress no-output-native',
+    );
+    const unusedDiag = cold.diagnostics.find(
+      (d) => d.rule === '@angular-eslint/unused-standalone-imports',
+    );
+    assert.ok(unusedDiag, 'expected unused-standalone-imports diagnostic');
+    assert.equal(unusedDiag.severity, 'error');
+    assert.equal(unusedDiag.fixable, true);
+
+    // Second identical run hits incremental `ngrs-cache.bin` `"lint"` cache!
+    const warm = lintAngularProject({ workspaceRoot: tmpDir });
+    assert.equal(warm.cached, true);
+    assert.equal(warm.errorCount, cold.errorCount);
+
+    // `--fix` removes `UnusedPillComponent` from `@Component.imports` AND prunes its unused ES import!
+    const fixed = lintAngularProject({ workspaceRoot: tmpDir, fix: true });
+    assert.equal(fixed.errorCount, 0);
+    const fixedPageTs = await fs.readFile(path.join(tmpDir, 'src/app/page.component.ts'), 'utf8');
+    assert.match(fixedPageTs, /imports:\s*\[UsedPillComponent\]/);
+    assert.equal(fixedPageTs.includes('UnusedPillComponent'), false);
+
+    // 2. Test `migrateProject` `standalone` + `signal-outputs` codemods via N-API!
+    const compiler = require('@ngrs/compiler');
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `${ANGULAR_CORE_STUB_DTS}\nexport declare function NgModule(meta: any): ClassDecorator;\nexport declare function output<T = void>(opts?: any): { emit(v: T): void };\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/legacy-item.component.ts'),
+      `import { Component, EventEmitter, Output } from '@angular/core';
+@Component({
+  selector: 'app-legacy-item',
+  standalone: false,
+  template: '<app-used-pill />'
+})
+export class LegacyItemComponent {
+  @Output('itemSelected') selected = new EventEmitter<number>();
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/legacy.module.ts'),
+      `import { NgModule } from '@angular/core';
+import { UsedPillComponent } from './used-pill.component';
+import { LegacyItemComponent } from './legacy-item.component';
+
+@NgModule({
+  declarations: [LegacyItemComponent],
+  imports: [UsedPillComponent],
+  exports: [LegacyItemComponent]
+})
+export class LegacyModule {}
+`,
+      'utf8',
+    );
+
+    const standaloneRep = compiler.migrateProject({
+      schematic: 'standalone',
+      workspaceRoot: tmpDir,
+    });
+    assert.ok(standaloneRep.totalEdits >= 2);
+
+    const sigOutRep = compiler.migrateProject({
+      schematic: 'signal-outputs',
+      workspaceRoot: tmpDir,
+    });
+    assert.ok(sigOutRep.totalEdits >= 1);
+
+    const migratedItem = await fs.readFile(
+      path.join(tmpDir, 'src/app/legacy-item.component.ts'),
+      'utf8',
+    );
+    assert.match(migratedItem, /standalone:\s*true/);
+    assert.match(migratedItem, /imports:\s*\[UsedPillComponent\]/);
+    assert.match(
+      migratedItem,
+      /readonly selected = output<number>\(\{ alias: 'itemSelected' \}\);/,
+    );
+
+    const migratedMod = await fs.readFile(path.join(tmpDir, 'src/app/legacy.module.ts'), 'utf8');
+    assert.match(migratedMod, /declarations:\s*\[\]/);
+    assert.match(migratedMod, /imports:\s*\[UsedPillComponent,\s*LegacyItemComponent\]/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

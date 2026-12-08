@@ -124,6 +124,10 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Install workspace JS dependencies
         run: npm ci
 
@@ -132,6 +136,9 @@ jobs:
         with:
           name: ngrs-binary-${{ matrix.npm_dir }}
           path: npm/${{ matrix.npm_dir }}
+
+      - name: Run JS + Bun E2E integration tests
+        run: npm run test:js
 
       - name: Run cleanroom tarball verification
         run: node scripts/verify-cleanroom-pack.mjs
@@ -205,3 +212,16 @@ jobs:
         with:
           files: editors/vscode/ngrs-angular-vscode.vsix
           generate_release_notes: true
+
+      - name: Publish VS Code Extension to Marketplace & OpenVSX (when tokens are configured)
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -n "$VSCE_PAT" ]; then
+            npx --yes @vscode/vsce publish --packagePath editors/vscode/ngrs-angular-vscode.vsix -p "$VSCE_PAT"
+          fi
+          if [ -n "$OVSX_PAT" ]; then
+            npx --yes ovsx publish editors/vscode/ngrs-angular-vscode.vsix -p "$OVSX_PAT"
+          fi

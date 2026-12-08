@@ -88,9 +88,16 @@
     },
     "outputFile": { "type": "string" },
     "passWithNoTests": { "type": "boolean" },
-    "isolate": { "type": "boolean", "default": true },
+    "isolate": {
+      "type": "boolean",
+      "description": "Isolate the environment for each test file (defaults to false to match @angular/build:unit-test)."
+    },
+    "pool": { "type": "string" },
+    "maxWorkers": { "oneOf": [{ "type": "number" }, { "type": "string" }] },
+    "typeCheck": { "type": "boolean" },
     "providersFile": { "type": "string" },
     "setupFiles": { "type": "array", "items": { "type": "string" } },
+    "preload": { "type": "array", "items": { "type": "string" } },
     "polyfills": { "type": "array", "items": { "type": "string" } },
     "browsers": { "type": "array", "items": { "type": "string" } },
     "browserViewport": { "type": "string" },

@@ -262,3 +262,176 @@ export class ProfileComponent {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn rust_migrator_rewrites_signal_outputs_and_standalone_ngmodules_and_lint_fixes_unused_imports() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+    let ws = create_temp_workspace("migrate_outputs_standalone");
+
+    fs::write(
+        ws.join("src/app/chip.component.ts"),
+        r#"import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-chip',
+  standalone: false,
+  template: `<span>Chip</span>`
+})
+export class ChipComponent {}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/app/unused-tag.component.ts"),
+        r#"import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-unused-tag',
+  standalone: false,
+  template: `<span>Unused</span>`
+})
+export class UnusedTagComponent {}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/app/panel.component.ts"),
+        r#"import { Component, EventEmitter, Output } from '@angular/core';
+
+@Component({
+  selector: 'app-panel',
+  standalone: false,
+  template: `<div><app-chip></app-chip></div>`
+})
+export class PanelComponent {
+  @Output() saved = new EventEmitter<string>();
+  @Output('panelClosed') protected closed = new EventEmitter<void>();
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/app/app.module.ts"),
+        r#"import { NgModule } from '@angular/core';
+import { ChipComponent } from './chip.component';
+import { UnusedTagComponent } from './unused-tag.component';
+import { PanelComponent } from './panel.component';
+
+@NgModule({
+  declarations: [ChipComponent, UnusedTagComponent, PanelComponent],
+  exports: [PanelComponent]
+})
+export class AppModule {}
+"#,
+    )
+    .unwrap();
+
+    // 1. Run `standalone` migration
+    let standalone_rep = migrate_project(&MigrateOptions {
+        workspace_root: ws.clone(),
+        project_tsconfig: None,
+        schematic: "standalone".to_owned(),
+        dry_run: false,
+        force: false,
+        format: "json".to_owned(),
+    });
+    assert!(standalone_rep.total_edits >= 4, "got: {standalone_rep:#?}");
+
+    let panel_after_standalone = fs::read_to_string(ws.join("src/app/panel.component.ts")).unwrap();
+    assert!(
+        panel_after_standalone.contains("standalone: true"),
+        "expected standalone: true in:\n{panel_after_standalone}"
+    );
+    assert!(
+        panel_after_standalone.contains("imports: [ChipComponent]"),
+        "expected used sibling ChipComponent (and NOT UnusedTagComponent) imported into PanelComponent:\n{panel_after_standalone}"
+    );
+    assert!(
+        panel_after_standalone.contains("import { ChipComponent } from './chip.component';"),
+        "expected ES import for ChipComponent:\n{panel_after_standalone}"
+    );
+
+    let mod_after_standalone = fs::read_to_string(ws.join("src/app/app.module.ts")).unwrap();
+    assert!(
+        mod_after_standalone.contains("declarations: []"),
+        "expected cleared declarations in AppModule:\n{mod_after_standalone}"
+    );
+    assert!(
+        mod_after_standalone.contains("imports: [ChipComponent, UnusedTagComponent, PanelComponent]"),
+        "expected migrated declarations moved to AppModule.imports:\n{mod_after_standalone}"
+    );
+
+    // 2. Run `signal-outputs` migration
+    let out_rep = migrate_project(&MigrateOptions {
+        workspace_root: ws.clone(),
+        project_tsconfig: None,
+        schematic: "signal-outputs".to_owned(),
+        dry_run: false,
+        force: false,
+        format: "json".to_owned(),
+    });
+    assert!(out_rep.total_edits >= 2, "got: {out_rep:#?}");
+
+    let panel_after_outputs = fs::read_to_string(ws.join("src/app/panel.component.ts")).unwrap();
+    assert!(
+        panel_after_outputs.contains("readonly saved = output<string>();"),
+        "expected output<string>() in:\n{panel_after_outputs}"
+    );
+    assert!(
+        panel_after_outputs.contains("protected readonly closed = output<void>({ alias: 'panelClosed' });"),
+        "expected aliased output<void>({{ alias: 'panelClosed' }}) in:\n{panel_after_outputs}"
+    );
+
+    // 3. Verify `unused-standalone-imports` `--fix` + `eslint-disable-next-line`
+    fs::write(
+        ws.join("src/app/host.component.ts"),
+        r#"import { ChangeDetectionStrategy, Component } from '@angular/core';
+import { ChipComponent } from './chip.component';
+import { UnusedTagComponent } from './unused-tag.component';
+
+@Component({
+  selector: 'app-host',
+  standalone: true,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [ChipComponent, UnusedTagComponent],
+  // eslint-disable-next-line @angular-eslint/template/alt-text
+  template: `<img src="/suppressed.png"><app-chip />`
+})
+export class HostComponent {}
+"#,
+    )
+    .unwrap();
+
+    let lint_rep = lint_project(&LintOptions {
+        workspace_root: ws.clone(),
+        project_tsconfig: None,
+        fix: true,
+        max_warnings: None,
+        format: "json".to_owned(),
+        rule_overrides: HashMap::new(),
+    });
+    // `alt-text` on `<img src="/suppressed.png">` was suppressed via `eslint-disable-next-line`!
+    assert!(
+        !lint_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.file.ends_with("host.component.ts") && d.rule.contains("alt-text")),
+        "expected alt-text to be suppressed by eslint-disable, got: {:#?}",
+        lint_rep.diagnostics
+    );
+
+    let host_fixed = fs::read_to_string(ws.join("src/app/host.component.ts")).unwrap();
+    assert!(
+        host_fixed.contains("imports: [ChipComponent]"),
+        "expected UnusedTagComponent removed from imports array:\n{host_fixed}"
+    );
+    assert!(
+        !host_fixed.contains("import { UnusedTagComponent }"),
+        "expected unused ES import pruned:\n{host_fixed}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}

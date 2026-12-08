@@ -178,6 +178,15 @@ export declare function compileSassWithDeps(filePath: string, loadPaths?: Array<
  */
 export declare function compileTemplate(template: string, componentName: string, selector: string, options?: TemplateOptions | undefined | null): TemplateCompileResult
 
+/**
+ * Clears all entries (or a single namespace such as `"sass"`, `"linker"`, `"program"`, `"lint"`)
+ * from `.angular/cache/ngrs-cache.bin`, returning the number of removed entries.
+ */
+export declare function diskCacheClear(dirOrRoot: string, namespace?: string | undefined | null): number
+
+/** Atomically compacts `.angular/cache/ngrs-cache.bin` on disk to reclaim any dead append-log bytes. */
+export declare function diskCacheCompact(dirOrRoot: string): DiskCacheStats
+
 /** Key-value pair written in a batch to `.angular/cache/ngrs-cache.bin`. */
 export interface DiskCacheEntry {
   key: string
@@ -187,13 +196,20 @@ export interface DiskCacheEntry {
 /** Reads a UTF-8 entry from the single-file `.angular/cache/ngrs-cache.bin` store. */
 export declare function diskCacheGet(dirOrRoot: string, namespace: string, key: string): string | null
 
+/** Per-namespace entry count and byte size inside `.angular/cache/ngrs-cache.bin`. */
+export interface DiskCacheNamespaceStats {
+  namespace: string
+  entryCount: number
+  liveBytes: number
+}
+
 /** Writes a UTF-8 entry to the single-file `.angular/cache/ngrs-cache.bin` store. */
 export declare function diskCacheSet(dirOrRoot: string, namespace: string, key: string, value: string): void
 
 /** Writes multiple UTF-8 entries in one atomic append operation to `.angular/cache/ngrs-cache.bin`. */
 export declare function diskCacheSetBatch(dirOrRoot: string, namespace: string, entries: Array<DiskCacheEntry>): void
 
-/** Returns the resolved file path, entry count, and on-disk byte size of `ngrs-cache.bin`. */
+/** Returns the resolved file path, entry count, per-namespace usage, and on-disk byte size of `ngrs-cache.bin`. */
 export declare function diskCacheStats(dirOrRoot: string): DiskCacheStats
 
 /** Inspection statistics for a workspace's single-file `.angular/cache/ngrs-cache.bin` store. */
@@ -201,6 +217,10 @@ export interface DiskCacheStats {
   filePath: string
   entryCount: number
   fileSizeBytes: number
+  liveBytes: number
+  deadBytes: number
+  maxBytes: number
+  namespaces: Array<DiskCacheNamespaceStats>
 }
 
 /** Emitted JavaScript (and optional `.d.ts` declaration) artifact for a compiled source file. */
@@ -335,6 +355,7 @@ export interface NapiLintOptions {
   workspaceRoot?: string
   project?: string
   fix?: boolean
+  cache?: boolean
   maxWarnings?: number
   rules?: Record<string, string>
 }
@@ -345,6 +366,7 @@ export interface NapiLintReport {
   warningCount: number
   fixedFiles: Array<string>
   checkedFiles: number
+  cached?: boolean
 }
 
 export interface NapiMigratedFile {

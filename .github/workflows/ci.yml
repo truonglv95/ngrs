@@ -1,0 +1,88 @@
+name: CI — Rust & Multi-OS Integration Suite
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust Clippy & Workspace Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Run cargo test
+        run: cargo test --workspace
+
+  e2e:
+    name: E2E & Cleanroom Pack (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.target }}
+
+      - name: Ensure target is added to active workspace toolchain
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace JS dependencies
+        run: npm ci
+
+      - name: Build host N-API binary
+        run: node scripts/build-napi.mjs --release --target ${{ matrix.target }}
+
+      - name: Run full Node + Bun E2E integration suite
+        run: npm run test:js
+
+      - name: Run cleanroom npm tarball verification
+        run: npm run pack:verify

@@ -1338,3 +1338,389 @@ await import(path.join(root, 'dist-bun/main.js'));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('@ngrs/bun/testing + runner:"bun" defaults to fast non-isolated mode, preserves Partial-Ivy NgModule exports (linkerJitMode:true), works under CI=1 with zone.js, and keeps .angular/cache strictly ngrs-cache.bin', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-fast-ci-ngmod-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/app'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@fake-ng/ui/fesm2022'), { recursive: true });
+    await fs.symlink(
+      path.join(REPO_ROOT, 'node_modules/happy-dom'),
+      path.join(tmpDir, 'node_modules/happy-dom'),
+      'dir',
+    );
+
+    // Minimal @angular/core runtime verifying `ɵɵdefineNgModule({ imports, exports })` receives non-empty exports!
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        type: 'module',
+        main: './index.mjs',
+        module: './index.mjs',
+        types: './index.d.ts',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(m: any): ClassDecorator;\nexport declare function Directive(m: any): ClassDecorator;\nexport declare function NgModule(m: any): ClassDecorator;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export function Directive() { return () => {}; }
+export function NgModule() { return () => {}; }
+export const ɵɵFactoryTarget = { Directive: 0, Component: 1, Injectable: 2, Pipe: 3, NgModule: 4 };
+export const ɵɵdefineComponent = (d) => d;
+export const ɵɵdefineDirective = (d) => d;
+export const ɵɵdefineNgModule = (d) => d;
+export const ɵɵdefineInjector = (d) => d;
+export const ɵɵgetComponentDepsFactory = (_t, raw) => () => raw;
+export const ɵɵdomElementStart = () => ɵɵdomElementStart;
+export const ɵɵdomElementEnd = () => ɵɵdomElementEnd;
+export const ɵɵtext = () => {};
+export const ɵsetClassMetadata = () => {};
+export const ɵsetClassDebugInfo = () => {};
+`,
+      'utf8',
+    );
+
+    // Partial-Ivy library in `node_modules/@fake-ng/ui` using `ɵɵngDeclareNgModule` with `exports: [FakeHighlightDirective]`
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@fake-ng/ui/package.json'),
+      JSON.stringify({
+        name: '@fake-ng/ui',
+        version: '1.0.0',
+        type: 'module',
+        fesm2022: './fesm2022/ui.mjs',
+        module: './fesm2022/ui.mjs',
+        types: './index.d.ts',
+        peerDependencies: { '@angular/core': '^21.0.0' },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@fake-ng/ui/index.d.ts'),
+      `import * as i0 from '@angular/core';
+export declare class FakeHighlightDirective {
+  static ɵfac: any;
+  static ɵdir: any;
+}
+export declare class FakeUiModule {
+  static ɵfac: any;
+  static ɵmod: any;
+  static ɵinj: any;
+}
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@fake-ng/ui/fesm2022/ui.mjs'),
+      `import * as i0 from '@angular/core';
+export class FakeHighlightDirective {
+  static ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: FakeHighlightDirective, deps: [], target: i0.ɵɵFactoryTarget.Directive });
+  static ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.0.0", type: FakeHighlightDirective, isStandalone: true, selector: "[fakeHighlight]", ngImport: i0 });
+}
+export class FakeUiModule {
+  static ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: FakeUiModule, deps: [], target: i0.ɵɵFactoryTarget.NgModule });
+  static ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "21.0.0", ngImport: i0, type: FakeUiModule, imports: [FakeHighlightDirective], exports: [FakeHighlightDirective] });
+  static ɵinj = i0.ɵɵngDeclareInjector({ minVersion: "12.0.0", version: "21.0.0", ngImport: i0, type: FakeUiModule });
+}
+`,
+      'utf8',
+    );
+
+    // Link real `zone.js` if present in `benchmarks/node_modules/zone.js`, or write a realistic
+    // `zone.js` + `zone.js/testing` `patchJest` contract stub so `CI=1` + `fdescribe.each` / `fit.each`
+    // is ALWAYS verified even on cleanroom CI machines!
+    const benchZoneDir = path.join(REPO_ROOT, 'benchmarks/node_modules/zone.js');
+    if (fsSync.existsSync(benchZoneDir)) {
+      await fs.symlink(benchZoneDir, path.join(tmpDir, 'node_modules/zone.js'), 'dir');
+    } else {
+      await fs.mkdir(path.join(tmpDir, 'node_modules/zone.js'), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/zone.js/package.json'),
+        JSON.stringify({
+          name: 'zone.js',
+          version: '0.15.0',
+          exports: { '.': './index.mjs', './testing': './testing.mjs' },
+        }),
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/zone.js/index.mjs'),
+        `globalThis.Zone = { current: { get: () => null, fork: () => ({ run: (fn, ctx, args) => fn.apply(ctx, args) }) }, __symbol__: (n) => '__zone_symbol__' + n };\n`,
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(tmpDir, 'node_modules/zone.js/testing.mjs'),
+        `for (const k of ['describe', 'xdescribe', 'fdescribe', 'it', 'xit', 'fit', 'test', 'xtest']) {
+  const fn = globalThis[k];
+  if (typeof fn !== 'function' || typeof fn.each !== 'function') {
+    throw new Error('zone-testing patchJest expected ' + k + ' and ' + k + '.each to be functions');
+  }
+}
+`,
+        'utf8',
+      );
+    }
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'fast-bun-ci-app', private: true, type: 'module' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.spec.json'),
+      JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'ES2022', moduleResolution: 'bundler' },
+        include: ['src/**/*.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          app: {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              test: {
+                builder: '@ngrs/build:unit-test',
+                options: {
+                  runner: 'bun',
+                  tsConfig: 'tsconfig.spec.json',
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/card.component.ts'),
+      `import { Component } from '@angular/core';
+import { FakeUiModule } from '@fake-ng/ui';
+
+@Component({
+  selector: 'app-card',
+  standalone: true,
+  imports: [FakeUiModule],
+  template: '<div fakeHighlight>Card</div>',
+})
+export class CardComponent {}
+`,
+      'utf8',
+    );
+
+    // Multiple spec files running under `CI=1` with default `isolate: false`:
+    // verifies `FakeUiModule.ɵmod.exports` is preserved by `linkerJitMode: true`,
+    // `fdescribe`/`fit` lazy wrappers don't throw `.only is disabled in CI`,
+    // and DOM/storage is cleaned between specs even without `--isolate`!
+    for (let i = 0; i < 3; i++) {
+      await fs.writeFile(
+        path.join(tmpDir, `src/app/card-${i}.spec.ts`),
+        `import { FakeUiModule, FakeHighlightDirective } from '@fake-ng/ui';
+import { CardComponent } from './card.component';
+
+describe('Card spec ${i} under CI=1', () => {
+  it('preserves Partial-Ivy NgModule exports and cleans DOM/storage between specs', () => {
+    expect(typeof fdescribe).toBe('function');
+    expect(typeof fit).toBe('function');
+    expect(Array.isArray(FakeUiModule.ɵmod.exports) || typeof FakeUiModule.ɵmod.exports === 'function').toBe(true);
+    const exported = typeof FakeUiModule.ɵmod.exports === 'function' ? FakeUiModule.ɵmod.exports() : FakeUiModule.ɵmod.exports;
+    expect(exported).toContain(FakeHighlightDirective);
+    expect(Boolean(CardComponent.ɵcmp)).toBe(true);
+
+    expect(document.body.innerHTML).toBe('');
+    expect(localStorage.getItem('ci_leak')).toBeNull();
+    document.body.innerHTML = '<span>dirty-${i}</span>';
+    localStorage.setItem('ci_leak', 'val-${i}');
+  });
+});
+`,
+        'utf8',
+      );
+    }
+
+    const { executeUnitTestBuilder } = await import('../../build/src/index.mjs');
+    const prevBunBin = process.env.BUN_BIN;
+    const prevCi = process.env.CI;
+    process.env.BUN_BIN = bunBin;
+    process.env.CI = '1';
+    try {
+      const gen = executeUnitTestBuilder({ workspaceRoot: tmpDir, project: 'app', watch: false });
+      const res = (await gen.next()).value;
+      assert.equal(res?.success, true, 'Expected executeUnitTestBuilder(runner:"bun") under CI=1 to succeed');
+    } finally {
+      if (prevBunBin === undefined) delete process.env.BUN_BIN;
+      else process.env.BUN_BIN = prevBunBin;
+      if (prevCi === undefined) delete process.env.CI;
+      else process.env.CI = prevCi;
+    }
+
+    const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular', 'cache'));
+    assert.deepEqual(
+      cacheEntries,
+      ['ngrs-cache.bin'],
+      `Expected .angular/cache to contain strictly ['ngrs-cache.bin'], got: ${cacheEntries.join(', ')}`,
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@ngrs/bun supports custom project preloads in bunfig.toml AND angular.json setupFiles/preload without duplicate execution in both direct `bun test` and `executeUnitTestBuilder`', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-custom-preloads-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/shared'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@ngrs'), { recursive: true });
+    await fs.symlink(
+      path.join(REPO_ROOT, 'node_modules/happy-dom'),
+      path.join(tmpDir, 'node_modules/happy-dom'),
+      'dir',
+    );
+    await fs.symlink(
+      path.join(REPO_ROOT, 'packages/bun'),
+      path.join(tmpDir, 'node_modules/@ngrs/bun'),
+      'dir',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'custom-preload-app', private: true, type: 'module' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.spec.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          target: 'ES2022',
+          module: 'ES2022',
+          paths: { '@shared/*': ['src/shared/*'] },
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'utf8',
+    );
+    // `bunfig.toml` has BOTH `@ngrs/bun/preload` AND a custom project preload (`./src/bunfig-custom.ts`)
+    // that uses `tsconfig.paths` (`@shared/token`) + `window` (proving `@ngrs/bun/preload` ran first!)
+    await fs.writeFile(
+      path.join(tmpDir, 'bunfig.toml'),
+      `[test]\npreload = ["@ngrs/bun/preload", "./src/bunfig-custom.ts"]\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          app: {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              test: {
+                builder: '@ngrs/build:unit-test',
+                options: {
+                  runner: 'bun',
+                  tsConfig: 'tsconfig.spec.json',
+                  // Notice `./src/bunfig-custom.ts` overlaps with `bunfig.toml` (must NOT run twice!)
+                  // while `src/ng-setup.ts` is only in `angular.json` (must run once in BOTH direct `bun test` and `ng test`!)
+                  setupFiles: ['src/bunfig-custom.ts', 'src/ng-setup.ts'],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/shared/token.ts'),
+      `export const CUSTOM_TOKEN = 'ALIAS_RESOLVED_IN_PRELOAD';\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/bunfig-custom.ts'),
+      `import { CUSTOM_TOKEN } from '@shared/token';
+(globalThis as any).__BUNFIG_CUSTOM_COUNT = ((globalThis as any).__BUNFIG_CUSTOM_COUNT || 0) + 1;
+(globalThis as any).__BUNFIG_CUSTOM_INFO = {
+  token: CUSTOM_TOKEN,
+  hadDomReady: typeof document !== 'undefined',
+};
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/ng-setup.ts'),
+      `import { CUSTOM_TOKEN } from '@shared/token';
+(globalThis as any).__NG_SETUP_COUNT = ((globalThis as any).__NG_SETUP_COUNT || 0) + 1;
+(globalThis as any).__NG_SETUP_TOKEN = CUSTOM_TOKEN;
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/custom-preload.spec.ts'),
+      `describe('Custom Preloads (bunfig.toml + angular.json setupFiles)', () => {
+  it('runs both custom preloads exactly once after @ngrs/bun/preload', () => {
+    expect((globalThis as any).__BUNFIG_CUSTOM_COUNT).toBe(1);
+    expect((globalThis as any).__BUNFIG_CUSTOM_INFO).toEqual({
+      token: 'ALIAS_RESOLVED_IN_PRELOAD',
+      hadDomReady: true,
+    });
+    expect((globalThis as any).__NG_SETUP_COUNT).toBe(1);
+    expect((globalThis as any).__NG_SETUP_TOKEN).toBe('ALIAS_RESOLVED_IN_PRELOAD');
+  });
+});
+`,
+      'utf8',
+    );
+
+    // 1. Direct `bun test` (zero flags!)
+    const directRun = spawnSync(bunBin, ['test'], { cwd: tmpDir, encoding: 'utf8' });
+    assert.equal(
+      directRun.status,
+      0,
+      `Direct bun test with custom preloads failed:\n${directRun.stderr}\n${directRun.stdout}`,
+    );
+
+    // 2. Via `executeUnitTestBuilder` (`ng test` / `ngrs test`)
+    const { executeUnitTestBuilder } = await import('../../build/src/index.mjs');
+    const prevBunBin = process.env.BUN_BIN;
+    process.env.BUN_BIN = bunBin;
+    try {
+      const gen = executeUnitTestBuilder({ workspaceRoot: tmpDir, project: 'app', watch: false });
+      const res = (await gen.next()).value;
+      assert.equal(res?.success, true, 'executeUnitTestBuilder with custom preloads must succeed');
+    } finally {
+      if (prevBunBin === undefined) delete process.env.BUN_BIN;
+      else process.env.BUN_BIN = prevBunBin;
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

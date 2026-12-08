@@ -251,6 +251,7 @@ impl AngularLanguageServer {
                         && let Some(abs) = uri_to_fs_path(uri)
                     {
                         self.session.fs.remove_overlay(&abs);
+                        self.session.prune_inactive_projects();
                     }
                 }
                 "textDocument/completion" => {

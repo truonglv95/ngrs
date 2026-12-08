@@ -212,6 +212,319 @@ function topoSortEntryPoints(entries) {
   return sorted;
 }
 
+/**
+ * Groups library entry points into DAG topological waves so all independent entry points
+ * within the same wave compile and bundle concurrently across threads.
+ */
+export function groupEntryPointsByTopoWave(entries) {
+  const sorted = topoSortEntryPoints(entries);
+  const byName = new Map(sorted.map((e) => [e.moduleName, e]));
+  const waveOf = new Map();
+  const waves = [];
+
+  for (const ep of sorted) {
+    let level = 0;
+    for (const dep of ep.deps || []) {
+      if (byName.has(dep)) {
+        level = Math.max(level, (waveOf.get(dep) ?? 0) + 1);
+      }
+    }
+    waveOf.set(ep.moduleName, level);
+    while (waves.length <= level) {
+      waves.push([]);
+    }
+    waves[level].push(ep);
+  }
+
+  return waves;
+}
+
+function resolveLocalDtsRel(fromRel, spec, emittedDtsMap) {
+  if (!spec.startsWith('.')) return null;
+  const fromDir = path.posix.dirname(fromRel);
+  const cleanSpec = spec.replace(/\.(?:d\.ts|[cm]?[jt]s)$/, '');
+  const base = path.posix.normalize(
+    fromDir === '.' ? cleanSpec : path.posix.join(fromDir, cleanSpec),
+  );
+  for (const cand of [`${base}.d.ts`, `${base}/index.d.ts`, path.posix.normalize(fromDir === '.' ? spec : path.posix.join(fromDir, spec))]) {
+    if (emittedDtsMap.has(cand)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+/**
+ * Rolls up an entry point's local `.d.ts` graph into a single flat APF `.d.ts` bundle
+ * (`types/<flatName>.d.ts`), deduplicating `import * as i0` Ivy namespace imports and keeping
+ * internal non-re-exported helper symbols unexported. Returns `null` if an unresolvable
+ * identifier collision is detected so the caller can fall back safely to multi-file `.d.ts`.
+ */
+export function bundleEntryPointDts(entryDtsRelName, emittedDtsMap) {
+  if (!emittedDtsMap.has(entryDtsRelName)) {
+    return null;
+  }
+
+  const starExportedFiles = new Set([entryDtsRelName]);
+  const starQueue = [entryDtsRelName];
+  const exportStarRe = /^\s*export\s+\*\s+from\s+['"]([^'"]+)['"]\s*;?\s*$/gm;
+
+  while (starQueue.length > 0) {
+    const cur = starQueue.shift();
+    const text = emittedDtsMap.get(cur) || '';
+    exportStarRe.lastIndex = 0;
+    let m;
+    while ((m = exportStarRe.exec(text)) !== null) {
+      const target = resolveLocalDtsRel(cur, m[1], emittedDtsMap);
+      if (target && !starExportedFiles.has(target)) {
+        starExportedFiles.add(target);
+        starQueue.push(target);
+      }
+    }
+  }
+
+  // Topological post-order walk of all reachable local `.d.ts` files.
+  const orderedFiles = [];
+  const visited = new Set();
+  const relRefRe = /^\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]\s*;?\s*$/gm;
+
+  function visitFile(rel) {
+    if (visited.has(rel)) return;
+    visited.add(rel);
+    const text = emittedDtsMap.get(rel) || '';
+    relRefRe.lastIndex = 0;
+    let m;
+    while ((m = relRefRe.exec(text)) !== null) {
+      const target = resolveLocalDtsRel(rel, m[1], emittedDtsMap);
+      if (target) {
+        visitFile(target);
+      }
+    }
+    orderedFiles.push(rel);
+  }
+  visitFile(entryDtsRelName);
+
+  const canonicalNsByPkg = new Map();
+  let nextNsIdx = 0;
+  const externalNamedByPkg = new Map(); // pkg -> Set<specifier>
+  const seenLocalImportOwner = new Map(); // localIdent -> pkg
+  const externalDefaultByPkg = new Map(); // pkg -> ident
+  const sideEffectImports = new Set();
+  const deferredExports = new Set();
+  const declaredTopLevelIdents = new Set();
+  const bodyChunks = [];
+
+  for (const rel of orderedFiles) {
+    const raw = emittedDtsMap.get(rel) || '';
+    const isStarExported = starExportedFiles.has(rel);
+    const localNsRemap = new Map(); // localAlias -> canonicalAlias
+    const keptLines = [];
+
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('//# sourceMappingURL=')) {
+        continue;
+      }
+
+      // 1. Namespace import: `import * as i0 from "@angular/core";`
+      const nsMatch = trimmed.match(/^import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?$/);
+      if (nsMatch) {
+        const [, alias, spec] = nsMatch;
+        if (spec.startsWith('.')) {
+          // Namespace import of a local relative module cannot be flattened without module wrapper.
+          return null;
+        }
+        let canon = canonicalNsByPkg.get(spec);
+        if (!canon) {
+          canon = `i${nextNsIdx++}`;
+          canonicalNsByPkg.set(spec, canon);
+        }
+        if (alias !== canon) {
+          localNsRemap.set(alias, canon);
+        }
+        continue;
+      }
+
+      // 2. Named import: `import [type] { A, B as C } from "...";`
+      const namedImpMatch = trimmed.match(
+        /^import\s+(type\s+)?\{([^}]*)\}\s+from\s+['"]([^'"]+)['"]\s*;?$/,
+      );
+      if (namedImpMatch) {
+        const [, isTypeKw, specList, modSpec] = namedImpMatch;
+        const targetLocal = resolveLocalDtsRel(rel, modSpec, emittedDtsMap);
+        const items = specList
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (targetLocal) {
+          for (const item of items) {
+            const cleanItem = item.replace(/^type\s+/, '').trim();
+            if (/\s+as\s+/.test(cleanItem)) {
+              return null;
+            }
+          }
+          continue;
+        }
+        let pkgSet = externalNamedByPkg.get(modSpec);
+        if (!pkgSet) {
+          pkgSet = new Set();
+          externalNamedByPkg.set(modSpec, pkgSet);
+        }
+        for (const item of items) {
+          const cleanItem = item.replace(/^type\s+/, '').trim();
+          const parts = cleanItem.split(/\s+as\s+/);
+          const localIdent = (parts[1] || parts[0]).trim();
+          const prevPkg = seenLocalImportOwner.get(localIdent);
+          if (prevPkg && prevPkg !== modSpec) {
+            return null;
+          }
+          seenLocalImportOwner.set(localIdent, modSpec);
+          pkgSet.add(isTypeKw && !item.startsWith('type ') ? `type ${cleanItem}` : item);
+        }
+        continue;
+      }
+
+      // 3. Default import: `import Foo from "pkg";`
+      const defImpMatch = trimmed.match(
+        /^import\s+(?:type\s+)?([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?$/,
+      );
+      if (defImpMatch) {
+        const [, ident, modSpec] = defImpMatch;
+        if (modSpec.startsWith('.')) return null;
+        const prevIdent = externalDefaultByPkg.get(modSpec);
+        if (prevIdent && prevIdent !== ident) return null;
+        const prevOwner = seenLocalImportOwner.get(ident);
+        if (prevOwner && prevOwner !== modSpec) return null;
+        seenLocalImportOwner.set(ident, modSpec);
+        externalDefaultByPkg.set(modSpec, ident);
+        continue;
+      }
+
+      // 4. Side-effect import: `import "pkg";`
+      const sideImpMatch = trimmed.match(/^import\s+['"]([^'"]+)['"]\s*;?$/);
+      if (sideImpMatch) {
+        if (!sideImpMatch[1].startsWith('.')) {
+          sideEffectImports.add(sideImpMatch[1]);
+        }
+        continue;
+      }
+
+      // 5. `export * from "...";`
+      const expStarMatch = trimmed.match(/^export\s+\*\s+from\s+['"]([^'"]+)['"]\s*;?$/);
+      if (expStarMatch) {
+        const modSpec = expStarMatch[1];
+        const targetLocal = resolveLocalDtsRel(rel, modSpec, emittedDtsMap);
+        if (!targetLocal) {
+          if (isStarExported) {
+            deferredExports.add(`export * from '${modSpec}';`);
+          }
+        }
+        continue;
+      }
+
+      // 6. `export [type] { A, B as C } from "...";`
+      const expNamedFromMatch = trimmed.match(
+        /^export\s+(type\s+)?\{([^}]*)\}\s+from\s+['"]([^'"]+)['"]\s*;?$/,
+      );
+      if (expNamedFromMatch) {
+        const [, isTypeKw, specList, modSpec] = expNamedFromMatch;
+        const targetLocal = resolveLocalDtsRel(rel, modSpec, emittedDtsMap);
+        if (targetLocal) {
+          if (isStarExported) {
+            const items = specList
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const targetIsAlreadyStarExported = starExportedFiles.has(targetLocal);
+            const needed = targetIsAlreadyStarExported
+              ? items.filter((it) => /\s+as\s+/.test(it))
+              : items;
+            if (needed.length > 0) {
+              deferredExports.add(`export ${isTypeKw || ''}{ ${needed.join(', ')} };`);
+            }
+          }
+        } else if (isStarExported) {
+          deferredExports.add(`export ${isTypeKw || ''}{ ${specList.trim()} } from '${modSpec}';`);
+        }
+        continue;
+      }
+
+      // 7. Local `export { ... };` without `from`
+      const expLocalBraceMatch = trimmed.match(/^export\s+(type\s+)?\{([^}]*)\}\s*;?$/);
+      if (expLocalBraceMatch) {
+        const [, isTypeKw, specList] = expLocalBraceMatch;
+        const cleaned = specList.trim();
+        if (cleaned && isStarExported) {
+          deferredExports.add(`export ${isTypeKw || ''}{ ${cleaned} };`);
+        }
+        continue;
+      }
+
+      // Check top-level declaration names for collisions across flattened files.
+      const declMatch = line.match(
+        /^(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?(?:class|interface|type|const|let|var|function|enum|namespace)\s+([A-Za-z_$][\w$]*)/,
+      );
+      if (declMatch) {
+        const ident = declMatch[1];
+        if (declaredTopLevelIdents.has(ident) || seenLocalImportOwner.has(ident)) {
+          return null;
+        }
+        declaredTopLevelIdents.add(ident);
+      }
+
+      let outLine = line;
+      if (!isStarExported && /^export\s+(?:declare\s+|interface\s+|type\s+|abstract\s+)/.test(outLine)) {
+        outLine = outLine.replace(/^export\s+/, '');
+        if (/^(?:class|const|let|var|function|enum|abstract\s+class)\b/.test(outLine)) {
+          outLine = `declare ${outLine}`;
+        }
+      }
+      keptLines.push(outLine);
+    }
+
+    if (keptLines.length > 0) {
+      let chunk = keptLines.join('\n');
+      if (localNsRemap.size > 0) {
+        const pattern = new RegExp(
+          `\\b(${[...localNsRemap.keys()].map((k) => k.replace(/\$/g, '\\$')).join('|')})(?=\\s*\\.|\\b)`,
+          'g',
+        );
+        chunk = chunk.replace(pattern, (matched) => localNsRemap.get(matched) || matched);
+      }
+      bodyChunks.push(chunk);
+    }
+  }
+
+  const headerLines = [];
+  for (const [pkg, canon] of canonicalNsByPkg.entries()) {
+    headerLines.push(`import * as ${canon} from '${pkg}';`);
+  }
+  for (const [pkg, ident] of externalDefaultByPkg.entries()) {
+    headerLines.push(`import ${ident} from '${pkg}';`);
+  }
+  for (const [pkg, specSet] of externalNamedByPkg.entries()) {
+    if (specSet.size > 0) {
+      headerLines.push(`import { ${[...specSet].join(', ')} } from '${pkg}';`);
+    }
+  }
+  for (const pkg of sideEffectImports) {
+    headerLines.push(`import '${pkg}';`);
+  }
+
+  const sections = [];
+  if (headerLines.length > 0) {
+    sections.push(headerLines.join('\n'));
+  }
+  if (bodyChunks.length > 0) {
+    sections.push(bodyChunks.join('\n\n'));
+  }
+  if (deferredExports.size > 0) {
+    sections.push([...deferredExports].join('\n'));
+  }
+
+  return `${sections.join('\n\n')}\n`;
+}
+
 async function copyNgPackageAssets(assetsConfig, ngPkgDir, destDir) {
   if (!Array.isArray(assetsConfig) || assetsConfig.length === 0) {
     return;
@@ -456,21 +769,25 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     ep.deps = [...imps].filter((imp) => imp !== ep.moduleName && allModuleNames.has(imp));
   }
 
-  const orderedEntryPoints = topoSortEntryPoints(rawEntryPoints);
+  const topoWaves = groupEntryPointsByTopoWave(rawEntryPoints);
+  const orderedEntryPoints = topoWaves.flat();
   const compilationMode = options.compilationMode || 'partial';
+  const shouldFlattenDts = options.flattenDts !== false;
   const useBunFesmBundler =
     typeof globalThis.Bun?.build === 'function' &&
     options.bundler !== 'vite';
   const pkgSlug = slugifyPackageName(rootPkgName);
 
   const builtEntryDtsMap = new Map();
-  const tempTsconfigDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-ng-packagr', pkgSlug);
+  const tempTsconfigDir = path.join(
+    destDir,
+    `.ngrs-tsconfig-${process.pid}-${Date.now().toString(36)}`,
+  );
   if (orderedEntryPoints.length > 1) {
     await mkdir(tempTsconfigDir, { recursive: true });
   }
 
-  let baseInheritedPaths = {};
-  let baseDirForInheritedPaths = path.dirname(baseTsconfigPath);
+  const baseInheritedAbsPaths = {};
   if (orderedEntryPoints.length > 1) {
     let curTs = baseTsconfigPath;
     const seenTs = new Set();
@@ -483,12 +800,9 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
           const curBase = parsedTs.compilerOptions.baseUrl
             ? path.resolve(curDir, parsedTs.compilerOptions.baseUrl)
             : curDir;
-          baseDirForInheritedPaths = workspaceRoot;
           for (const [k, arr] of Object.entries(parsedTs.compilerOptions.paths)) {
-            if (!(k in baseInheritedPaths) && Array.isArray(arr)) {
-              baseInheritedPaths[k] = arr.map((p) =>
-                toPosixPath(path.relative(workspaceRoot, path.resolve(curBase, p))),
-              );
+            if (!(k in baseInheritedAbsPaths) && Array.isArray(arr)) {
+              baseInheritedAbsPaths[k] = arr.map((p) => path.resolve(curBase, p));
             }
           }
         }
@@ -504,9 +818,15 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     }
   }
 
-  const secondaryExports = {};
+  const toTsconfigRelPath = (fromDir, targetAbs) => {
+    const rel = toPosixPath(path.relative(fromDir, targetAbs));
+    return rel.startsWith('.') ? rel : `./${rel}`;
+  };
 
-  for (const ep of orderedEntryPoints) {
+  const secondaryExports = {};
+  const typesOutDir = path.join(destDir, 'types');
+
+  async function buildSingleEntryPoint(ep, builtPathsSnapshot) {
     const epIncludePaths = [
       ...(ngPkgConfig?.lib?.styleIncludePaths || []).map((p) => path.resolve(ngPkgDir, p)),
       ...(ep.ngPkgConfig?.lib?.styleIncludePaths || []).map((p) => path.resolve(ep.dir, p)),
@@ -516,40 +836,44 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     if (orderedEntryPoints.length > 1) {
       const epSlug = ep.isPrimary ? 'primary' : slugifyPackageName(ep.subPath);
       activeTsconfig = path.join(tempTsconfigDir, `tsconfig.${epSlug}.json`);
-      const mergedPaths = { ...baseInheritedPaths };
-      for (const [modName, dtsAbs] of builtEntryDtsMap.entries()) {
-        mergedPaths[modName] = [toPosixPath(path.relative(baseDirForInheritedPaths, dtsAbs))];
+      const mergedPaths = {};
+      for (const [k, absArr] of Object.entries(baseInheritedAbsPaths)) {
+        mergedPaths[k] = absArr.map((absTarget) => toTsconfigRelPath(tempTsconfigDir, absTarget));
+      }
+      for (const [modName, dtsAbs] of builtPathsSnapshot.entries()) {
+        mergedPaths[modName] = [toTsconfigRelPath(tempTsconfigDir, dtsAbs)];
       }
       const excludeGlobs = [
         '**/*.spec.ts',
         '**/*.test.ts',
         ...(ep.isPrimary
-          ? discoveredSecondaries.map(
-              (s) => `${toPosixPath(path.relative(workspaceRoot, s.dir))}/**/*`,
-            )
+          ? discoveredSecondaries.map((s) => `${toTsconfigRelPath(tempTsconfigDir, s.dir)}/**/*`)
           : []),
       ];
       const synthTsconfig = {
-        extends: toPosixPath(path.relative(tempTsconfigDir, baseTsconfigPath)),
+        extends: toTsconfigRelPath(tempTsconfigDir, baseTsconfigPath),
         compilerOptions: {
-          baseUrl: toPosixPath(path.relative(tempTsconfigDir, baseDirForInheritedPaths)) || '.',
           declaration: true,
           paths: mergedPaths,
         },
-        files: [toPosixPath(path.relative(tempTsconfigDir, ep.entryFile))],
+        files: [toTsconfigRelPath(tempTsconfigDir, ep.entryFile)],
         include: [],
         exclude: excludeGlobs,
       };
       await writeFile(activeTsconfig, JSON.stringify(synthTsconfig, null, 2) + '\n', 'utf8');
     }
 
-    const compiler = NgrsProgram.open(activeTsconfig, {
+    const compilerOpts = {
       compilationMode,
       emitDts: true,
       hmr: false,
       sourceMap: Boolean(options.sourceMap ?? true),
       ...(epIncludePaths.length > 0 ? { styleIncludePaths: epIncludePaths } : {}),
-    });
+    };
+    const compiler =
+      typeof NgrsProgram.openAsync === 'function'
+        ? await NgrsProgram.openAsync(activeTsconfig, compilerOpts)
+        : NgrsProgram.open(activeTsconfig, compilerOpts);
 
     const diags = compiler.getDiagnostics();
     const { warnings, errors } = formatDiagnostics(diags, workspaceRoot);
@@ -558,12 +882,13 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     }
     if (errors.length > 0) {
       logger.error(errors.map((e) => formatBuildMessage(e, 'error', colors)).join('\n'));
-      return { success: false, errors };
+      return { ok: false, errors };
     }
 
-    const epFesmName = ep.isPrimary
-      ? `${pkgSlug}.mjs`
-      : `${pkgSlug}-${slugifyPackageName(ep.subPath)}.mjs`;
+    const epFlatBase = ep.isPrimary
+      ? pkgSlug
+      : `${pkgSlug}-${slugifyPackageName(ep.subPath)}`;
+    const epFesmName = `${epFlatBase}.mjs`;
 
     if (useBunFesmBundler) {
       await bundleLibraryFesmWithBun({
@@ -624,6 +949,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
       realSourceBaseDir = fs.realpathSync(rawSourceBaseDir);
     } catch {}
 
+    const emittedDtsMap = new Map();
     for (const emitted of compiler.getAllEmittedFiles()) {
       if (!emitted.dts) continue;
       const absOut = path.resolve(workspaceRoot, emitted.path);
@@ -650,6 +976,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
         /\.[cm]?[jt]sx?$/,
         '.d.ts',
       );
+      emittedDtsMap.set(rel, emitted.dts);
       const destDts = path.join(epOutDir, rel);
       await mkdir(path.dirname(destDts), { recursive: true });
       await writeFile(destDts, emitted.dts, 'utf8');
@@ -659,8 +986,27 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
       /\.tsx?$/,
       '.d.ts',
     );
-    const emittedEntryDtsAbs = path.join(epOutDir, entryDtsRelName);
-    builtEntryDtsMap.set(ep.moduleName, emittedEntryDtsAbs);
+    let emittedEntryDtsAbs = path.join(epOutDir, entryDtsRelName);
+    let rootTypesRel = ep.isPrimary ? `./${entryDtsRelName}` : `./${ep.subPath}/${entryDtsRelName}`;
+    let subTypesRel = `./${entryDtsRelName}`;
+
+    if (shouldFlattenDts) {
+      const rolledDts = bundleEntryPointDts(entryDtsRelName, emittedDtsMap);
+      if (rolledDts) {
+        await mkdir(typesOutDir, { recursive: true });
+        const flatDtsAbs = path.join(typesOutDir, `${epFlatBase}.d.ts`);
+        await writeFile(flatDtsAbs, rolledDts, 'utf8');
+        emittedEntryDtsAbs = flatDtsAbs;
+        rootTypesRel = `./types/${epFlatBase}.d.ts`;
+        if (!ep.isPrimary) {
+          const depth = ep.subPath.split('/').length;
+          const upPrefix = Array(depth).fill('..').join('/');
+          subTypesRel = `${upPrefix}/types/${epFlatBase}.d.ts`;
+        } else {
+          subTypesRel = rootTypesRel;
+        }
+      }
+    }
 
     if (!ep.isPrimary) {
       const depth = ep.subPath.split('/').length;
@@ -668,8 +1014,8 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
       const relFesmFromSub = `${upPrefix}/fesm2022/${epFesmName}`;
       const subPkgJson = {
         name: ep.moduleName,
-        typings: `./${entryDtsRelName}`,
-        types: `./${entryDtsRelName}`,
+        typings: subTypesRel,
+        types: subTypesRel,
         main: relFesmFromSub,
         module: relFesmFromSub,
         es2022: relFesmFromSub,
@@ -682,17 +1028,51 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
         JSON.stringify(subPkgJson, null, 2) + '\n',
         'utf8',
       );
-      const rootRelDts = `./${ep.subPath}/${entryDtsRelName}`;
       const rootRelFesm = `./fesm2022/${epFesmName}`;
-      secondaryExports[`./${ep.subPath}`] = {
-        types: rootRelDts,
-        es2022: rootRelFesm,
-        esm2022: rootRelFesm,
-        default: rootRelFesm,
+      return {
+        ok: true,
+        ep,
+        emittedEntryDtsAbs,
+        secondaryKey: `./${ep.subPath}`,
+        secondaryExport: {
+          types: rootTypesRel,
+          es2022: rootRelFesm,
+          esm2022: rootRelFesm,
+          default: rootRelFesm,
+        },
       };
-    } else {
-      ep.entryDtsRel = `./${entryDtsRelName}`;
-      ep.fesmRel = `./fesm2022/${epFesmName}`;
+    }
+
+    ep.entryDtsRel = rootTypesRel;
+    ep.fesmRel = `./fesm2022/${epFesmName}`;
+    return {
+      ok: true,
+      ep,
+      emittedEntryDtsAbs,
+    };
+  }
+
+  try {
+    for (const wave of topoWaves) {
+      const snapshot = new Map(builtEntryDtsMap);
+      const waveResults = await Promise.all(
+        wave.map((ep) => buildSingleEntryPoint(ep, snapshot)),
+      );
+      for (const res of waveResults) {
+        if (!res.ok) {
+          return { success: false, errors: res.errors };
+        }
+      }
+      for (const res of waveResults) {
+        builtEntryDtsMap.set(res.ep.moduleName, res.emittedEntryDtsAbs);
+        if (res.secondaryKey) {
+          secondaryExports[res.secondaryKey] = res.secondaryExport;
+        }
+      }
+    }
+  } finally {
+    if (orderedEntryPoints.length > 1) {
+      await rm(tempTsconfigDir, { recursive: true, force: true });
     }
   }
 

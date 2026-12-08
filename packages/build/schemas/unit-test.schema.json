@@ -106,7 +106,19 @@
     },
     "isolate": {
       "type": "boolean",
-      "default": true
+      "description": "Isolate the environment for each test file (defaults to false to match @angular/build:unit-test)."
+    },
+    "pool": {
+      "type": "string",
+      "description": "Vitest worker pool ('threads' | 'forks' | 'vmThreads' | 'vmForks')."
+    },
+    "maxWorkers": {
+      "oneOf": [{ "type": "number" }, { "type": "string" }],
+      "description": "Maximum number of test workers."
+    },
+    "typeCheck": {
+      "type": "boolean",
+      "description": "Enable TypeScript and Angular template type-checking during test execution."
     },
     "providersFile": {
       "type": "string"
@@ -114,6 +126,11 @@
     "setupFiles": {
       "type": "array",
       "items": { "type": "string" }
+    },
+    "preload": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Additional preload scripts to execute after @ngrs/bun/preload when running with the Bun test runner."
     },
     "listTests": {
       "type": "boolean",

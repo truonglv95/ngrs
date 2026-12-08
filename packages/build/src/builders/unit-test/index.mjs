@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { angularTesting } from '@ngrs/vite/testing';
+import { formatDiagnostics } from '@ngrs/vite';
+import { angularTesting, resolveVitestScratchCacheDir } from '@ngrs/vite/testing';
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
@@ -24,6 +26,30 @@ const IGNORE_TEST_SCAN_DIRS = new Set([
   'coverage',
   'out-tsc',
 ]);
+
+function readBunfigTestPreloadsInDir(dir) {
+  const bunfigPath = path.join(dir, 'bunfig.toml');
+  if (!fs.existsSync(bunfigPath)) return [];
+  try {
+    const raw = fs.readFileSync(bunfigPath, 'utf8');
+    const headerMatch = /^[ \t]*\[test\][ \t]*(?:#.*)?$/m.exec(raw);
+    if (!headerMatch) return [];
+    const after = raw.slice(headerMatch.index + headerMatch[0].length);
+    const nextSec = /^[ \t]*\[[^\]]+\][ \t]*(?:#.*)?$/m.exec(after);
+    const body = nextSec ? after.slice(0, nextSec.index) : after;
+    const arrMatch = /^[ \t]*preload[ \t]*=[ \t]*\[([\s\S]*?)\]/m.exec(body);
+    if (arrMatch) {
+      const items = [];
+      for (const m of arrMatch[1].matchAll(/(['"])([^'"\r\n]+)\1/g)) {
+        items.push(m[2]);
+      }
+      return items;
+    }
+    const strMatch = /^[ \t]*preload[ \t]*=[ \t]*(['"])([^'"\r\n]+)\1/m.exec(body);
+    if (strMatch) return [strMatch[2]];
+  } catch {}
+  return [];
+}
 
 function resolveFromDirs(specifier, dirs) {
   for (const dir of dirs) {
@@ -398,19 +424,126 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       return;
     }
 
+    const bunTsCandidates = [
+      options.tsConfig ? path.resolve(workspaceRoot, options.tsConfig) : null,
+      path.join(projectRoot, 'tsconfig.spec.json'),
+      path.join(workspaceRoot, 'tsconfig.spec.json'),
+      path.join(projectRoot, 'tsconfig.json'),
+      path.join(workspaceRoot, 'tsconfig.json'),
+      typeof baseBuildOpts.tsConfig === 'string'
+        ? path.resolve(workspaceRoot, baseBuildOpts.tsConfig)
+        : null,
+    ].filter(Boolean);
+    const resolvedBunTsconfig = bunTsCandidates.find((p) => fs.existsSync(p)) || null;
+
+    const { stylePreprocessorOptions: bunStyleOpts } = await resolveUnitTestStyleOptions({
+      options,
+      baseBuildOpts,
+      hasExplicitBuildTarget,
+      projectName,
+      projectRoot,
+      workspaceRoot,
+      context,
+      loadedWorkspace,
+    });
+    const bunStyleIncludePaths = (bunStyleOpts?.includePaths || []).map((p) =>
+      path.resolve(workspaceRoot, p),
+    );
+    const bunReplacements = (baseBuildOpts.fileReplacements || [])
+      .map((r) => ({
+        replace: r.replace ? path.resolve(workspaceRoot, r.replace) : null,
+        with: (r.with ?? r.replaceWith) ? path.resolve(workspaceRoot, r.with ?? r.replaceWith) : null,
+      }))
+      .filter((r) => r.replace && r.with);
+
+    const hasExplicitOptPolyfills = Array.isArray(options.polyfills) && options.polyfills.length > 0;
+    const isExplicitZonelessBuildTarget =
+      !hasExplicitOptPolyfills &&
+      Array.isArray(baseBuildOpts.polyfills) &&
+      baseBuildOpts.polyfills.length === 0;
+    const isExplicitZonelessOpt =
+      hasExplicitOptPolyfills &&
+      !options.polyfills.some((p) => typeof p === 'string' && p.includes('zone.js'));
+
     const bunBin =
       typeof globalThis.Bun !== 'undefined' ? process.execPath : process.env.BUN_BIN || 'bun';
-    const bunArgs = ['test', '--preload', preloadPath];
-    const shouldIsolate = options.isolate !== false;
+    const bunfigPreloads = [
+      ...readBunfigTestPreloadsInDir(projectRoot),
+      ...(projectRoot !== workspaceRoot ? readBunfigTestPreloadsInDir(workspaceRoot) : []),
+    ];
+    const hasNgrsPreloadInBunfig = bunfigPreloads.some(
+      (p) => p === '@ngrs/bun/preload' || path.resolve(projectRoot, p) === path.resolve(preloadPath),
+    );
+    const bunArgs = ['test'];
+    if (!hasNgrsPreloadInBunfig) {
+      bunArgs.push('--preload', preloadPath);
+    }
+
+    // Forward custom `setupFiles` and `preload` entries from `angular.json` / `project.json` / CLI
+    // right after `@ngrs/bun/preload`, skipping any script already listed in `bunfig.toml`!
+    const existingBunfigResolved = new Set(
+      bunfigPreloads.map((p) =>
+        p.startsWith('.') || path.isAbsolute(p) ? path.resolve(projectRoot, p) : p,
+      ),
+    );
+    const extraCustomPreloads = [
+      ...(Array.isArray(options.preload) ? options.preload : []),
+      ...(Array.isArray(options.setupFiles) ? options.setupFiles : []),
+    ];
+    const seenExtraPreloads = new Set();
+    for (const rawEntry of extraCustomPreloads) {
+      if (typeof rawEntry !== 'string' || !rawEntry.trim()) continue;
+      const trimmed = rawEntry.trim();
+      const candProject = path.resolve(projectRoot, trimmed);
+      const candWs = path.resolve(workspaceRoot, trimmed);
+      const resolvedEntry = fs.existsSync(candProject)
+        ? candProject
+        : fs.existsSync(candWs)
+          ? candWs
+          : resolveFromDirs(trimmed, searchDirs) || candWs;
+      if (
+        resolvedEntry === path.resolve(preloadPath) ||
+        existingBunfigResolved.has(resolvedEntry) ||
+        existingBunfigResolved.has(trimmed) ||
+        seenExtraPreloads.has(resolvedEntry)
+      ) {
+        continue;
+      }
+      seenExtraPreloads.add(resolvedEntry);
+      bunArgs.push('--preload', resolvedEntry);
+    }
+    // Match `@angular/build:unit-test` & Vitest: default `isolate: false` unless explicitly enabled
+    const shouldIsolate = Boolean(options.isolate ?? false);
+    const availCpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4;
+    let willSpawnMultipleWorkers = false;
+
     if (shouldIsolate && !options.watch) {
       if (discoveredTestFiles.length > 1) {
-        // `--parallel` spawns CPU-core worker processes and implies `--isolate` (fresh globalThis per file!)
-        bunArgs.push('--parallel');
+        const explicitMax = options.maxWorkers ? Number(options.maxWorkers) : 0;
+        if (explicitMax > 1) {
+          bunArgs.push(`--parallel=${explicitMax}`);
+          willSpawnMultipleWorkers = true;
+        } else if (explicitMax === 1) {
+          bunArgs.push('--isolate');
+        } else {
+          // `--parallel` spawns CPU-core worker processes and implies `--isolate` (fresh globalThis per file!)
+          bunArgs.push('--parallel');
+          willSpawnMultipleWorkers = true;
+        }
       } else {
         bunArgs.push('--isolate');
       }
-    } else if (!shouldIsolate && discoveredTestFiles.length > 1 && !options.watch) {
-      bunArgs.push('--parallel', '--no-isolate');
+    } else if (!shouldIsolate && !options.watch) {
+      const cpuCap = Math.max(1, Math.min(8, Math.floor(availCpus * 0.75)));
+      // A single Bun JSC process compiles + runs ~150-200 Angular TestBed specs in ~370ms; only shard
+      // across multiple `--parallel --no-isolate` processes on very large suites (>150 spec files).
+      const desiredWorkers = options.maxWorkers
+        ? Math.max(1, Number(options.maxWorkers) || 1)
+        : Math.max(1, Math.min(cpuCap, Math.ceil(discoveredTestFiles.length / 150)));
+      if (desiredWorkers > 1 && discoveredTestFiles.length > 1) {
+        bunArgs.push(`--parallel=${desiredWorkers}`, '--no-isolate');
+        willSpawnMultipleWorkers = true;
+      }
     }
     if (options.watch) bunArgs.push('--watch');
     if (options.coverage) bunArgs.push('--coverage');
@@ -419,10 +552,83 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       bunArgs.push(specAbs);
     }
 
+    // Pre-compile & persist `.angular/cache/ngrs-cache.bin` ONCE in the parent process whenever
+    // multiple parallel Bun workers will launch (or `typeCheck: true` is requested), so workers
+    // hit warm `ngrs-cache.bin` in ~5ms instead of compiling files redundantly across processes!
+    if (
+      !options.watch &&
+      resolvedBunTsconfig &&
+      (willSpawnMultipleWorkers || options.typeCheck === true)
+    ) {
+      try {
+        const localReq = createRequire(import.meta.url);
+        const { NgrsProgram } = localReq('@ngrs/compiler');
+        let canonWsRoot = workspaceRoot;
+        let canonTsconfig = resolvedBunTsconfig;
+        try {
+          canonWsRoot = fs.realpathSync(workspaceRoot);
+          canonTsconfig = fs.realpathSync(resolvedBunTsconfig);
+        } catch {}
+        const wantTc = options.typeCheck === true;
+        const openOpts = {
+          workspaceRoot: canonWsRoot,
+          compilationMode: wantTc ? 'full' : 'experimental-local',
+          hmr: false,
+          sourceMap: Boolean(options.coverage),
+          emitDts: false,
+          supportTestBed: true,
+          skipTypecheck: !wantTc,
+          emitOnError: !wantTc,
+          oneShot: true,
+          ...(bunReplacements.length > 0 ? { fileReplacements: bunReplacements } : {}),
+          ...(bunStyleIncludePaths.length > 0 ? { styleIncludePaths: bunStyleIncludePaths } : {}),
+        };
+        const prog =
+          typeof NgrsProgram.openAsync === 'function'
+            ? await NgrsProgram.openAsync(canonTsconfig, openOpts)
+            : NgrsProgram.open(canonTsconfig, openOpts);
+        if (wantTc) {
+          const diags = prog.getDiagnostics?.() || [];
+          const formatted =
+            typeof formatDiagnostics === 'function' ? formatDiagnostics(diags) : { errors: [], warnings: [] };
+          for (const w of formatted.warnings || []) logger.warn(w);
+          if (formatted.errors?.length) {
+            for (const e of formatted.errors) logger.error(e);
+            yield { success: false };
+            return;
+          }
+        }
+      } catch {
+        // Non-fatal: individual Bun workers fall back gracefully if pre-warming fails
+      }
+    }
+
+    const childEnv = {
+      ...process.env,
+      NGRS_BUN_BUILDER_MANAGED_SETUP: '1',
+      NGRS_BUN_TEST_WORKSPACE_ROOT: workspaceRoot,
+      ...(resolvedBunTsconfig ? { NGRS_BUN_TEST_TSCONFIG: resolvedBunTsconfig } : {}),
+      ...(!options.watch && resolvedBunTsconfig
+        ? {
+            NGRS_BUN_TEST_AOT: '1',
+            NGRS_BUN_COMPILATION_MODE: options.typeCheck === true ? 'full' : 'experimental-local',
+          }
+        : {}),
+      ...(options.watch ? { NGRS_BUN_WATCH: '1' } : {}),
+      ...(options.coverage ? { NGRS_BUN_COVERAGE: '1' } : {}),
+      ...(bunStyleIncludePaths.length > 0
+        ? { NGRS_BUN_STYLE_INCLUDE_PATHS: JSON.stringify(bunStyleIncludePaths) }
+        : {}),
+      ...(bunReplacements.length > 0
+        ? { NGRS_BUN_FILE_REPLACEMENTS: JSON.stringify(bunReplacements) }
+        : {}),
+      ...(isExplicitZonelessBuildTarget || isExplicitZonelessOpt ? { NGRS_ZONELESS: '1' } : {}),
+    };
+
     const res = spawnSync(bunBin, bunArgs, {
       cwd: projectRoot,
       stdio: 'inherit',
-      env: { ...process.env },
+      env: childEnv,
     });
     if (res.error) {
       logger.error(`[@ngrs/build:unit-test] Failed to launch bun test: ${res.error.message}`);
@@ -586,6 +792,19 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     loadedWorkspace,
   });
 
+  const rawBrowsers = Array.isArray(options.browsers)
+    ? options.browsers.filter((b) => typeof b === 'string' && b.trim())
+    : [];
+  const normalizeVitestBrowserName = (raw) => {
+    const lower = raw.trim().toLowerCase();
+    if (lower.includes('chrome') || lower.includes('chromium') || lower.includes('edge')) {
+      return 'chromium';
+    }
+    if (lower.includes('firefox')) return 'firefox';
+    if (lower.includes('safari') || lower.includes('webkit')) return 'webkit';
+    return lower;
+  };
+
   /** @type {(() => Promise<{ warnings: string[], errors: string[] }>) | null} */
   let flushDeferredTypecheck = null;
 
@@ -601,10 +820,15 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     fileReplacements,
     environment: explicitEnv ?? (externalConfigPath ? undefined : targetEnv),
     isolate: options.isolate,
+    pool: options.pool,
+    maxWorkers: options.maxWorkers,
+    browsers: rawBrowsers.length > 0 ? rawBrowsers : undefined,
+    discoveredSpecCount: discoveredTestFiles.length,
     teardown: !options.debug,
     include: relativeDiscovered,
     exclude: excludePatterns,
-    deferTypecheck: !watch,
+    ...(options.typeCheck !== undefined ? { typeCheck: options.typeCheck } : {}),
+    deferTypecheck: !watch && options.typeCheck !== false,
     suppressViteDiagnosticsLog: !watch,
     onDeferredTypecheckReady(fn) {
       flushDeferredTypecheck = fn;
@@ -628,19 +852,6 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       // Keep standard spec/test coverage exclusions fallback
     }
   }
-
-  const rawBrowsers = Array.isArray(options.browsers)
-    ? options.browsers.filter((b) => typeof b === 'string' && b.trim())
-    : [];
-  const normalizeVitestBrowserName = (raw) => {
-    const lower = raw.trim().toLowerCase();
-    if (lower.includes('chrome') || lower.includes('chromium') || lower.includes('edge')) {
-      return 'chromium';
-    }
-    if (lower.includes('firefox')) return 'firefox';
-    if (lower.includes('safari') || lower.includes('webkit')) return 'webkit';
-    return lower;
-  };
 
   const cliOptions = {
     config: externalConfigPath,
@@ -688,7 +899,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
   };
 
   const viteServerOverrides = {
-    cacheDir: path.join(workspaceRoot, '.angular', 'cache', 'ngrs-vitest', projectName || 'app'),
+    cacheDir: resolveVitestScratchCacheDir(workspaceRoot, projectName || 'app'),
     plugins: testingPlugins,
   };
 

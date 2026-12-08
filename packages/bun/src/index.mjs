@@ -4,6 +4,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
+import {
+  applyWorkspacePostCss,
+  hasWorkspacePostCss,
+  shouldProcessCssWithPostCss,
+} from '@ngrs/compiler/shared/postcss.mjs';
 
 const require = createRequire(import.meta.url);
 const napi = require('@ngrs/compiler');
@@ -492,12 +497,14 @@ export async function linkAngularPackageFile(filePath, rawCode, options = {}) {
 
   const cacheDir = options.cacheDir || null;
   const optimize = Boolean(options.optimizeForBundling);
+  const linkerJitMode = Boolean(options.linkerJitMode);
   let cacheKey = null;
 
   if (cacheDir) {
     cacheKey = createHash('sha1')
       .update(LINKER_CACHE_VERSION)
       .update(optimize ? ':1:' : ':0:')
+      .update(linkerJitMode ? 'j1:' : 'j0:')
       .update(rawCode)
       .digest('hex');
     if (typeof diskCacheGet === 'function') {
@@ -508,6 +515,7 @@ export async function linkAngularPackageFile(filePath, rawCode, options = {}) {
 
   const linkerOpts = {
     sourceMapping: false,
+    linkerJitMode,
     optimizeForBundling: optimize,
     enableCssVarNamespacing: false,
   };
@@ -575,6 +583,31 @@ export function angularBunPlugin(options = {}) {
           fileReplacements: options.fileReplacements,
           ...(styleIncludePaths.length > 0 ? { styleIncludePaths } : {}),
         });
+      }
+
+      const workspaceUsesPostCss = hasWorkspacePostCss(workspaceRoot, workspaceRoot);
+      if (workspaceUsesPostCss) {
+        const postCssOverrides = [];
+        for (const rawRes of activeProgram.getAllResources?.() || []) {
+          if (!/\.(?:css|scss|sass)$/i.test(rawRes)) continue;
+          const absRes = path.resolve(workspaceRoot, rawRes);
+          if (!fs.existsSync(absRes)) continue;
+          const baseCss = /\.(?:scss|sass)$/i.test(absRes)
+            ? activeProgram.getCompiledStyleCss?.(absRes) ?? fs.readFileSync(absRes, 'utf8')
+            : fs.readFileSync(absRes, 'utf8');
+          if (!shouldProcessCssWithPostCss(baseCss, workspaceRoot, workspaceRoot)) continue;
+          const processed = await applyWorkspacePostCss(baseCss, absRes, {
+            projectRoot: workspaceRoot,
+            workspaceRoot,
+          });
+          if (processed !== baseCss) {
+            postCssOverrides.push({ path: absRes, content: processed });
+          }
+        }
+        if (postCssOverrides.length > 0) {
+          activeProgram.setResourceOverrides(postCssOverrides);
+          activeProgram.rebuild(postCssOverrides.map((o) => o.path));
+        }
       }
 
       let realWorkspaceRoot = workspaceRoot;
@@ -683,14 +716,33 @@ export function angularBunPlugin(options = {}) {
         },
       );
 
-      // 3. Direct `.scss` / `.sass` stylesheet imports
-      build.onLoad({ filter: /\.(?:scss|sass)$/ }, (args) => {
-        const css = compileSass(args.path, styleIncludePaths, optimizeForBundling);
+      // 3. Direct `.scss` / `.sass` (and PostCSS-processed `.css`) stylesheet imports
+      build.onLoad({ filter: /\.(?:scss|sass)$/ }, async (args) => {
+        let css = compileSass(args.path, styleIncludePaths, workspaceUsesPostCss ? false : optimizeForBundling);
+        if (workspaceUsesPostCss) {
+          css = await applyWorkspacePostCss(css, args.path, {
+            projectRoot: workspaceRoot,
+            workspaceRoot,
+          });
+        }
         return {
           contents: css,
           loader: 'css',
         };
       });
+      if (workspaceUsesPostCss) {
+        build.onLoad({ filter: /\.css$/ }, async (args) => {
+          const rawCss = await readFile(args.path, 'utf8');
+          if (!shouldProcessCssWithPostCss(rawCss, workspaceRoot, workspaceRoot)) {
+            return undefined;
+          }
+          const processed = await applyWorkspacePostCss(rawCss, args.path, {
+            projectRoot: workspaceRoot,
+            workspaceRoot,
+          });
+          return { contents: processed, loader: 'css' };
+        });
+      }
     },
   };
 }

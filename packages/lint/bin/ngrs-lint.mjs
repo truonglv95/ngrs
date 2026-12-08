@@ -24,6 +24,10 @@ for (let i = 0; i < args.length; i++) {
     process.exit(0);
   } else if (a === '--fix') {
     opts.fix = true;
+  } else if (a === '--no-cache') {
+    opts.cache = false;
+  } else if (a === '--cache') {
+    opts.cache = true;
   } else if (a === '--quiet') {
     opts.quiet = true;
   } else if ((a === '-p' || a === '--project') && i + 1 < args.length) {

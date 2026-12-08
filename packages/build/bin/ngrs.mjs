@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
+import { formatLintReportAsSarif } from '@ngrs/compiler/shared/sarif.mjs';
 import { generateAngularArtifact } from '../src/generate.mjs';
 import { createNewAngularWorkspace } from '../src/new-workspace.mjs';
 
@@ -37,8 +38,9 @@ USAGE:
   ngrs test [project] [options]
   ngrs generate|g <component|service|pipe|directive|guard|interceptor> <name> [options]
   ngrs lint [project] [-p <tsconfig.json>] [--fix] [--quiet] [--format stylish|json|sarif] [--max-warnings <n>]
-  ngrs migrate <signal-inputs|signal-queries|inject|control-flow|self-closing-tags|all> [--dry-run]
+  ngrs migrate <signal-inputs|signal-outputs|signal-queries|inject|control-flow|self-closing-tags|standalone|all> [--dry-run]
   ngrs lsp [--stdio]
+  ngrs cache <info|clean|compact> [--namespace <ns>] [--json]
   ngrs compile [-p <tsconfig.json>]
   ngrs xi18n [-p <tsconfig.json>] [--i18nFormat xlf|xlf2|xmb] [--outFile messages.xlf]
   ngrs link <input-file-or-dir> [-o <output-file-or-dir>] [--source-map]
@@ -56,6 +58,124 @@ function delegateToNgrsBuild(argv) {
       resolve(1);
     });
   });
+}
+
+function formatByteSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function runCacheCommand(argv) {
+  const napi = localRequire('@ngrs/compiler');
+  let action = 'info';
+  let namespace;
+  let asJson = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      process.stdout.write(HELP_TEXT);
+      return 0;
+    } else if (a === '--json') {
+      asJson = true;
+    } else if (a === '--format' && i + 1 < argv.length) {
+      asJson = argv[++i] === 'json';
+    } else if ((a === '-n' || a === '--namespace') && i + 1 < argv.length) {
+      namespace = argv[++i];
+    } else if (!a.startsWith('-')) {
+      action = a;
+    }
+  }
+
+  const workspaceRoot = process.cwd();
+
+  if (action === 'clean' || action === 'clear') {
+    const removedEntries =
+      typeof napi.diskCacheClear === 'function'
+        ? napi.diskCacheClear(workspaceRoot, namespace || undefined)
+        : 0;
+    const removedScratch = [];
+    if (!namespace) {
+      for (const relParent of ['node_modules/.vite', 'node_modules/.cache']) {
+        const parentAbs = path.join(workspaceRoot, relParent);
+        if (!fs.existsSync(parentAbs)) continue;
+        try {
+          for (const ent of fs.readdirSync(parentAbs)) {
+            if (ent.startsWith('ngrs-')) {
+              const target = path.join(parentAbs, ent);
+              fs.rmSync(target, { recursive: true, force: true });
+              removedScratch.push(path.relative(workspaceRoot, target));
+            }
+          }
+        } catch {}
+      }
+    }
+    if (asJson) {
+      process.stdout.write(
+        `${JSON.stringify({ action: 'clean', namespace: namespace || null, removedEntries, removedScratch }, null, 2)}\n`,
+      );
+    } else {
+      const scopeLabel = namespace ? `namespace "${namespace}"` : 'all namespaces';
+      process.stdout.write(
+        `Cleared ${removedEntries} cache entr${removedEntries === 1 ? 'y' : 'ies'} (${scopeLabel}).\n`,
+      );
+      for (const s of removedScratch) {
+        process.stdout.write(`Removed scratch cache ${s}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (action === 'compact') {
+    const stats =
+      typeof napi.diskCacheCompact === 'function'
+        ? napi.diskCacheCompact(workspaceRoot)
+        : napi.diskCacheStats(workspaceRoot);
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(stats, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Compacted ${stats.filePath}: ${stats.entryCount} entries, ${formatByteSize(stats.fileSizeBytes)} on disk.\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (action !== 'info' && action !== 'stats' && action !== 'status') {
+    console.error(`error: Unknown cache subcommand "${action}". Expected info, clean, or compact.`);
+    return 1;
+  }
+
+  const stats = napi.diskCacheStats(workspaceRoot);
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(stats, null, 2)}\n`);
+    return 0;
+  }
+
+  const lines = [
+    `Cache file:  ${stats.filePath}`,
+    `Entries:     ${stats.entryCount}`,
+    `Disk size:   ${formatByteSize(stats.fileSizeBytes)}`,
+  ];
+  if (typeof stats.liveBytes === 'number') {
+    lines.push(`Live bytes:  ${formatByteSize(stats.liveBytes)}`);
+    lines.push(`Dead bytes:  ${formatByteSize(stats.deadBytes || 0)}`);
+  }
+  if (typeof stats.maxBytes === 'number' && stats.maxBytes > 0) {
+    lines.push(`Max budget:  ${formatByteSize(stats.maxBytes)}`);
+  }
+  if (Array.isArray(stats.namespaces) && stats.namespaces.length > 0) {
+    lines.push('Namespaces:');
+    for (const ns of stats.namespaces) {
+      lines.push(
+        `  ${String(ns.namespace).padEnd(14)} ${String(ns.entryCount).padStart(6)} entries  (${formatByteSize(ns.liveBytes)})`,
+      );
+    }
+  }
+  process.stdout.write(`${lines.join('\n')}\n`);
+  return 0;
 }
 
 function runLspCommand() {
@@ -103,48 +223,7 @@ function resolveLintWorkspaceTarget(workspaceRoot, requestedProject) {
 }
 
 function formatCliSarif(report) {
-  const seenRules = new Map();
-  for (const d of report.diagnostics || []) {
-    if (d.rule && !seenRules.has(d.rule)) {
-      seenRules.set(d.rule, { id: d.rule, shortDescription: { text: d.rule } });
-    }
-  }
-  return JSON.stringify(
-    {
-      $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
-      version: '2.1.0',
-      runs: [
-        {
-          tool: {
-            driver: {
-              name: '@ngrs/lint',
-              version: pkgJson.version,
-              informationUri: 'https://github.com/truonglv95/ngrs',
-              rules: [...seenRules.values()],
-            },
-          },
-          results: (report.diagnostics || []).map((d) => ({
-            ruleId: d.rule || 'ngrs/lint',
-            level: String(d.severity).toLowerCase() === 'error' ? 'error' : 'warning',
-            message: { text: d.message || '' },
-            locations: [
-              {
-                physicalLocation: {
-                  artifactLocation: { uri: String(d.file || '').replace(/\\/g, '/') },
-                  region: {
-                    startLine: Math.max(1, Number(d.line || 1)),
-                    startColumn: Math.max(1, Number(d.column || 1)),
-                  },
-                },
-              },
-            ],
-          })),
-        },
-      ],
-    },
-    null,
-    2,
-  );
+  return formatLintReportAsSarif(report, pkgJson.version);
 }
 
 function runLintCommand(argv) {
@@ -173,6 +252,10 @@ function runLintCommand(argv) {
       return 0;
     } else if (a === '--fix') {
       opts.fix = true;
+    } else if (a === '--no-cache') {
+      opts.cache = false;
+    } else if (a === '--cache') {
+      opts.cache = true;
     } else if (a === '--quiet') {
       quiet = true;
     } else if ((a === '-p' || a === '--project') && i + 1 < argv.length) {
@@ -296,7 +379,7 @@ function runMigrateCommand(argv) {
 
   if (!schematic) {
     console.error(
-      'error: Missing schematic name. Available: signal-inputs, signal-queries, inject, control-flow, self-closing-tags, all.',
+      'error: Missing schematic name. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, all.',
     );
     return 1;
   }
@@ -576,6 +659,9 @@ async function main() {
   }
   if (first === 'lsp') {
     return runLspCommand();
+  }
+  if (first === 'cache') {
+    return runCacheCommand(argv.slice(1));
   }
   if (first === 'lint') {
     return runLintCommand(argv.slice(1));

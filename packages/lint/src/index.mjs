@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { formatLintReportAsSarif } from '@ngrs/compiler/shared/sarif.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -12,6 +13,7 @@ const require = createRequire(import.meta.url);
  *   project?: string,
  *   tsConfig?: string,
  *   fix?: boolean,
+ *   cache?: boolean,
  *   quiet?: boolean,
  *   maxWarnings?: number,
  *   rules?: Record<string, 'off' | 'warn' | 'error'>
@@ -42,6 +44,7 @@ export function lintAngularProject(options = {}) {
     workspaceRoot,
     project,
     fix: Boolean(options.fix),
+    cache: options.cache !== undefined ? Boolean(options.cache) : true,
     maxWarnings:
       typeof options.maxWarnings === 'number' && options.maxWarnings >= 0
         ? options.maxWarnings
@@ -63,51 +66,7 @@ export function lintAngularProject(options = {}) {
 
 function formatAsSarif(report) {
   const pkg = require('../package.json');
-  const seenRules = new Map();
-  for (const d of report.diagnostics || []) {
-    if (d.rule && !seenRules.has(d.rule)) {
-      seenRules.set(d.rule, {
-        id: d.rule,
-        shortDescription: { text: d.rule },
-      });
-    }
-  }
-
-  const sarif = {
-    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
-    version: '2.1.0',
-    runs: [
-      {
-        tool: {
-          driver: {
-            name: '@ngrs/lint',
-            version: pkg.version,
-            informationUri: 'https://github.com/truonglv95/ngrs',
-            rules: [...seenRules.values()],
-          },
-        },
-        results: (report.diagnostics || []).map((d) => ({
-          ruleId: d.rule || 'ngrs/lint',
-          level: String(d.severity).toLowerCase() === 'error' ? 'error' : 'warning',
-          message: { text: d.message || '' },
-          locations: [
-            {
-              physicalLocation: {
-                artifactLocation: {
-                  uri: String(d.file || '').replace(/\\/g, '/'),
-                },
-                region: {
-                  startLine: Math.max(1, Number(d.line || 1)),
-                  startColumn: Math.max(1, Number(d.column || 1)),
-                },
-              },
-            },
-          ],
-        })),
-      },
-    ],
-  };
-  return JSON.stringify(sarif, null, 2);
+  return formatLintReportAsSarif(report, pkg.version);
 }
 
 /**
@@ -199,6 +158,7 @@ export async function runLintTarget(options = {}, context = {}) {
     workspaceRoot,
     project: tsConfig,
     fix: options.fix,
+    cache: options.cache,
     quiet: options.quiet,
     maxWarnings: options.maxWarnings,
     rules: options.rules,

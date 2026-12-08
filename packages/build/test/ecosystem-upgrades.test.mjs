@@ -340,4 +340,431 @@ test('ngrs init --bun --lint migrates angular.json builders, bundler/runner opti
   assert.ok(updatedPkg.devDependencies['@ngrs/build']);
   assert.ok(updatedPkg.devDependencies['@ngrs/bun']);
   assert.ok(updatedPkg.devDependencies['@ngrs/lint']);
+
+  // Verify `initWorkspaceWithNgrsBuild({ bun: true })` & `mergeBunfigTestPreload` preserve existing
+  // custom `bunfig.toml` preloads without duplicating `[test]` sections!
+  const { initWorkspaceWithNgrsBuild, mergeBunfigTestPreload } = await import('../src/ng-add.mjs');
+
+  const withCustomArr = mergeBunfigTestPreload(
+    `[install]\ncache = true\n\n[test]\npreload = ["./src/custom-preload.ts"]\ntimeout = 8000\n`,
+  );
+  assert.equal(withCustomArr.changed, true);
+  assert.equal((withCustomArr.updatedText.match(/\[test\]/g) || []).length, 1);
+  assert.match(
+    withCustomArr.updatedText,
+    /preload = \["@ngrs\/bun\/preload", "\.\/src\/custom-preload\.ts"\]/,
+  );
+  // Idempotent on second pass
+  assert.equal(mergeBunfigTestPreload(withCustomArr.updatedText).changed, false);
+
+  const withSingleStr = mergeBunfigTestPreload(`[test]\npreload = './src/my-setup.ts'\n`);
+  assert.equal(withSingleStr.changed, true);
+  assert.match(
+    withSingleStr.updatedText,
+    /preload = \["@ngrs\/bun\/preload", "\.\/src\/my-setup\.ts"\]/,
+  );
+
+  const withoutPreloadKey = mergeBunfigTestPreload(`[test]\ncoverage = true\n`);
+  assert.equal(withoutPreloadKey.changed, true);
+  assert.equal((withoutPreloadKey.updatedText.match(/\[test\]/g) || []).length, 1);
+  assert.match(withoutPreloadKey.updatedText, /preload = \["@ngrs\/bun\/preload"\]/);
+
+  const tmpInitDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-init-bunfig-'));
+  try {
+    await fs.writeFile(path.join(tmpInitDir, 'angular.json'), rawAngularJson, 'utf8');
+    await fs.writeFile(
+      path.join(tmpInitDir, 'package.json'),
+      JSON.stringify({ name: 'portal', devDependencies: {} }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpInitDir, 'bunfig.toml'),
+      `[test]\npreload = ["./src/project-custom-preload.ts"]\n`,
+      'utf8',
+    );
+    const initRes = await initWorkspaceWithNgrsBuild({ workspaceRoot: tmpInitDir, bun: true });
+    assert.equal(initRes.bunfigUpdated, true);
+    const bunfigText = await fs.readFile(path.join(tmpInitDir, 'bunfig.toml'), 'utf8');
+    assert.equal((bunfigText.match(/\[test\]/g) || []).length, 1);
+    assert.match(
+      bunfigText,
+      /preload = \["@ngrs\/bun\/preload", "\.\/src\/project-custom-preload\.ts"\]/,
+    );
+  } finally {
+    await fs.rm(tmpInitDir, { recursive: true, force: true });
+  }
+});
+
+test('PostCSS config & zero-config Tailwind CSS v4 pipeline transforms global and component styles in @ngrs/build', async () => {
+  const {
+    applyWorkspacePostCss,
+    clearPostCssWorkspaceCache,
+    hasWorkspacePostCss,
+    shouldProcessCssWithPostCss,
+  } = await import('@ngrs/compiler/shared/postcss.mjs');
+  const { buildApplication } = await import('../src/index.mjs');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-postcss-tw4-'));
+  try {
+    // Install lightweight real-API `postcss` + `@tailwindcss/postcss` packages in workspace node_modules
+    await fs.mkdir(path.join(tmpDir, 'node_modules/postcss'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/postcss/package.json'),
+      JSON.stringify({ name: 'postcss', version: '8.5.0', type: 'module', main: './index.mjs' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/postcss/index.mjs'),
+      `export default function postcss(plugins = []) {
+  return {
+    async process(css, opts = {}) {
+      let out = String(css);
+      for (const p of plugins) {
+        if (typeof p === 'function') out = await p(out, opts);
+        else if (p && typeof p.transform === 'function') out = await p.transform(out, opts);
+      }
+      return { css: out };
+    }
+  };
+}
+`,
+      'utf8',
+    );
+
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@tailwindcss/postcss'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@tailwindcss/postcss/package.json'),
+      JSON.stringify({
+        name: '@tailwindcss/postcss',
+        version: '4.1.0',
+        type: 'module',
+        main: './index.mjs',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@tailwindcss/postcss/index.mjs'),
+      `export default function tailwindPostcss() {
+  return async (css) => css
+    .replace(/@import\\s+["']tailwindcss["']\\s*;?/g, '.tw-v4-utility{display:flex}')
+    .replace(/@apply\\s+font-bold\\s*;?/g, 'font-weight:700;');
+}
+`,
+      'utf8',
+    );
+
+    // Zero-config Tailwind v4 detection (no postcss.config.mjs required!)
+    clearPostCssWorkspaceCache(tmpDir);
+    assert.equal(await hasWorkspacePostCss(tmpDir), true);
+    assert.equal(shouldProcessCssWithPostCss('@import "tailwindcss";', tmpDir), true);
+    const transformed = await applyWorkspacePostCss('@import "tailwindcss";\n.card { @apply font-bold; }', {
+      workspaceRoot: tmpDir,
+      filePath: path.join(tmpDir, 'src/styles.css'),
+    });
+    assert.match(transformed, /\.tw-v4-utility\{display:flex\}/);
+    assert.match(transformed, /font-weight:700;/);
+
+    // Full `@ngrs/build:application` Direct Rolldown build with Tailwind v4 in global + component CSS
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        type: 'module',
+        module: './index.mjs',
+        types: './index.d.ts',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(meta: any): ClassDecorator;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export function ɵɵdefineComponent(d) { return d; }
+export function ɵɵelementStart() {}
+export function ɵɵelementEnd() {}
+export function ɵɵtext() {}
+`,
+      'utf8',
+    );
+
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'tw-app', private: true }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      `<!doctype html><html><head></head><body><app-root></app-root></body></html>`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/styles.css'),
+      `@import "tailwindcss";\nbody { margin: 0; }\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app.component.css'),
+      `.hero { @apply font-bold; }\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { Component } from '@angular/core';
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  styleUrl: './app.component.css',
+  template: '<div class="hero">Hello Tailwind</div>'
+})
+export class AppComponent {}
+console.log(AppComponent);
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          app: {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  outputPath: 'dist/app',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  tsConfig: 'tsconfig.app.json',
+                  styles: ['src/styles.css'],
+                  optimization: false,
+                  outputHashing: 'none',
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const buildRes = (await buildApplication({ workspaceRoot: tmpDir, project: 'app' }).next()).value;
+    assert.equal(buildRes.success, true, JSON.stringify(buildRes.errors));
+
+    const globalCss = await fs.readFile(path.join(tmpDir, 'dist/app/browser/styles.css'), 'utf8');
+    assert.match(globalCss, /\.tw-v4-utility\{display:flex\}/);
+
+    const mainJs = await fs.readFile(path.join(tmpDir, 'dist/app/browser/main.js'), 'utf8');
+    assert.match(mainJs, /font-weight:\s*700/);
+  } finally {
+    clearPostCssWorkspaceCache(tmpDir);
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ngrs cache CLI (info/clean/compact), parallel DAG wave ng-packagr, rolled-up types/<entry>.d.ts, and .angular/cache single-file hygiene', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const {
+    bundleEntryPointDts,
+    executeNgPackagrBuild,
+    groupEntryPointsByTopoWave,
+  } = await import('../src/builders/ng-packagr/index.mjs');
+
+  // 1. Verify DAG topological waves group independent entry points concurrently
+  const waves = groupEntryPointsByTopoWave([
+    { moduleName: '@acme/kit', deps: [] },
+    { moduleName: '@acme/kit/tokens', deps: [] },
+    { moduleName: '@acme/kit/button', deps: ['@acme/kit/tokens'] },
+    { moduleName: '@acme/kit/card', deps: ['@acme/kit/tokens'] },
+    { moduleName: '@acme/kit/dialog', deps: ['@acme/kit/button', '@acme/kit/card'] },
+  ]);
+  assert.equal(waves.length, 3);
+  assert.deepEqual(
+    waves[0].map((e) => e.moduleName).sort(),
+    ['@acme/kit', '@acme/kit/tokens'],
+  );
+  assert.deepEqual(
+    waves[1].map((e) => e.moduleName).sort(),
+    ['@acme/kit/button', '@acme/kit/card'],
+  );
+  assert.deepEqual(
+    waves[2].map((e) => e.moduleName),
+    ['@acme/kit/dialog'],
+  );
+
+  // 2. Verify `.d.ts` rollup deduplicates colliding `import * as i0 / i1` namespace aliases across files
+  const dtsMap = new Map([
+    ['public-api.d.ts', `export * from './lib/a.component';\nexport * from './lib/b.component';\n`],
+    [
+      'lib/internal.d.ts',
+      `export interface InternalMeta { id: string; }\n`,
+    ],
+    [
+      'lib/a.component.d.ts',
+      `import * as i0 from "@angular/core";\nimport * as i1 from "@angular/common";\nimport { InternalMeta } from "./internal";\nexport declare class AComponent {\n  meta: InternalMeta;\n  static ɵcmp: i0.ɵɵComponentDeclaration<AComponent, "a-cmp", never, {}, {}, never, [typeof i1.NgIf], true, never>;\n}\n`,
+    ],
+    [
+      'lib/b.component.d.ts',
+      `import * as i0 from "@angular/core";\nimport * as i1 from "@angular/router";\nexport declare class BComponent {\n  static ɵcmp: i0.ɵɵComponentDeclaration<BComponent, "b-cmp", never, {}, {}, never, [typeof i1.RouterLink], true, never>;\n}\n`,
+    ],
+  ]);
+  const rolled = bundleEntryPointDts('public-api.d.ts', dtsMap);
+  assert.ok(rolled);
+  assert.match(rolled, /import \* as i0 from '@angular\/core';/);
+  assert.match(rolled, /import \* as i1 from '@angular\/common';/);
+  assert.match(rolled, /import \* as i2 from '@angular\/router';/);
+  assert.match(rolled, /typeof i2\.RouterLink/);
+  // `InternalMeta` was only imported internally, not re-exported by `public-api.d.ts`!
+  assert.match(rolled, /^interface InternalMeta/m);
+
+  // 3. Build multi-entry library and verify `.angular/cache` ONLY contains `ngrs-cache.bin` + `ngrs cache` CLI works
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-dag-cache-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({
+        name: '@angular/core',
+        version: '21.0.0',
+        type: 'module',
+        module: './index.mjs',
+        types: './index.d.ts',
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(meta: any): ClassDecorator;\nexport declare class InjectionToken<T> { constructor(desc: string); }\nexport declare namespace ɵɵComponentDeclaration {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export class InjectionToken { constructor(d) { this.d = d; } }
+export function ɵɵngDeclareComponent(d) { return d; }
+`,
+      'utf8',
+    );
+
+    const libDir = path.join(tmpDir, 'projects/kit');
+    await fs.mkdir(path.join(libDir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(libDir, 'tokens/src'), { recursive: true });
+    await fs.mkdir(path.join(libDir, 'badge/src'), { recursive: true });
+
+    await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'ws', private: true }));
+    await fs.writeFile(
+      path.join(libDir, 'package.json'),
+      JSON.stringify({ name: '@acme/kit', version: '1.0.0' }),
+    );
+    await fs.writeFile(
+      path.join(libDir, 'ng-package.json'),
+      JSON.stringify({ dest: '../../dist/kit', lib: { entryFile: 'src/public-api.ts' } }),
+    );
+    await fs.writeFile(
+      path.join(libDir, 'tsconfig.lib.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          declaration: true,
+          experimentalDecorators: true,
+        },
+        files: ['src/public-api.ts'],
+      }),
+    );
+    await fs.writeFile(
+      path.join(libDir, 'src/public-api.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'kit-root', standalone: true, template: '<div>Kit</div>' })
+export class KitRootComponent {}
+`,
+    );
+    await fs.writeFile(
+      path.join(libDir, 'tokens/ng-package.json'),
+      JSON.stringify({ lib: { entryFile: 'src/index.ts' } }),
+    );
+    await fs.writeFile(
+      path.join(libDir, 'tokens/src/index.ts'),
+      `export const KIT_THEME = 'ocean';\n`,
+    );
+    await fs.writeFile(
+      path.join(libDir, 'badge/ng-package.json'),
+      JSON.stringify({ lib: { entryFile: 'src/index.ts' } }),
+    );
+    await fs.writeFile(
+      path.join(libDir, 'badge/src/index.ts'),
+      `import { Component } from '@angular/core';
+import { KIT_THEME } from '@acme/kit/tokens';
+@Component({ selector: 'kit-badge', standalone: true, template: '<span>Badge</span>' })
+export class KitBadgeComponent { theme = KIT_THEME; }
+`,
+    );
+
+    const res = await executeNgPackagrBuild({
+      workspaceRoot: tmpDir,
+      project: 'projects/kit/ng-package.json',
+      tsConfig: 'projects/kit/tsconfig.lib.json',
+    });
+    assert.equal(res.success, true, JSON.stringify(res.errors));
+
+    const outPkg = JSON.parse(await fs.readFile(path.join(tmpDir, 'dist/kit/package.json'), 'utf8'));
+    assert.equal(outPkg.types, './types/acme-kit.d.ts');
+    assert.equal(outPkg.exports['./badge'].types, './types/acme-kit-badge.d.ts');
+
+    // Verify `.angular/cache` NEVER contains synthetic `ngrs-ng-packagr` folders!
+    const cacheDir = path.join(tmpDir, '.angular/cache');
+    if (
+      await fs
+        .stat(cacheDir)
+        .then(() => true)
+        .catch(() => false)
+    ) {
+      const cacheEntries = await fs.readdir(cacheDir);
+      assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
+    }
+
+    // Test `ngrs cache info --json` and `ngrs cache clean --json`
+    const ngrsBin = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../bin/ngrs.mjs');
+    const infoOut = spawnSync(process.execPath, [ngrsBin, 'cache', 'info', '--json'], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(infoOut.status, 0, infoOut.stderr);
+    const parsedInfo = JSON.parse(infoOut.stdout);
+    assert.ok(parsedInfo.filePath.endsWith('ngrs-cache.bin'));
+    assert.ok(Array.isArray(parsedInfo.namespaces));
+
+    const cleanOut = spawnSync(process.execPath, [ngrsBin, 'cache', 'clean', '--json'], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(cleanOut.status, 0, cleanOut.stderr);
+    const parsedClean = JSON.parse(cleanOut.stdout);
+    assert.equal(parsedClean.action, 'clean');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

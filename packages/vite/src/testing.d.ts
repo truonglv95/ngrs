@@ -37,6 +37,22 @@ export interface AngularTestingPluginOptions extends AngularVitePluginOptions {
    */
   isolate?: boolean;
   /**
+   * Vitest worker pool (`'threads' | 'forks' | 'vmThreads' | 'vmForks'`). Defaults to `'threads'`.
+   */
+  pool?: string;
+  /**
+   * Maximum number of Vitest workers. Auto-scaled to discovered spec count when omitted.
+   */
+  maxWorkers?: number | string;
+  /**
+   * Configured Playwright browser names when running Vitest Browser Mode.
+   */
+  browsers?: string[];
+  /**
+   * Hint for adaptive worker pool sizing when spec discovery already ran.
+   */
+  discoveredSpecCount?: number;
+  /**
    * Test include globs.
    */
   include?: string[];
@@ -59,11 +75,15 @@ export declare function shallowComponent<T>(
   componentType: new (...args: any[]) => T,
   options?: ShallowComponentOptions,
 ): new (...args: any[]) => T;
-export declare function installTurboCompilerFacade(options?: { resolveFrom?: string }): unknown;
+export declare function installTurboCompilerFacade(options?: {
+  resolveFrom?: string;
+  searchDirs?: string[];
+}): unknown;
 export declare function installTurboTestBed(options?: {
   ngCore?: unknown;
   coreTesting?: unknown;
 }): void;
+export declare function resolveVitestScratchCacheDir(workspaceRoot: string, subPath?: string): string;
 
 export declare const VIRTUAL_INIT_COMPILER_FILE: string;
 export declare const VIRTUAL_INIT_TESTBED_FILE: string;

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { angular } from './index.mjs';
@@ -94,6 +95,18 @@ globalThis[ANGULAR_VITEST_MOCK_PATCH] = true;
 `;
 }
 
+export function resolveVitestScratchCacheDir(workspaceRoot, subPath = '') {
+  const nmDir = path.join(workspaceRoot, 'node_modules');
+  let baseDir;
+  if (fs.existsSync(nmDir)) {
+    baseDir = path.join(nmDir, '.vite', 'ngrs-vitest');
+  } else {
+    const wsHash = createHash('sha1').update(workspaceRoot).digest('hex').slice(0, 12);
+    baseDir = path.join(os.tmpdir(), `ngrs-vitest-${wsHash}`);
+  }
+  return subPath ? path.join(baseDir, subPath) : baseDir;
+}
+
 function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
   if (explicitTsconfig) {
     return path.resolve(workspaceRoot, explicitTsconfig);
@@ -107,8 +120,9 @@ function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
     return wsSpec;
   }
 
-  // Synthesize a spec tsconfig in `.angular/cache/ngrs-vitest/` if only `tsconfig.app.json` /
-  // `tsconfig.json` exists so `*.spec.ts` & `*.test.ts` are always part of the Rust program!
+  // Synthesize a spec tsconfig outside `.angular/cache` (keeping `.angular/cache` strictly for
+  // `ngrs-cache.bin`) if only `tsconfig.app.json` / `tsconfig.json` exists so `*.spec.ts` &
+  // `*.test.ts` are always part of the Rust program!
   const baseCandidates = [
     path.resolve(rootDir, 'tsconfig.json'),
     path.resolve(rootDir, 'tsconfig.app.json'),
@@ -120,7 +134,7 @@ function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
     return path.resolve(rootDir, 'tsconfig.json');
   }
 
-  const cacheDir = path.join(workspaceRoot, '.angular', 'cache', 'ngrs-vitest');
+  const cacheDir = resolveVitestScratchCacheDir(workspaceRoot, 'tsconfig');
   fs.mkdirSync(cacheDir, { recursive: true });
   const generatedPath = path.join(
     cacheDir,
@@ -144,7 +158,11 @@ function ensureSpecTsconfig(rootDir, workspaceRoot, explicitTsconfig) {
   return generatedPath;
 }
 
-function createInitCompilerCode(polyfills, searchDirs, { projectRoot } = {}) {
+function createInitCompilerCode(
+  polyfills,
+  searchDirs,
+  { projectRoot, workspaceRoot, eagerCompiler = false } = {},
+) {
   const lines = [];
   for (const spec of polyfills) {
     const localCandidate = path.resolve(searchDirs[0], spec);
@@ -155,11 +173,19 @@ function createInitCompilerCode(polyfills, searchDirs, { projectRoot } = {}) {
       lines.push(`import ${JSON.stringify(resolved)};`);
     }
   }
-  lines.push(`import '@angular/compiler';`);
+  if (eagerCompiler) {
+    lines.push(`import '@angular/compiler';`);
+  }
   lines.push(`import { installTurboCompilerFacade } from ${JSON.stringify(TURBO_TESTBED_MOD_PATH)};`);
-  lines.push(
-    `installTurboCompilerFacade(${projectRoot ? `{ resolveFrom: ${JSON.stringify(toPosixPath(projectRoot))} }` : ''});`,
-  );
+  const facadeSearchDirs = [projectRoot, workspaceRoot]
+    .filter(Boolean)
+    .map((d) => toPosixPath(d));
+  const uniqueFacadeDirs = [...new Set(facadeSearchDirs)];
+  const facadeArg =
+    uniqueFacadeDirs.length > 0
+      ? `{ resolveFrom: ${JSON.stringify(uniqueFacadeDirs[0])}, searchDirs: ${JSON.stringify(uniqueFacadeDirs)} }`
+      : '';
+  lines.push(`installTurboCompilerFacade(${facadeArg});`);
   return lines.join('\n') + '\n';
 }
 
@@ -296,7 +322,13 @@ export function angularTesting(options = {}) {
     : undefined;
   const resolvedTsconfig = ensureSpecTsconfig(projectRoot, workspaceRoot, options.tsconfig);
 
-  const initCompilerCode = createInitCompilerCode(rawPolyfills, searchDirs, { projectRoot });
+  let eagerBrowserCompiler = Boolean(options.browsers?.length || options.jit);
+  const getInitCompilerCode = () =>
+    createInitCompilerCode(rawPolyfills, searchDirs, {
+      projectRoot,
+      workspaceRoot,
+      eagerCompiler: eagerBrowserCompiler,
+    });
   const mockPatchCode = createVitestMockPatchCode();
   const initTestBedCode = createInitTestBedCode({
     providersFile: resolvedProvidersFile,
@@ -321,6 +353,9 @@ export function angularTesting(options = {}) {
     config(userConfig) {
       const existingTest = userConfig?.test || {};
       const isBrowserMode = Boolean(existingTest?.browser?.enabled || options.browsers?.length);
+      if (isBrowserMode) {
+        eagerBrowserCompiler = true;
+      }
       const userSetupRaw = existingTest.setupFiles;
       const userSetupList = Array.isArray(userSetupRaw)
         ? userSetupRaw
@@ -342,6 +377,34 @@ export function angularTesting(options = {}) {
               ...userSetupList,
             ];
 
+      // Match `@angular/build:unit-test`: default `isolate: false` so `happy-dom`/`jsdom`, `zone.js`,
+      // `@angular/core`, and `TestBed.initTestEnvironment()` run once per worker thread instead of N times.
+      const effectiveIsolate = existingTest.isolate ?? options.isolate ?? false;
+      const effectivePool =
+        !isBrowserMode && !existingTest.pool && !options.pool
+          ? 'threads'
+          : existingTest.pool ?? options.pool;
+
+      let computedMaxWorkers = existingTest.maxWorkers ?? options.maxWorkers;
+      if (
+        !isBrowserMode &&
+        computedMaxWorkers === undefined &&
+        existingTest.minWorkers === undefined &&
+        typeof options.discoveredSpecCount === 'number' &&
+        options.discoveredSpecCount > 0
+      ) {
+        const availCpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4;
+        if (!effectiveIsolate) {
+          const cpuCap = Math.max(1, Math.min(8, Math.floor(availCpus * 0.75)));
+          computedMaxWorkers = Math.max(
+            1,
+            Math.min(cpuCap, Math.ceil(options.discoveredSpecCount / 20)),
+          );
+        } else {
+          computedMaxWorkers = Math.max(1, Math.min(availCpus, options.discoveredSpecCount));
+        }
+      }
+
       return {
         ...(!isBrowserMode
           ? {
@@ -357,7 +420,9 @@ export function angularTesting(options = {}) {
         },
         test: {
           globals: existingTest.globals ?? true,
-          isolate: existingTest.isolate ?? options.isolate ?? true,
+          isolate: effectiveIsolate,
+          ...(effectivePool ? { pool: effectivePool } : {}),
+          ...(computedMaxWorkers !== undefined ? { maxWorkers: computedMaxWorkers } : {}),
           environment:
             existingTest.environment ??
             options.environment ??
@@ -365,7 +430,7 @@ export function angularTesting(options = {}) {
           fsModuleCache: existingTest.fsModuleCache ?? true,
           fsModuleCachePath:
             existingTest.fsModuleCachePath ??
-            path.join(workspaceRoot, '.angular', 'cache', 'ngrs-vitest', 'module-cache'),
+            resolveVitestScratchCacheDir(workspaceRoot, 'module-cache'),
           sequence: {
             ...(existingTest.sequence || {}),
             setupFiles: 'list',
@@ -443,7 +508,7 @@ export function angularTesting(options = {}) {
         clean === VIRTUAL_INIT_COMPILER_FILE ||
         clean.endsWith(`/${VIRTUAL_INIT_COMPILER_FILE}`)
       ) {
-        return initCompilerCode;
+        return getInitCompilerCode();
       }
       if (
         clean === resolvedMockPatchId ||

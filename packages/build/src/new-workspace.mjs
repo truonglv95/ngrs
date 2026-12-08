@@ -182,6 +182,12 @@ export async function createNewAngularWorkspace({
 
   files.push({ rel: 'package.json', content: JSON.stringify(pkgJson, null, 2) + '\n' });
   files.push({ rel: 'angular.json', content: JSON.stringify(angularJson, null, 2) + '\n' });
+  if (bun) {
+    files.push({
+      rel: 'bunfig.toml',
+      content: `[test]\npreload = ["@ngrs/bun/preload"]\n`,
+    });
+  }
   files.push({
     rel: '.gitignore',
     content: `/node_modules\n/dist\n/coverage\n/.angular\n.DS_Store\n`,

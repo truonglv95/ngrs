@@ -6,6 +6,10 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import {
+  applyWorkspacePostCss,
+  hasWorkspacePostCss,
+} from '@ngrs/compiler/shared/postcss.mjs';
+import {
   angularLinkerBunPlugin,
   loadTsconfigPathMappings,
   resolveTsconfigPathAlias,
@@ -444,7 +448,8 @@ export async function serveAngularWithBun(options = {}) {
   const memoryStyles = new Map();
   const partialToGlobalBundles = new Map();
 
-  function compileGlobalStylesInMemory(targetBundleName = null) {
+  async function compileGlobalStylesInMemory(targetBundleName = null) {
+    const workspaceUsesPostCss = hasWorkspacePostCss(projectRoot, workspaceRoot);
     const grouped = new Map();
     for (const entry of styleEntries) {
       if (targetBundleName && entry.bundleName !== targetBundleName) continue;
@@ -469,8 +474,17 @@ export async function serveAngularWithBun(options = {}) {
             removeSpecialComments: false,
             assetMap: {},
           });
-          memoryStyles.set(bundleName, nativeRes.css);
-          for (const dep of [...existingInputs, ...(nativeRes.loadedFiles || [])]) {
+          let outCss = nativeRes.css;
+          const postCssDeps = new Set();
+          if (workspaceUsesPostCss && outCss.trim().length > 0) {
+            outCss = await applyWorkspacePostCss(outCss, existingInputs[0], {
+              projectRoot,
+              workspaceRoot,
+              loadedFiles: postCssDeps,
+            });
+          }
+          memoryStyles.set(bundleName, outCss);
+          for (const dep of [...existingInputs, ...(nativeRes.loadedFiles || []), ...postCssDeps]) {
             registerPathVariants(partialToGlobalBundles, dep, bundleName);
           }
           continue;
@@ -562,11 +576,23 @@ export async function serveAngularWithBun(options = {}) {
           registerPathVariants(partialToGlobalBundles, item.input, bundleName);
         }
       }
-      memoryStyles.set(bundleName, chunks.join('\n'));
+      let joinedCss = chunks.join('\n');
+      if (workspaceUsesPostCss && joinedCss.trim().length > 0 && existingInputs.length > 0) {
+        const postCssDeps = new Set();
+        joinedCss = await applyWorkspacePostCss(joinedCss, existingInputs[0], {
+          projectRoot,
+          workspaceRoot,
+          loadedFiles: postCssDeps,
+        });
+        for (const dep of postCssDeps) {
+          registerPathVariants(partialToGlobalBundles, dep, bundleName);
+        }
+      }
+      memoryStyles.set(bundleName, joinedCss);
     }
   }
 
-  compileGlobalStylesInMemory();
+  await compileGlobalStylesInMemory();
 
   const injectedStyleNames = [
     ...new Set(styleEntries.filter((s) => s.inject).map((s) => s.bundleName)),
@@ -1123,7 +1149,7 @@ export async function serveAngularWithBun(options = {}) {
       if (affectedGlobalBundles.size > 0) {
         const ts = Date.now();
         for (const b of affectedGlobalBundles) {
-          compileGlobalStylesInMemory(b);
+          await compileGlobalStylesInMemory(b);
           server.publish(
             'ngrs-hmr',
             JSON.stringify({ type: 'css-update', bundleName: b, timestamp: ts }),

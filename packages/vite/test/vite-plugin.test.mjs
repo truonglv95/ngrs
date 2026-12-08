@@ -1015,26 +1015,71 @@ export class DirectB {}
   }
 });
 
-test('angularTesting defaults test.isolate to true for TestBed isolation and discoverLocalLinkedPackages detects folder-linked CJS packages', async (t) => {
-  const { angularTesting } = await import('../src/testing.mjs');
+test('angularTesting defaults test.isolate to false (@angular/build parity), uses threads pool + lazy compiler + scratch cache outside .angular/cache, and discoverLocalLinkedPackages detects folder-linked CJS packages', async (t) => {
+  const {
+    angularTesting,
+    VIRTUAL_INIT_COMPILER_FILE,
+    resolveVitestScratchCacheDir,
+  } = await import('../src/testing.mjs');
   const { angular, discoverLocalLinkedPackages } = await import('../src/index.mjs');
 
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-linked-pkg-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // 1. Default `isolate` is `true`, while explicit `isolate: false` (via options or user vite config) is respected
-  const defaultPlugins = angularTesting({ workspaceRoot: dir, projectRoot: '.' });
-  const defaultSetup = defaultPlugins.find((p) => p.name === 'ngrs:vitest-setup');
-  assert.equal(defaultSetup.config({}).test.isolate, true);
-  assert.equal(defaultSetup.config({ test: { isolate: false } }).test.isolate, false);
-
-  const explicitFalsePlugins = angularTesting({
+  // 1. Default `isolate` is `false` + `pool: 'threads'` (1:1 parity with `@angular/build:unit-test`),
+  // while explicit `isolate: true` (via options or user vite config) and adaptive `maxWorkers` are respected
+  const defaultPlugins = angularTesting({
     workspaceRoot: dir,
     projectRoot: '.',
-    isolate: false,
+    discoveredSpecCount: 45,
   });
-  const explicitFalseSetup = explicitFalsePlugins.find((p) => p.name === 'ngrs:vitest-setup');
-  assert.equal(explicitFalseSetup.config({}).test.isolate, false);
+  const defaultSetup = defaultPlugins.find((p) => p.name === 'ngrs:vitest-setup');
+  const defaultCfg = defaultSetup.config({});
+  assert.equal(defaultCfg.test.isolate, false);
+  assert.equal(defaultCfg.test.pool, 'threads');
+  assert.ok(
+    typeof defaultCfg.test.maxWorkers === 'number' &&
+      defaultCfg.test.maxWorkers >= 1 &&
+      defaultCfg.test.maxWorkers <= 8,
+  );
+  assert.equal(
+    defaultCfg.test.fsModuleCachePath.includes('.angular/cache'),
+    false,
+    'Vitest fsModuleCachePath must never pollute .angular/cache (reserved for ngrs-cache.bin)',
+  );
+  assert.equal(
+    resolveVitestScratchCacheDir(dir, 'app').includes('.angular/cache'),
+    false,
+    'resolveVitestScratchCacheDir must never point inside .angular/cache',
+  );
+  // Node mode must NOT eagerly import 1.2 MB `@angular/compiler`, relying on zero-eval TurboCompilerFacade
+  const nodeInitCompilerCode = defaultSetup.load(VIRTUAL_INIT_COMPILER_FILE);
+  assert.doesNotMatch(nodeInitCompilerCode, /import\s+['"]@angular\/compiler['"]/);
+  assert.match(nodeInitCompilerCode, /installTurboCompilerFacade/);
+
+  // Browser mode (`browsers: ['chromium']`) must still emit eager `import '@angular/compiler'`
+  const browserPlugins = angularTesting({
+    workspaceRoot: dir,
+    projectRoot: '.',
+    browsers: ['chromium'],
+  });
+  const browserSetup = browserPlugins.find((p) => p.name === 'ngrs:vitest-setup');
+  browserSetup.config({});
+  assert.match(
+    browserSetup.load(VIRTUAL_INIT_COMPILER_FILE),
+    /import\s+['"]@angular\/compiler['"]/,
+  );
+
+  assert.equal(defaultSetup.config({ test: { isolate: true } }).test.isolate, true);
+  assert.equal(defaultSetup.config({ test: { pool: 'forks' } }).test.pool, 'forks');
+
+  const explicitTruePlugins = angularTesting({
+    workspaceRoot: dir,
+    projectRoot: '.',
+    isolate: true,
+  });
+  const explicitTrueSetup = explicitTruePlugins.find((p) => p.name === 'ngrs:vitest-setup');
+  assert.equal(explicitTrueSetup.config({}).test.isolate, true);
 
   // 2. Folder-linked CJS package `"custom-ckeditor": "packages/ckeditor"` + raw TS lib `"@local/ts-lib": "file:libs/ts-lib"`
   const ckDir = path.join(dir, 'packages', 'ckeditor');

@@ -40,6 +40,13 @@ impl OverlayFileSystem {
         }
     }
 
+    pub fn open_overlay_paths(&self) -> Vec<String> {
+        self.overlays
+            .read()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn get_text(&self, abs_path: &str) -> Option<String> {
         let norm = normalize_key(abs_path);
         if let Ok(map) = self.overlays.read()

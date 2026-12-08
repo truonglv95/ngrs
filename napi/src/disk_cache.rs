@@ -5,6 +5,7 @@
 //! `@angular/build`'s single-store `.angular/cache` footprint while avoiding external C/LMDB/SQLite
 //! build dependencies across all 8 OS/CPU N-API targets.
 
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,10 +20,29 @@ const KIND_DELETE: u8 = 0x02;
 const MAX_KEY_BYTES: usize = 64 * 1024;
 const MAX_VAL_BYTES: usize = 512 * 1024 * 1024;
 const COMPACT_MIN_DEAD_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_LIVE_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceCacheStats {
+    pub namespace: String,
+    pub entry_count: u32,
+    pub live_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedDiskCacheStats {
+    pub file_path: String,
+    pub entry_count: u32,
+    pub file_size_bytes: u64,
+    pub live_bytes: u64,
+    pub dead_bytes: u64,
+    pub max_bytes: u64,
+    pub namespaces: Vec<NamespaceCacheStats>,
+}
 
 #[derive(Default)]
 struct CacheInner {
-    entries: HashMap<String, Arc<[u8]>>,
+    entries: IndexMap<String, Arc<[u8]>>,
     live_bytes: usize,
     dead_bytes: usize,
     synced_len: u64,
@@ -63,6 +83,20 @@ fn composite_key(namespace: &str, key: &str) -> String {
     out.push('\0');
     out.push_str(key);
     out
+}
+
+pub fn configured_max_live_bytes() -> usize {
+    if let Ok(raw_bytes) = std::env::var("NGRS_CACHE_MAX_BYTES")
+        && let Ok(parsed) = raw_bytes.trim().parse::<usize>()
+    {
+        return parsed;
+    }
+    if let Ok(raw_mb) = std::env::var("NGRS_CACHE_MAX_MB")
+        && let Ok(parsed_mb) = raw_mb.trim().parse::<usize>()
+    {
+        return parsed_mb.saturating_mul(1024 * 1024);
+    }
+    DEFAULT_MAX_LIVE_BYTES
 }
 
 fn file_len_and_mtime_ns(path: &Path) -> Option<(u64, u128)> {
@@ -245,13 +279,14 @@ impl NativeDiskCache {
                 let record_wire_len = 18 + key_len + val_len;
                 if kind == KIND_PUT {
                     let arc_val: Arc<[u8]> = Arc::from(val_bytes);
-                    if let Some(prev) = state.entries.insert(key_str.to_owned(), arc_val) {
+                    if let Some(prev) = state.entries.shift_remove(key_str) {
                         let prev_wire = 18 + key_len + prev.len();
                         state.live_bytes = state.live_bytes.saturating_sub(prev_wire);
                         state.dead_bytes += prev_wire;
                     }
+                    state.entries.insert(key_str.to_owned(), arc_val);
                     state.live_bytes += record_wire_len;
-                } else if let Some(prev) = state.entries.remove(key_str) {
+                } else if let Some(prev) = state.entries.shift_remove(key_str) {
                     let prev_wire = 18 + key_len + prev.len();
                     state.live_bytes = state.live_bytes.saturating_sub(prev_wire);
                     state.dead_bytes += prev_wire + record_wire_len;
@@ -263,6 +298,12 @@ impl NativeDiskCache {
 
     pub fn sync_from_disk(&self) {
         let Some((disk_len, disk_mtime_ns)) = file_len_and_mtime_ns(&self.file_path) else {
+            if self.inner.read().unwrap().synced_len > 0 {
+                let mut w = self.inner.write().unwrap();
+                if file_len_and_mtime_ns(&self.file_path).is_none() {
+                    *w = CacheInner::default();
+                }
+            }
             return;
         };
         {
@@ -338,6 +379,15 @@ impl NativeDiskCache {
     }
 
     pub fn set_batch_bytes(&self, namespace: &str, items: &[(&str, &[u8])]) {
+        self.set_batch_bytes_with_limit(namespace, items, configured_max_live_bytes());
+    }
+
+    pub(crate) fn set_batch_bytes_with_limit(
+        &self,
+        namespace: &str,
+        items: &[(&str, &[u8])],
+        max_live: usize,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -359,6 +409,7 @@ impl NativeDiskCache {
                 wire_buf.extend_from_slice(FILE_MAGIC);
             }
 
+            let mut evicted_any = false;
             {
                 let mut w = self.inner.write().unwrap();
                 for &(k, v) in items {
@@ -373,31 +424,67 @@ impl NativeDiskCache {
                     }
                     Self::encode_put_record(&mut wire_buf, &full_key, v);
                     let record_wire = 18 + full_key.len() + v.len();
-                    if let Some(prev) = w.entries.insert(full_key.clone(), Arc::from(v)) {
+                    if let Some(prev) = w.entries.shift_remove(&full_key) {
                         let prev_wire = 18 + full_key.len() + prev.len();
                         w.live_bytes = w.live_bytes.saturating_sub(prev_wire);
                         w.dead_bytes += prev_wire;
                     }
+                    w.entries.insert(full_key, Arc::from(v));
                     w.live_bytes += record_wire;
                 }
-                should_compact = w.dead_bytes >= COMPACT_MIN_DEAD_BYTES
-                    && w.dead_bytes > w.live_bytes / 2;
+
+                if max_live > 0 && w.live_bytes > max_live && !w.entries.is_empty() {
+                    let target_live = (max_live / 4).saturating_mul(3).max(max_live / 2);
+                    let total_entries = w.entries.len();
+                    let mut projected_live = w.live_bytes;
+                    let mut evicted_bytes = 0usize;
+                    let mut drop_count = 0usize;
+                    for (idx, (ek, ev)) in w.entries.iter().enumerate() {
+                        if projected_live <= target_live {
+                            break;
+                        }
+                        // Preserve the newest entry if it alone fits within `max_live`.
+                        if idx + 1 == total_entries && projected_live <= max_live {
+                            break;
+                        }
+                        let ew = 18 + ek.len() + ev.len();
+                        projected_live = projected_live.saturating_sub(ew);
+                        evicted_bytes += ew;
+                        drop_count += 1;
+                    }
+                    if drop_count > 0 {
+                        w.entries.drain(0..drop_count);
+                        w.live_bytes = projected_live;
+                        w.dead_bytes += evicted_bytes;
+                        evicted_any = true;
+                    }
+                }
+
+                should_compact = evicted_any
+                    || (w.dead_bytes >= COMPACT_MIN_DEAD_BYTES
+                        && w.dead_bytes > w.live_bytes / 2);
             }
 
-            if wire_buf.is_empty() || wire_buf.as_slice() == FILE_MAGIC {
+            if (wire_buf.is_empty() || wire_buf.as_slice() == FILE_MAGIC) && !evicted_any {
                 return;
             }
 
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.file_path)
+            if !evicted_any
+                && !wire_buf.is_empty()
+                && wire_buf.as_slice() != FILE_MAGIC
+                && let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.file_path)
             {
                 let _ = f.write_all(&wire_buf);
                 let _ = f.flush();
             }
 
             if should_compact {
+                if let Some(parent) = self.file_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
                 self.compact_locked();
             } else if let Some((len, mtime_ns)) = file_len_and_mtime_ns(&self.file_path) {
                 let mut w = self.inner.write().unwrap();
@@ -443,10 +530,169 @@ impl NativeDiskCache {
         }
     }
 
-    pub fn stats(&self) -> (String, u32, u64) {
+    pub fn clear(&self, namespace: Option<&str>) -> u32 {
+        let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+        self.sync_from_disk();
+        let _guard = self.write_lock.lock().unwrap();
+
+        if let Some(ns) = ns_filter {
+            let prefix = format!("{ns}\0");
+            let removed;
+            let is_now_empty = {
+                let mut w = self.inner.write().unwrap();
+                let before = w.entries.len();
+                w.entries.retain(|k, _| !k.starts_with(&prefix));
+                removed = (before - w.entries.len()) as u32;
+                if removed == 0 {
+                    return 0;
+                }
+                w.live_bytes = w
+                    .entries
+                    .iter()
+                    .map(|(k, v)| 18 + k.len() + v.len())
+                    .sum();
+                w.entries.is_empty()
+            };
+
+            if is_now_empty {
+                let _ = fs::remove_file(&self.file_path);
+                let mut w = self.inner.write().unwrap();
+                w.dead_bytes = 0;
+                w.synced_len = 0;
+                w.synced_mtime_ns = 0;
+            } else {
+                self.compact_locked();
+            }
+            removed
+        } else {
+            let removed = {
+                let mut w = self.inner.write().unwrap();
+                let count = w.entries.len() as u32;
+                *w = CacheInner::default();
+                count
+            };
+            let _ = fs::remove_file(&self.file_path);
+            removed
+        }
+    }
+
+    pub fn compact(&self) -> DetailedDiskCacheStats {
+        self.sync_from_disk();
+        {
+            let _guard = self.write_lock.lock().unwrap();
+            let has_entries = !self.inner.read().unwrap().entries.is_empty();
+            if has_entries && self.file_path.exists() {
+                self.compact_locked();
+            }
+        }
+        self.detailed_stats()
+    }
+
+    pub fn detailed_stats(&self) -> DetailedDiskCacheStats {
         self.sync_from_disk();
         let file_size = fs::metadata(&self.file_path).map_or(0, |m| m.len());
-        let count = self.inner.read().unwrap().entries.len() as u32;
-        (self.file_path.to_string_lossy().into_owned(), count, file_size)
+        let r = self.inner.read().unwrap();
+        let mut by_ns: HashMap<String, (u32, u64)> = HashMap::new();
+        for (full_key, val) in &r.entries {
+            let ns = full_key
+                .split_once('\0')
+                .map_or("<default>", |(prefix, _)| prefix);
+            let wire_bytes = (18 + full_key.len() + val.len()) as u64;
+            let slot = by_ns.entry(ns.to_owned()).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 += wire_bytes;
+        }
+        let mut namespaces: Vec<NamespaceCacheStats> = by_ns
+            .into_iter()
+            .map(|(namespace, (entry_count, live_bytes))| NamespaceCacheStats {
+                namespace,
+                entry_count,
+                live_bytes,
+            })
+            .collect();
+        namespaces.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+
+        DetailedDiskCacheStats {
+            file_path: self.file_path.to_string_lossy().into_owned(),
+            entry_count: r.entries.len() as u32,
+            file_size_bytes: file_size,
+            live_bytes: r.live_bytes as u64,
+            dead_bytes: r.dead_bytes as u64,
+            max_bytes: configured_max_live_bytes() as u64,
+            namespaces,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ngrs_disk_cache_test_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn namespace_stats_and_selective_clear() {
+        let dir = make_temp_cache_dir("ns_clear");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let cache = NativeDiskCache::open_for(&dir_str);
+
+        cache.set_bytes("sass", "a.scss", b".a { color: red; }");
+        cache.set_bytes("sass", "b.scss", b".b { color: blue; }");
+        cache.set_bytes("linker", "core.mjs", b"export const linked = 1;");
+
+        let stats = cache.detailed_stats();
+        assert_eq!(stats.entry_count, 3);
+        assert_eq!(stats.namespaces.len(), 2);
+        assert_eq!(stats.namespaces[0].namespace, "linker");
+        assert_eq!(stats.namespaces[0].entry_count, 1);
+        assert_eq!(stats.namespaces[1].namespace, "sass");
+        assert_eq!(stats.namespaces[1].entry_count, 2);
+
+        let removed_sass = cache.clear(Some("sass"));
+        assert_eq!(removed_sass, 2);
+        assert_eq!(cache.get_string("sass", "a.scss"), None);
+        assert_eq!(
+            cache.get_string("linker", "core.mjs").as_deref(),
+            Some("export const linked = 1;")
+        );
+
+        let removed_all = cache.clear(None);
+        assert_eq!(removed_all, 1);
+        assert!(!Path::new(&stats.file_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evicts_oldest_entries_when_exceeding_max_live_bytes() {
+        let dir = make_temp_cache_dir("lru_evict");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let cache = NativeDiskCache::open_for(&dir_str);
+
+        let payload = vec![b'x'; 200];
+        // Each record is ~18 + 8 ("ns\0key_0") + 200 = 226 bytes.
+        // Cap at 600 bytes -> fits at most 2 records; exceeding 600 evicts down to <= 450 (2 records).
+        for idx in 0..6 {
+            let k = format!("key_{idx}");
+            cache.set_batch_bytes_with_limit("ns", &[(&k, payload.as_slice())], 600);
+        }
+
+        let stats = cache.detailed_stats();
+        assert!(stats.live_bytes <= 600, "live_bytes={} should be <= 600", stats.live_bytes);
+        assert!(stats.file_size_bytes <= 620, "compacted file_size_bytes={} should be bounded", stats.file_size_bytes);
+        assert_eq!(cache.get_bytes("ns", "key_0"), None, "oldest key_0 must be evicted");
+        assert_eq!(cache.get_bytes("ns", "key_1"), None, "oldest key_1 must be evicted");
+        assert!(cache.get_bytes("ns", "key_5").is_some(), "newest key_5 must be retained");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -28,6 +28,11 @@
       "type": "string",
       "enum": ["vite", "bun"],
       "description": "Bundler used to emit FESM2022 flat bundles ('vite' or 'bun')."
+    },
+    "flattenDts": {
+      "type": "boolean",
+      "default": true,
+      "description": "Roll up each entry point's .d.ts graph into a single flat APF types/<entry>.d.ts bundle."
     }
   },
   "additionalProperties": true

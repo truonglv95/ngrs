@@ -5,7 +5,7 @@
 //! Best Practices & Accessibility (A11y) rules, and Angular Extended Template Diagnostics (`NG81xx`),
 //! with safe non-overlapping `--fix` auto-repairs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,8 @@ use ngrs_compiler::expression_parser::ast::AST;
 use ngrs_compiler::render3::r3_ast::{Element, Node, Template};
 use serde::{Deserialize, Serialize};
 use tsrs_ast::{
-    Kind, SourceFile, is_call_expression, is_method_declaration, is_property_declaration,
+    Kind, SourceFile, is_array_literal_expression, is_call_expression, is_identifier,
+    is_method_declaration, is_property_declaration,
 };
 use tsrs_core::P;
 
@@ -23,7 +24,7 @@ use crate::diagnostics::NgDiagnosticCategory;
 use crate::file_system::{FileSystem, OsFileSystem};
 use crate::lsp::overlay_fs::offset_to_lsp_position;
 use crate::lsp::refactorings::ensure_core_named_import;
-use crate::lsp::utils::{collect_classes_in_sf, is_typescript_file};
+use crate::lsp::utils::{collect_classes_in_sf, find_tightest_node, is_typescript_file};
 use crate::metadata::is_external_resource;
 use crate::perform_compile::read_configuration_with_fs;
 use crate::reflection::{ClassDeclaration, ReflectionHost, TypeScriptReflectionHost};
@@ -77,6 +78,8 @@ struct RawByteFix {
     start: usize,
     end: usize,
     replacement: String,
+    rule: String,
+    diag_line: u32,
 }
 
 const NATIVE_DOM_EVENTS: &[&str] = &[
@@ -105,8 +108,17 @@ const NON_INTERACTIVE_HTML_TAGS: &[&str] = &[
     "ul", "ol", "td", "tr", "img",
 ];
 
+pub fn normalize_lint_rule_name(rule: &str) -> &str {
+    let trimmed = rule.trim();
+    let short = trimmed.strip_prefix("@angular-eslint/").unwrap_or(trimmed);
+    match short {
+        "no-unused-standalone-imports" => "unused-standalone-imports",
+        other => other,
+    }
+}
+
 fn default_rule_severity(rule: &str) -> RuleSeverity {
-    match rule {
+    match normalize_lint_rule_name(rule) {
         "prefer-on-push-component-change-detection" => RuleSeverity::Warn,
         "prefer-standalone" => RuleSeverity::Warn,
         "contextual-lifecycle" => RuleSeverity::Error,
@@ -125,14 +137,507 @@ fn default_rule_severity(rule: &str) -> RuleSeverity {
 }
 
 fn effective_severity(rule: &str, overrides: &HashMap<String, RuleSeverity>) -> RuleSeverity {
-    let short = rule.strip_prefix("@angular-eslint/").unwrap_or(rule);
+    let short = normalize_lint_rule_name(rule);
     let prefixed = format!("@angular-eslint/{short}");
     overrides
         .get(rule)
         .or_else(|| overrides.get(short))
         .or_else(|| overrides.get(&prefixed))
+        .or_else(|| {
+            (short == "unused-standalone-imports").then(|| {
+                overrides
+                    .get("no-unused-standalone-imports")
+                    .or_else(|| overrides.get("@angular-eslint/no-unused-standalone-imports"))
+            })?
+        })
         .copied()
         .unwrap_or_else(|| default_rule_severity(short))
+}
+
+#[derive(Debug, Default)]
+struct SuppressionMap {
+    /// Rules disabled per 1-based line (`"*"` means all rules disabled on that line).
+    line_rules: HashMap<u32, HashSet<String>>,
+    /// Range suppressions `(start_line, end_line_inclusive, rule_or_star)` from block `eslint-disable`.
+    ranges: Vec<(u32, u32, String)>,
+}
+
+impl SuppressionMap {
+    fn from_source(text: &str) -> Self {
+        let mut line_rules: HashMap<u32, HashSet<String>> = HashMap::new();
+        let mut open_all_start: Option<u32> = None;
+        let mut open_rule_starts: HashMap<String, u32> = HashMap::new();
+        let mut ranges: Vec<(u32, u32, String)> = Vec::new();
+
+        let bytes = text.as_bytes();
+        let mut idx = 0usize;
+        let mut cur_line = 1u32;
+
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'\n' {
+                cur_line += 1;
+                idx += 1;
+                continue;
+            }
+            // HTML comment `<!-- ... -->`
+            if idx + 4 <= bytes.len() && &bytes[idx..idx + 4] == b"<!--" {
+                let start_line = cur_line;
+                idx += 4;
+                let body_start = idx;
+                let mut body_end = bytes.len();
+                while idx < bytes.len() {
+                    if bytes[idx] == b'\n' {
+                        cur_line += 1;
+                    }
+                    if idx + 3 <= bytes.len() && &bytes[idx..idx + 3] == b"-->" {
+                        body_end = idx;
+                        idx += 3;
+                        break;
+                    }
+                    idx += 1;
+                }
+                let end_line = cur_line;
+                if let Some(body) = text.get(body_start..body_end) {
+                    Self::apply_comment_directive(
+                        body,
+                        start_line,
+                        end_line,
+                        &mut line_rules,
+                        &mut open_all_start,
+                        &mut open_rule_starts,
+                        &mut ranges,
+                    );
+                }
+                continue;
+            }
+            // Single-line JS/TS comment `// ...`
+            if idx + 2 <= bytes.len() && &bytes[idx..idx + 2] == b"//" {
+                let start_line = cur_line;
+                idx += 2;
+                let body_start = idx;
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                if let Some(body) = text.get(body_start..idx) {
+                    Self::apply_comment_directive(
+                        body,
+                        start_line,
+                        start_line,
+                        &mut line_rules,
+                        &mut open_all_start,
+                        &mut open_rule_starts,
+                        &mut ranges,
+                    );
+                }
+                continue;
+            }
+            // Block JS/TS comment `/* ... */`
+            if idx + 2 <= bytes.len() && &bytes[idx..idx + 2] == b"/*" {
+                let start_line = cur_line;
+                idx += 2;
+                let body_start = idx;
+                let mut body_end = bytes.len();
+                while idx < bytes.len() {
+                    if bytes[idx] == b'\n' {
+                        cur_line += 1;
+                    }
+                    if idx + 2 <= bytes.len() && &bytes[idx..idx + 2] == b"*/" {
+                        body_end = idx;
+                        idx += 2;
+                        break;
+                    }
+                    idx += 1;
+                }
+                let end_line = cur_line;
+                if let Some(body) = text.get(body_start..body_end) {
+                    Self::apply_comment_directive(
+                        body,
+                        start_line,
+                        end_line,
+                        &mut line_rules,
+                        &mut open_all_start,
+                        &mut open_rule_starts,
+                        &mut ranges,
+                    );
+                }
+                continue;
+            }
+            idx += 1;
+        }
+
+        let total_lines = cur_line;
+        if let Some(s) = open_all_start {
+            ranges.push((s, total_lines, "*".to_owned()));
+        }
+        for (r, s) in open_rule_starts {
+            ranges.push((s, total_lines, r));
+        }
+
+        Self { line_rules, ranges }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_comment_directive(
+        raw_body: &str,
+        start_line: u32,
+        end_line: u32,
+        line_rules: &mut HashMap<u32, HashSet<String>>,
+        open_all_start: &mut Option<u32>,
+        open_rule_starts: &mut HashMap<String, u32>,
+        ranges: &mut Vec<(u32, u32, String)>,
+    ) {
+        let trimmed = raw_body.trim().trim_start_matches('*').trim();
+        let (kind, rest) = if let Some(r) = trimmed
+            .strip_prefix("eslint-disable-next-line")
+            .or_else(|| trimmed.strip_prefix("ngrs-disable-next-line"))
+        {
+            ("next-line", r)
+        } else if let Some(r) = trimmed
+            .strip_prefix("eslint-disable-line")
+            .or_else(|| trimmed.strip_prefix("ngrs-disable-line"))
+        {
+            ("line", r)
+        } else if let Some(r) = trimmed
+            .strip_prefix("eslint-enable")
+            .or_else(|| trimmed.strip_prefix("ngrs-enable"))
+        {
+            ("enable", r)
+        } else if let Some(r) = trimmed
+            .strip_prefix("eslint-disable")
+            .or_else(|| trimmed.strip_prefix("ngrs-disable"))
+        {
+            ("disable", r)
+        } else {
+            return;
+        };
+
+        // Must be end-of-comment or followed by whitespace/comma/`--`
+        if !rest.is_empty()
+            && !rest.starts_with(char::is_whitespace)
+            && !rest.starts_with(',')
+            && !rest.starts_with("--")
+        {
+            return;
+        }
+
+        let before_reason = rest.split("--").next().unwrap_or("");
+        let parsed_rules: Vec<String> = before_reason
+            .split([',', ' ', '\t', '\r', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_lint_rule_name(s).to_owned())
+            .collect();
+
+        match kind {
+            "next-line" => {
+                let entry = line_rules.entry(end_line + 1).or_default();
+                if parsed_rules.is_empty() {
+                    entry.insert("*".to_owned());
+                } else {
+                    entry.extend(parsed_rules);
+                }
+            }
+            "line" => {
+                let entry = line_rules.entry(start_line).or_default();
+                if parsed_rules.is_empty() {
+                    entry.insert("*".to_owned());
+                } else {
+                    entry.extend(parsed_rules);
+                }
+            }
+            "disable" => {
+                if parsed_rules.is_empty() {
+                    if open_all_start.is_none() {
+                        *open_all_start = Some(start_line);
+                    }
+                } else {
+                    for r in parsed_rules {
+                        open_rule_starts.entry(r).or_insert(start_line);
+                    }
+                }
+            }
+            "enable" => {
+                if parsed_rules.is_empty() {
+                    if let Some(s) = open_all_start.take() {
+                        ranges.push((s, end_line, "*".to_owned()));
+                    }
+                    for (r, s) in open_rule_starts.drain() {
+                        ranges.push((s, end_line, r));
+                    }
+                } else {
+                    for r in parsed_rules {
+                        if let Some(s) = open_rule_starts.remove(&r) {
+                            ranges.push((s, end_line, r));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_suppressed(&self, line: u32, rule: &str) -> bool {
+        let norm = normalize_lint_rule_name(rule);
+        if let Some(set) = self.line_rules.get(&line)
+            && (set.contains("*") || set.contains(norm))
+        {
+            return true;
+        }
+        for (start, end, r) in &self.ranges {
+            if line >= *start && line <= *end && (r == "*" || r == norm) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"//" {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"/*" {
+            i += 2;
+            while i + 2 <= bytes.len() && &bytes[i..i + 2] != b"*/" {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+
+    // Remove trailing commas before `}` or `]` outside strings.
+    let clean_bytes = out.as_bytes();
+    let mut final_out = String::with_capacity(out.len());
+    let mut j = 0usize;
+    in_str = false;
+    esc = false;
+    while j < clean_bytes.len() {
+        let b = clean_bytes[j];
+        if in_str {
+            final_out.push(b as char);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            final_out.push('"');
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < clean_bytes.len() && clean_bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < clean_bytes.len() && matches!(clean_bytes[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        final_out.push(b as char);
+        j += 1;
+    }
+    final_out
+}
+
+fn parse_json_severity(val: &serde_json::Value) -> Option<RuleSeverity> {
+    match val {
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" => Some(RuleSeverity::Off),
+            "warn" | "warning" | "1" => Some(RuleSeverity::Warn),
+            "error" | "2" => Some(RuleSeverity::Error),
+            _ => None,
+        },
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(0) => Some(RuleSeverity::Off),
+            Some(1) => Some(RuleSeverity::Warn),
+            Some(2) => Some(RuleSeverity::Error),
+            _ => None,
+        },
+        serde_json::Value::Array(arr) => arr.first().and_then(parse_json_severity),
+        _ => None,
+    }
+}
+
+fn extract_rules_from_eslint_json_value(
+    val: &serde_json::Value,
+    target: &mut HashMap<String, RuleSeverity>,
+) {
+    if let Some(rules_obj) = val.get("rules").and_then(serde_json::Value::as_object) {
+        for (k, v) in rules_obj {
+            if let Some(sev) = parse_json_severity(v) {
+                let norm = normalize_lint_rule_name(k).to_owned();
+                target.insert(norm.clone(), sev);
+                target.insert(format!("@angular-eslint/{norm}"), sev);
+            }
+        }
+    }
+    if let Some(overrides) = val.get("overrides").and_then(serde_json::Value::as_array) {
+        for item in overrides {
+            extract_rules_from_eslint_json_value(item, target);
+        }
+    }
+}
+
+fn extract_rules_from_eslint_js_text(text: &str, target: &mut HashMap<String, RuleSeverity>) {
+    let stripped = strip_jsonc_comments_and_trailing_commas(text);
+    let marker = "@angular-eslint/";
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = stripped[search_from..].find(marker) {
+        let abs_idx = search_from + rel_idx;
+        let after_prefix = &stripped[abs_idx + marker.len()..];
+        let rule_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'/'))
+            .count();
+        if rule_len == 0 {
+            search_from = abs_idx + marker.len();
+            continue;
+        }
+        let raw_rule = &after_prefix[..rule_len];
+        let mut tail = &after_prefix[rule_len..];
+        // Skip closing quote around key + whitespace + `:`
+        tail = tail.trim_start_matches(['\'', '"', '`']);
+        tail = tail.trim_start();
+        if let Some(after_colon) = tail.strip_prefix(':') {
+            let mut v_str = after_colon.trim_start();
+            if let Some(after_bracket) = v_str.strip_prefix('[') {
+                v_str = after_bracket.trim_start();
+            }
+            let sev = if v_str.starts_with("'off'")
+                || v_str.starts_with("\"off\"")
+                || v_str.starts_with('0')
+            {
+                Some(RuleSeverity::Off)
+            } else if v_str.starts_with("'warn'")
+                || v_str.starts_with("\"warn\"")
+                || v_str.starts_with('1')
+            {
+                Some(RuleSeverity::Warn)
+            } else if v_str.starts_with("'error'")
+                || v_str.starts_with("\"error\"")
+                || v_str.starts_with('2')
+            {
+                Some(RuleSeverity::Error)
+            } else {
+                None
+            };
+            if let Some(s) = sev {
+                let norm = normalize_lint_rule_name(raw_rule).to_owned();
+                target.insert(norm.clone(), s);
+                target.insert(format!("@angular-eslint/{norm}"), s);
+            }
+        }
+        search_from = abs_idx + marker.len() + rule_len;
+    }
+}
+
+/// Discovers `@angular-eslint/*` rule severities from workspace/project ESLint configs
+/// (`package.json#eslintConfig`, `.eslintrc.json`, `.eslintrc`, `eslint.config.{mjs,js,cjs,ts}`).
+pub fn discover_eslint_rule_overrides(
+    workspace_root: &Path,
+    project_dir: Option<&Path>,
+) -> HashMap<String, RuleSeverity> {
+    let mut dirs = vec![workspace_root.to_path_buf()];
+    if let Some(pdir) = project_dir {
+        if let Ok(rel) = pdir.strip_prefix(workspace_root) {
+            let mut cur = workspace_root.to_path_buf();
+            for comp in rel.components() {
+                cur.push(comp);
+                if cur != workspace_root {
+                    dirs.push(cur.clone());
+                }
+            }
+        } else if pdir != workspace_root {
+            dirs.push(pdir.to_path_buf());
+        }
+    }
+
+    let mut discovered = HashMap::new();
+    for dir in dirs {
+        let pkg_json = dir.join("package.json");
+        if pkg_json.is_file()
+            && let Ok(txt) = std::fs::read_to_string(&pkg_json)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+            && let Some(eslint_cfg) = val.get("eslintConfig")
+        {
+            extract_rules_from_eslint_json_value(eslint_cfg, &mut discovered);
+        }
+
+        for json_name in [".eslintrc", ".eslintrc.json"] {
+            let p = dir.join(json_name);
+            if p.is_file()
+                && let Ok(txt) = std::fs::read_to_string(&p)
+            {
+                let clean = strip_jsonc_comments_and_trailing_commas(&txt);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) {
+                    extract_rules_from_eslint_json_value(&val, &mut discovered);
+                }
+            }
+        }
+
+        for js_name in [
+            ".eslintrc.js",
+            ".eslintrc.cjs",
+            "eslint.config.js",
+            "eslint.config.mjs",
+            "eslint.config.cjs",
+            "eslint.config.ts",
+            "eslint.config.mts",
+        ] {
+            let p = dir.join(js_name);
+            if p.is_file()
+                && let Ok(txt) = std::fs::read_to_string(&p)
+            {
+                extract_rules_from_eslint_js_text(&txt, &mut discovered);
+            }
+        }
+    }
+    discovered
 }
 
 pub fn discover_tsconfigs(workspace_root: &Path, explicit: Option<&Path>) -> Vec<PathBuf> {
@@ -182,6 +687,119 @@ pub fn discover_tsconfigs(workspace_root: &Path, explicit: Option<&Path>) -> Vec
     found
 }
 
+fn count_identifier_occurrences(text: &str, ident: &str) -> usize {
+    if ident.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(ident) {
+        let start = from + rel;
+        let end = start + ident.len();
+        let prev_ok = start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric()
+                && bytes[start - 1] != b'_'
+                && bytes[start - 1] != b'$';
+        let next_ok = end >= bytes.len()
+            || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_' && bytes[end] != b'$';
+        if prev_ok && next_ok {
+            count += 1;
+        }
+        from = end;
+    }
+    count
+}
+
+fn collect_unused_es_import_fixes(
+    sf: P<SourceFile>,
+    file_path: &str,
+    doc_text: &str,
+    removed_idents: &HashMap<String, u32>,
+    fixes: &mut Vec<RawByteFix>,
+) {
+    let eligible: HashMap<&str, u32> = removed_idents
+        .iter()
+        .filter(|(name, _)| count_identifier_occurrences(doc_text, name) <= 2)
+        .map(|(k, &line)| (k.as_str(), line))
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+
+    for &stmt in sf.statements().nodes() {
+        if stmt.kind() != Kind::ImportDeclaration {
+            continue;
+        }
+        let imp = stmt.as_import_declaration();
+        let Some(clause_node) = imp.import_clause else {
+            continue;
+        };
+        let clause = clause_node.as_import_clause();
+        if clause.phase_modifier.get() != Kind::Unknown || clause.name.is_some() {
+            continue;
+        }
+        let Some(named) = clause.named_bindings else {
+            continue;
+        };
+        if named.kind() != Kind::NamedImports {
+            continue;
+        }
+
+        let elems = named.as_named_imports().elements.nodes();
+        let mut kept_texts = Vec::new();
+        let mut matched_line: Option<u32> = None;
+        for &spec in elems {
+            let local_name = spec.name().map_or("", |n| n.text());
+            if let Some(&diag_line) = eligible.get(local_name) {
+                matched_line.get_or_insert(diag_line);
+            } else if let (Some(s), Some(e)) =
+                (node_start(spec, Some(sf)), spec.end().source_offset())
+                && let Some(slice) = doc_text.get(s as usize..e as usize)
+            {
+                kept_texts.push(slice.trim());
+            }
+        }
+
+        let Some(diag_line) = matched_line else {
+            continue;
+        };
+
+        if kept_texts.is_empty() {
+            if let (Some(s), Some(e)) = (node_start(stmt, Some(sf)), stmt.end().source_offset()) {
+                let start = s as usize;
+                let mut end = e as usize;
+                let bytes = doc_text.as_bytes();
+                if bytes.get(end) == Some(&b'\r') {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'\n') {
+                    end += 1;
+                }
+                fixes.push(RawByteFix {
+                    file: file_path.to_owned(),
+                    start,
+                    end,
+                    replacement: String::new(),
+                    rule: "@angular-eslint/unused-standalone-imports".to_owned(),
+                    diag_line,
+                });
+            }
+        } else if let (Some(s), Some(e)) =
+            (node_start(named, Some(sf)), named.end().source_offset())
+        {
+            fixes.push(RawByteFix {
+                file: file_path.to_owned(),
+                start: s as usize,
+                end: e as usize,
+                replacement: format!("{{ {} }}", kept_texts.join(", ")),
+                rule: "@angular-eslint/unused-standalone-imports".to_owned(),
+                diag_line,
+            });
+        }
+    }
+}
+
 /// Runs the native Rust Angular linter across the workspace/project.
 pub fn lint_project(opts: &LintOptions) -> LintReport {
     let tsconfigs = discover_tsconfigs(&opts.workspace_root, opts.project_tsconfig.as_deref());
@@ -190,6 +808,7 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
     let mut diagnostics = Vec::new();
     let mut pending_fixes: Vec<RawByteFix> = Vec::new();
     let mut checked_files_set = std::collections::HashSet::new();
+    let mut suppression_cache: HashMap<String, SuppressionMap> = HashMap::new();
 
     for tsconfig in tsconfigs {
         let tsconfig_str = tsconfig.to_string_lossy().replace('\\', "/");
@@ -197,6 +816,15 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
         if !parsed.errors.is_empty() {
             continue;
         }
+
+        // Merge workspace/project ESLint config rules beneath explicit `opts.rule_overrides`.
+        let mut merged_overrides =
+            discover_eslint_rule_overrides(&opts.workspace_root, tsconfig.parent());
+        for (k, v) in &opts.rule_overrides {
+            merged_overrides.insert(k.clone(), *v);
+        }
+        let mut effective_opts = opts.clone();
+        effective_opts.rule_overrides = merged_overrides;
 
         let mut ng_opts = parsed.ng_options.clone();
         ng_opts.enable_template_type_checker = true;
@@ -225,30 +853,173 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
             if !checked_files_set.insert(file_path.clone()) {
                 continue;
             }
+            let sf_text = sf.text();
+            suppression_cache
+                .entry(file_path.clone())
+                .or_insert_with(|| SuppressionMap::from_source(sf_text));
 
-            // 1. Check compiler extended template diagnostics (e.g. NG8113 unused standalone imports)
-            let unused_sev = effective_severity("unused-standalone-imports", &opts.rule_overrides);
-            if unused_sev != RuleSeverity::Off {
-                for ng_diag in compiler.get_diagnostics_for_file_with_mode(&file_path, OptimizeFor::SingleFile) {
-                    if ng_diag.code == -998113 || ng_diag.code == 8113 || ng_diag.category == NgDiagnosticCategory::Warning {
-                        let diag_file = ng_diag
-                            .file
-                            .map(|sf_d| sf_d.file_name().to_owned())
-                            .or_else(|| ng_diag.file_name.clone())
-                            .unwrap_or_else(|| file_path.clone());
-                        let text = std::fs::read_to_string(&diag_file).unwrap_or_else(|_| sf.text().to_owned());
-                        let pos = offset_to_lsp_position(&text, ng_diag.start.unwrap_or(0) as usize);
-                        diagnostics.push(LintDiagnostic {
-                            file: diag_file,
-                            line: pos.0 + 1,
-                            column: pos.1 + 1,
-                            severity: unused_sev,
-                            rule: "@angular-eslint/unused-standalone-imports".to_owned(),
-                            message: ng_diag.message_text.to_string(),
-                            fixable: None,
-                        });
+            // 1. Check compiler extended template diagnostics (NG8113 unused standalone imports + extended warnings)
+            let unused_sev =
+                effective_severity("unused-standalone-imports", &effective_opts.rule_overrides);
+            let mut unused_by_array: BTreeMap<(usize, usize), (tsrs_core::P<tsrs_ast::Node>, HashSet<String>, u32)> =
+                BTreeMap::new();
+            let mut removed_import_idents: HashMap<String, u32> = HashMap::new();
+
+            for ng_diag in
+                compiler.get_diagnostics_for_file_with_mode(&file_path, OptimizeFor::SingleFile)
+            {
+                let is_ng8113 = ng_diag.code == -998113 || ng_diag.code == 8113;
+                if !is_ng8113 && ng_diag.category != NgDiagnosticCategory::Warning {
+                    continue;
+                }
+                if is_ng8113 && unused_sev == RuleSeverity::Off {
+                    continue;
+                }
+
+                let diag_file = ng_diag
+                    .file
+                    .map(|sf_d| sf_d.file_name().to_owned())
+                    .or_else(|| ng_diag.file_name.clone())
+                    .unwrap_or_else(|| file_path.clone());
+                let text = if diag_file == file_path {
+                    sf_text.to_owned()
+                } else {
+                    std::fs::read_to_string(&diag_file).unwrap_or_else(|_| sf_text.to_owned())
+                };
+                let sup = suppression_cache
+                    .entry(diag_file.clone())
+                    .or_insert_with(|| SuppressionMap::from_source(&text));
+
+                let start_off = ng_diag.start.unwrap_or(0) as usize;
+                let pos = offset_to_lsp_position(&text, start_off);
+                let line_1 = pos.0 + 1;
+
+                let (rule_id, sev) = if is_ng8113 {
+                    (
+                        "@angular-eslint/unused-standalone-imports".to_owned(),
+                        unused_sev,
+                    )
+                } else {
+                    let abs_code = ng_diag.code.unsigned_abs() % 10000;
+                    let mapped = match abs_code {
+                        8101 => "template/banana-in-box".to_owned(),
+                        8102 => "template/no-nullish-coalescing-not-nullable".to_owned(),
+                        8107 => "template/no-optional-chain-not-nullable".to_owned(),
+                        other => format!("angular-compiler/NG{other}"),
+                    };
+                    let s = effective_severity(&mapped, &effective_opts.rule_overrides);
+                    if s == RuleSeverity::Off {
+                        continue;
+                    }
+                    (
+                        if mapped.starts_with("template/") {
+                            format!("@angular-eslint/{mapped}")
+                        } else {
+                            mapped
+                        },
+                        s,
+                    )
+                };
+
+                if sup.is_suppressed(line_1, &rule_id) {
+                    continue;
+                }
+
+                let mut fixable = None;
+                if is_ng8113
+                    && diag_file == file_path
+                    && let Some(target_node) = find_tightest_node(sf, start_off as u32)
+                {
+                    if is_array_literal_expression(target_node) {
+                        if let (Some(arr_s), Some(arr_e)) = (
+                            node_start(target_node, Some(sf)),
+                            target_node.end().source_offset(),
+                        ) {
+                            fixable = Some(true);
+                            if effective_opts.fix {
+                                let entry = unused_by_array
+                                    .entry((arr_s as usize, arr_e as usize))
+                                    .or_insert_with(|| (target_node, HashSet::new(), line_1));
+                                for &el in target_node.as_array_literal_expression().elements.nodes()
+                                {
+                                    if is_identifier(el)
+                                        && let Some(el_s) = node_start(el, Some(sf))
+                                    {
+                                        let el_line =
+                                            offset_to_lsp_position(sf_text, el_s as usize).0 + 1;
+                                        if !sup.is_suppressed(el_line, &rule_id) {
+                                            let ident = el.text().to_owned();
+                                            removed_import_idents
+                                                .entry(ident.clone())
+                                                .or_insert(el_line);
+                                            entry.1.insert(ident);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if is_identifier(target_node)
+                        && let Some(parent) = target_node.parent()
+                        && is_array_literal_expression(parent)
+                        && let (Some(arr_s), Some(arr_e)) =
+                            (node_start(parent, Some(sf)), parent.end().source_offset())
+                    {
+                        fixable = Some(true);
+                        if effective_opts.fix {
+                            let ident = target_node.text().to_owned();
+                            removed_import_idents.entry(ident.clone()).or_insert(line_1);
+                            unused_by_array
+                                .entry((arr_s as usize, arr_e as usize))
+                                .or_insert_with(|| (parent, HashSet::new(), line_1))
+                                .1
+                                .insert(ident);
+                        }
                     }
                 }
+
+                diagnostics.push(LintDiagnostic {
+                    file: diag_file,
+                    line: line_1,
+                    column: pos.1 + 1,
+                    severity: sev,
+                    rule: rule_id,
+                    message: ng_diag.message_text.to_string(),
+                    fixable,
+                });
+            }
+
+            if effective_opts.fix && !unused_by_array.is_empty() {
+                for ((arr_s, arr_e), (arr_node, drop_names, first_line)) in unused_by_array {
+                    if drop_names.is_empty() {
+                        continue;
+                    }
+                    let elems = arr_node.as_array_literal_expression().elements.nodes();
+                    let kept: Vec<&str> = elems
+                        .iter()
+                        .copied()
+                        .filter(|&el| !(is_identifier(el) && drop_names.contains(el.text())))
+                        .filter_map(|el| {
+                            let s = node_start(el, Some(sf))? as usize;
+                            let e = el.end().source_offset()? as usize;
+                            sf_text.get(s..e).map(str::trim)
+                        })
+                        .collect();
+                    pending_fixes.push(RawByteFix {
+                        file: file_path.clone(),
+                        start: arr_s,
+                        end: arr_e,
+                        replacement: format!("[{}]", kept.join(", ")),
+                        rule: "@angular-eslint/unused-standalone-imports".to_owned(),
+                        diag_line: first_line,
+                    });
+                }
+                collect_unused_es_import_fixes(
+                    sf,
+                    &file_path,
+                    sf_text,
+                    &removed_import_idents,
+                    &mut pending_fixes,
+                );
             }
 
             // 2. Check TypeScript classes & templates
@@ -257,14 +1028,31 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
                     &mut compiler,
                     sf,
                     &cls,
-                    opts,
+                    &effective_opts,
                     &mut diagnostics,
                     &mut pending_fixes,
                     &mut checked_files_set,
+                    &mut suppression_cache,
                 );
             }
         }
     }
+
+    // Filter diagnostics & fixes through inline `eslint-disable` / `ngrs-disable` comments.
+    diagnostics.retain(|d| {
+        let sup = suppression_cache.entry(d.file.clone()).or_insert_with(|| {
+            let txt = std::fs::read_to_string(&d.file).unwrap_or_default();
+            SuppressionMap::from_source(&txt)
+        });
+        !sup.is_suppressed(d.line, &d.rule)
+    });
+    pending_fixes.retain(|f| {
+        let sup = suppression_cache.entry(f.file.clone()).or_insert_with(|| {
+            let txt = std::fs::read_to_string(&f.file).unwrap_or_default();
+            SuppressionMap::from_source(&txt)
+        });
+        !sup.is_suppressed(f.diag_line, &f.rule)
+    });
 
     let mut fixed_files = Vec::new();
     if opts.fix && !pending_fixes.is_empty() {
@@ -302,6 +1090,7 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lint_class_and_template(
     compiler: &mut NgCompiler,
     sf: P<SourceFile>,
@@ -310,6 +1099,7 @@ fn lint_class_and_template(
     diagnostics: &mut Vec<LintDiagnostic>,
     fixes: &mut Vec<RawByteFix>,
     checked_files: &mut std::collections::HashSet<String>,
+    suppression_cache: &mut HashMap<String, SuppressionMap>,
 ) {
     let reflector = TypeScriptReflectionHost::syntactic();
     let file_path = sf.file_name().to_owned();
@@ -355,6 +1145,7 @@ fn lint_class_and_template(
         if !has_on_push {
             let off = node_start(cls.node, Some(sf)).unwrap_or(0) as usize;
             let pos = offset_to_lsp_position(src, off);
+            let diag_line = pos.0 + 1;
             let can_autofix = !has_cd_prop;
             if opts.fix
                 && can_autofix
@@ -376,6 +1167,8 @@ fn lint_class_and_template(
                     start: close_brace,
                     end: close_brace,
                     replacement: insert_txt.to_owned(),
+                    rule: "@angular-eslint/prefer-on-push-component-change-detection".to_owned(),
+                    diag_line,
                 });
                 if let Some((is, ie, itxt)) =
                     ensure_core_named_import(sf, &["ChangeDetectionStrategy"])
@@ -385,6 +1178,8 @@ fn lint_class_and_template(
                         start: is,
                         end: ie,
                         replacement: itxt,
+                        rule: "@angular-eslint/prefer-on-push-component-change-detection".to_owned(),
+                        diag_line,
                     });
                 }
             }
@@ -486,12 +1281,15 @@ fn lint_class_and_template(
                         .trim();
                     if body_inner.is_empty() {
                         let pos = offset_to_lsp_position(src, m_start);
+                        let diag_line = pos.0 + 1;
                         if opts.fix && m_end > m_start {
                             fixes.push(RawByteFix {
                                 file: file_path.clone(),
                                 start: m_start,
                                 end: m_end,
                                 replacement: String::new(),
+                                rule: "@angular-eslint/no-empty-lifecycle-method".to_owned(),
+                                diag_line,
                             });
                         }
                         diagnostics.push(LintDiagnostic {
@@ -580,6 +1378,9 @@ fn lint_class_and_template(
         let Ok(txt) = std::fs::read_to_string(&path_str) else {
             return;
         };
+        suppression_cache
+            .entry(path_str.clone())
+            .or_insert_with(|| SuppressionMap::from_source(&txt));
         (path_str, txt)
     } else {
         (file_path.clone(), src.to_owned())
@@ -727,6 +1528,7 @@ fn check_element_rules(
             && tpl_text.as_bytes().get(start_end - 1) == Some(&b'>')
         {
             let pos = offset_to_lsp_position(tpl_text, el.start_source_span.start.offset);
+            let diag_line = pos.0 + 1;
             if opts.fix {
                 let need_space = tpl_text
                     .as_bytes()
@@ -738,6 +1540,8 @@ fn check_element_rules(
                     start: start_end - 1,
                     end: close_end,
                     replacement: rep.to_owned(),
+                    rule: "@angular-eslint/template/prefer-self-closing-tags".to_owned(),
+                    diag_line,
                 });
             }
             diagnostics.push(LintDiagnostic {
@@ -1106,4 +1910,93 @@ pub fn run_lint_cli(
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppression_map_handles_ts_and_html_eslint_disable_directives() {
+        let ts_src = "\
+/* eslint-disable prefer-standalone */
+@Component({ standalone: false, template: '' })
+export class A {}
+/* eslint-enable prefer-standalone */
+// eslint-disable-next-line @angular-eslint/no-output-native -- legacy API
+@Output() click = new EventEmitter();
+@Output() focus = new EventEmitter(); // eslint-disable-line no-output-native
+";
+        let sup = SuppressionMap::from_source(ts_src);
+        assert!(sup.is_suppressed(2, "@angular-eslint/prefer-standalone"));
+        assert!(!sup.is_suppressed(5, "@angular-eslint/prefer-standalone"));
+        assert!(sup.is_suppressed(6, "@angular-eslint/no-output-native"));
+        assert!(!sup.is_suppressed(6, "@angular-eslint/prefer-on-push-component-change-detection"));
+        assert!(sup.is_suppressed(7, "@angular-eslint/no-output-native"));
+
+        let html_src = "\
+<!-- eslint-disable-next-line @angular-eslint/template/alt-text -->
+<img src=\"/ok.png\">
+<img src=\"/flagged.png\">
+";
+        let html_sup = SuppressionMap::from_source(html_src);
+        assert!(html_sup.is_suppressed(2, "@angular-eslint/template/alt-text"));
+        assert!(!html_sup.is_suppressed(3, "@angular-eslint/template/alt-text"));
+    }
+
+    #[test]
+    fn eslint_config_discovery_parses_eslintrc_jsonc_and_flat_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "ngrs_eslint_cfg_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let sub = dir.join("apps/web");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        std::fs::write(
+            dir.join(".eslintrc.json"),
+            r#"{
+              // Workspace root ESLint config with JSONC comments & trailing commas
+              "overrides": [
+                {
+                  "files": ["*.ts"],
+                  "rules": {
+                    "@angular-eslint/prefer-standalone": "off",
+                    "@angular-eslint/prefer-on-push-component-change-detection": ["error", {}],
+                  }
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            sub.join("eslint.config.mjs"),
+            r#"export default [
+              {
+                rules: {
+                  '@angular-eslint/template/alt-text': 0,
+                  '@angular-eslint/no-unused-standalone-imports': ['error'],
+                },
+              },
+            ];"#,
+        )
+        .unwrap();
+
+        let rules = discover_eslint_rule_overrides(&dir, Some(&sub));
+        assert_eq!(effective_severity("prefer-standalone", &rules), RuleSeverity::Off);
+        assert_eq!(
+            effective_severity("prefer-on-push-component-change-detection", &rules),
+            RuleSeverity::Error
+        );
+        assert_eq!(effective_severity("template/alt-text", &rules), RuleSeverity::Off);
+        assert_eq!(
+            effective_severity("unused-standalone-imports", &rules),
+            RuleSeverity::Error
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -5,6 +5,11 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatEsbuildDiagnostics, prepareBundlerTsconfig } from '@ngrs/vite';
+import {
+  applyWorkspacePostCss,
+  hasWorkspacePostCss,
+  shouldProcessCssWithPostCss,
+} from '@ngrs/compiler/shared/postcss.mjs';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { checkBudgets } from '../../budgets.mjs';
 import { applyI18nLocalizeBuilds } from '../../i18n-localize.mjs';
@@ -517,11 +522,20 @@ export async function compileGlobalStyleBundle(
   const loadedFiles = styleContext?.loadedFiles ?? null;
   const localLoadedFiles = loadedFiles ?? new Set();
   const entryDirs = styleContext?.entryDirs ?? null;
+  const workspaceUsesPostCss = hasWorkspacePostCss(
+    appOptions.projectRoot,
+    appOptions.workspaceRoot,
+  );
+  let primaryAbsStyleFile = path.join(
+    appOptions.projectRoot || appOptions.workspaceRoot,
+    `${bundle.name}.css`,
+  );
 
   // Fast 100% Native Rust global stylesheet bundler (`@use`, `@forward`, recursive `.css` `@import`,
   // relative `url(...)` rebasing, and compression) when no custom JS Sass callbacks are registered!
   if (!hasJsSassCallbacks && typeof nativeBundleGlobalStyle === 'function') {
-    for (const rawFile of bundle.files) {
+    for (let i = 0; i < bundle.files.length; i++) {
+      const rawFile = bundle.files[i];
       const absFile = resolvePolyfillImportSpecifier(
         rawFile,
         appOptions.workspaceRoot,
@@ -530,6 +544,7 @@ export async function compileGlobalStyleBundle(
       if (!fs.existsSync(absFile)) {
         throw new Error(`Global stylesheet "${rawFile}" could not be found at "${absFile}".`);
       }
+      if (i === 0) primaryAbsStyleFile = absFile;
       entryDirs?.push(path.dirname(absFile));
       localLoadedFiles.add(absFile);
     }
@@ -560,7 +575,8 @@ export async function compileGlobalStyleBundle(
         projectRoot: appOptions.projectRoot,
         projectSourceRoot: appOptions.projectSourceRoot,
         includePaths: mergedIncludePaths,
-        minify: Boolean(appOptions.optimization?.styles?.minify),
+        // Defer minification until after PostCSS/Tailwind runs when configured!
+        minify: workspaceUsesPostCss ? false : Boolean(appOptions.optimization?.styles?.minify),
         removeSpecialComments: Boolean(
           appOptions.optimization?.styles?.removeSpecialComments ?? true,
         ),
@@ -601,6 +617,13 @@ export async function compileGlobalStyleBundle(
         }
       }
       let finalCss = nativeRes.css;
+      if (workspaceUsesPostCss && finalCss.trim().length > 0) {
+        finalCss = await applyWorkspacePostCss(finalCss, primaryAbsStyleFile, {
+          projectRoot: appOptions.projectRoot,
+          workspaceRoot: appOptions.workspaceRoot,
+          loadedFiles: localLoadedFiles,
+        });
+      }
       if (appOptions.optimization?.styles?.minify && finalCss.trim().length > 0) {
         try {
           const lcss = loadLightningCss();
@@ -611,6 +634,8 @@ export async function compileGlobalStyleBundle(
               minify: true,
             });
             finalCss = Buffer.from(out.code).toString('utf8');
+          } else if (workspaceUsesPostCss && typeof nativeCompileSassString === 'function') {
+            finalCss = nativeCompileSassString(finalCss, null, true, false);
           }
         } catch {
           // Keep native Rust minified CSS
@@ -921,6 +946,14 @@ export async function compileGlobalStyleBundle(
   }
 
   let css = parts.join('\n');
+  if (workspaceUsesPostCss && css.trim().length > 0) {
+    css = await applyWorkspacePostCss(css, primaryAbsStyleFile, {
+      projectRoot: appOptions.projectRoot,
+      workspaceRoot: appOptions.workspaceRoot,
+      loadedFiles: localLoadedFiles,
+    });
+    allInputsAlreadyMinified = false;
+  }
   if (appOptions.optimization.styles.minify && !allInputsAlreadyMinified && css.trim().length > 0) {
     try {
       const lcss = loadLightningCss();
@@ -1394,6 +1427,39 @@ async function executeDirectRolldownBrowserBuild({
       opened.rebuild(sassOverrides.map((o) => o.path));
     }
     if (timingEnabled) tFallbackDone = performance.now();
+  }
+
+  // Apply PostCSS / Tailwind v3 & v4 to component stylesheets when configured in the workspace
+  if (hasWorkspacePostCss(appOptions.projectRoot, appOptions.workspaceRoot)) {
+    const postCssOverrides = [];
+    for (const rawRes of opened.getAllResources?.() || []) {
+      if (!/\.(?:css|scss|sass)$/i.test(rawRes)) continue;
+      const absRes = path.resolve(appOptions.workspaceRoot, rawRes);
+      if (!fs.existsSync(absRes)) continue;
+      const baseCss = /\.(?:scss|sass)$/i.test(absRes)
+        ? opened.getCompiledStyleCss?.(absRes) ?? fs.readFileSync(absRes, 'utf8')
+        : fs.readFileSync(absRes, 'utf8');
+      if (
+        !shouldProcessCssWithPostCss(
+          baseCss,
+          appOptions.projectRoot,
+          appOptions.workspaceRoot,
+        )
+      ) {
+        continue;
+      }
+      const processed = await applyWorkspacePostCss(baseCss, absRes, {
+        projectRoot: appOptions.projectRoot,
+        workspaceRoot: appOptions.workspaceRoot,
+      });
+      if (processed !== baseCss) {
+        postCssOverrides.push({ path: absRes, content: processed });
+      }
+    }
+    if (postCssOverrides.length > 0) {
+      opened.setResourceOverrides(postCssOverrides);
+      opened.rebuild(postCssOverrides.map((o) => o.path));
+    }
   }
 
   if (hasComponentStyleBudget) {

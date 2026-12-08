@@ -11,7 +11,7 @@
 //!   into `Program` are immediately available for auto-import completions, CodeFixes, and
 //!   `workspace/symbol`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -75,6 +75,15 @@ pub struct DirectiveSymbol {
     pub models: Vec<MemberInfo>,
 }
 
+const DEFAULT_MAX_ACTIVE_LSP_PROJECTS: usize = 4;
+
+fn configured_max_active_lsp_projects() -> usize {
+    std::env::var("NGRS_LSP_MAX_PROJECTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_ACTIVE_LSP_PROJECTS)
+}
+
 /// Configuration tunable via LSP `initializationOptions` or `workspace/didChangeConfiguration`.
 #[derive(Debug, Clone)]
 pub struct LspPluginConfig {
@@ -82,6 +91,9 @@ pub struct LspPluginConfig {
     pub suppress_diagnostic_codes: Vec<i32>,
     pub enable_inlay_hints: bool,
     pub enable_code_lens: bool,
+    /// Maximum number of inactive sub-project `NgCompiler` instances retained in RAM simultaneously.
+    /// Sub-projects that currently have open editor documents in `OverlayFileSystem` are never evicted.
+    pub max_active_projects: usize,
 }
 
 impl Default for LspPluginConfig {
@@ -91,6 +103,7 @@ impl Default for LspPluginConfig {
             suppress_diagnostic_codes: Vec::new(),
             enable_inlay_hints: true,
             enable_code_lens: true,
+            max_active_projects: configured_max_active_lsp_projects(),
         }
     }
 }
@@ -100,6 +113,7 @@ struct ProjectCompilerSession {
     root_files: Vec<String>,
     options: NgCompilerOptions,
     last_diagnostics: HashMap<String, Vec<NgDiagnostic>>,
+    last_access_tick: u64,
 }
 
 pub struct LspWorkspaceSession {
@@ -107,6 +121,7 @@ pub struct LspWorkspaceSession {
     pub workspace_root: Option<PathBuf>,
     pub config: RwLock<LspPluginConfig>,
     projects: RefCell<HashMap<String, ProjectCompilerSession>>,
+    access_tick: Cell<u64>,
     /// Universal cache of exported Angular symbols from all `node_modules` packages + `tsconfig.paths`.
     external_package_cache: RwLock<Option<Vec<DirectiveSymbol>>>,
 }
@@ -120,7 +135,67 @@ impl LspWorkspaceSession {
             workspace_root: None,
             config: RwLock::new(LspPluginConfig::default()),
             projects: RefCell::new(HashMap::new()),
+            access_tick: Cell::new(0),
             external_package_cache: RwLock::new(None),
+        }
+    }
+
+    fn next_access_tick(&self) -> u64 {
+        let next = self.access_tick.get().saturating_add(1);
+        self.access_tick.set(next);
+        next
+    }
+
+    pub fn active_project_count(&self) -> usize {
+        self.projects.borrow().len()
+    }
+
+    /// Evicts least-recently-used sub-project `NgCompiler` sessions that have zero open documents
+    /// in `OverlayFileSystem` when loaded project count exceeds `max_active_projects`.
+    pub fn prune_inactive_projects(&self) {
+        self.evict_inactive_projects_with_protected(None);
+    }
+
+    fn evict_inactive_projects_with_protected(&self, protected_tsconfig: Option<&str>) {
+        let max_active = self
+            .config
+            .read()
+            .map_or(DEFAULT_MAX_ACTIVE_LSP_PROJECTS, |c| c.max_active_projects);
+        if max_active == 0 {
+            return;
+        }
+        let current_len = self.projects.borrow().len();
+        if current_len <= max_active {
+            return;
+        }
+
+        let mut pinned_tsconfigs = FxHashSet::default();
+        if let Some(p) = protected_tsconfig {
+            pinned_tsconfigs.insert(p.to_owned());
+        }
+        for open_path in self.fs.open_overlay_paths() {
+            if let Some(ts) = self.find_nearest_tsconfig(&open_path) {
+                pinned_tsconfigs.insert(normalize_key(&ts.to_string_lossy()));
+            }
+        }
+
+        let mut projects = self.projects.borrow_mut();
+        if projects.len() <= max_active {
+            return;
+        }
+
+        let mut evictable: Vec<(String, u64)> = projects
+            .iter()
+            .filter(|(k, _)| !pinned_tsconfigs.contains(*k))
+            .map(|(k, v)| (k.clone(), v.last_access_tick))
+            .collect();
+        evictable.sort_by_key(|(_, tick)| *tick);
+
+        for (tsconfig_key, _) in evictable {
+            if projects.len() <= max_active {
+                break;
+            }
+            projects.remove(&tsconfig_key);
         }
     }
 
@@ -161,7 +236,14 @@ impl LspWorkspaceSession {
                     .filter_map(|v| v.as_i64().map(|n| n as i32))
                     .collect();
             }
+            if let Some(max_proj) = lsp_obj
+                .get("maxActiveProjects")
+                .and_then(serde_json::Value::as_u64)
+            {
+                cfg.max_active_projects = max_proj as usize;
+            }
         }
+        self.prune_inactive_projects();
     }
 
     pub fn find_nearest_tsconfig(&self, file_path: &str) -> Option<PathBuf> {
@@ -216,6 +298,7 @@ impl LspWorkspaceSession {
             root_files: parsed.root_names,
             options,
             last_diagnostics: HashMap::new(),
+            last_access_tick: self.next_access_tick(),
         })
     }
 
@@ -229,8 +312,10 @@ impl LspWorkspaceSession {
         let tsconfig_str = normalize_key(&tsconfig_path.to_string_lossy());
         let norm_file = normalize_key(abs_file);
 
+        let mut created_new_project = false;
         let mut projects = self.projects.borrow_mut();
         if let Some(proj) = projects.get_mut(&tsconfig_str) {
+            proj.last_access_tick = self.next_access_tick();
             if is_typescript_file(&norm_file) {
                 // Re-read root_names in case a new `.ts` file was added to a globbed tsconfig
                 let fs_dyn: Arc<dyn FileSystem> = self.fs.clone();
@@ -281,31 +366,39 @@ impl LspWorkspaceSession {
             match self.create_fresh_project_session(&tsconfig_str) {
                 Ok(proj) => {
                     projects.insert(tsconfig_str.clone(), proj);
+                    created_new_project = true;
                 }
                 Err(errs) => return errs,
             }
         }
 
-        let Some(proj) = projects.get_mut(&tsconfig_str) else {
-            return Vec::new();
+        let diags = {
+            let Some(proj) = projects.get_mut(&tsconfig_str) else {
+                return Vec::new();
+            };
+
+            let mut diags = collect_diagnostics_for_active_file(&mut proj.compiler, &norm_file);
+
+            // Append `@deprecated` suggestion diagnostics (`NgDiagnosticCategory::Suggestion`)
+            diags.extend(collect_deprecated_template_diagnostics(
+                &mut proj.compiler,
+                &norm_file,
+            ));
+
+            if let Ok(cfg) = self.config.read()
+                && !cfg.suppress_diagnostic_codes.is_empty()
+            {
+                diags.retain(|d| !cfg.suppress_diagnostic_codes.contains(&d.code));
+            }
+
+            proj.last_diagnostics
+                .insert(norm_file, diags.clone());
+            diags
         };
-
-        let mut diags = collect_diagnostics_for_active_file(&mut proj.compiler, &norm_file);
-
-        // Append `@deprecated` suggestion diagnostics (`NgDiagnosticCategory::Suggestion`)
-        diags.extend(collect_deprecated_template_diagnostics(
-            &mut proj.compiler,
-            &norm_file,
-        ));
-
-        if let Ok(cfg) = self.config.read()
-            && !cfg.suppress_diagnostic_codes.is_empty()
-        {
-            diags.retain(|d| !cfg.suppress_diagnostic_codes.contains(&d.code));
+        drop(projects);
+        if created_new_project {
+            self.evict_inactive_projects_with_protected(Some(&tsconfig_str));
         }
-
-        proj.last_diagnostics
-            .insert(norm_file, diags.clone());
         diags
     }
 
@@ -330,14 +423,23 @@ impl LspWorkspaceSession {
     ) -> Option<R> {
         let tsconfig_path = self.find_nearest_tsconfig(abs_file)?;
         let tsconfig_str = normalize_key(&tsconfig_path.to_string_lossy());
-        let mut projects = self.projects.borrow_mut();
-        if !projects.contains_key(&tsconfig_str)
-            && let Ok(proj) = self.create_fresh_project_session(&tsconfig_str)
-        {
-            projects.insert(tsconfig_str.clone(), proj);
+        let mut created_new = false;
+        let out = {
+            let mut projects = self.projects.borrow_mut();
+            if !projects.contains_key(&tsconfig_str)
+                && let Ok(proj) = self.create_fresh_project_session(&tsconfig_str)
+            {
+                projects.insert(tsconfig_str.clone(), proj);
+                created_new = true;
+            }
+            let proj = projects.get_mut(&tsconfig_str)?;
+            proj.last_access_tick = self.next_access_tick();
+            Some(f(&mut proj.compiler))
+        };
+        if created_new {
+            self.evict_inactive_projects_with_protected(Some(&tsconfig_str));
         }
-        let proj = projects.get_mut(&tsconfig_str)?;
-        Some(f(&mut proj.compiler))
+        out
     }
 
     pub fn find_companion_ts_for_html(&self, html_path: &str) -> Option<String> {

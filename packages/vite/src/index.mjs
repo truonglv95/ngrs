@@ -2804,7 +2804,7 @@ export function angularCompilerPlugin(options = {}) {
           : {}),
         ...(options.fast ? { fast: true } : {}),
         oneShot: oneShotExec && !isTestMode,
-        trackResources: !oneShotExec || isTestMode || needCollectedComponentStyles || hasCustomJsSass,
+        trackResources: !oneShotExec || needCollectedComponentStyles || hasCustomJsSass,
         inlineStyleLanguage: options.inlineStyleLanguage,
         styleIncludePaths: includePaths,
         disableNativeExternalSass: hasCustomJsSass,
@@ -2831,7 +2831,7 @@ export function angularCompilerPlugin(options = {}) {
       pendingPrewarmedCompilerPromise = null;
       const openPromise =
         prewarmed ??
-        (!isTestMode && typeof NgrsProgram.openAsync === 'function'
+        (typeof NgrsProgram.openAsync === 'function'
           ? NgrsProgram.openAsync(tsconfigPath, programOptions)
           : Promise.resolve().then(() => NgrsProgram.open(tsconfigPath, programOptions)));
 
@@ -3659,7 +3659,7 @@ export function angularLinkerPlugin(options = {}) {
   /** @type {Array<{ key: string, entry: { code: string, sourceMap: string | null }, sourceMapping: boolean }>} */
   let pendingLinkerCacheWrites = [];
   let linkedJsRealDirs = [];
-  const linkerJitMode = options.jit ?? false;
+  const linkerJitMode = options.linkerJitMode ?? options.jit ?? Boolean(options.test);
   const unknownDeclarationVersionHandling =
     options.unknownDeclarationVersionHandling ?? 'error';
 
