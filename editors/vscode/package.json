@@ -2,7 +2,7 @@
   "name": "ngrs-angular-vscode",
   "displayName": "ngrs — Rust Angular Language Service",
   "description": "100% Rust Angular Language Server (1:1 parity with @angular/language-service) powered by ngrs_ngtsc: TCB type-checking, completions, auto-imports, hover, typeDefinition, signature help, symbol-exact rename, all 5 CodeFixes, Signal refactorings, typed inlay hints, CodeLens & Typecheck Block viewer.",
-  "version": "0.3.25",
+  "version": "0.3.26",
   "publisher": "ngrs",
   "license": "MIT",
   "type": "module",
@@ -40,6 +40,11 @@
       {
         "command": "ngrs.goToTemplateForComponent",
         "title": "Go to Template",
+        "category": "Angular (ngrs)"
+      },
+      {
+        "command": "ngrs.formatTemplate",
+        "title": "Format Angular Template",
         "category": "Angular (ngrs)"
       },
       {
@@ -111,6 +116,21 @@
           "type": "boolean",
           "default": true,
           "description": "Show 'Used as templateUrl in ...' CodeLens at the top of Angular `.html` templates."
+        },
+        "ngrs.lsp.lint": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable real-time native Rust Angular linting & Quick Fixes (`@angular-eslint` & A11y rules) inside the editor."
+        },
+        "ngrs.lsp.lintRules": {
+          "type": "object",
+          "default": {},
+          "description": "Per-rule severity overrides (`\"off\" | \"warn\" | \"error\"`) for real-time `ngrs-lint` diagnostics."
+        },
+        "ngrs.lsp.format": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable native Rust Angular HTML & Control-Flow (`@if`/`@for`/`@switch`/`@defer`) document formatting."
         },
         "ngrs.lsp.suppressDiagnosticCodes": {
           "type": "array",

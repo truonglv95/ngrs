@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod compiler;
+mod emit_postprocess;
 pub mod feature_detection;
 pub mod host;
 pub mod options;

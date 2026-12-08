@@ -698,6 +698,7 @@ pub struct ParallelAnalysisContext<'a> {
 /// thread to run `compile_component_from_metadata` and assemble final [`CompileResult`]s on the fly
 /// without retaining all `R3CompiledExpression` and `ɵsetClassMetadata` Output ASTs in memory
 /// simultaneously.
+#[allow(clippy::large_enum_variant)]
 pub enum StreamingComponentShell {
     Eager {
         fac: CompileResult,

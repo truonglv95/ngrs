@@ -73,14 +73,22 @@ pub struct LintReport {
     pub checked_files: usize,
 }
 
-#[derive(Debug, Clone)]
-struct RawByteFix {
-    file: String,
-    start: usize,
-    end: usize,
-    replacement: String,
-    rule: String,
-    diag_line: u32,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintTextEdit {
+    pub file: String,
+    pub start: usize,
+    pub end: usize,
+    pub replacement: String,
+    pub rule: String,
+    pub diag_line: u32,
+}
+
+type RawByteFix = LintTextEdit;
+
+#[derive(Debug, Clone, Default)]
+pub struct LspLintOutcome {
+    pub diagnostics: Vec<LintDiagnostic>,
+    pub fixes: Vec<LintTextEdit>,
 }
 
 const NATIVE_DOM_EVENTS: &[&str] = &[
@@ -901,7 +909,7 @@ pub fn lint_project(opts: &LintOptions) -> LintReport {
             file_bundles
                 .par_iter()
                 .map(|bundle| {
-                    let _id_guard = tsrs_ast::use_id_blocks();
+                    tsrs_ast::use_id_blocks();
                     lint_single_file_bundle(bundle, &effective_opts)
                 })
                 .collect()
@@ -1163,6 +1171,7 @@ fn lint_single_file_bundle(bundle: &FileLintBundle, effective_opts: &LintOptions
             sf,
             cls,
             effective_opts,
+            None,
             &mut diagnostics,
             &mut pending_fixes,
             &mut extra_checked_files,
@@ -1178,12 +1187,130 @@ fn lint_single_file_bundle(bundle: &FileLintBundle, effective_opts: &LintOptions
     }
 }
 
+/// Runs `@ngrs/lint` TypeScript & HTML Accessibility/Best-Practice rules in-memory against an
+/// active [`NgCompiler`] + `OverlayFileSystem` buffer for real-time LSP diagnostics and Quick Fixes.
+pub fn lint_compiler_for_lsp(
+    compiler: &mut NgCompiler,
+    read_text: &dyn Fn(&str) -> Option<String>,
+    workspace_root: Option<&Path>,
+    tsconfig_path: &Path,
+    owner_ts_file: &str,
+    rule_overrides: &HashMap<String, RuleSeverity>,
+) -> LspLintOutcome {
+    let norm_owner = owner_ts_file.replace('\\', "/");
+    if norm_owner.contains("/node_modules/")
+        || norm_owner.ends_with(".spec.ts")
+        || norm_owner.ends_with(".test.ts")
+    {
+        return LspLintOutcome::default();
+    }
+
+    let prog = compiler.get_current_program();
+    let Some(sf) = prog
+        .get_source_file(&norm_owner)
+        .or_else(|| prog.get_source_file(owner_ts_file))
+    else {
+        return LspLintOutcome::default();
+    };
+
+    let ws_root = workspace_root
+        .map(Path::to_path_buf)
+        .or_else(|| tsconfig_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut merged_overrides = discover_eslint_rule_overrides(&ws_root, tsconfig_path.parent());
+    for (k, v) in rule_overrides {
+        merged_overrides.insert(k.clone(), *v);
+    }
+
+    let opts = LintOptions {
+        workspace_root: ws_root,
+        project_tsconfig: Some(tsconfig_path.to_path_buf()),
+        fix: true,
+        max_warnings: None,
+        format: "json".to_owned(),
+        rule_overrides: merged_overrides,
+    };
+
+    let raw_classes = collect_classes_in_sf(sf);
+    let mut classes = Vec::with_capacity(raw_classes.len());
+    for cls in raw_classes {
+        let preloaded_tpl = if matches!(
+            compiler.get_meta(&cls),
+            Some(CompiledClassMetadata::Directive(_))
+        ) {
+            compiler
+                .get_directive_resources(&cls)
+                .and_then(|res| res.template)
+                .and_then(|tpl_decl| {
+                    let ext_path = if is_external_resource(&tpl_decl) {
+                        Some(tpl_decl.path.as_ref()?.as_str().to_owned())
+                    } else {
+                        None
+                    };
+                    let nodes = compiler
+                        .get_template_type_checker()
+                        .get_template(&cls, OptimizeFor::SingleFile)?;
+                    Some((ext_path, nodes))
+                })
+        } else {
+            None
+        };
+        classes.push((cls, preloaded_tpl));
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut fixes = Vec::new();
+    let mut checked_files = HashSet::new();
+    let mut suppression_cache: HashMap<String, SuppressionMap> = HashMap::new();
+    suppression_cache.insert(
+        sf.file_name().to_owned(),
+        SuppressionMap::from_source(sf.text()),
+    );
+
+    for (cls, preloaded_tpl) in &classes {
+        lint_class_and_template(
+            preloaded_tpl.as_ref(),
+            sf,
+            cls,
+            &opts,
+            Some(read_text),
+            &mut diagnostics,
+            &mut fixes,
+            &mut checked_files,
+            &mut suppression_cache,
+        );
+    }
+
+    diagnostics.retain(|d| {
+        let sup = suppression_cache.entry(d.file.clone()).or_insert_with(|| {
+            let txt = read_text(&d.file)
+                .or_else(|| std::fs::read_to_string(&d.file).ok())
+                .unwrap_or_default();
+            SuppressionMap::from_source(&txt)
+        });
+        !sup.is_suppressed(d.line, &d.rule)
+    });
+    fixes.retain(|f| {
+        let sup = suppression_cache.entry(f.file.clone()).or_insert_with(|| {
+            let txt = read_text(&f.file)
+                .or_else(|| std::fs::read_to_string(&f.file).ok())
+                .unwrap_or_default();
+            SuppressionMap::from_source(&txt)
+        });
+        !sup.is_suppressed(f.diag_line, &f.rule)
+    });
+
+    LspLintOutcome { diagnostics, fixes }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lint_class_and_template(
     preloaded_tpl: Option<&(Option<String>, Arc<[Node]>)>,
     sf: P<SourceFile>,
     cls: &ClassDeclaration,
     opts: &LintOptions,
+    overlay_reader: Option<&dyn Fn(&str) -> Option<String>>,
     diagnostics: &mut Vec<LintDiagnostic>,
     fixes: &mut Vec<RawByteFix>,
     checked_files: &mut std::collections::HashSet<String>,
@@ -1449,7 +1576,10 @@ fn lint_class_and_template(
 
     let (tpl_file, tpl_text) = if let Some(path_str) = ext_tpl_path {
         checked_files.insert(path_str.clone());
-        let Ok(txt) = std::fs::read_to_string(path_str) else {
+        let Some(txt) = overlay_reader
+            .and_then(|r| r(path_str))
+            .or_else(|| std::fs::read_to_string(path_str).ok())
+        else {
             return;
         };
         suppression_cache
@@ -1751,11 +1881,10 @@ fn contains_form_control(children: &[Node]) -> bool {
                     return true;
                 }
             }
-            Node::Template(tpl) => {
-                if contains_form_control(&tpl.children) {
+            Node::Template(tpl)
+                if contains_form_control(&tpl.children) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -1901,7 +2030,7 @@ pub fn run_lint_cli(
             }
             "--format" if i + 1 < args.len() => {
                 i += 1;
-                opts.format = args[i].clone();
+                opts.format.clone_from(&args[i]);
             }
             "--max-warnings" if i + 1 < args.len() => {
                 i += 1;
@@ -1936,7 +2065,7 @@ pub fn run_lint_cli(
                     let _ = writeln!(stdout);
                 }
                 let _ = writeln!(stdout, "{}", d.file);
-                current_file = d.file.clone();
+                current_file.clone_from(&d.file);
             }
             let badge = match d.severity {
                 RuleSeverity::Error => "error",

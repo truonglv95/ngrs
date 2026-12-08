@@ -78,11 +78,10 @@ pub(crate) fn collect_sass_load_paths(
     explicit_load_paths: Option<&[String]>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(parent) = entry_file.and_then(Path::parent) {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = entry_file.and_then(Path::parent)
+        && !parent.as_os_str().is_empty() {
             push_unique_path(&mut out, parent.to_path_buf());
         }
-    }
     if let Some(paths) = explicit_load_paths {
         for raw in paths {
             if !raw.is_empty() {
@@ -92,24 +91,21 @@ pub(crate) fn collect_sass_load_paths(
     }
 
     let mut roots_to_walk: Vec<PathBuf> = Vec::new();
-    if let Some(parent) = entry_file.and_then(Path::parent) {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = entry_file.and_then(Path::parent)
+        && !parent.as_os_str().is_empty() {
             roots_to_walk.push(parent.to_path_buf());
         }
-    }
-    if let Some(paths) = explicit_load_paths {
-        if let Some(first) = paths.first() {
+    if let Some(paths) = explicit_load_paths
+        && let Some(first) = paths.first() {
             let pb = PathBuf::from(first);
             if !roots_to_walk.contains(&pb) {
                 roots_to_walk.push(pb);
             }
         }
-    }
-    if roots_to_walk.is_empty() {
-        if let Ok(cwd) = std::env::current_dir() {
+    if roots_to_walk.is_empty()
+        && let Ok(cwd) = std::env::current_dir() {
             roots_to_walk.push(cwd);
         }
-    }
 
     for start in &roots_to_walk {
         let mut cursor: Option<&Path> = Some(start.as_path());
@@ -300,11 +296,10 @@ pub(crate) fn rebase_sass_partial_urls(src: &str, partial_dir: &Path, root_dir: 
                             let split_idx = raw_inner.find(['?', '#']).unwrap_or(raw_inner.len());
                             let (clean_rel, suffix) = raw_inner.split_at(split_idx);
                             let target = partial_dir.join(clean_rel.trim());
-                            if clean_rel.starts_with("./")
+                            if (clean_rel.starts_with("./")
                                 || clean_rel.starts_with("../")
-                                || target.exists()
-                            {
-                                if let Some(rebased) = relative_posix_path(root_dir, &target) {
+                                || target.exists())
+                                && let Some(rebased) = relative_posix_path(root_dir, &target) {
                                     let buf = out.get_or_insert_with(|| {
                                         String::with_capacity(src.len() + 32)
                                     });
@@ -313,7 +308,6 @@ pub(crate) fn rebase_sass_partial_urls(src: &str, partial_dir: &Path, root_dir: 
                                     buf.push_str(suffix);
                                     last_copied = content_end;
                                 }
-                            }
                         }
                         i = close + 1;
                         continue;
@@ -341,11 +335,10 @@ pub(crate) fn rebase_sass_partial_urls(src: &str, partial_dir: &Path, root_dir: 
                         let split_idx = raw_inner.find(['?', '#']).unwrap_or(raw_inner.len());
                         let (clean_rel, suffix) = raw_inner.split_at(split_idx);
                         let target = partial_dir.join(clean_rel.trim());
-                        if clean_rel.starts_with("./")
+                        if (clean_rel.starts_with("./")
                             || clean_rel.starts_with("../")
-                            || target.exists()
-                        {
-                            if let Some(rebased) = relative_posix_path(root_dir, &target) {
+                            || target.exists())
+                            && let Some(rebased) = relative_posix_path(root_dir, &target) {
                                 let buf = out
                                     .get_or_insert_with(|| String::with_capacity(src.len() + 32));
                                 buf.push_str(&src[last_copied..content_start]);
@@ -353,7 +346,6 @@ pub(crate) fn rebase_sass_partial_urls(src: &str, partial_dir: &Path, root_dir: 
                                 buf.push_str(suffix);
                                 last_copied = content_end;
                             }
-                        }
                     }
                     i = k + 1;
                     continue;
@@ -389,8 +381,8 @@ impl TrackingSassFs {
         shared_cache: Option<&SharedSassFsCache>,
     ) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        if let Some(dir) = root_dir {
-            if !dir.as_os_str().is_empty() {
+        if let Some(dir) = root_dir
+            && !dir.as_os_str().is_empty() {
                 push_unique_path(&mut dirs, dir.to_path_buf());
                 let canon_res = if let Some(c) = shared_cache {
                     c.canonicalize_cached(dir)
@@ -401,8 +393,7 @@ impl TrackingSassFs {
                     push_unique_path(&mut dirs, canon);
                 }
             }
-        }
-        dirs.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+        dirs.sort_by_key(|a| std::cmp::Reverse(a.as_os_str().len()));
         dirs
     }
 
@@ -451,7 +442,7 @@ impl TrackingSassFs {
         let mut known = Self::seed_known_dirs(root_dir.as_deref(), shared_cache.as_deref());
         if let Some(ref cr) = canon_root_dir {
             push_unique_path(&mut known, cr.clone());
-            known.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+            known.sort_by_key(|a| std::cmp::Reverse(a.as_os_str().len()));
         }
         Self {
             loaded: Mutex::new(IndexSet::new()),
@@ -493,11 +484,10 @@ impl TrackingSassFs {
 
     fn resolve_file_path<'a>(&self, raw_path: &'a Path) -> std::borrow::Cow<'a, Path> {
         let norm_path = normalize_sass_fs_path(raw_path);
-        if let Some((ref entry_path, _)) = self.entry_override {
-            if norm_path.as_ref() == entry_path.as_path() {
+        if let Some((ref entry_path, _)) = self.entry_override
+            && norm_path.as_ref() == entry_path.as_path() {
                 return norm_path;
             }
-        }
         if self.check_file_direct(norm_path.as_ref()) {
             self.record_import_dir(norm_path.parent());
             return norm_path;
@@ -528,11 +518,10 @@ impl TrackingSassFs {
             } else {
                 let dirs = self.known_import_dirs.lock().unwrap().clone();
                 for dir in dirs {
-                    if let Ok(rel) = norm_path.strip_prefix(&dir) {
-                        if !rel.as_os_str().is_empty() {
+                    if let Ok(rel) = norm_path.strip_prefix(&dir)
+                        && !rel.as_os_str().is_empty() {
                             push_unique_path(&mut rel_candidates, rel.to_path_buf());
                         }
-                    }
                 }
             }
 
@@ -566,11 +555,10 @@ impl grass_compiler::Fs for TrackingSassFs {
     fn is_dir(&self, raw_path: &Path) -> bool {
         let norm_path = normalize_sass_fs_path(raw_path);
         let path = norm_path.as_ref();
-        if let Some((ref entry_path, _)) = self.entry_override {
-            if path == entry_path.as_path() {
+        if let Some((ref entry_path, _)) = self.entry_override
+            && path == entry_path.as_path() {
                 return false;
             }
-        }
         if let Some(ref c) = self.shared_cache {
             return c.check_is_dir(path);
         }
@@ -580,22 +568,20 @@ impl grass_compiler::Fs for TrackingSassFs {
     fn is_file(&self, raw_path: &Path) -> bool {
         let resolved = self.resolve_file_path(raw_path);
         let path = resolved.as_ref();
-        if let Some((ref entry_path, _)) = self.entry_override {
-            if path == entry_path.as_path() {
+        if let Some((ref entry_path, _)) = self.entry_override
+            && path == entry_path.as_path() {
                 return true;
             }
-        }
         self.check_file_direct(path)
     }
 
     fn read(&self, raw_path: &Path) -> std::io::Result<Vec<u8>> {
         let resolved_path = self.resolve_file_path(raw_path);
         let path = resolved_path.as_ref();
-        if let Some((ref entry_path, ref entry_bytes)) = self.entry_override {
-            if path == entry_path.as_path() {
+        if let Some((ref entry_path, ref entry_bytes)) = self.entry_override
+            && path == entry_path.as_path() {
                 return Ok(entry_bytes.clone());
             }
-        }
 
         let mut bytes = if let Some(ref c) = self.shared_cache {
             c.read_bytes(path)?.to_vec()
@@ -606,9 +592,7 @@ impl grass_compiler::Fs for TrackingSassFs {
             c.canonicalize_cached(path)
                 .unwrap_or_else(|_| path.to_path_buf())
         } else {
-            std::fs::canonicalize(path)
-                .map(crate::strip_windows_verbatim_path)
-                .unwrap_or_else(|_| path.to_path_buf())
+            std::fs::canonicalize(path).map_or_else(|_| path.to_path_buf(), crate::strip_windows_verbatim_path)
         };
         self.record_import_dir(resolved.parent());
         if self.track_partials || self.shared_cache.is_none() {
@@ -617,15 +601,12 @@ impl grass_compiler::Fs for TrackingSassFs {
         }
 
         let partial_parent = resolved.parent().or_else(|| path.parent());
-        if let (Some(root_dir), Some(partial_dir)) = (&self.root_dir, partial_parent) {
-            if partial_dir != root_dir.as_path() && contains_ascii_url_call(&bytes) {
-                if let Ok(src) = std::str::from_utf8(&bytes) {
-                    if let Some(rebased) = rebase_sass_partial_urls(src, partial_dir, root_dir) {
+        if let (Some(root_dir), Some(partial_dir)) = (&self.root_dir, partial_parent)
+            && partial_dir != root_dir.as_path() && contains_ascii_url_call(&bytes)
+                && let Ok(src) = std::str::from_utf8(&bytes)
+                    && let Some(rebased) = rebase_sass_partial_urls(src, partial_dir, root_dir) {
                         bytes = rebased.into_bytes();
                     }
-                }
-            }
-        }
 
         Ok(bytes)
     }
@@ -633,11 +614,10 @@ impl grass_compiler::Fs for TrackingSassFs {
     fn canonicalize(&self, raw_path: &Path) -> std::io::Result<PathBuf> {
         let resolved = self.resolve_file_path(raw_path);
         let path = resolved.as_ref();
-        if let Some((ref entry_path, _)) = self.entry_override {
-            if path == entry_path.as_path() {
+        if let Some((ref entry_path, _)) = self.entry_override
+            && path == entry_path.as_path() {
                 return Ok(entry_path.clone());
             }
-        }
         let canon = if let Some(ref c) = self.shared_cache {
             if !self.track_partials && path.is_absolute() {
                 Ok(path.to_path_buf())
@@ -721,7 +701,7 @@ impl grass_compiler::Logger for CollectingSassLogger {
     }
 }
 
-pub(crate) fn find_matching_call_args<'a>(rest_after_open_paren: &'a str) -> Option<&'a str> {
+pub(crate) fn find_matching_call_args(rest_after_open_paren: &str) -> Option<&str> {
     let mut depth = 1usize;
     let bytes = rest_after_open_paren.as_bytes();
     let mut i = 0usize;

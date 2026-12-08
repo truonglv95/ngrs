@@ -38,8 +38,8 @@ jobs:
       - name: Ensure upstream Angular compliance fixtures
         run: ./scripts/upstream-sync.sh ensure angular
 
-      - name: Run cargo clippy
-        run: cargo clippy --workspace --all-targets
+      - name: Run cargo clippy (zero warnings enforced)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run cargo test
         run: cargo test --workspace
@@ -92,6 +92,9 @@ jobs:
 
       - name: Run full Node + Bun E2E integration suite
         run: npm run test:js
+
+      - name: Run performance & memory regression smoke benchmark
+        run: npm run bench:smoke
 
       - name: Run cleanroom npm tarball verification
         run: npm run pack:verify

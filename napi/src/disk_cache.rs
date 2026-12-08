@@ -229,9 +229,7 @@ impl NativeDiskCache {
         let file_path = resolve_cache_bin_path(dir_or_root);
         let canon_key = if let Some(parent) = file_path.parent() {
             fs::canonicalize(parent)
-                .map(crate::strip_windows_verbatim_path)
-                .map(|p| p.join("ngrs-cache.bin"))
-                .unwrap_or_else(|_| file_path.clone())
+                .map(crate::strip_windows_verbatim_path).map_or_else(|_| file_path.clone(), |p| p.join("ngrs-cache.bin"))
         } else {
             file_path.clone()
         };
@@ -402,8 +400,8 @@ impl NativeDiskCache {
         }
 
         // Incremental tail scan if file strictly grew!
-        if w.synced_len > 0 && disk_len > w.synced_len {
-            if let Ok(mut f) = File::open(&self.file_path)
+        if w.synced_len > 0 && disk_len > w.synced_len
+            && let Ok(mut f) = File::open(&self.file_path)
                 && f.seek(SeekFrom::Start(w.synced_len)).is_ok()
             {
                 let start = w.synced_len;
@@ -412,7 +410,6 @@ impl NativeDiskCache {
                 w.synced_mtime_ns = disk_mtime_ns;
                 return;
             }
-        }
 
         // Full header-index reload (skips reading >4 KiB payloads via O(1) seek_relative!)
         if let Ok(f) = File::open(&self.file_path) {
@@ -518,8 +515,7 @@ impl NativeDiskCache {
             let file_exists_non_empty = self
                 .file_path
                 .metadata()
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
+                .is_ok_and(|m| m.len() > 0);
             if !file_exists_non_empty {
                 if let Some(parent) = self.file_path.parent() {
                     let _ = fs::create_dir_all(parent);

@@ -2108,11 +2108,9 @@ fn node_contains_any_identifier(node: P<Node>, names: &IndexSet<String>) -> bool
     if let (Some(pos), Some(end)) = (node.pos().source_offset(), node.end().source_offset())
         && let Some(sf) = get_source_file(node)
         && let Some(slice) = sf.text().get(pos as usize..end as usize)
-    {
-        if !names.iter().any(|n| slice.contains(n.as_str())) {
+        && !names.iter().any(|n| slice.contains(n.as_str())) {
             return false;
         }
-    }
     let mut found = false;
     node.for_each_child(&mut |child| {
         if node_contains_any_identifier(child, names) {

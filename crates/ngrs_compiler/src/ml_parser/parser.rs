@@ -548,7 +548,7 @@ impl TreeBuilder {
             };
             if should_ignore {
                 text.remove(0);
-                token.parts[0] = text.clone();
+                token.parts[0].clone_from(&text);
             }
         }
 

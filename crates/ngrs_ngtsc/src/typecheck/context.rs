@@ -644,6 +644,7 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
             }
 
             if jobs.len() > 2 {
+                let caller_fs = crate::file_system::active_file_system_opt();
                 let chunk_outputs: Vec<(
                     Vec<(
                         (AbsoluteFsPath, AbsoluteFsPath),
@@ -661,6 +662,10 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                             .par_chunks_mut(chunk_size)
                             .map(|chunk| {
                                 tsrs_ast::use_id_blocks();
+                                let _fs_guard =
+                                    crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                        caller_fs.as_ref(),
+                                    );
                                 let chunk_scratch =
                                     tsrs_core::arena::Region::new_scratch(64 << 10);
                                 let _scratch_guard = chunk_scratch.enter_scratch();
@@ -697,6 +702,10 @@ impl<'a, 'h> TypeCheckContextImpl<'a, 'h> {
                         jobs.into_par_iter()
                             .map(|(key, job)| {
                                 tsrs_ast::use_id_blocks();
+                                let _fs_guard =
+                                    crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                        caller_fs.as_ref(),
+                                    );
                                 let job_scratch =
                                     tsrs_core::arena::Region::new_scratch(32 << 10);
                                 let _scratch_guard = job_scratch.enter_scratch();

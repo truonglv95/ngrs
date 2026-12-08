@@ -192,11 +192,10 @@ impl I18nMetaVisitor {
                     }
                 }
                 html::Node::Expansion(_) => return true,
-                html::Node::Block(block) => {
-                    if Self::contains_i18n_or_expansion(&block.children) {
+                html::Node::Block(block)
+                    if Self::contains_i18n_or_expansion(&block.children) => {
                         return true;
                     }
-                }
                 _ => {}
             }
         }

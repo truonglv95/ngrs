@@ -2,6 +2,7 @@
   "executors": {
     "lint": {
       "implementation": "./src/executor.cjs",
+      "batchImplementation": "./src/batch.cjs",
       "schema": "./schemas/lint.schema.json",
       "description": "Lint an Nx Angular application or library natively in Rust."
     }

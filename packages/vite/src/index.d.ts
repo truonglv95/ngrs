@@ -76,6 +76,10 @@ export interface AngularVitePluginOptions {
    */
   jit?: boolean;
   /**
+   * Skip loading and compiling component styles in unit-test mode for maximum test speed.
+   */
+  stripStyles?: boolean;
+  /**
    * Handling strategy for unknown partial declaration versions in `node_modules`.
    */
   unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error';

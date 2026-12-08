@@ -836,9 +836,9 @@ pub(crate) fn infer_package_specifier_from_node_modules_dts(dts_file_path: &str)
         let rest = parts.next()?;
         (format!("{scope}/{name}"), rest)
     } else {
-        let mut parts = after_nm.splitn(2, '/');
-        let name = parts.next()?;
-        let rest = parts.next()?;
+        let (name, rest) = after_nm.split_once('/')?;
+        
+        
         (name.to_owned(), rest)
     };
 

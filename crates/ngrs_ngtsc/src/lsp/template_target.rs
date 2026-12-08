@@ -960,14 +960,15 @@ pub fn find_template_region(
     doc_text: &str,
     doc_offset: usize,
 ) -> Option<TemplateRegion> {
-    if abs_path.ends_with(".html") || abs_path.ends_with(".htm") {
+    let ext = std::path::Path::new(abs_path).extension();
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")) {
         return Some(TemplateRegion {
             template_text: doc_text.to_owned(),
             host_offset: 0,
             is_inline_ts: false,
         });
     }
-    if !abs_path.ends_with(".ts") || !doc_text.contains("template") {
+    if !ext.is_some_and(|e| e.eq_ignore_ascii_case("ts")) || !doc_text.contains("template") {
         return None;
     }
 
@@ -1017,7 +1018,8 @@ pub fn find_template_region(
 
 /// Extracts all inline `template: \`...\`` regions in a `.ts` file (supporting multiple `@Component`s).
 pub fn find_all_template_regions(abs_path: &str, doc_text: &str) -> Vec<TemplateRegion> {
-    if abs_path.ends_with(".html") || abs_path.ends_with(".htm") {
+    let ext = std::path::Path::new(abs_path).extension();
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")) {
         return vec![TemplateRegion {
             template_text: doc_text.to_owned(),
             host_offset: 0,
@@ -1025,7 +1027,7 @@ pub fn find_all_template_regions(abs_path: &str, doc_text: &str) -> Vec<Template
         }];
     }
     let mut regions = Vec::new();
-    if !abs_path.ends_with(".ts") || !doc_text.contains("template") {
+    if !ext.is_some_and(|e| e.eq_ignore_ascii_case("ts")) || !doc_text.contains("template") {
         return regions;
     }
 
@@ -1350,7 +1352,7 @@ pub fn extract_ident_and_receiver_at(
 
     let before = text[..start].trim_end();
     let receiver = if let Some(before_dot) = before.strip_suffix('.') {
-        let b2 = before_dot.trim_end_matches(|c| c == '?' || c == '!' || c == ')' || c == '(');
+        let b2 = before_dot.trim_end_matches(['?', '!', ')', '(']);
         let r_start = b2
             .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
             .map(|i| i + 1)

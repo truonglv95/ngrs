@@ -437,4 +437,77 @@ test('Standalone CI-safe TurboCompilerFacade & shallowComponent contract (zero e
 
   class PlainClass {}
   assert.throws(() => shallowComponent(PlainClass), /does not have an Angular static ɵcmp/);
+
+  // 3. Verify DI `deps` fast-path & inherited `deps: null` in `compileFactory` / `compileInjectableDeclaration`
+  // work zero-JIT without `@angular/compiler` installed!
+  class TokenA {}
+  class TokenB {}
+  class ServiceWithDeps {
+    constructor(a, b, attr) {
+      this.a = a;
+      this.b = b;
+      this.attr = attr;
+    }
+  }
+  const dirCalls = [];
+  const injCalls = [];
+  const attrCalls = [];
+  const fakeEnv = {
+    ɵɵdirectiveInject(tok, flags) {
+      dirCalls.push([tok, flags]);
+      return `dir:${tok.name}:${flags ?? 0}`;
+    },
+    ɵɵinject(tok, flags) {
+      injCalls.push([tok, flags]);
+      return `inj:${tok.name}:${flags ?? 0}`;
+    },
+    ɵɵinjectAttribute(name) {
+      attrCalls.push(name);
+      return `attr:${name}`;
+    },
+    ɵɵgetInheritedFactory(cls) {
+      return (sub) => new sub('from-base', 'b', 'c');
+    },
+    ɵɵdefineInjectable(def) {
+      return def;
+    },
+  };
+  const compFac = facade.compileFactory(fakeEnv, 'cmp.js', {
+    name: 'ServiceWithDeps',
+    type: ServiceWithDeps,
+    target: 1, // Component -> directiveInject
+    deps: [
+      { token: TokenA },
+      { token: TokenB, optional: true, self: true },
+      { token: 'role', attribute: true },
+    ],
+  });
+  const cmpInst = compFac();
+  assert.equal(cmpInst.a, 'dir:TokenA:0');
+  assert.equal(cmpInst.b, 'dir:TokenB:10'); // Optional(8) | Self(2) = 10
+  assert.equal(cmpInst.attr, 'attr:role');
+  assert.deepEqual(attrCalls, ['role']);
+
+  const pipeFac = facade.compileFactory(fakeEnv, 'pipe.js', {
+    name: 'ServiceWithDeps',
+    type: ServiceWithDeps,
+    target: 3, // Pipe -> directiveInject with ForPipe(16)
+    deps: [{ token: TokenA, skipSelf: true }],
+  });
+  assert.equal(pipeFac().a, 'dir:TokenA:20'); // ForPipe(16) | SkipSelf(4) = 20
+
+  const inhFac = facade.compileFactoryDeclaration(fakeEnv, 'inh.js', {
+    type: ServiceWithDeps,
+    target: 2,
+    deps: null,
+  });
+  assert.equal(inhFac().a, 'from-base');
+
+  const injDecl = facade.compileInjectableDeclaration(fakeEnv, 'svc.js', {
+    type: ServiceWithDeps,
+    providedIn: 'root',
+    deps: [{ token: TokenA, optional: true }],
+  });
+  assert.equal(injDecl.providedIn, 'root');
+  assert.equal(injDecl.factory().a, 'inj:TokenA:8');
 });

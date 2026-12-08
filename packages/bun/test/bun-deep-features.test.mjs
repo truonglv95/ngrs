@@ -1728,3 +1728,117 @@ test('@ngrs/bun supports custom project preloads in bunfig.toml AND angular.json
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('@ngrs/build:unit-test runner:"bun" with stripStyles:true + isolate:true shares pre-warmed NGRSNAP2 snapshot cache', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-snap-strip-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/app'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.symlink(
+      path.join(REPO_ROOT, 'node_modules/happy-dom'),
+      path.join(tmpDir, 'node_modules/happy-dom'),
+      'dir',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.0.0', type: 'module', main: './index.mjs', types: './index.d.ts' }),
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(m: any): ClassDecorator;\n`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return () => {}; }
+export const ɵɵFactoryTarget = { Component: 1 };
+export const ɵɵdefineComponent = (d) => d;
+export const ɵɵdomElementStart = () => {};
+export const ɵɵdomElementEnd = () => {};
+export const ɵɵtext = () => {};
+export const ɵsetClassMetadata = () => {};
+export const ɵsetClassDebugInfo = () => {};
+`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        defaultProject: 'app',
+        projects: {
+          app: {
+            root: '',
+            sourceRoot: 'src',
+            projectType: 'application',
+            architect: {
+              test: {
+                builder: '@ngrs/build:unit-test',
+                options: {
+                  runner: 'bun',
+                  isolate: true,
+                  stripStyles: true,
+                  polyfills: [],
+                  tsConfig: 'tsconfig.spec.json',
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.spec.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/panel.component.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-panel', standalone: true, template: '<div>ok</div>', styles: ['.heavy { color: magenta; }'] })
+export class PanelComponent {}`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/panel.component.spec.ts'),
+      `import { PanelComponent } from './panel.component';
+describe('PanelComponent stripStyles snapshot', () => {
+  it('omits style strings in ɵcmp.styles while preserving snapshot execution across workers', () => {
+    const styles = (PanelComponent as any).ɵcmp?.styles || [];
+    expect(styles.length).toBe(0);
+  });
+});`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/second.spec.ts'),
+      `import { PanelComponent } from './panel.component';
+describe('Second spec', () => {
+  it('reuses persisted snapshot', () => {
+    expect(((PanelComponent as any).ɵcmp?.styles || []).length).toBe(0);
+  });
+});`,
+    );
+
+    const { executeUnitTestBuilder } = await import('../../build/src/index.mjs');
+    const prevBunBin = process.env.BUN_BIN;
+    process.env.BUN_BIN = bunBin;
+    try {
+      const res = (await executeUnitTestBuilder({ workspaceRoot: tmpDir, project: 'app', watch: false }).next()).value;
+      assert.equal(res?.success, true);
+    } finally {
+      if (prevBunBin === undefined) delete process.env.BUN_BIN;
+      else process.env.BUN_BIN = prevBunBin;
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

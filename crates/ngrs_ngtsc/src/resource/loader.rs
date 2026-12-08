@@ -525,15 +525,40 @@ impl<H: ResourceHost> AdapterResourceLoader<H> {
             }
         }
 
-        if self.can_preload() {
+        let mut content = if self.can_preload() {
             self.host
                 .read_resource(resolved_url)
-                .map_err(|msg| ResourceLoaderError::new(resolved_url, msg))
+                .map_err(|msg| ResourceLoaderError::new(resolved_url, msg))?
         } else {
             self.host.read_file(resolved_url).ok_or_else(|| {
                 ResourceLoaderError::new(resolved_url, "Resource file could not be read")
+            })?
+        };
+        if self.can_preprocess()
+            && std::path::Path::new(resolved_url).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("css")
+                    || ext.eq_ignore_ascii_case("scss")
+                    || ext.eq_ignore_ascii_case("sass")
+                    || ext.eq_ignore_ascii_case("less")
+                    || ext.eq_ignore_ascii_case("styl")
             })
+        {
+            let host_ctx = ResourceHostContext {
+                resource_type: ComponentResourceType::Style,
+                resource_file: Some(resolved_url.to_owned()),
+                containing_file: resolved_url.to_owned(),
+                order: None,
+                class_name: String::new(),
+            };
+            if let Some(transformed) = self
+                .host
+                .transform_resource(&content, &host_ctx)
+                .map_err(|msg| ResourceLoaderError::new(resolved_url, msg))?
+            {
+                content = transformed.content;
+            }
         }
+        Ok(content)
     }
 
     /// Resolves and loads `url` relative to `from_file` in a single fused operation, avoiding an

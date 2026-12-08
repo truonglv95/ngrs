@@ -22,7 +22,14 @@ export { installTurboCompilerFacade, installTurboTestBed, shallowComponent };
 const require = createRequire(import.meta.url);
 const napi = require('@ngrs/compiler');
 
-const { NgrsProgram, transformAngularFiles, compileSass, diskCacheGet, diskCacheSet } = napi;
+const {
+  NgrsProgram,
+  transformAngularFiles,
+  compileSass,
+  diskCacheGet,
+  diskCacheSet,
+  readSnapshotEmittedJs,
+} = napi;
 const COMPILER_VERSION = typeof napi.version === 'function' ? napi.version() : '0.3.20';
 
 const EXTERNAL_TEMPLATE_URL_RE = /\btemplateUrl\s*:\s*(['"`])([^'"`]+)\1/g;
@@ -607,7 +614,7 @@ function discoverWorkspaceTestingConfig(workspaceRoot) {
   };
 }
 
-function collectCompanionResources(tsPath, tsSource, extraSassPaths) {
+function collectCompanionResources(tsPath, tsSource, extraSassPaths, stripStyles = false) {
   const dir = path.dirname(tsPath);
   const additionalFiles = [];
   const companionStats = [];
@@ -620,6 +627,10 @@ function collectCompanionResources(tsPath, tsSource, extraSassPaths) {
       companionStats.push(`${absTpl}:${st.mtimeMs}:${st.size}`);
       additionalFiles.push({ path: absTpl, content: fs.readFileSync(absTpl, 'utf8') });
     }
+  }
+
+  if (stripStyles) {
+    return { additionalFiles, companionSig: companionStats.join('|') };
   }
 
   const addStylePath = (rel) => {
@@ -647,7 +658,7 @@ function collectCompanionResources(tsPath, tsSource, extraSassPaths) {
   return { additionalFiles, companionSig: companionStats.join('|') };
 }
 
-function inspectCompanionStatSigOnly(tsPath, tsSource) {
+function inspectCompanionStatSigOnly(tsPath, tsSource, stripStyles = false) {
   const dir = path.dirname(tsPath);
   const parts = [];
   for (const m of tsSource.matchAll(EXTERNAL_TEMPLATE_URL_RE)) {
@@ -656,6 +667,9 @@ function inspectCompanionStatSigOnly(tsPath, tsSource) {
       const st = fs.statSync(absTpl);
       parts.push(`${absTpl}:${st.mtimeMs}:${st.size}`);
     } catch {}
+  }
+  if (stripStyles) {
+    return parts.join('|');
   }
   for (const m of tsSource.matchAll(EXTERNAL_STYLE_URL_RE)) {
     const absStyle = path.resolve(dir, m[2]);
@@ -676,11 +690,19 @@ function inspectCompanionStatSigOnly(tsPath, tsSource) {
   return parts.join('|');
 }
 
-function computeTransformDiskCacheKey(filePath, source, additionalFiles, useDefineForClassFields) {
+function computeTransformDiskCacheKey(
+  filePath,
+  source,
+  additionalFiles,
+  useDefineForClassFields,
+  stripStyles = false,
+) {
   const h = createHash('sha256');
   h.update(COMPILER_VERSION);
   h.update('\0');
   h.update(useDefineForClassFields === false ? 'udfcf:0' : 'udfcf:1');
+  h.update('\0');
+  h.update(stripStyles ? 'strip:1' : 'strip:0');
   h.update('\0');
   h.update(filePath);
   h.update('\0');
@@ -735,6 +757,9 @@ export function registerAngularBunTestPlugin(options = {}) {
     options.compilationMode ||
     process.env.NGRS_BUN_COMPILATION_MODE ||
     (options.aot === true ? 'full' : 'experimental-local');
+  const stripStyles = Boolean(
+    options.stripStyles ?? process.env.NGRS_BUN_STRIP_STYLES === '1',
+  );
   const wantSourceMap = Boolean(
     options.sourceMap ?? (process.argv.includes('--coverage') || process.env.NGRS_BUN_COVERAGE === '1'),
   );
@@ -792,8 +817,38 @@ export function registerAngularBunTestPlugin(options = {}) {
       : resolveTsconfigUseDefineForClassFields(resolvedTsCand, workspaceRoot);
   globalThis.__ngrsBunPathMappings = pathMappings;
 
+  // When the parent builder pre-warmed `ngrs-cache.bin`, load the validated `NGRSNAP2` snapshot
+  // directly in ~1ms per non-isolated worker (zero tsconfig scanning or TS compiler initialization!).
+  // For per-file `--isolate` realms, skip loading the full-workspace map to keep per-worker RAM O(spec).
+  /** @type {Map<string, string> | null} */
+  let snapshotEmittedMap = null;
+  const envCacheKey = process.env.NGRS_BUN_PROGRAM_CACHE_KEY;
+  if (
+    envCacheKey &&
+    !isWatchMode &&
+    !isIsolatedPerFileRealm &&
+    typeof readSnapshotEmittedJs === 'function'
+  ) {
+    try {
+      const snapRoot = process.env.NGRS_BUN_CACHE_ROOT || workspaceRoot;
+      const entries = readSnapshotEmittedJs(snapRoot, envCacheKey);
+      if (Array.isArray(entries) && entries.length > 0) {
+        snapshotEmittedMap = new Map();
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (!entry?.path || typeof entry.js !== 'string') continue;
+          const normPath = entry.path.replaceAll('\\', '/');
+          snapshotEmittedMap.set(normPath, entry.js);
+          snapshotEmittedMap.set(path.resolve(entry.path), entry.js);
+        }
+      }
+    } catch {
+      snapshotEmittedMap = null;
+    }
+  }
+
   let aotProgram = null;
-  if (useBatchProgram && resolvedTsCand && fs.existsSync(resolvedTsCand)) {
+  if (!snapshotEmittedMap && useBatchProgram && resolvedTsCand && fs.existsSync(resolvedTsCand)) {
     try {
       aotProgram = NgrsProgram.open(resolvedTsCand, {
         workspaceRoot,
@@ -805,6 +860,7 @@ export function registerAngularBunTestPlugin(options = {}) {
         skipTypecheck: true,
         emitOnError: true,
         oneShot: !isWatchMode,
+        ...(stripStyles ? { stripStyles: true } : {}),
         ...(envFileReplacements.length > 0 ? { fileReplacements: envFileReplacements } : {}),
         ...(typeof useDefineForClassFields === 'boolean' ? { useDefineForClassFields } : {}),
         ...(sassIncludePaths.length > 0 ? { styleIncludePaths: sassIncludePaths } : {}),
@@ -852,6 +908,12 @@ export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAl
       // 1. Compile workspace Angular `.ts` files (native C++ filter skips `node_modules` completely)
       build.onLoad({ filter: /^(?!.*[\\/]node_modules[\\/]).*\.[cm]?tsx?$/ }, async (args) => {
         const defaultLoader = args.path.endsWith('.tsx') ? 'tsx' : 'ts';
+        if (snapshotEmittedMap) {
+          const snapJs = snapshotEmittedMap.get(args.path);
+          if (typeof snapJs === 'string') {
+            return { contents: injectSpecGlobalBindings(args.path, snapJs), loader: 'js' };
+          }
+        }
         if (aotProgram) {
           const emitted = aotProgram.getEmittedJs(args.path);
           if (emitted !== null && emitted !== undefined) {
@@ -869,7 +931,7 @@ export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAl
             };
           }
           const currentCompSig = memHit.hasCompanions
-            ? inspectCompanionStatSigOnly(args.path, memHit.source)
+            ? inspectCompanionStatSigOnly(args.path, memHit.source, stripStyles)
             : '';
           if (currentCompSig === memHit.companionSig) {
             return { contents: injectSpecGlobalBindings(args.path, memHit.js), loader: 'js' };
@@ -895,7 +957,7 @@ export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAl
         }
 
         const { additionalFiles, companionSig } = hasAngularImport
-          ? collectCompanionResources(args.path, source, sassIncludePaths)
+          ? collectCompanionResources(args.path, source, sassIncludePaths, stripStyles)
           : { additionalFiles: [], companionSig: '' };
 
         const diskKey = computeTransformDiskCacheKey(
@@ -903,6 +965,7 @@ export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAl
           source,
           additionalFiles,
           useDefineForClassFields,
+          stripStyles,
         );
         if (typeof diskCacheGet === 'function') {
           try {
@@ -924,6 +987,7 @@ export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAl
 
         const transformed = transformAngularFiles([{ path: args.path, content: source }], {
           compilationMode: 'experimental-local',
+          ...(stripStyles ? { stripStyles: true } : {}),
           additionalFiles: additionalFiles.length > 0 ? additionalFiles : undefined,
           ...(typeof useDefineForClassFields === 'boolean' ? { useDefineForClassFields } : {}),
         });

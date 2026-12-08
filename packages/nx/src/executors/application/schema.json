@@ -262,6 +262,9 @@
     "deleteOutputPath": { "type": "boolean" },
     "clean": { "type": "boolean" },
     "statsJson": { "type": "boolean" },
+    "analyze": {
+      "oneOf": [{ "type": "boolean" }, { "type": "string" }]
+    },
     "serviceWorker": {
       "oneOf": [{ "type": "boolean" }, { "type": "string" }]
     },

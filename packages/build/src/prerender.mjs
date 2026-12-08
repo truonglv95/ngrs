@@ -1,19 +1,260 @@
 import fs from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+function skipQuoted(src, start) {
+  const q = src[start];
+  let i = start + 1;
+  while (i < src.length) {
+    if (src[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (src[i] === q) {
+      return i + 1;
+    }
+    i++;
+  }
+  return src.length;
+}
+
+function findMatchingClose(src, startAfterOpen, openCh, closeCh) {
+  let depth = 1;
+  let i = startAfterOpen;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i = Math.min(src.length, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipQuoted(src, i);
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
 
 /**
- * Statically scans `*.routes.ts` and `*.routes.server.ts` under `sourceRoot` to discover
- * non-parameterized static Angular routes and respect Angular 19-21 `RenderMode.Client` /
+ * Extracts top-level `{ ... }` object literal slices directly inside an array body `...`.
+ */
+function extractTopLevelObjectsInArray(arrayBody) {
+  const objects = [];
+  let paren = 0;
+  let bracket = 0;
+  let i = 0;
+  while (i < arrayBody.length) {
+    const ch = arrayBody[i];
+    if (ch === '/' && arrayBody[i + 1] === '/') {
+      i += 2;
+      while (i < arrayBody.length && arrayBody[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && arrayBody[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < arrayBody.length && !(arrayBody[i] === '*' && arrayBody[i + 1] === '/')) i++;
+      i = Math.min(arrayBody.length, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipQuoted(arrayBody, i);
+      continue;
+    }
+    if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === '{' && paren === 0 && bracket === 0) {
+      const closeIdx = findMatchingClose(arrayBody, i + 1, '{', '}');
+      if (closeIdx === -1) break;
+      objects.push(arrayBody.slice(i + 1, closeIdx));
+      i = closeIdx + 1;
+      continue;
+    }
+    i++;
+  }
+  return objects;
+}
+
+/**
+ * Strips nested `{...}`, `[...]`, `(...)` bodies so property regexes on a route object only inspect
+ * top-level properties of that route object (never matching inner `children` properties!).
+ */
+function maskNestedStructures(objBody) {
+  let out = '';
+  let i = 0;
+  while (i < objBody.length) {
+    const ch = objBody[i];
+    if (ch === '/' && objBody[i + 1] === '/') {
+      i += 2;
+      while (i < objBody.length && objBody[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && objBody[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < objBody.length && !(objBody[i] === '*' && objBody[i + 1] === '/')) i++;
+      i = Math.min(objBody.length, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = skipQuoted(objBody, i);
+      out += objBody.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') {
+      const closeCh = ch === '{' ? '}' : ch === '[' ? ']' : ')';
+      const end = findMatchingClose(objBody, i + 1, ch, closeCh);
+      if (end === -1) break;
+      out += `${ch}${closeCh}`;
+      i = end + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function extractChildrenArrayBody(objBody) {
+  let i = 0;
+  while (i < objBody.length) {
+    const ch = objBody[i];
+    if (ch === '/' && objBody[i + 1] === '/') {
+      i += 2;
+      while (i < objBody.length && objBody[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && objBody[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < objBody.length && !(objBody[i] === '*' && objBody[i + 1] === '/')) i++;
+      i = Math.min(objBody.length, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipQuoted(objBody, i);
+      continue;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') {
+      const closeCh = ch === '{' ? '}' : ch === '[' ? ']' : ')';
+      const end = findMatchingClose(objBody, i + 1, ch, closeCh);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    const rest = objBody.slice(i);
+    const m = /^children\s*:\s*\[/.exec(rest);
+    if (m && (i === 0 || !/[A-Za-z0-9_$]/.test(objBody[i - 1]))) {
+      const openBracket = i + m[0].length - 1;
+      const closeBracket = findMatchingClose(objBody, openBracket + 1, '[', ']');
+      if (closeBracket !== -1) {
+        return objBody.slice(openBracket + 1, closeBracket);
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+function extractLoadChildrenImportSpec(objBody) {
+  const m = /\bloadChildren\s*:[\s\S]*?\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/.exec(objBody);
+  return m ? m[1] : null;
+}
+
+function joinRoutePaths(prefix, segment) {
+  const cleanPrefix = (prefix || '').replace(/^\/+|\/+$/g, '');
+  const cleanSeg = (segment || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!cleanPrefix && !cleanSeg) return '/';
+  if (!cleanPrefix) return `/${cleanSeg}`;
+  if (!cleanSeg) return `/${cleanPrefix}`;
+  return `/${cleanPrefix}/${cleanSeg}`;
+}
+
+function resolveRouteTsFile(fromFile, importSpec) {
+  if (!importSpec || !importSpec.startsWith('.')) return null;
+  const base = path.resolve(path.dirname(fromFile), importSpec);
+  for (const cand of [
+    base,
+    `${base}.ts`,
+    `${base}.mts`,
+    base.replace(/\.[cm]?js$/, '.ts'),
+    path.join(base, 'index.ts'),
+  ]) {
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function findTopLevelRouteArrayBodies(fileText) {
+  const bodies = [];
+  let i = 0;
+  while (i < fileText.length) {
+    const ch = fileText[i];
+    if (ch === '/' && fileText[i + 1] === '/') {
+      i += 2;
+      while (i < fileText.length && fileText[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && fileText[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < fileText.length && !(fileText[i] === '*' && fileText[i + 1] === '/')) i++;
+      i = Math.min(fileText.length, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipQuoted(fileText, i);
+      continue;
+    }
+    if (ch === '[') {
+      // Skip TypeScript type annotations like `Routes[]`
+      const closeIdx = findMatchingClose(fileText, i + 1, '[', ']');
+      if (closeIdx === -1) break;
+      const body = fileText.slice(i + 1, closeIdx);
+      if (body.includes('path')) {
+        bodies.push(body);
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+    i++;
+  }
+  return bodies;
+}
+
+/**
+ * Statically parses `*.routes.ts` (including nested `children: [...]` and cross-file
+ * `loadChildren: () => import(...)` hierarchies) and `*.routes.server.ts` under `sourceRoot` to
+ * discover non-parameterized static Angular routes and respect Angular 19-22 `RenderMode.Client` /
  * `RenderMode.Server` exclusions when `discoverRoutes !== false`.
  */
 export async function discoverStaticRoutesFromSource(sourceRoot) {
   const discovered = new Set();
-  const excludedNonPrerender = new Set();
+  const excludedExact = new Set();
+  const excludedPrefixes = [];
   if (!sourceRoot || !fs.existsSync(sourceRoot)) {
-    return { discovered: [], excludedNonPrerender };
+    return { discovered: [], excludedNonPrerender: excludedExact };
   }
+
+  const clientRouteFiles = [];
+  const serverRouteFiles = [];
 
   async function walk(dir) {
     let entries;
@@ -28,37 +269,136 @@ export async function discoverStaticRoutesFromSource(sourceRoot) {
         if (ent.name === 'node_modules' || ent.name === 'dist') continue;
         await walk(full);
       } else if (ent.isFile() && /\.routes(?:\.server)?\.ts$/.test(ent.name)) {
-        const text = await readFile(full, 'utf8').catch(() => '');
         if (ent.name.endsWith('.routes.server.ts')) {
-          const serverRouteRe =
-            /\{\s*path\s*:\s*['"]([^'"]*)['"][^}]*?renderMode\s*:\s*RenderMode\.(\w+)/gs;
-          for (const m of text.matchAll(serverRouteRe)) {
-            const rawPath = m[1].trim().replace(/^\/+|\/+$/g, '');
-            const mode = m[2];
-            const route = rawPath ? `/${rawPath}` : '/';
-            if (rawPath.includes(':') || rawPath.includes('*')) continue;
-            if (mode === 'Prerender') {
-              discovered.add(route);
-            } else if (mode === 'Server' || mode === 'Client') {
-              excludedNonPrerender.add(route);
-            }
-          }
+          serverRouteFiles.push(full);
         } else {
-          const routePathRe = /\bpath\s*:\s*['"]([^'"]*)['"]/g;
-          for (const m of text.matchAll(routePathRe)) {
-            const rawPath = m[1].trim().replace(/^\/+|\/+$/g, '');
-            if (rawPath.includes(':') || rawPath.includes('*')) continue;
-            discovered.add(rawPath ? `/${rawPath}` : '/');
-          }
+          clientRouteFiles.push(full);
         }
       }
     }
   }
 
   await walk(sourceRoot);
+
+  // Cache file contents & pre-scan which `.routes.ts` files are loaded lazily via `loadChildren`
+  // so child route files are only mounted under their parent prefix rather than duplicated at `/`.
+  const fileTextCache = new Map();
+  const referencedChildFiles = new Set();
+
+  for (const file of clientRouteFiles) {
+    const text = await readFile(file, 'utf8').catch(() => '');
+    fileTextCache.set(file, text);
+    for (const m of text.matchAll(/\bloadChildren\s*:[\s\S]*?\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      const target = resolveRouteTsFile(file, m[1]);
+      if (target) {
+        referencedChildFiles.add(path.resolve(target));
+      }
+    }
+  }
+
+  async function getFileText(absFile) {
+    if (fileTextCache.has(absFile)) return fileTextCache.get(absFile);
+    const text = await readFile(absFile, 'utf8').catch(() => '');
+    fileTextCache.set(absFile, text);
+    return text;
+  }
+
+  async function parseRoutesArray(arrayBody, fromFile, prefix, visitedStack) {
+    const objects = extractTopLevelObjectsInArray(arrayBody);
+    for (const objBody of objects) {
+      const masked = maskNestedStructures(objBody);
+      const pathMatch = /\bpath\s*:\s*['"]([^'"]*)['"]/.exec(masked);
+      if (!pathMatch) continue;
+      const rawSeg = pathMatch[1].trim();
+      if (rawSeg.includes(':') || rawSeg.includes('*')) continue;
+
+      const fullRoute = joinRoutePaths(prefix, rawSeg);
+      const childrenBody = extractChildrenArrayBody(objBody);
+      const loadChildrenSpec = extractLoadChildrenImportSpec(objBody);
+      const hasComponent = /\b(?:component|loadComponent)\s*:/.test(masked);
+      const hasRedirect = /\bredirectTo\s*:/.test(masked);
+
+      // Emit the route itself unless it is a pure prefix wrapper (`children`/`loadChildren` with no `component`) or a pure redirect
+      if (hasComponent || (!childrenBody && !loadChildrenSpec && !hasRedirect)) {
+        discovered.add(fullRoute);
+      }
+
+      if (childrenBody) {
+        await parseRoutesArray(childrenBody, fromFile, fullRoute, visitedStack);
+      }
+
+      if (loadChildrenSpec) {
+        const childFile = resolveRouteTsFile(fromFile, loadChildrenSpec);
+        if (childFile) {
+          const absChild = path.resolve(childFile);
+          if (!visitedStack.has(absChild)) {
+            visitedStack.add(absChild);
+            const childText = await getFileText(absChild);
+            for (const arr of findTopLevelRouteArrayBodies(childText)) {
+              await parseRoutesArray(arr, absChild, fullRoute, visitedStack);
+            }
+            visitedStack.delete(absChild);
+          }
+        }
+      }
+    }
+  }
+
+  const rootRouteFiles = clientRouteFiles.filter((f) => !referencedChildFiles.has(path.resolve(f)));
+  const entryFiles = rootRouteFiles.length > 0 ? rootRouteFiles : clientRouteFiles;
+
+  for (const rootFile of entryFiles) {
+    const absRoot = path.resolve(rootFile);
+    const text = await getFileText(absRoot);
+    const stack = new Set([absRoot]);
+    for (const arrBody of findTopLevelRouteArrayBodies(text)) {
+      await parseRoutesArray(arrBody, absRoot, '', stack);
+    }
+  }
+
+  // Parse `*.routes.server.ts` (`RenderMode.Prerender` / `RenderMode.Server` / `RenderMode.Client`)
+  for (const sFile of serverRouteFiles) {
+    const text = await readFile(sFile, 'utf8').catch(() => '');
+    for (const arrBody of findTopLevelRouteArrayBodies(text)) {
+      for (const objBody of extractTopLevelObjectsInArray(arrBody)) {
+        const masked = maskNestedStructures(objBody);
+        const pMatch = /\bpath\s*:\s*['"]([^'"]*)['"]/.exec(masked);
+        const mMatch = /\brenderMode\s*:\s*RenderMode\.(\w+)/.exec(masked);
+        if (!pMatch || !mMatch) continue;
+        const rawPath = pMatch[1].trim().replace(/^\/+|\/+$/g, '');
+        const mode = mMatch[1];
+
+        if (rawPath.endsWith('/**') && (mode === 'Server' || mode === 'Client')) {
+          const basePrefix = rawPath.slice(0, -3).replace(/^\/+|\/+$/g, '');
+          if (basePrefix) {
+            excludedExact.add(`/${basePrefix}`);
+            excludedPrefixes.push(`/${basePrefix}/`);
+          }
+          continue;
+        }
+        if (rawPath.includes(':') || rawPath.includes('*')) continue;
+        const route = rawPath ? `/${rawPath}` : '/';
+        if (mode === 'Prerender') {
+          discovered.add(route);
+        } else if (mode === 'Server' || mode === 'Client') {
+          excludedExact.add(route);
+        }
+      }
+    }
+  }
+
+  const isExcluded = (r) =>
+    excludedExact.has(r) || excludedPrefixes.some((pref) => r.startsWith(pref));
+
+  for (const r of discovered) {
+    if (excludedPrefixes.some((pref) => r.startsWith(pref))) {
+      excludedExact.add(r);
+    }
+  }
+
   return {
-    discovered: [...discovered].filter((r) => !excludedNonPrerender.has(r)),
-    excludedNonPrerender,
+    discovered: [...discovered].filter((r) => !isExcluded(r)),
+    excludedNonPrerender: excludedExact,
   };
 }
 
@@ -215,8 +555,97 @@ async function resolveServerRenderFunction(serverOutDir, baseHtml) {
 }
 
 /**
- * Prerenders static & parameterized routes into `<browserOutDir>/<route>/index.html` AND
- * optionally renders an Angular App Shell (`appShell: true | "/shell"`) into `<browserOutDir>/index.html`.
+ * Renders `routes` across a multi-core `worker_threads` pool using dynamic work-stealing batches.
+ */
+async function renderRoutesWithWorkerPool({
+  routes,
+  serverOutDir,
+  browserOutDir,
+  baseHtml,
+  workerCount,
+}) {
+  const workerUrl = new URL('./prerender-worker.mjs', import.meta.url);
+  const batchSize = Math.max(1, Math.min(8, Math.ceil(routes.length / (workerCount * 3))));
+  let cursor = 0;
+  const prerenderedRoutes = [];
+
+  await new Promise((resolve, reject) => {
+    const workers = [];
+    let finishedWorkers = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      for (const w of workers) {
+        w.terminate().catch(() => {});
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const dispatchNext = (worker) => {
+      if (settled) return;
+      if (cursor >= routes.length) {
+        worker.postMessage({ type: 'shutdown' });
+        return;
+      }
+      const slice = routes.slice(cursor, cursor + batchSize);
+      cursor += slice.length;
+      worker.postMessage({ type: 'batch', routes: slice });
+    };
+
+    for (let i = 0; i < workerCount; i++) {
+      const worker = new Worker(workerUrl, {
+        workerData: { serverOutDir, browserOutDir, baseHtml },
+      });
+      workers.push(worker);
+
+      worker.on('message', (msg) => {
+        if (settled || !msg) return;
+        if (msg.type === 'ready') {
+          dispatchNext(worker);
+        } else if (msg.type === 'done') {
+          if (Array.isArray(msg.results)) {
+            prerenderedRoutes.push(...msg.results);
+          }
+          dispatchNext(worker);
+        } else if (msg.type === 'error') {
+          fail(new Error(msg.message || 'Prerender worker failed'));
+        }
+      });
+
+      worker.on('error', fail);
+      worker.on('exit', (code) => {
+        if (settled) return;
+        if (code !== 0 && cursor < routes.length) {
+          fail(new Error(`Prerender worker exited unexpectedly with code ${code}`));
+          return;
+        }
+        finishedWorkers++;
+        if (finishedWorkers === workerCount) {
+          settled = true;
+          resolve();
+        }
+      });
+    }
+  });
+
+  // Preserve deterministic route order matching input `routes`
+  const indexByRoute = new Map(routes.map((r, idx) => [r, idx]));
+  prerenderedRoutes.sort(
+    (a, b) => (indexByRoute.get(a.route) ?? 0) - (indexByRoute.get(b.route) ?? 0),
+  );
+  return prerenderedRoutes;
+}
+
+/**
+ * Prerenders static & parameterized routes into `<browserOutDir>/<route>/index.html` (scaling across
+ * a multi-core `worker_threads` pool for multi-route SSG apps) AND optionally renders an Angular
+ * App Shell (`appShell: true | "/shell"`) into `<browserOutDir>/index.html`.
  */
 export async function prerenderStaticRoutes({
   serverOutDir,
@@ -226,6 +655,8 @@ export async function prerenderStaticRoutes({
   workspaceRoot,
   sourceRoot,
   indexHtmlFile = 'index.html',
+  maxWorkers,
+  useWorkers,
   logger = console,
 }) {
   const indexHtmlPath = path.join(browserOutDir, indexHtmlFile);
@@ -239,7 +670,7 @@ export async function prerenderStaticRoutes({
     return { prerenderedRoutes: [], skipped: true };
   }
 
-  const prerenderedRoutes = [];
+  let prerenderedRoutes = [];
 
   if (prerenderOption) {
     const routes = await resolvePrerenderRoutes(
@@ -248,16 +679,43 @@ export async function prerenderStaticRoutes({
       sourceRoot,
       serverOutDir,
     );
-    for (const route of routes) {
-      const renderedHtml = await resolved.render(route, baseHtml);
-      if (typeof renderedHtml !== 'string' || renderedHtml.length === 0) continue;
 
-      const cleanRoute = route.replace(/^\/+|\/+$/g, '');
-      const destDir = cleanRoute ? path.join(browserOutDir, cleanRoute) : browserOutDir;
-      await mkdir(destDir, { recursive: true });
-      const destFile = path.join(destDir, 'index.html');
-      await writeFile(destFile, renderedHtml, 'utf8');
-      prerenderedRoutes.push({ route, file: destFile });
+    const cpuCount = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+    const desiredMax = Math.max(1, maxWorkers || Math.min(cpuCount, 8));
+    const shouldUseWorkerPool =
+      useWorkers === true || (useWorkers !== false && routes.length >= 6 && desiredMax > 1);
+
+    if (shouldUseWorkerPool && routes.length > 1) {
+      const workerCount = Math.min(desiredMax, Math.ceil(routes.length / 2));
+      prerenderedRoutes = await renderRoutesWithWorkerPool({
+        routes,
+        serverOutDir,
+        browserOutDir,
+        baseHtml,
+        workerCount: Math.max(1, workerCount),
+      });
+    } else {
+      // Fast concurrent in-process rendering for small route counts (< 6 routes)
+      const concurrency = Math.min(4, Math.max(1, routes.length));
+      let idx = 0;
+      const ordered = new Array(routes.length);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (idx < routes.length) {
+            const myIdx = idx++;
+            const route = routes[myIdx];
+            const renderedHtml = await resolved.render(route, baseHtml);
+            if (typeof renderedHtml !== 'string' || renderedHtml.length === 0) continue;
+            const cleanRoute = route.replace(/^\/+|\/+$/g, '');
+            const destDir = cleanRoute ? path.join(browserOutDir, cleanRoute) : browserOutDir;
+            await mkdir(destDir, { recursive: true });
+            const destFile = path.join(destDir, 'index.html');
+            await writeFile(destFile, renderedHtml, 'utf8');
+            ordered[myIdx] = { route, file: destFile };
+          }
+        }),
+      );
+      prerenderedRoutes = ordered.filter(Boolean);
     }
   }
 

@@ -1886,6 +1886,7 @@ where
             if !tc_program.single_threaded() {
                 drop(tc_program.get_type_checker(&TsCompilerContext::default()));
             }
+            let caller_fs = crate::file_system::active_file_system_opt();
             let (_, val_results): ((), Vec<Option<Vec<crate::diagnostics::NgDiagnostic>>>) =
                 crate::worker_pool().install(|| {
                     rayon::join(
@@ -1893,6 +1894,10 @@ where
                             let group_ctx = TsCompilerContext::default();
                             tc_program.for_each_checker_group(&group_ctx, &tc_sfs, |checker, idx, _| {
                                 tsrs_ast::use_id_blocks();
+                                let _fs_guard =
+                                    crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                        caller_fs.as_ref(),
+                                    );
                                 let sf = files[idx];
                                 let checker_addr = std::ptr::from_ref(checker) as usize;
                                 let saved_brand_cache = GROUP_SIGNAL_BRAND_CACHE.with(|cell| {
@@ -1941,7 +1946,18 @@ where
                                 *slots[idx].lock().unwrap() = per_file_ng;
                             });
                         },
-                        || files.par_iter().map(|&sf| par_validator(sf)).collect(),
+                        || {
+                            files
+                                .par_iter()
+                                .map(|&sf| {
+                                    let _fs_guard =
+                                        crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                            caller_fs.as_ref(),
+                                        );
+                                    par_validator(sf)
+                                })
+                                .collect()
+                        },
                     )
                 });
             slots
@@ -1961,6 +1977,7 @@ where
             if !tc_program.single_threaded() {
                 drop(tc_program.get_type_checker(&TsCompilerContext::default()));
             }
+            let caller_fs = crate::file_system::active_file_system_opt();
             crate::worker_pool().install(|| {
                 files
                     .par_iter()
@@ -1980,6 +1997,10 @@ where
                         },
                         |worker_ttc, &sf| {
                             tsrs_ast::use_id_blocks();
+                            let _fs_guard =
+                                crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                    caller_fs.as_ref(),
+                                );
                             let mut per_file_ng = Vec::new();
 
                             if let Some(val_diags) = par_validator(sf) {
@@ -2085,6 +2106,7 @@ where
             drop(tc_program.get_type_checker(&TsCompilerContext::default()));
         }
 
+        let caller_fs = crate::file_system::active_file_system_opt();
         let val_results: Vec<Option<Vec<crate::diagnostics::NgDiagnostic>>> =
             crate::worker_pool().install(|| {
                 let (_, vals) = rayon::join(
@@ -2092,6 +2114,10 @@ where
                         let group_ctx = TsCompilerContext::default();
                         tc_program.for_each_checker_group(&group_ctx, &group_anchors, |checker, idx, _| {
                             tsrs_ast::use_id_blocks();
+                            let _fs_guard =
+                                crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                    caller_fs.as_ref(),
+                                );
                             let orig_sf = files[idx];
                             let tc_sf = tc_sfs[idx];
                             let ctx = TsCompilerContext::default();
@@ -2163,6 +2189,10 @@ where
                             .par_iter()
                             .map(|&sf| {
                                 tsrs_ast::use_id_blocks();
+                                let _fs_guard =
+                                    crate::file_system::ScopedThreadFileSystemGuard::enter_opt(
+                                        caller_fs.as_ref(),
+                                    );
                                 par_validator(sf)
                             })
                             .collect()

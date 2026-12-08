@@ -37,7 +37,7 @@ fn lookup_signal_package(fn_name: &str) -> Option<SignalPackage> {
     match fn_name {
         "signal" | "computed" | "linkedSignal" | "input" | "model" | "viewChild"
         | "viewChildren" | "contentChild" | "contentChildren" | "effect" | "afterRenderEffect"
-        | "resource" => Some(SignalPackage::Core),
+        | "resource" | "rxResource" => Some(SignalPackage::Core),
         "httpResource" => Some(SignalPackage::Common),
         _ => None,
     }
@@ -68,7 +68,7 @@ fn is_signal_with_object_only_definition(call_expr: P<Node>) -> bool {
     let args = call_expr.as_call_expression().arguments().nodes();
     let is_computation_linked_signal =
         text == "linkedSignal" && args.first().is_some_and(|&a| is_object_literal_expression(a));
-    let is_resource = text == "resource";
+    let is_resource = text == "resource" || text == "rxResource";
     is_computation_linked_signal || is_resource
 }
 
@@ -288,6 +288,7 @@ pub fn may_contain_angular_signal_call(source_text: &str) -> bool {
         "effect",
         "afterRenderEffect",
         "resource",
+        "rxResource",
         "httpResource",
     ];
     KEYWORDS.iter().any(|kw| source_text.contains(kw))

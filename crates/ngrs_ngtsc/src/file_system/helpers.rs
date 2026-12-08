@@ -90,21 +90,62 @@ pub fn reset_file_system() {
     });
 }
 
-/// Executes `f` with `fs` installed as the thread-local [`FileSystem`], restoring the previous
-/// thread-local state even if `f` panics.
-pub fn with_file_system<T>(fs: Arc<dyn FileSystem>, f: impl FnOnce() -> T) -> T {
-    struct Guard(Option<(Arc<dyn FileSystem>, bool)>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let prev = self.0.take();
+/// RAII guard that temporarily installs an optional [`FileSystem`] onto the current thread's
+/// `THREAD_FS` slot (for example on a Rayon worker thread) and restores the previous thread-local
+/// state on drop.
+pub struct ScopedThreadFileSystemGuard {
+    prev: Option<(Arc<dyn FileSystem>, bool)>,
+    installed: bool,
+}
+
+impl ScopedThreadFileSystemGuard {
+    #[inline]
+    pub fn enter_opt(fs: Option<&Arc<dyn FileSystem>>) -> Self {
+        let Some(fs) = fs else {
+            return Self {
+                prev: None,
+                installed: false,
+            };
+        };
+        let prev = THREAD_FS.with(|cell| cell.borrow_mut().replace((Arc::clone(fs), true)));
+        Self {
+            prev,
+            installed: true,
+        }
+    }
+}
+
+impl Drop for ScopedThreadFileSystemGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.installed {
+            let prev = self.prev.take();
             THREAD_FS.with(|cell| {
                 *cell.borrow_mut() = prev;
             });
         }
     }
+}
 
-    let previous = THREAD_FS.with(|cell| cell.borrow_mut().replace((fs, true)));
-    let _guard = Guard(previous);
+/// Returns the currently configured thread-local (or global fallback) [`FileSystem`] so a calling
+/// thread can propagate its isolated [`FileSystem`] across Rayon worker threads.
+#[inline]
+pub fn active_file_system_opt() -> Option<Arc<dyn FileSystem>> {
+    if let Some((fs, true)) = THREAD_FS.with(|cell| cell.borrow().clone()) {
+        return Some(fs);
+    }
+    if let Ok(guard) = GLOBAL_FS.read()
+        && let Some((ref fs, true)) = *guard
+    {
+        return Some(Arc::clone(fs));
+    }
+    None
+}
+
+/// Executes `f` with `fs` installed as the thread-local [`FileSystem`], restoring the previous
+/// thread-local state even if `f` panics.
+pub fn with_file_system<T>(fs: Arc<dyn FileSystem>, f: impl FnOnce() -> T) -> T {
+    let _guard = ScopedThreadFileSystemGuard::enter_opt(Some(&fs));
     f()
 }
 

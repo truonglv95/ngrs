@@ -235,6 +235,16 @@ function shouldUseBunMfBundler(explicitBundler) {
 
 function snapshotCompilerEmittedMap(compiler, workspaceRoot) {
   const map = new Map();
+  if (typeof compiler.getAllEmittedModules === 'function') {
+    for (const m of compiler.getAllEmittedModules(false)) {
+      map.set(m.path, m.code);
+      const posix = m.path.replace(/\\/g, '/');
+      if (posix !== m.path) {
+        map.set(posix, m.code);
+      }
+    }
+    if (map.size > 0) return map;
+  }
   for (const f of compiler.getAllEmittedFiles?.() || []) {
     const code = f.js ?? f.code;
     if (!code) continue;
@@ -325,6 +335,7 @@ export async function bundleWorkspaceLibrary({
   }
 
   const rd = rolldownMod || (await loadRolldown(workspaceRoot));
+  const emittedMap = snapshotCompilerEmittedMap(ownCompiler, workspaceRoot);
   const bundlerTsconfig =
     meta.tsconfigPath && fs.existsSync(meta.tsconfigPath)
       ? prepareBundlerTsconfig(meta.tsconfigPath)
@@ -364,6 +375,11 @@ export async function bundleWorkspaceLibrary({
             },
             handler(id) {
               const cleanId = id.split('?')[0];
+              const posixClean = cleanId.replace(/\\/g, '/');
+              const hit = emittedMap.get(posixClean) ?? emittedMap.get(cleanId);
+              if (hit !== undefined) {
+                return { code: hit, map: null };
+              }
               const mod = ownCompiler.getEmittedModule?.(cleanId);
               if (!mod) return null;
               return { code: mod.code, map: null };

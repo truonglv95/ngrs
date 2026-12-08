@@ -209,6 +209,18 @@ pub fn handle_code_action(session: &LspWorkspaceSession, params: &Value) -> Valu
                 }));
             }
         }
+
+        // 7a. Real-time `@ngrs/lint` Quick Fixes (`quickfix` + `source.fixAll`)
+        let wants_fix_all = only_kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.iter().any(|k| k.starts_with("source.fixAll")));
+        let has_lint_diag = diags.iter().any(|d| {
+            d.get("source").and_then(Value::as_str) == Some("ngrs-lint")
+                || extract_diag_code_string(d).starts_with("@angular-eslint/")
+        });
+        if has_lint_diag || wants_fix_all {
+            build_ngrs_lint_code_actions(session, &abs_path, uri, &diags, &mut actions);
+        }
     }
 
     // 7. Signal Input & Signal Query Refactorings (`refactor.rewrite`)
@@ -231,6 +243,156 @@ pub fn handle_code_action_resolve(_session: &LspWorkspaceSession, action: &Value
     action.clone()
 }
 
+fn build_ngrs_lint_code_actions(
+    session: &LspWorkspaceSession,
+    abs_path: &str,
+    active_uri: &str,
+    context_diags: &[Value],
+    actions: &mut Vec<Value>,
+) {
+    // Interactive-only Quick Fix for `@angular-eslint/template/alt-text` (inserts ` alt=""` on `<img>`)
+    if let Some(active_text) = session.fs.get_text(abs_path) {
+        for d in context_diags {
+            let code = extract_diag_code_string(d);
+            if crate::lint::normalize_lint_rule_name(&code) == "template/alt-text"
+                && let Some(range) = d.get("range")
+            {
+                let sl = range["start"]["line"].as_u64().unwrap_or(0) as u32;
+                let sc = range["start"]["character"].as_u64().unwrap_or(0) as u32;
+                let start_off = lsp_position_to_offset(&active_text, sl, sc);
+                if let Some(rel_gt) = active_text[start_off..].find('>') {
+                    let gt_off = start_off + rel_gt;
+                    let insert_off = if gt_off > start_off
+                        && active_text.as_bytes().get(gt_off - 1) == Some(&b'/')
+                    {
+                        gt_off - 1
+                    } else {
+                        gt_off
+                    };
+                    let ins_range = span_to_lsp_range(&active_text, insert_off, insert_off);
+                    actions.push(json!({
+                        "title": "Fix 'template/alt-text': add alt=\"\" (ngrs-lint)",
+                        "kind": "quickfix",
+                        "diagnostics": [d],
+                        "edit": {
+                            "changes": {
+                                active_uri: [{
+                                    "range": ins_range,
+                                    "newText": " alt=\"\""
+                                }]
+                            }
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
+    let outcome = session.lint_file(abs_path, true);
+    if outcome.fixes.is_empty() {
+        return;
+    }
+
+    let mut grouped: std::collections::BTreeMap<
+        (String, String, u32),
+        Vec<&crate::lint::LintTextEdit>,
+    > = std::collections::BTreeMap::new();
+    for fix in &outcome.fixes {
+        grouped
+            .entry((fix.file.clone(), fix.rule.clone(), fix.diag_line))
+            .or_default()
+            .push(fix);
+    }
+
+    let norm_active = super::overlay_fs::normalize_key(abs_path);
+    let mut all_file_edits: Vec<&crate::lint::LintTextEdit> = Vec::new();
+
+    for ((fix_file, rule, diag_line), group) in &grouped {
+        if super::overlay_fs::normalize_key(fix_file) == norm_active {
+            all_file_edits.extend(group.iter().copied());
+        }
+
+        let matching_diag = context_diags.iter().find(|d| {
+            let d_line_1 = d
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line"))
+                .and_then(Value::as_u64)
+                .map_or(0, |l| (l as u32) + 1);
+            let d_code = extract_diag_code_string(d);
+            d_line_1 == *diag_line
+                && (d_code == *rule
+                    || crate::lint::normalize_lint_rule_name(&d_code)
+                        == crate::lint::normalize_lint_rule_name(rule))
+        });
+
+        if let Some(matched) = matching_diag {
+            let Some(file_text) = session
+                .fs
+                .get_text(fix_file)
+                .or_else(|| std::fs::read_to_string(fix_file).ok())
+            else {
+                continue;
+            };
+            let target_uri = if super::overlay_fs::normalize_key(fix_file) == norm_active {
+                active_uri.to_owned()
+            } else {
+                fs_path_to_uri(fix_file)
+            };
+            let lsp_edits: Vec<Value> = group
+                .iter()
+                .map(|e| {
+                    json!({
+                        "range": span_to_lsp_range(&file_text, e.start, e.end),
+                        "newText": e.replacement
+                    })
+                })
+                .collect();
+
+            let short_rule = crate::lint::normalize_lint_rule_name(rule);
+            actions.push(json!({
+                "title": format!("Fix '{short_rule}' (ngrs-lint)"),
+                "kind": "quickfix",
+                "isPreferred": true,
+                "diagnostics": [matched],
+                "edit": {
+                    "changes": {
+                        target_uri: lsp_edits
+                    }
+                }
+            }));
+        }
+    }
+
+    if !all_file_edits.is_empty()
+        && let Some(active_text) = session.fs.get_text(abs_path)
+    {
+        all_file_edits.sort_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+        let mut non_overlapping = Vec::new();
+        let mut last_end = 0usize;
+        for edit in all_file_edits {
+            if edit.start >= last_end {
+                last_end = edit.end;
+                non_overlapping.push(json!({
+                    "range": span_to_lsp_range(&active_text, edit.start, edit.end),
+                    "newText": edit.replacement
+                }));
+            }
+        }
+        if !non_overlapping.is_empty() {
+            actions.push(json!({
+                "title": "Fix all auto-fixable ngrs-lint problems",
+                "kind": "source.fixAll",
+                "edit": {
+                    "changes": {
+                        active_uri: non_overlapping
+                    }
+                }
+            }));
+        }
+    }
+}
+
 // ============================================================================
 // 1. `fix_missing_import` (`NG8001`, `NG8002`, `NG8004` — Standalone + NgModule)
 // ============================================================================
@@ -248,7 +410,10 @@ fn build_missing_import_fixes(
         return;
     };
 
-    let host_ts = if abs_path.ends_with(".ts") {
+    let host_ts = if std::path::Path::new(abs_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+    {
         Some(abs_path.to_owned())
     } else {
         session.find_companion_ts_for_html(abs_path)
@@ -569,7 +734,7 @@ fn build_missing_member_fixes(
         let inst_ty = checker.get_declared_type_of_symbol(cls_sym);
         checker
             .get_properties_of_type(inst_ty)
-            .into_iter()
+            .iter()
             .filter(|sym| {
                 !sym.declarations().iter().copied().any(|d| {
                     has_syntactic_modifier(d, ModifierFlags::Private | ModifierFlags::Protected)
@@ -748,10 +913,11 @@ fn build_missing_required_inputs_fixes(
         insert_off = insert_off.max(o.source_span.end.offset);
     }
 
-    let snippet: String = missing_inputs
-        .iter()
-        .map(|inp| format!(" [{inp}]=\"\""))
-        .collect();
+    let mut snippet = String::new();
+    for inp in &missing_inputs {
+        use std::fmt::Write as _;
+        let _ = write!(snippet, " [{inp}]=\"\"");
+    }
 
     actions.push(json!({
         "title": format!("Add missing required input(s): {}", missing_inputs.iter().map(|i| format!("[{i}]")).collect::<Vec<_>>().join(", ")),

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "tsrs_binder"
-version = "7.1.0-rc.1"
+version = "7.1.0-rc.2"
 build = false
 include = [
     "/src",
@@ -55,19 +55,19 @@ version = "2"
 version = "2"
 
 [dependencies.tsrs_ast]
-version = "7.1.0-rc.1"
+version = "7.1.0-rc.2"
 
 [dependencies.tsrs_core]
-version = "7.1.0-rc.1"
+version = "7.1.0-rc.2"
 
 [dependencies.tsrs_diagnostics]
-version = "7.1.0-rc.1"
+version = "7.1.0-rc.2"
 
 [dependencies.tsrs_scanner]
-version = "7.1.0-rc.1"
+version = "7.1.0-rc.2"
 
 [dev-dependencies.tsrs_parser]
-version = "7.1.0-rc.1"
+version = "7.1.0-rc.2"
 
 [lints.cargo]
 unused_workspace_dependencies = "allow"

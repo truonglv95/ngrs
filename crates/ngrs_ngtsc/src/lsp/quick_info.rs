@@ -272,7 +272,8 @@ fn build_symbol_hover_markdown(
                             p_list.join(", ")
                         );
                         if let Some(d) = doc {
-                            md.push_str(&format!("\n---\n{d}"));
+                            use std::fmt::Write as _;
+                            let _ = write!(md, "\n---\n{d}");
                         }
                         return Some(md);
                     }
@@ -499,10 +500,9 @@ fn fallback_out_of_scope_input_hover(
         );
     let prog = compiler.get_current_program();
     for pd in pot_dirs {
-        if selector_matches_element_tag(pd.selector.as_deref(), tag_name)
-            || selector_matches_attribute(pd.selector.as_deref(), input_name)
-        {
-            if let Some(sf) = prog.get_source_file(&pd.r#ref.file_path) {
+        if (selector_matches_element_tag(pd.selector.as_deref(), tag_name)
+            || selector_matches_attribute(pd.selector.as_deref(), input_name))
+            && let Some(sf) = prog.get_source_file(&pd.r#ref.file_path) {
                 for cls in super::utils::collect_classes_in_sf(sf) {
                     if cls.name == pd.r#ref.name
                         && let Some(meta) = compiler
@@ -520,7 +520,6 @@ fn fallback_out_of_scope_input_hover(
                     }
                 }
             }
-        }
     }
     None
 }
@@ -582,13 +581,14 @@ fn lookup_class_member_type(
 }
 
 fn append_docs_and_deprecated(md: &mut String, doc: Option<String>, deprecated: Option<String>) {
+    use std::fmt::Write as _;
     if doc.is_some() || deprecated.is_some() {
         md.push_str("\n---");
         if let Some(dep) = deprecated {
-            md.push_str(&format!("\n*@deprecated* — {dep}\n"));
+            let _ = write!(md, "\n*@deprecated* — {dep}\n");
         }
         if let Some(d) = doc {
-            md.push_str(&format!("\n{d}"));
+            let _ = write!(md, "\n{d}");
         }
     }
 }

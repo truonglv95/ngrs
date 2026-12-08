@@ -267,7 +267,7 @@ pub fn decode_vlq_mappings(mappings: &str) -> Result<SourceMapMappings, SourceMa
     let len = bytes.len();
     let mut pos = 0;
 
-    let est_lines = bytes.iter().filter(|&&b| b == b';').count() + 1;
+    let est_lines = memchr::memchr_iter(b';', bytes).count() + 1;
     let mut lines: SourceMapMappings = Vec::with_capacity(est_lines);
     let mut current_line: Vec<SourceMapSegment> = Vec::new();
 
@@ -751,7 +751,7 @@ fn has_leading_url_scheme(path: &str) -> bool {
     if idx == 0 {
         return false;
     }
-    let bytes = path[..idx].as_bytes();
+    let bytes = &path.as_bytes()[..idx];
     bytes[0].is_ascii_alphabetic()
         && bytes[1..]
             .iter()
@@ -926,8 +926,8 @@ fn find_last_bc_before(
         }
         // Small forward step scan (covers 95%+ of consecutive statements/tokens)
         let scan_end = (h + 8).min(bc_segs.len());
-        for idx in (h + 1)..scan_end {
-            if !satisfies(bc_segs[idx].mjs_pos) {
+        for (idx, seg) in bc_segs.iter().enumerate().take(scan_end).skip(h + 1) {
+            if !satisfies(seg.mjs_pos) {
                 *hint = idx - 1;
                 return Some(idx - 1);
             }
@@ -957,7 +957,7 @@ fn find_last_bc_before(
 }
 
 #[inline]
-fn remap_used_index<'a, T: Copy>(
+fn remap_used_index<T: Copy>(
     orig_idx: u32,
     remap_table: &mut [u32],
     orig_items: &[T],
@@ -1040,12 +1040,12 @@ fn serialize_fast_map<'a>(
     unsafe { String::from_utf8_unchecked(buf) }
 }
 
-fn offset_in_lazy_source<'a>(
+fn offset_in_lazy_source(
     src_idx: usize,
     orig_line: u32,
     orig_col: u32,
     delta: isize,
-    aligned_sc: &[Option<&'a RawValue>],
+    aligned_sc: &[Option<&RawValue>],
     lazy_line_starts: &mut [Option<Vec<usize>>],
 ) -> (usize, usize) {
     if delta == 0 {

@@ -191,3 +191,5 @@ export async function runLintTarget(options = {}, context = {}) {
     report,
   };
 }
+
+export { batchLintExecutor } from './batch.mjs';

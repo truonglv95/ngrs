@@ -191,39 +191,36 @@ jobs:
           fi
           node scripts/publish-npm.mjs $EXTRA_FLAGS
 
-      - name: Build & Package VS Code Extension (.vsix)
+      - name: Build & Package Universal + Platform-Specific Zero-Install VS Code Extensions (.vsix)
         run: |
-          STAGE_DIR="$(mktemp -d)"
-          cp -R editors/vscode/. "$STAGE_DIR/"
-          cd "$STAGE_DIR"
-          npm install --no-package-lock --no-audit --no-fund
-          node build.mjs
-          mkdir -p "$GITHUB_WORKSPACE/editors/vscode"
-          npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository -o "$GITHUB_WORKSPACE/editors/vscode/ngrs-angular-vscode.vsix"
+          node scripts/package-vsix.mjs --out-dir "$GITHUB_WORKSPACE/editors/vscode/out"
+          ls -lh "$GITHUB_WORKSPACE/editors/vscode/out"/*.vsix
 
-      - name: Upload VS Code Extension (.vsix) Artifact
+      - name: Upload VS Code Extension (.vsix) Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ngrs-angular-vscode-vsix
-          path: editors/vscode/ngrs-angular-vscode.vsix
+          path: editors/vscode/out/*.vsix
           if-no-files-found: error
 
-      - name: Attach .vsix to GitHub Release (on tag push)
+      - name: Attach .vsix bundles to GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         uses: softprops/action-gh-release@v2
         with:
-          files: editors/vscode/ngrs-angular-vscode.vsix
+          files: editors/vscode/out/*.vsix
           generate_release_notes: true
 
-      - name: Publish VS Code Extension to Marketplace & OpenVSX (when tokens are configured)
+      - name: Publish VS Code Extensions to Marketplace & OpenVSX (when tokens are configured)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
-          if [ -n "$VSCE_PAT" ]; then
-            npx --yes @vscode/vsce publish --packagePath editors/vscode/ngrs-angular-vscode.vsix -p "$VSCE_PAT"
-          fi
-          if [ -n "$OVSX_PAT" ]; then
-            npx --yes ovsx publish editors/vscode/ngrs-angular-vscode.vsix -p "$OVSX_PAT"
-          fi
+          for vsix in editors/vscode/out/*.vsix; do
+            if [ -n "$VSCE_PAT" ]; then
+              npx --yes @vscode/vsce publish --packagePath "$vsix" -p "$VSCE_PAT"
+            fi
+            if [ -n "$OVSX_PAT" ]; then
+              npx --yes ovsx publish "$vsix" -p "$OVSX_PAT"
+            fi
+          done

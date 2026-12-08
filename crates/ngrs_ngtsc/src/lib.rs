@@ -69,9 +69,10 @@ pub mod transform;
 pub mod translator;
 pub mod typecheck;
 
-// Phase 6: Top-Level Compiler-CLI Orchestration (`perform_compile`, `perform_watch`, `extract_i18n`, `cli`), Ivy Linker (`linker`), Language Server (`lsp`), Linter (`lint`) & Migrator (`migrate`)
+// Phase 6: Top-Level Compiler-CLI Orchestration (`perform_compile`, `perform_watch`, `extract_i18n`, `cli`), Ivy Linker (`linker`), Formatter (`fmt`), Language Server (`lsp`), Linter (`lint`) & Migrator (`migrate`)
 pub mod cli;
 pub mod extract_i18n;
+pub mod fmt;
 pub mod linker;
 pub mod lint;
 pub mod lsp;

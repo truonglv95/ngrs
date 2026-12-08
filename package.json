@@ -1,6 +1,6 @@
 {
   "name": "ngrs-workspace",
-  "version": "0.3.25",
+  "version": "0.3.26",
   "private": true,
   "description": "Rust-native Angular compiler, Vite plugin (@ngrs/vite), and Angular CLI compatible build system (@ngrs/build)",
   "workspaces": [
@@ -16,6 +16,7 @@
     "version:sync": "node scripts/sync-version.mjs",
     "test:rust": "cargo test --workspace",
     "test:js": "node --test packages/*/test/*.test.mjs",
+    "bench:smoke": "node scripts/ci-smoke-benchmark.mjs",
     "test": "npm run test:js"
   },
   "devDependencies": {

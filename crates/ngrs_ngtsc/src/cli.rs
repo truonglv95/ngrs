@@ -56,20 +56,34 @@ ngrs — Angular Compiler CLI in Rust (1:1 port of @angular/compiler-cli)
 
 USAGE:
   ngrs [OPTIONS]
-  ngrs init [PROJECT] [--dry-run]
-  ngrs build [PROJECT] [-c|--configuration <NAME>] [BUILD_OPTIONS]
+  ngrs new <PROJECT_NAME> [--bun] [--ssr] [--zoneless] [--style css|scss]
+  ngrs init [PROJECT] [--dry-run] [--bun] [--lint]
+  ngrs build [PROJECT] [-c|--configuration <NAME>] [--analyze] [BUILD_OPTIONS]
   ngrs serve [PROJECT] [-c|--configuration <NAME>] [SERVE_OPTIONS]
   ngrs test [PROJECT] [TEST_OPTIONS]
+  ngrs generate|g <SCHEMATIC> <NAME> [OPTIONS]
+  ngrs lint [PROJECT] [-p <TSCONFIG>] [--fix] [--format stylish|json|sarif]
+  ngrs migrate <SCHEMATIC> [--dry-run] [--runner vitest|bun]
+  ngrs fmt [FILES_OR_DIRS...] [--check] [--write] [--print-width <N>]
+  ngrs lsp [--stdio]
+  ngrs cache <info|clean|compact> [--namespace <NS>] [--json]
   ngrs compile [PROJECT] [OPTIONS]
   ngrs watch [PROJECT] [OPTIONS]
   ngrs xi18n [PROJECT] [XI18N_OPTIONS]
   ngrs link <INPUT_FILE_OR_DIR> [-o <OUTPUT_FILE_OR_DIR>] [--source-map]
 
 SUBCOMMANDS:
+  new       Create a new Angular workspace configured with @ngrs/build
   init      Configure angular.json targets to use @ngrs/build (same as `ng add @ngrs/build`)
-  build     Build an Angular application from angular.json via @ngrs/build & Vite
-  serve     Start the Vite development server for an angular.json project with HMR
-  test      Run Angular unit tests with Vitest & @ngrs/vite
+  build     Build an Angular application or library from angular.json via @ngrs/build
+  serve     Start the development server for an angular.json project with HMR
+  test      Run Angular unit tests with Vitest or Bun Test
+  generate  Scaffold Angular standalone components, services, pipes, directives, guards, interceptors
+  lint      Run the zero-ESLint native Rust Angular component & template linter
+  migrate   Run bulk Rust AST codemods (signals, inject, control-flow, standalone, unit-test)
+  fmt       Format Angular HTML & Control-Flow templates (standalone .html and inline .ts)
+  lsp       Start the 100% Rust Angular Language Server over stdio
+  cache     Inspect, clean, or compact the binary .angular/cache/ngrs-cache.bin store
   compile   Compile an Angular TypeScript project (default when no subcommand is given)
   watch     Compile an Angular project and watch for file changes
   xi18n     Extract i18n messages from Angular templates into xlf, xlf2, or xmb
@@ -725,6 +739,10 @@ enum NgrsBuildLauncher {
 
 fn find_script_in_ancestors(start: &Path) -> Option<std::path::PathBuf> {
     const RELATIVE_CANDIDATES: &[&str] = &[
+        "packages/build/bin/ngrs.mjs",
+        "node_modules/@ngrs/build/bin/ngrs.mjs",
+        "lib/node_modules/@ngrs/build/bin/ngrs.mjs",
+        "ngrs.mjs",
         "packages/build/bin/ngrs-build.mjs",
         "node_modules/@ngrs/build/bin/ngrs-build.mjs",
         "lib/node_modules/@ngrs/build/bin/ngrs-build.mjs",
@@ -840,7 +858,22 @@ fn build_ngrs_build_command(args: &[String], stderr: &mut dyn Write) -> Option<s
 pub fn try_exec_ngrs_build(args: &[String], stderr: &mut dyn Write) -> Option<i32> {
     if !matches!(
         args.first().map(String::as_str),
-        Some("build" | "serve" | "test" | "init")
+        Some(
+            "build"
+                | "b"
+                | "serve"
+                | "s"
+                | "dev"
+                | "test"
+                | "t"
+                | "init"
+                | "new"
+                | "n"
+                | "generate"
+                | "g"
+                | "cache"
+                | "extract-i18n"
+        )
     ) {
         return None;
     }
@@ -1137,7 +1170,7 @@ fn link_directory_tree(
                 js_files
                     .par_iter()
                     .map(|(src_file, dst_file)| {
-                        let _id_guard = tsrs_ast::use_id_blocks();
+                        tsrs_ast::use_id_blocks();
                         let mut buf = Vec::new();
                         let res = link_one_file(
                             fs,

@@ -424,8 +424,8 @@ fn fallback_incomplete_dotted_completion(
             && let Some(cls_sym) = checker.get_symbol_at_location_exported(component.name_node)
         {
             let inst_ty = checker.get_declared_type_of_symbol(cls_sym);
-            if let Some(prop_sym) = checker.get_property_of_type_exported(inst_ty, recv_name) {
-                if let Some(decl) = prop_sym
+            if let Some(prop_sym) = checker.get_property_of_type_exported(inst_ty, recv_name)
+                && let Some(decl) = prop_sym
                     .value_declaration()
                     .or_else(|| prop_sym.declarations().first().copied())
                 {
@@ -444,7 +444,6 @@ fn fallback_incomplete_dotted_completion(
                     }
                     target_type = Some(prop_ty);
                 }
-            }
         }
 
         let recv_ty = target_type?;
@@ -510,7 +509,7 @@ fn find_tcb_local_var_for_name(
         if tsrs_ast::is_variable_declaration(node)
             && let (Some(pos), Some(end)) = (node.pos().source_offset(), node.end().source_offset())
             && let Some(slice) = src.get(pos as usize..end as usize)
-            && slice.contains(&format!("/*T:VAE*/"))
+            && slice.contains("/*T:VAE*/")
                 | slice.contains(var_name)
             && let Some(name_node) = node.name()
         {
@@ -765,12 +764,32 @@ fn build_element_tag_completions(
     }
 
     for ext in ext_directives {
-        if ext.is_component && !ext.selector.starts_with('[') && seen.insert(ext.selector.clone()) {
+        if ext.is_component && !ext.selector.is_empty() && !ext.selector.starts_with('[') && seen.insert(ext.selector.clone()) {
             let mut item = json!({
                 "label": ext.selector,
                 "kind": 7,
                 "detail": format!("(component) {} — auto-import", ext.class_name),
                 "sortText": format!("1_{}", ext.selector)
+            });
+            item["data"] = build_auto_import_data(
+                &comp_file,
+                &ext.class_name,
+                &ext.file_path,
+                ext.package_specifier.as_deref(),
+            );
+            items.push(item);
+        }
+        // Angular 20+ Selectorless component tag completion (`<UserCard />`)
+        if ext.is_component
+            && (ext.is_standalone || ext.selector.is_empty())
+            && !ext.class_name.is_empty()
+            && seen.insert(ext.class_name.clone())
+        {
+            let mut item = json!({
+                "label": ext.class_name,
+                "kind": 7,
+                "detail": format!("(selectorless component) {} — auto-import", ext.class_name),
+                "sortText": format!("2_{}", ext.class_name)
             });
             item["data"] = build_auto_import_data(
                 &comp_file,

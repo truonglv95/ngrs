@@ -80,10 +80,12 @@ pub(crate) fn collect_lint_source_files_under(dir: &Path, out: &mut std::collect
             }
             collect_lint_source_files_under(&p, out);
         } else if p.is_file() {
-            let is_lint_src = (name_str.ends_with(".ts")
-                && !name_str.ends_with(".spec.ts")
-                && !name_str.ends_with(".test.ts"))
-                || name_str.ends_with(".html");
+            let lower_name = name_str.to_ascii_lowercase();
+            let ext = Path::new(name_str).extension();
+            let is_lint_src = (ext.is_some_and(|e| e.eq_ignore_ascii_case("ts"))
+                && !lower_name.ends_with(".spec.ts")
+                && !lower_name.ends_with(".test.ts"))
+                || ext.is_some_and(|e| e.eq_ignore_ascii_case("html"));
             if is_lint_src {
                 out.insert(p);
             }
@@ -136,6 +138,7 @@ pub(crate) fn compute_lint_cache_key(
     tsconfigs: &[PathBuf],
     explicit_rules: &HashMap<String, ngrs_ngtsc::lint::RuleSeverity>,
 ) -> String {
+    use std::fmt::Write as _;
     let mut buf = String::with_capacity(256);
     buf.push_str("v1|");
     buf.push_str(&workspace_root.to_string_lossy());
@@ -147,13 +150,13 @@ pub(crate) fn compute_lint_cache_key(
         let mut sorted_disc: Vec<_> = discovered.into_iter().collect();
         sorted_disc.sort_by(|a, b| a.0.cmp(&b.0));
         for (rk, rv) in sorted_disc {
-            buf.push_str(&format!(";d:{rk}={rv:?}"));
+            let _ = write!(buf, ";d:{rk}={rv:?}");
         }
     }
     let mut sorted_exp: Vec<_> = explicit_rules.iter().collect();
     sorted_exp.sort_by(|a, b| a.0.cmp(b.0));
     for (rk, rv) in sorted_exp {
-        buf.push_str(&format!(";e:{rk}={rv:?}"));
+        let _ = write!(buf, ";e:{rk}={rv:?}");
     }
     fnv1a_128_bytes(buf.as_bytes())
 }
@@ -192,12 +195,10 @@ pub(crate) fn map_lint_report_to_napi(
 #[napi]
 pub fn lint_project(options: Option<NapiLintOptions>) -> NapiLintReport {
     mimalloc_tuning::configure_once();
-    ngrs_ngtsc::file_system::set_global_file_system(Arc::new(OsFileSystem::new()));
+    ngrs_ngtsc::file_system::set_file_system(Arc::new(OsFileSystem::new()));
     let opts = options.unwrap_or_default();
     let workspace_root = opts
-        .workspace_root
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        .workspace_root.map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
     let project_tsconfig = opts.project.map(PathBuf::from);
     let fix = opts.fix.unwrap_or(false);
     let use_cache = opts.cache.unwrap_or(true);
@@ -280,6 +281,7 @@ pub struct NapiMigrateOptions {
     pub project: Option<String>,
     pub dry_run: Option<bool>,
     pub force: Option<bool>,
+    pub runner: Option<String>,
 }
 
 #[napi(object)]
@@ -303,15 +305,23 @@ pub struct NapiMigrateReport {
 #[napi]
 pub fn migrate_project(options: NapiMigrateOptions) -> NapiMigrateReport {
     mimalloc_tuning::configure_once();
-    ngrs_ngtsc::file_system::set_global_file_system(Arc::new(OsFileSystem::new()));
+    ngrs_ngtsc::file_system::set_file_system(Arc::new(OsFileSystem::new()));
     let workspace_root = options
-        .workspace_root
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        .workspace_root.map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+    let mut schematic = options.schematic;
+    if schematic == "unit-test"
+        && let Some(ref r) = options.runner
+    {
+        if r.eq_ignore_ascii_case("bun") {
+            "unit-test-bun".clone_into(&mut schematic);
+        } else if r.eq_ignore_ascii_case("vitest") {
+            "unit-test-vitest".clone_into(&mut schematic);
+        }
+    }
     let report = ngrs_ngtsc::migrate::migrate_project(&ngrs_ngtsc::migrate::MigrateOptions {
         workspace_root,
         project_tsconfig: options.project.map(PathBuf::from),
-        schematic: options.schematic,
+        schematic,
         dry_run: options.dry_run.unwrap_or(false),
         force: options.force.unwrap_or(false),
         format: "json".to_owned(),
@@ -329,4 +339,147 @@ pub fn migrate_project(options: NapiMigrateOptions) -> NapiMigrateReport {
             .collect(),
         total_edits: report.total_edits as u32,
     }
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, Default)]
+pub struct NapiFormatOptions {
+    pub print_width: Option<u32>,
+    pub tab_width: Option<u32>,
+    pub use_tabs: Option<bool>,
+    pub single_attribute_per_line: Option<bool>,
+}
+
+impl NapiFormatOptions {
+    fn into_core(self) -> ngrs_ngtsc::fmt::FormatOptions {
+        let mut out = ngrs_ngtsc::fmt::FormatOptions::default();
+        if let Some(pw) = self.print_width {
+            out.print_width = (pw as usize).max(20);
+        }
+        if let Some(tw) = self.tab_width {
+            out.tab_width = (tw as usize).max(1);
+        }
+        if let Some(ut) = self.use_tabs {
+            out.use_tabs = ut;
+        }
+        if let Some(sapl) = self.single_attribute_per_line {
+            out.single_attribute_per_line = sapl;
+        }
+        out
+    }
+}
+
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NapiFormatResult {
+    pub formatted: String,
+    pub changed: bool,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, Default)]
+pub struct NapiFormatWorkspaceOptions {
+    pub targets: Option<Vec<String>>,
+    pub check_only: Option<bool>,
+    pub print_width: Option<u32>,
+    pub tab_width: Option<u32>,
+    pub use_tabs: Option<bool>,
+    pub single_attribute_per_line: Option<bool>,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NapiFormatWorkspaceReport {
+    pub checked_files: u32,
+    pub changed_files: Vec<String>,
+}
+
+/// Formats an Angular HTML & Control-Flow template string in-process in Rust.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn format_angular_template(
+    source: String,
+    options: Option<NapiFormatOptions>,
+) -> NapiFormatResult {
+    let fmt_opts = options.unwrap_or_default().into_core();
+    let res = ngrs_ngtsc::fmt::format_angular_template(&source, &fmt_opts);
+    NapiFormatResult {
+        formatted: res.formatted,
+        changed: res.changed,
+    }
+}
+
+/// Formats either a standalone `.html` file or inline `@Component({ template: `...` })` regions in a `.ts` file.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn format_angular_file(
+    file_path: String,
+    source: String,
+    options: Option<NapiFormatOptions>,
+) -> NapiFormatResult {
+    let fmt_opts = options.unwrap_or_default().into_core();
+    let res = ngrs_ngtsc::fmt::format_angular_file(&file_path, &source, &fmt_opts);
+    NapiFormatResult {
+        formatted: res.formatted,
+        changed: res.changed,
+    }
+}
+
+/// Multi-core Rayon workspace formatter for `.html` and `.component.ts` files (`ngrs fmt`).
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn format_workspace(options: Option<NapiFormatWorkspaceOptions>) -> NapiFormatWorkspaceReport {
+    mimalloc_tuning::configure_once();
+    let opts = options.unwrap_or_default();
+    let fmt_opts = NapiFormatOptions {
+        print_width: opts.print_width,
+        tab_width: opts.tab_width,
+        use_tabs: opts.use_tabs,
+        single_attribute_per_line: opts.single_attribute_per_line,
+    }
+    .into_core();
+    let targets = opts
+        .targets
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let report = ngrs_ngtsc::fmt::format_workspace(&ngrs_ngtsc::fmt::FmtCliOptions {
+        targets,
+        check_only: opts.check_only.unwrap_or(false),
+        format_options: fmt_opts,
+    });
+    NapiFormatWorkspaceReport {
+        checked_files: report.checked_files as u32,
+        changed_files: report.changed_files,
+    }
+}
+
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NapiDtsSkeletonCacheStats {
+    pub memory_entries: u32,
+    pub memory_hits: f64,
+    pub disk_hits: f64,
+    pub misses: f64,
+    pub bytes_saved: f64,
+}
+
+/// Returns cross-project `node_modules/**/*.d.ts` skeleton cache hit/miss & byte-saving telemetry.
+#[napi]
+pub fn dts_skeleton_cache_stats() -> NapiDtsSkeletonCacheStats {
+    let s = crate::dts_skeleton::get_dts_skeleton_stats();
+    NapiDtsSkeletonCacheStats {
+        memory_entries: s.memory_entries,
+        memory_hits: s.memory_hits as f64,
+        disk_hits: s.disk_hits as f64,
+        misses: s.misses as f64,
+        bytes_saved: s.bytes_saved as f64,
+    }
+}
+
+/// Clears the in-process `node_modules/**/*.d.ts` skeleton memory cache and resets telemetry counters.
+#[napi]
+pub fn dts_skeleton_cache_clear() {
+    crate::dts_skeleton::clear_dts_skeleton_mem_cache();
 }

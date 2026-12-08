@@ -1346,6 +1346,11 @@ fn apply_angular_compiler_options_json(
                     opts.external_runtime_styles = b;
                 }
             }
+            "stripStyles" => {
+                if let Some(b) = value.as_bool() {
+                    opts.strip_styles = b;
+                }
+            }
             "legacyOptionalChaining" => {
                 if let Some(b) = value.as_bool() {
                     opts.legacy_optional_chaining = b;
@@ -1831,6 +1836,9 @@ fn overlay_existing_ng_options(target: &mut NgCompilerOptions, existing: &NgComp
     }
     if existing.external_runtime_styles != defaults.external_runtime_styles {
         target.external_runtime_styles = existing.external_runtime_styles;
+    }
+    if existing.strip_styles != defaults.strip_styles {
+        target.strip_styles = existing.strip_styles;
     }
     if existing.legacy_optional_chaining != defaults.legacy_optional_chaining {
         target.legacy_optional_chaining = existing.legacy_optional_chaining;

@@ -42,6 +42,7 @@ pub struct ResourceUrlTarget {
 }
 
 #[inline]
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 pub fn is_typescript_file(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     (lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts"))

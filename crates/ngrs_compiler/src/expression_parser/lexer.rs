@@ -87,7 +87,7 @@ const ASCII_TABLE: [u8; 128] = {
 fn ascii_char_str(code: u32) -> Option<&'static str> {
     if code < 128 {
         let idx = code as usize;
-        std::str::from_utf8(&ASCII_TABLE[idx..idx + 1]).ok()
+        std::str::from_utf8(&ASCII_TABLE[idx..=idx]).ok()
     } else {
         None
     }

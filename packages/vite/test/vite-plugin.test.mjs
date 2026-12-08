@@ -1152,3 +1152,113 @@ test('angularTesting defaults test.isolate to false (@angular/build parity), use
     'angularLinkerPlugin must auto-include folder-linked JS/CJS package in optimizeDeps.include',
   );
 });
+
+test('stripStyles, oneShot unit-test mode, sourceMap skipping without coverage, experimental-local when typeCheck:false, and native cache fingerprint + readSnapshotEmittedJs', async (t) => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const { NgrsProgram, transformAngularFiles, readSnapshotEmittedJs } = require('@ngrs/compiler');
+  const { angularTesting } = await import('../src/testing.mjs');
+  const { angular } = await import('../src/index.mjs');
+
+  // 1. transformAngularFiles with stripStyles omits CSS payload while keeping component metadata
+  const strippedRes = transformAngularFiles(
+    [
+      {
+        path: '/app/card.component.ts',
+        content: `import { Component } from '@angular/core';
+@Component({ selector: 'app-card', standalone: true, template: '<p>ok</p>', styles: ['.x { color: red; }'] })
+export class CardComponent {}`,
+      },
+    ],
+    { compilationMode: 'experimental-local', stripStyles: true },
+  );
+  assert.equal(strippedRes.exitCode, 0);
+  const cardJs = strippedRes.files[0].js;
+  assert.match(cardJs, /ɵɵdefineComponent/);
+  assert.doesNotMatch(cardJs, /color:\s*red/);
+
+  // 2. Project open with stripStyles skips broken SCSS file I/O + exposes fingerprint & NGRSNAP2 snapshot read
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-test-opt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(path.join(dir, 'src'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ES2022',
+        moduleResolution: 'bundler',
+        experimentalDecorators: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
+  await writeFile(
+    path.join(dir, 'src/widget.component.ts'),
+    `import { Component } from '@angular/core';
+@Component({ selector: 'app-w', standalone: true, template: '<span>hi</span>', styleUrl: './missing-in-test.scss' })
+export class WidgetComponent {}`,
+  );
+  await writeFile(
+    path.join(dir, 'src/widget.component.spec.ts'),
+    `import { WidgetComponent } from './widget.component';
+console.log(WidgetComponent);`,
+  );
+
+  const prog = NgrsProgram.open(path.join(dir, 'tsconfig.json'), {
+    workspaceRoot: dir,
+    compilationMode: 'experimental-local',
+    sourceMap: false,
+    skipTypecheck: true,
+    emitOnError: true,
+    oneShot: true,
+    stripStyles: true,
+  });
+  const widgetAbs = path.join(dir, 'src/widget.component.ts');
+  const fp = prog.getEmittedJsFingerprint(widgetAbs);
+  assert.ok(typeof fp === 'string' && fp.length === 32, `Expected 32-char hex fingerprint, got ${fp}`);
+  assert.match(prog.getEmittedJs(widgetAbs), /ɵɵdefineComponent/);
+
+  const cacheKey = prog.getCacheKey();
+  const cacheRoot = prog.getCacheRootDir();
+  assert.ok(cacheKey.length === 32);
+  const snapEntries = readSnapshotEmittedJs(cacheRoot, cacheKey);
+  assert.ok(
+    snapEntries.some((e) => e.path.endsWith('widget.component.ts') && e.js.includes('ɵɵdefineComponent')),
+    'readSnapshotEmittedJs must return persisted compiled files without TS initialization',
+  );
+
+  // 3. Vitest angularTesting configureVitest prefers native getEmittedJsFingerprint
+  const plugins = angularTesting({
+    workspaceRoot: dir,
+    projectRoot: '.',
+    typeCheck: false,
+    stripStyles: true,
+  });
+  const setup = plugins.find((p) => p.name === 'ngrs:vitest-setup');
+  const ngComp = plugins.find((p) => p.name === 'ngrs:angular-compiler');
+  assert.ok(setup && ngComp);
+  const testCfg = {
+    root: dir,
+    command: 'serve',
+    mode: 'test',
+    test: { watch: false, coverage: { enabled: false } },
+  };
+  let keyGenFn = null;
+  setup.configureVitest({
+    defineCacheKeyGenerator(fn) {
+      keyGenFn = fn;
+    },
+  });
+  ngComp.config(testCfg, { command: 'serve', mode: 'test' });
+  ngComp.configResolved(testCfg);
+  await ngComp.buildStart();
+  const emitted =
+    (typeof ngComp.load === 'function'
+      ? await ngComp.load(widgetAbs)
+      : await ngComp.load?.handler?.(widgetAbs)) ||
+    (await ngComp.transform?.handler?.('', widgetAbs));
+  assert.ok(emitted?.code?.includes('ɵɵdefineComponent'));
+  assert.equal(emitted.map ?? null, null, 'Non-watch non-coverage test run omits sourcemap by default');
+  assert.equal(keyGenFn({ id: widgetAbs }), fp, 'configureVitest must return native 32-char fingerprint');
+});

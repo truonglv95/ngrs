@@ -2057,7 +2057,7 @@ fn advance_line_col_u16(line: &mut u32, col: &mut u32, text: &str) {
         return;
     }
     let bytes = text.as_bytes();
-    let nl_count = bytes.iter().filter(|&&b| b == b'\n').count();
+    let nl_count = memchr::memchr_iter(b'\n', bytes).count();
     if nl_count == 0 {
         *col += utf16_len_fast(text) as u32;
     } else {
@@ -2641,8 +2641,8 @@ fn emit_linked_output(
         let may_have_upstream_map = !immediate_map.sources.iter().all(|s| s == source_url.as_str())
             || orig_text.contains("sourceMappingURL=")
             || fs.exists(&fs.resolve(&[&format!("{source_url}.map")]));
-        if may_have_upstream_map {
-            if let Some(loaded_sf) = loader.load_source_file(
+        if may_have_upstream_map
+            && let Some(loaded_sf) = loader.load_source_file(
                 source_url,
                 Some(printed_js.clone()),
                 Some(MapAndPath {
@@ -2654,7 +2654,6 @@ fn emit_linked_output(
                 let flattened = loaded_sf.render_flattened_source_map(fs);
                 return (printed_js, Some(flattened), None);
             }
-        }
     }
 
     (printed_js, Some(immediate_map), None)
@@ -2815,9 +2814,11 @@ export { ActivityService, typeEventArgs };
             (true, false),
             (true, true),
         ] {
-            let mut opts = LinkerPluginOptions::default();
-            opts.optimize_for_bundling = opt_bundling;
-            opts.source_mapping = Some(source_mapping);
+            let opts = LinkerPluginOptions {
+                optimize_for_bundling: opt_bundling,
+                source_mapping: Some(source_mapping),
+                ..LinkerPluginOptions::default()
+            };
             let res = link_file_to_json(
                 "/node_modules/private-ui-lib/fesm2022/private-ui-lib.mjs",
                 mjs_src,

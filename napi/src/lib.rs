@@ -12,14 +12,19 @@
 //! - Native global stylesheet bundling (`bundle_global_style`) & Critical CSS HTML inlining (`inline_critical_css`)
 
 mod disk_cache;
-mod styles_pipeline;
+mod dts_skeleton;
+mod i18n_localize_napi;
 mod linker_i18n_napi;
 mod program_napi;
+mod program_sass_utils;
+mod program_snapshot;
 mod sass_napi;
+mod styles_pipeline;
 mod tooling_napi;
 #[cfg(test)]
 mod tests;
 
+pub use i18n_localize_napi::*;
 pub use linker_i18n_napi::*;
 pub use program_napi::*;
 pub use sass_napi::*;
@@ -74,7 +79,6 @@ use ngrs_ngtsc::perform_compile::{
     read_configuration_with_fs,
 };
 use ngrs_ngtsc::reflection::ClassDeclaration;
-use ngrs_ngtsc::sourcemaps::{RawSourceMap, SourceMapSegment, encode_vlq_mappings};
 use ngrs_ngtsc::transform::CompilationMode;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{SourceFile, SourceFileParseOptions};
@@ -83,7 +87,6 @@ use tsrs_core::{
     CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate,
     compute_ecma_line_starts, position_to_line_and_byte_offset, tspath,
 };
-use tsrs_tsoptions::outputpaths::{self, ForceEmitPaths};
 
 /// Strips Windows `\\?\` (or `//?/`) verbatim prefixes produced by `std::fs::canonicalize`
 /// so canonical paths always match Node.js, Vite, Rolldown, and Bun drive paths (`C:/...`).
@@ -226,6 +229,7 @@ pub struct TransformOptions {
     pub additional_files: Option<Vec<VirtualFile>>,
     pub enable_css_var_namespacing: Option<bool>,
     pub use_define_for_class_fields: Option<bool>,
+    pub strip_styles: Option<bool>,
 }
 
 /// Virtual file entry (`path` + UTF-8 `content`) for in-memory compilation.
@@ -260,6 +264,16 @@ pub struct EmittedModule {
 pub struct EmittedDtsFile {
     pub path: String,
     pub dts: String,
+}
+
+/// Bulk-fetched emitted JavaScript module keyed by input `.ts` source path, returned by
+/// [`NgrsProgram::get_all_emitted_modules`] in a single N-API crossing.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEmittedModule {
+    pub path: String,
+    pub code: String,
+    pub map: Option<String>,
 }
 
 /// Full compilation output returned by [`transform_angular_files`] and [`compile_project_on_disk`].
@@ -348,6 +362,7 @@ pub struct NgrsProgramOptions {
     pub fast: Option<bool>,
     pub use_define_for_class_fields: Option<bool>,
     pub extra_root_names: Option<Vec<String>>,
+    pub strip_styles: Option<bool>,
 }
 
 /// Options controlling project-level `i18n` extraction via [`extract_i18n_for_project`].
@@ -748,6 +763,7 @@ pub fn transform_angular_files(
     ng_options.strict_templates = opts.strict_templates.unwrap_or(true);
     ng_options.strict_injection_parameters = ng_options.strict_templates;
     ng_options.enable_css_var_namespacing = opts.enable_css_var_namespacing;
+    ng_options.strip_styles = opts.strip_styles.unwrap_or(false);
 
     let mock_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystemPosix::new(true));
     set_file_system(Arc::clone(&mock_fs));
@@ -841,6 +857,14 @@ pub fn compile_project_on_disk(tsconfig_path: String) -> CompileResult {
 #[napi]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+/// Reads pre-compiled workspace JavaScript files directly from a persisted `ngrs-cache.bin`
+/// `NGRSNAP2` snapshot after validating watched file mtimes/sizes without instantiating TypeScript.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn read_snapshot_emitted_js(cache_root_dir: String, cache_key: String) -> Vec<EmittedFile> {
+    program_napi::read_snapshot_emitted_js_impl(&cache_root_dir, &cache_key)
 }
 
 /// Immediately purges unused native allocator pages across the calling thread and Rayon worker pool
@@ -1070,8 +1094,8 @@ fn napi_diagnostic_from_parse_error(err: &ParseError, code: i32) -> NgrsDiagnost
         file,
         start: Some(start),
         length: char_len.or(Some(length)),
-        line: Some((err.span.start.line as u32).saturating_add(1)),
-        column: Some((err.span.start.col as u32).saturating_add(1)),
+        line: Some(err.span.start.line.saturating_add(1)),
+        column: Some(err.span.start.col.saturating_add(1)),
         character,
         line_text,
         source: Some("ngtsc".to_owned()),

@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod compiler_host;
+pub mod dts_skeleton;
 pub mod helpers;
 pub mod logical;
 pub mod os_fs;
@@ -13,11 +14,12 @@ pub mod types;
 pub use api::{FileSystem, InvalidFileSystem, PathManipulation, ReadonlyFileSystem};
 pub use compiler_host::{NgtscCompilerHost, NgtscVfsAdapter, into_tsrs_vfs};
 pub use helpers::{
-    absolute_from, absolute_from_source_file, basename, dirname, extname, get_file_system,
-    get_source_file_or_error, is_file_system_configured, is_local_relative_path, is_root,
-    is_rooted, join, read_directory, relative, relative_from, reset_file_system, resolve,
-    set_file_system, set_global_file_system, to_relative_import, to_relative_import_str,
-    try_absolute_from, try_relative_from, with_file_system,
+    ScopedThreadFileSystemGuard, absolute_from, absolute_from_source_file, active_file_system_opt,
+    basename, dirname, extname, get_file_system, get_source_file_or_error,
+    is_file_system_configured, is_local_relative_path, is_root, is_rooted, join, read_directory,
+    relative, relative_from, reset_file_system, resolve, set_file_system, set_global_file_system,
+    to_relative_import, to_relative_import_str, try_absolute_from, try_relative_from,
+    with_file_system,
 };
 pub use logical::{CanonicalFileNameProvider, LogicalFileSystem, LogicalProjectPath};
 pub use os_fs::{

@@ -941,7 +941,7 @@ pub fn try_splice_parallel_dts_text(
         let interior = &raw_dts_text[span.open_brace + 1..span.close_brace];
         if interior.trim().is_empty() && !interior.contains('\n') {
             // Empty single-line class `export declare class Foo {}` -> expand braces across lines.
-            out.push_str(&raw_dts_text[cursor..span.open_brace + 1]);
+            out.push_str(&raw_dts_text[cursor..=span.open_brace]);
             out.push('\n');
             out.push_str(&fields_str);
             out.push('}');
@@ -2569,7 +2569,7 @@ pub fn try_emit_fast_es2022_ivy_js_direct(
         let interior = &printed_user_js[span.open_brace + 1..span.close_brace];
         if !static_js.is_empty() {
             if interior.trim().is_empty() && !interior.contains('\n') {
-                out.push_str(&printed_user_js[cursor..span.open_brace + 1]);
+                out.push_str(&printed_user_js[cursor..=span.open_brace]);
                 out.push('\n');
                 out.push_str(&static_js);
                 out.push('}');
@@ -2942,6 +2942,7 @@ impl<'a> SpanEraseCollector<'a> {
         let is_obj_only_def = if is_identifier(callee) {
             let t = callee.text();
             t == "resource"
+                || t == "rxResource"
                 || (t == "linkedSignal"
                     && args
                         .first()
@@ -3189,11 +3190,10 @@ impl<'a> SpanEraseCollector<'a> {
                     }
                 }
                 let fd = stmt.as_function_declaration();
-                let after_head = if let Some(fn_name) = fd.name() {
+                let after_head = {
+                    let fn_name = fd.name()?;
                     self.check_binding_name(fn_name)?;
                     tpos(fn_name.end())?
-                } else {
-                    return None;
                 };
                 self.visit_function_like_parts(stmt, after_head, false, false)
             }

@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+
+const require = createRequire(import.meta.url);
+const {
+  translateLocalizeCode: nativeTranslateLocalizeCode,
+  translateLocalizeBundles: nativeTranslateLocalizeBundles,
+} = require('@ngrs/compiler');
 
 function decodeXmlEntities(str) {
   return String(str)
@@ -9,6 +16,23 @@ function decodeXmlEntities(str) {
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, '&');
+}
+
+function normalizeXmlPlaceholders(xmlFragment) {
+  // XLIFF 1.2 `<x id="INTERPOLATION" equiv-text="{{name}}"/>` & XLIFF 2.0 `<ph id="INTERPOLATION" equiv="{{name}}"/>`
+  return xmlFragment
+    .replace(/<x\b([^>]*)\/?>/gi, (_full, attrs) => {
+      const idMatch = /\bid=["']([^"']+)["']/i.exec(attrs);
+      if (idMatch) {
+        return `{$${idMatch[1]}}`;
+      }
+      const eqMatch = /\bequiv-text=["']([^"']*)["']/i.exec(attrs);
+      return eqMatch ? eqMatch[1] : '{$INTERPOLATION}';
+    })
+    .replace(/<ph\b([^>]*)\/?>/gi, (_full, attrs) => {
+      const idMatch = /\bid=["']([^"']+)["']/i.exec(attrs);
+      return idMatch ? `{$${idMatch[1]}}` : '{$INTERPOLATION}';
+    });
 }
 
 /**
@@ -53,8 +77,7 @@ export async function parseTranslationFile(absPath, options = {}) {
     const body = m[2];
     const targetMatch = /<target\b[^>]*>([\s\S]*?)<\/target>/.exec(body);
     if (targetMatch) {
-      const cleaned = targetMatch[1].replace(/<x\b[^>]*equiv-text="([^"]*)"[^>]*\/>/g, (_, eq) => eq);
-      recordEntry(id, decodeXmlEntities(cleaned));
+      recordEntry(id, decodeXmlEntities(normalizeXmlPlaceholders(targetMatch[1])));
     }
   }
 
@@ -66,7 +89,7 @@ export async function parseTranslationFile(absPath, options = {}) {
       const body = m[2];
       const targetMatch = /<target\b[^>]*>([\s\S]*?)<\/target>/.exec(body);
       if (targetMatch) {
-        recordEntry(id, decodeXmlEntities(targetMatch[1]));
+        recordEntry(id, decodeXmlEntities(normalizeXmlPlaceholders(targetMatch[1])));
       }
     }
   }
@@ -75,7 +98,7 @@ export async function parseTranslationFile(absPath, options = {}) {
   if (translations.size === 0) {
     const xtbRe = /<translation\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/translation>/g;
     while ((m = xtbRe.exec(raw)) !== null) {
-      recordEntry(m[1], decodeXmlEntities(m[2]));
+      recordEntry(m[1], decodeXmlEntities(normalizeXmlPlaceholders(m[2])));
     }
   }
 
@@ -83,18 +106,29 @@ export async function parseTranslationFile(absPath, options = {}) {
 }
 
 /**
- * Translates `$localize`:@@id:Source text`` tagged template literals in emitted browser JS code.
- * Supports both simple string messages and interpolated placeholders (`${expr}:PH:`).
+ * Translates `$localize`:@@id:Source text`` tagged template literals and `$localize([...], ...)`
+ * helper calls in emitted JS code using the native Rust lexer (handling nested `{ ... }` inside
+ * `${ ... }`, named placeholder reordering across languages, and downleveled APF calls).
  */
 export function translateLocalizedCode(code, translations, { missingIds = [] } = {}) {
   if (!code || !code.includes('$localize')) {
     return code;
   }
 
-  // Matches `$localize` followed by a template literal `` `...` ``
+  const transObj =
+    translations instanceof Map ? Object.fromEntries(translations.entries()) : translations || {};
+
+  if (typeof nativeTranslateLocalizeCode === 'function') {
+    const res = nativeTranslateLocalizeCode(code, transObj);
+    if (Array.isArray(res.missingIds) && res.missingIds.length > 0) {
+      missingIds.push(...res.missingIds);
+    }
+    return res.code;
+  }
+
+  // Pure-JS fallback if invoked before native addon rebuild
   const localizeRe = /\$localize\s*`((?:\\[\s\S]|[^`])*)`/g;
-  return code.replace(localizeRe, (fullMatch, templateBody) => {
-    // Parse optional metadata block `:meaning|description@@customId:`
+  return code.replace(localizeRe, (_fullMatch, templateBody) => {
     const metaMatch = /^:((?:\\:|[^:])*):([\s\S]*)$/.exec(templateBody);
     if (!metaMatch) {
       return `\`${templateBody}\``;
@@ -103,59 +137,59 @@ export function translateLocalizedCode(code, translations, { missingIds = [] } =
     const messageBody = metaMatch[2];
     const idMatch = /@@([^:|]+)$/.exec(meta);
     const msgId = idMatch ? idMatch[1] : messageBody;
-
-    // Extract interpolation expressions `${expr}` in order
     const exprs = [];
     const strippedSource = messageBody.replace(/\$\{([^}]+)\}(?::([^:]*):)?/g, (_m, expr) => {
       const idx = exprs.length;
       exprs.push(expr);
       return `{$PH_${idx}}`;
     });
-
-    const translated = translations.get(msgId);
+    const translated = Object.prototype.hasOwnProperty.call(transObj, msgId)
+      ? transObj[msgId]
+      : undefined;
     if (translated === undefined) {
       missingIds.push(msgId);
-      // Strip Angular `:PH:` suffixes from source fallback
       const fallback = strippedSource.replace(/\{\$PH_(\d+)\}/g, (_m, i) => `\${${exprs[Number(i)]}}`);
       return `\`${fallback}\``;
     }
-
-    // Substitute `{$INTERPOLATION}` / `{$PH_0}` / `{{0}}` placeholders back to `${expr}`
     let exprIdx = 0;
     const interpolated = translated
-      .replace(/\{\$[^}]+\}/g, () => {
-        const expr = exprs[exprIdx++] ?? '';
-        return `\${${expr}}`;
-      })
+      .replace(/\{\$[^}]+\}/g, () => `\${${exprs[exprIdx++] ?? ''}}`)
       .replace(/`/g, '\\`');
-
     return `\`${interpolated}\``;
   });
 }
 
-async function copyDirRecursive(srcDir, destDir, transformFile) {
-  await mkdir(destDir, { recursive: true });
-  const entries = await readdir(srcDir, { withFileTypes: true });
+async function collectStagingFiles(rootDir, curDir = rootDir, out = []) {
+  const entries = await readdir(curDir, { withFileTypes: true });
   for (const ent of entries) {
-    const srcPath = path.join(srcDir, ent.name);
-    const destPath = path.join(destDir, ent.name);
+    const abs = path.join(curDir, ent.name);
+    const rel = path.relative(rootDir, abs);
     if (ent.isDirectory()) {
-      await copyDirRecursive(srcPath, destPath, transformFile);
+      await collectStagingFiles(rootDir, abs, out);
     } else if (ent.isFile()) {
-      const transformed = transformFile ? await transformFile(srcPath, ent.name) : null;
-      if (transformed !== null) {
-        await writeFile(destPath, transformed, 'utf8');
-      } else {
-        await copyFile(srcPath, destPath);
-      }
+      out.push({ abs, rel, name: ent.name });
     }
   }
+  return out;
+}
+
+function rewriteLocaleIndexHtml(rawHtml, locale, baseHrefSubPath) {
+  let html = rawHtml;
+  if (/<html\b[^>]*\blang=/.test(html)) {
+    html = html.replace(/(<html\b[^>]*\blang=)["'][^"']*["']/, `$1"${locale}"`);
+  } else {
+    html = html.replace(/<html\b/, `<html lang="${locale}"`);
+  }
+  const localeBaseHref = `/${baseHrefSubPath}/`;
+  if (/<base\b[^>]*\bhref=/.test(html)) {
+    html = html.replace(/(<base\b[^>]*\bhref=)["'][^"']*["']/, `$1"${localeBaseHref}"`);
+  }
+  return html;
 }
 
 /**
  * Runs Angular multi-locale i18n post-processing on an already-emitted browser build directory,
- * generating per-locale output subdirectories (`browser/<locale>/`) with translated JS bundles
- * and updated `<html lang="...">` + `<base href="/<locale>/">`.
+ * generating per-locale output subdirectories (`browser/<locale>/`) in parallel via Native Rust + Rayon.
  */
 export async function applyI18nLocalizeBuilds({
   browserOutDir,
@@ -188,7 +222,6 @@ export async function applyI18nLocalizeBuilds({
     return { localizedLocales: [] };
   }
 
-  // Snapshot base build files into a temporary staging folder inside browserOutDir
   const stagingDir = path.join(browserOutDir, '__ngrs_i18n_base__');
   await mkdir(stagingDir, { recursive: true });
   const topEntries = await readdir(browserOutDir, { withFileTypes: true });
@@ -201,9 +234,34 @@ export async function applyI18nLocalizeBuilds({
   const errors = [];
 
   try {
+    // 1. Read staging files once so multi-locale builds never re-read the same JS chunks N times
+    const allStagingFiles = await collectStagingFiles(stagingDir);
+    const localizeJsFiles = [];
+    const plainAssetFiles = [];
+    const htmlTemplates = new Map();
+
+    await Promise.all(
+      allStagingFiles.map(async (item) => {
+        if (item.name.endsWith('.js') || item.name.endsWith('.mjs')) {
+          const content = await readFile(item.abs, 'utf8');
+          if (content.includes('$localize')) {
+            localizeJsFiles.push({ path: item.rel, content });
+          } else {
+            plainAssetFiles.push(item);
+          }
+        } else if (item.name === 'index.html') {
+          htmlTemplates.set(item.rel, await readFile(item.abs, 'utf8'));
+        } else {
+          plainAssetFiles.push(item);
+        }
+      }),
+    );
+
+    // 2. Parse each locale's translation dictionaries
+    const localePlans = [];
     for (const locale of uniqueLocales) {
       const localeCfg = configuredLocales[locale];
-      let translations = new Map();
+      const translations = new Map();
       let baseHrefSubPath = locale;
 
       if (locale !== sourceLocale && localeCfg) {
@@ -243,32 +301,79 @@ export async function applyI18nLocalizeBuilds({
         }
       }
 
-      const localeOutDir = path.join(browserOutDir, baseHrefSubPath);
+      localePlans.push({
+        locale,
+        isSourceLocale: locale === sourceLocale,
+        baseHrefSubPath,
+        localeOutDir: path.join(browserOutDir, baseHrefSubPath),
+        translations,
+      });
+    }
+
+    // 3. Translate all `$localize` JS bundles across all locales in one parallel Rust Rayon call!
+    let batchOutputsByLocale = null;
+    if (localizeJsFiles.length > 0 && typeof nativeTranslateLocalizeBundles === 'function') {
+      const batchRes = nativeTranslateLocalizeBundles(
+        localizeJsFiles,
+        localePlans.map((p) => ({
+          locale: p.locale,
+          isSourceLocale: p.isSourceLocale,
+          translations: Object.fromEntries(p.translations.entries()),
+        })),
+      );
+      batchOutputsByLocale = new Map(batchRes.map((r) => [r.locale, r]));
+    }
+
+    // 4. Write localized bundles, rewritten `index.html`, and shared static assets concurrently
+    for (const plan of localePlans) {
+      const { locale, isSourceLocale, baseHrefSubPath, localeOutDir, translations } = plan;
+      await mkdir(localeOutDir, { recursive: true });
       const missingIds = [];
 
-      await copyDirRecursive(stagingDir, localeOutDir, async (srcPath, fileName) => {
-        if (fileName.endsWith('.js') || fileName.endsWith('.mjs')) {
-          const code = await readFile(srcPath, 'utf8');
-          if (!code.includes('$localize')) return null;
-          return translateLocalizedCode(code, translations, { missingIds });
+      const writeTasks = [];
+      if (batchOutputsByLocale?.has(locale)) {
+        const rustLocaleOut = batchOutputsByLocale.get(locale);
+        missingIds.push(...(rustLocaleOut.missingIds || []));
+        for (const vf of rustLocaleOut.files) {
+          const dest = path.join(localeOutDir, vf.path);
+          writeTasks.push(
+            mkdir(path.dirname(dest), { recursive: true }).then(() =>
+              writeFile(dest, vf.content, 'utf8'),
+            ),
+          );
         }
-        if (fileName === 'index.html') {
-          let html = await readFile(srcPath, 'utf8');
-          if (/<html\b[^>]*\blang=/.test(html)) {
-            html = html.replace(/(<html\b[^>]*\blang=)["'][^"']*["']/, `$1"${locale}"`);
-          } else {
-            html = html.replace(/<html\b/, `<html lang="${locale}"`);
-          }
-          const localeBaseHref = `/${baseHrefSubPath}/`;
-          if (/<base\b[^>]*\bhref=/.test(html)) {
-            html = html.replace(/(<base\b[^>]*\bhref=)["'][^"']*["']/, `$1"${localeBaseHref}"`);
-          }
-          return html;
+      } else {
+        for (const vf of localizeJsFiles) {
+          const translated = translateLocalizedCode(vf.content, translations, { missingIds });
+          const dest = path.join(localeOutDir, vf.path);
+          writeTasks.push(
+            mkdir(path.dirname(dest), { recursive: true }).then(() =>
+              writeFile(dest, translated, 'utf8'),
+            ),
+          );
         }
-        return null;
-      });
+      }
 
-      if (locale !== sourceLocale && missingIds.length > 0) {
+      for (const [relHtml, rawHtml] of htmlTemplates.entries()) {
+        const dest = path.join(localeOutDir, relHtml);
+        const localizedHtml = rewriteLocaleIndexHtml(rawHtml, locale, baseHrefSubPath);
+        writeTasks.push(
+          mkdir(path.dirname(dest), { recursive: true }).then(() =>
+            writeFile(dest, localizedHtml, 'utf8'),
+          ),
+        );
+      }
+
+      for (const asset of plainAssetFiles) {
+        const dest = path.join(localeOutDir, asset.rel);
+        writeTasks.push(
+          mkdir(path.dirname(dest), { recursive: true }).then(() => copyFile(asset.abs, dest)),
+        );
+      }
+
+      await Promise.all(writeTasks);
+
+      if (!isSourceLocale && missingIds.length > 0) {
         const msg = `Locale "${locale}" is missing translations for ${missingIds.length} message(s): ${missingIds.slice(0, 5).join(', ')}`;
         if (missingTranslation === 'error') {
           errors.push(msg);

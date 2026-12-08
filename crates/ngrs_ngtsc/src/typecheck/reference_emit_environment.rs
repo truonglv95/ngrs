@@ -107,7 +107,7 @@ impl<'a> ReferenceEmitEnvironment<'a> {
 
     /// Replaces the target `context_file`.
     pub fn set_context_file(&mut self, sf: P<SourceFile>) {
-        self.lazy_canonical_file_name = sf.file_name().to_owned();
+        sf.file_name().clone_into(&mut self.lazy_canonical_file_name);
         let cell = OnceCell::new();
         let _ = cell.set(sf);
         self.context_file = cell;

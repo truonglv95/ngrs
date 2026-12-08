@@ -175,15 +175,12 @@ fn chain_operations_in_list<T: StatementOpAccess>(op_list: &mut ir::OpList<T>) {
             };
 
             let current_chain = active_chain.as_mut().unwrap();
-            let base_expr = match current_chain.expression.take() {
-                Some(existing) => existing,
-                None => {
-                    let head_stmt = op_list[current_chain.op_id].as_statement_op_mut().unwrap();
-                    let o::Statement::Expression(head_expr_stmt) = &mut head_stmt.statement else {
-                        unreachable!()
-                    };
-                    std::mem::replace(&mut head_expr_stmt.expr, o::NULL_EXPR)
-                }
+            let base_expr = if let Some(existing) = current_chain.expression.take() { existing } else {
+                let head_stmt = op_list[current_chain.op_id].as_statement_op_mut().unwrap();
+                let o::Statement::Expression(head_expr_stmt) = &mut head_stmt.statement else {
+                    unreachable!()
+                };
+                std::mem::replace(&mut head_expr_stmt.expr, o::NULL_EXPR)
             };
             current_chain.expression = Some(base_expr.call_fn_with_options(
                 call.args,

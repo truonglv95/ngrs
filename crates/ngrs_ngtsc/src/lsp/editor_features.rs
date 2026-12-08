@@ -889,6 +889,112 @@ pub fn handle_selection_range(session: &LspWorkspaceSession, params: &Value) -> 
     json!(results)
 }
 
+// ============================================================================
+// 8. Document Highlight (`textDocument/documentHighlight`)
+// ============================================================================
+
+pub fn handle_document_highlight(session: &LspWorkspaceSession, params: &Value) -> Value {
+    let Some((abs_path, _doc_text)) = read_doc_from_params(session, params) else {
+        return json!([]);
+    };
+    let norm_self = super::overlay_fs::normalize_key(&abs_path);
+
+    let mut ref_params = params.clone();
+    ref_params["context"] = json!({ "includeDeclaration": true });
+    let refs = super::references_rename::handle_references(session, &ref_params);
+    if let Some(arr) = refs.as_array() {
+        let mut highlights = Vec::new();
+        for loc in arr {
+            let Some(loc_uri) = loc.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(loc_abs) = uri_to_fs_path(loc_uri) else {
+                continue;
+            };
+            if super::overlay_fs::normalize_key(&loc_abs) == norm_self
+                && let Some(range) = loc.get("range")
+            {
+                let item = json!({
+                    "range": range,
+                    "kind": 1
+                });
+                if !highlights.contains(&item) {
+                    highlights.push(item);
+                }
+            }
+        }
+        if !highlights.is_empty() {
+            return json!(highlights);
+        }
+    }
+
+    // Fallback: highlight matching HTML `<open>` and `</close>` tags under cursor
+    let linked = handle_linked_editing_range(session, params);
+    if let Some(ranges) = linked.get("ranges").and_then(Value::as_array) {
+        let highlights: Vec<Value> = ranges
+            .iter()
+            .map(|r| json!({ "range": r, "kind": 1 }))
+            .collect();
+        return json!(highlights);
+    }
+
+    json!([])
+}
+
+// ============================================================================
+// 9. Document Formatting (`textDocument/formatting` & `rangeFormatting`)
+// ============================================================================
+
+fn extract_format_options(params: &Value) -> crate::fmt::FormatOptions {
+    let mut opts = crate::fmt::FormatOptions::default();
+    if let Some(lsp_opts) = params.get("options") {
+        if let Some(tab_size) = lsp_opts.get("tabSize").and_then(Value::as_u64) {
+            opts.tab_width = (tab_size as usize).max(1);
+        }
+        if let Some(insert_spaces) = lsp_opts.get("insertSpaces").and_then(Value::as_bool) {
+            opts.use_tabs = !insert_spaces;
+        }
+        if let Some(pw) = lsp_opts.get("printWidth").and_then(Value::as_u64) {
+            opts.print_width = (pw as usize).max(20);
+        }
+        if let Some(sapl) = lsp_opts
+            .get("singleAttributePerLine")
+            .and_then(Value::as_bool)
+        {
+            opts.single_attribute_per_line = sapl;
+        }
+    }
+    opts
+}
+
+pub fn handle_document_formatting(session: &LspWorkspaceSession, params: &Value) -> Value {
+    if let Ok(cfg) = session.config.read()
+        && !cfg.enable_format
+    {
+        return json!([]);
+    }
+    let Some((abs_path, doc_text)) = read_doc_from_params(session, params) else {
+        return json!([]);
+    };
+    let fmt_opts = extract_format_options(params);
+    let res = crate::fmt::format_angular_file(&abs_path, &doc_text, &fmt_opts);
+    if !res.changed {
+        return json!([]);
+    }
+    let (end_line, end_col) = offset_to_lsp_position(&doc_text, doc_text.len());
+    json!([{
+        "range": {
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": end_line, "character": end_col }
+        },
+        "newText": res.formatted
+    }])
+}
+
+pub fn handle_document_range_formatting(session: &LspWorkspaceSession, params: &Value) -> Value {
+    handle_document_formatting(session, params)
+}
+
 fn read_doc_from_params(session: &LspWorkspaceSession, params: &Value) -> Option<(String, String)> {
     let uri = params.get("textDocument")?.get("uri")?.as_str()?;
     let abs = uri_to_fs_path(uri)?;

@@ -467,6 +467,12 @@ export function angularTesting(options = {}) {
         ) {
           return undefined;
         }
+        if (typeof activeCompiler.getEmittedJsFingerprint === 'function') {
+          const fp = activeCompiler.getEmittedJsFingerprint(cleanId);
+          if (typeof fp === 'string') {
+            return fp;
+          }
+        }
         const emittedJs = activeCompiler.getEmittedJs?.(cleanId);
         if (typeof emittedJs !== 'string') {
           return undefined;

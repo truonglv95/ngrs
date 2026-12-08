@@ -296,6 +296,10 @@
       "default": []
     },
     "statsJson": { "type": "boolean", "default": false },
+    "analyze": {
+      "oneOf": [{ "type": "boolean" }, { "type": "string" }],
+      "default": false
+    },
     "watch": { "type": "boolean", "default": false },
     "poll": { "type": "number" },
     "verbose": { "type": "boolean", "default": false },

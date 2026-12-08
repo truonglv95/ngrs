@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use ngrs_ngtsc::cli::{enable_fast_cli_mode, run_cli_for_process, try_exec_ngrs_build};
 use ngrs_ngtsc::file_system::{OsFileSystem, set_global_file_system};
+use ngrs_ngtsc::fmt::run_fmt_cli;
 use ngrs_ngtsc::lint::run_lint_cli;
 use ngrs_ngtsc::lsp::run_lsp_stdio;
 use ngrs_ngtsc::migrate::run_migrate_cli;
@@ -33,6 +34,14 @@ fn main() {
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
             let code = run_migrate_cli(&args[1..], &mut stdout, &mut stderr);
+            let _ = stdout.flush();
+            let _ = stderr.flush();
+            std::process::exit(code);
+        }
+        Some("fmt" | "format") => {
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            let code = run_fmt_cli(&args[1..], &mut stdout, &mut stderr);
             let _ = stdout.flush();
             let _ = stderr.flush();
             std::process::exit(code);

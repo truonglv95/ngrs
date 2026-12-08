@@ -823,11 +823,10 @@ fn collect_template_symbol_refs(
 
     let prog = compiler.get_current_program();
     for (cand_node, span, bound_name_opt) in candidates {
-        if let Some(alias) = alias_filter {
-            if bound_name_opt.as_deref() != Some(alias) {
+        if let Some(alias) = alias_filter
+            && bound_name_opt.as_deref() != Some(alias) {
                 continue;
             }
-        }
         let sym_node = match &cand_node {
             AstOrTemplateNode::Template(n) => SymbolNode::from(n.clone()),
             AstOrTemplateNode::Expression(e) => SymbolNode::from(e.clone()),

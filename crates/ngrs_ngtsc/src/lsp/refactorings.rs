@@ -95,8 +95,8 @@ pub fn compute_refactoring_code_actions(
     if let Some(prop_node) = enclosing_prop
         && let Some(inp) = all_inputs.iter().find(|i| i.prop_node == prop_node)
     {
-        if !inp.has_writes_in_class {
-            if let Some(edit) = build_signal_input_workspace_edit(
+        if !inp.has_writes_in_class
+            && let Some(edit) = build_signal_input_workspace_edit(
                 compiler,
                 fs,
                 sf,
@@ -110,7 +110,6 @@ pub fn compute_refactoring_code_actions(
                     "edit": edit
                 }));
             }
-        }
         if let Some(edit) = build_signal_input_workspace_edit(
             compiler,
             fs,
@@ -608,7 +607,6 @@ pub(crate) fn append_signal_call_parens_for_members(
     // A. Walk `this.<prop>` in class methods/getters/initializers
     fn visit_ts(
         node: P<TsNode>,
-        sf: P<SourceFile>,
         names: &HashSet<String>,
         ts_file: &str,
         edits_by_file: &mut HashMap<String, Vec<(usize, usize, String)>>,
@@ -638,11 +636,11 @@ pub(crate) fn append_signal_call_parens_for_members(
             }
         }
         node.for_each_child(&mut |c| {
-            visit_ts(c, sf, names, ts_file, edits_by_file);
+            visit_ts(c, names, ts_file, edits_by_file);
             false
         });
     }
-    visit_ts(class_decl.node, sf, names, &ts_file, edits_by_file);
+    visit_ts(class_decl.node, names, &ts_file, edits_by_file);
 
     // B. Walk component template (inline or external `.html`) + host bindings!
     if let Some(res) = compiler.get_directive_resources(class_decl) {

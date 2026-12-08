@@ -119,6 +119,15 @@ export async function bundleExposedModules({
   const exposedManifestEntries = [];
   /** @type {Map<string, { absPath?: string, code: string }>} */
   const exposedFilesOnDisk = new Map();
+  let emittedModuleMap = null;
+  if (typeof compiler.getAllEmittedModules === 'function') {
+    emittedModuleMap = new Map();
+    for (const m of compiler.getAllEmittedModules(false)) {
+      emittedModuleMap.set(m.path, m.code);
+      const posix = m.path.replace(/\\/g, '/');
+      if (posix !== m.path) emittedModuleMap.set(posix, m.code);
+    }
+  }
 
   if (useBun) {
     const stageDir = path.join(
@@ -139,24 +148,26 @@ export async function bundleExposedModules({
     }
     const pathMappings = loadTsconfigPathMappings(resolvedTsconfig);
 
-    const emittedMap = new Map();
-    for (const f of compiler.getAllEmittedFiles?.() || []) {
-      const code = f.js ?? f.code;
-      if (!code) continue;
-      const abs = path.resolve(appOptions.workspaceRoot, f.path);
-      const stem = abs.replace(/\.[cm]?js$/, '');
-      for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-        emittedMap.set(`${stem}${ext}`, code);
-      }
-      try {
-        const realDir = fs.realpathSync(path.dirname(stem));
-        const realStem = path.join(realDir, path.basename(stem));
-        if (realStem !== stem) {
-          for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
-            emittedMap.set(`${realStem}${ext}`, code);
-          }
+    const emittedMap = new Map(emittedModuleMap || []);
+    if (emittedMap.size === 0) {
+      for (const f of compiler.getAllEmittedFiles?.() || []) {
+        const code = f.js ?? f.code;
+        if (!code) continue;
+        const abs = path.resolve(appOptions.workspaceRoot, f.path);
+        const stem = abs.replace(/\.[cm]?js$/, '');
+        for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+          emittedMap.set(`${stem}${ext}`, code);
         }
-      } catch {}
+        try {
+          const realDir = fs.realpathSync(path.dirname(stem));
+          const realStem = path.join(realDir, path.basename(stem));
+          if (realStem !== stem) {
+            for (const ext of ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs']) {
+              emittedMap.set(`${realStem}${ext}`, code);
+            }
+          }
+        } catch {}
+      }
     }
 
     const proxyEntrypoints = [];
@@ -320,6 +331,12 @@ export async function bundleExposedModules({
             },
             handler(id) {
               const cleanId = id.split('?')[0];
+              const posixClean = cleanId.replace(/\\/g, '/');
+              const cachedCode =
+                emittedModuleMap?.get(posixClean) ?? emittedModuleMap?.get(cleanId);
+              if (cachedCode !== undefined) {
+                return { code: cachedCode, map: null };
+              }
               const mod = compiler.getEmittedModule?.(cleanId);
               if (!mod) return null;
               return { code: mod.code, map: null };

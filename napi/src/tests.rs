@@ -1,5 +1,7 @@
+    use std::fmt::Write as _;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use ngrs_ngtsc::sourcemaps::RawSourceMap;
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -1293,18 +1295,18 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         proj.write("src/styles/fonts/Inter.woff2", "FAKEFONT");
         let fonts_partial = proj.write(
             "src/styles/fonts/_typography.scss",
-            r#"
+            r"
             @font-face {
                 font-family: 'Inter';
                 src: url('./Inter.woff2?v=4#iefix') format('woff2'),
                      url('/static/abs.woff2') format('woff2'),
                      url('data:font/woff2;base64,AAAA') format('woff2');
             }
-            "#,
+            ",
         );
         let styles_entry = proj.os_fs.join_str(proj.dir.as_str(), &["src/styles.scss"]);
 
-        let source = r#"
+        let source = r"
             @use '@acme/design-tokens' as dt;
             @use './styles/fonts/typography';
             $injected: 16px;
@@ -1315,7 +1317,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 color: dt.$brand-color;
                 border-color: $legacy-border;
             }
-        "#;
+        ";
 
         let res = compile_sass_source_with_deps(
             source.to_owned(),
@@ -1381,12 +1383,12 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         );
         let styles_entry = proj.os_fs.join_str(proj.dir.as_str(), &["src/styles.scss"]);
 
-        let source = r#"
+        let source = r"
             @use 'primeicons/primeicons.css';
             @use 'primeflex/primeflex.scss';
             @use 'node_modules/ckeditor5/dist/ckeditor5.css';
             @use 'src/app/shared/ui/ck-editor/ck-editor.scss';
-        "#;
+        ";
 
         let res = compile_sass_source_with_deps(
             source.to_owned(),
@@ -1435,7 +1437,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         );
         proj.write(
             "__dom_stub.d.ts",
-            r#"
+            r"
             interface Event { target: EventTarget | null; }
             interface EventTarget {}
             interface KeyboardEvent extends Event { key: string; }
@@ -1447,7 +1449,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             interface HTMLInputElement extends HTMLElement { value: string; }
             interface HTMLElementTagNameMap { input: HTMLInputElement; }
             declare var document: { createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K]; createElement(tag: string): HTMLElement; };
-            "#,
+            ",
         );
         let app_ts = proj.write(
             "src/app/app.component.ts",
@@ -1472,7 +1474,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         );
         let broken_svc_ts = proj.write(
             "src/app/broken.service.ts",
-            r#"
+            r"
             import { Injectable } from '@angular/core';
 
             @Injectable({ providedIn: 'root' })
@@ -1481,7 +1483,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                     return 'not-assignable-to-T';
                 }
             }
-            "#,
+            ",
         );
         let tsconfig = proj.write(
             "tsconfig.json",
@@ -1554,10 +1556,10 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             );
             proj.write(
                 "__dom_stub.d.ts",
-                r#"
+                r"
                 interface Event {}
                 interface HTMLElement {}
-                "#,
+                ",
             );
             let step_ts = proj.write(
                 "src/app/step.component.ts",
@@ -1661,17 +1663,17 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         );
         proj.write(
             "__dom_stub.d.ts",
-            r#"
+            r"
             interface Event {}
             interface HTMLElement {}
-            "#,
+            ",
         );
 
         // Shared generic directive exercising `SharedTcbAdapterCache` + `TransplantedType` + `temp_print`
         // across parallel worker chunks (`jobs.len() > 2`).
         proj.write(
             "src/app/shared.directive.ts",
-            r#"
+            r"
             import { Directive, Input } from '@angular/core';
 
             export interface BadgeConfig<T> {
@@ -1683,12 +1685,12 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             export class BadgeDirective<T = number> {
                 @Input() appBadge!: BadgeConfig<T>;
             }
-            "#,
+            ",
         );
 
         let broken_svc = proj.write(
             "src/app/broken.service.ts",
-            r#"
+            r"
             import { Injectable } from '@angular/core';
 
             @Injectable({ providedIn: 'root' })
@@ -1697,7 +1699,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                     return 'broken-initial-return';
                 }
             }
-            "#,
+            ",
         );
 
         let mut comp_ts_paths = Vec::new();
@@ -1720,7 +1722,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
             let abs_ts = proj.write(
                 &rel_ts,
                 &format!(
-                    r#"
+                    r"
                     import {{ Component }} from '@angular/core';
                     import {{ BadgeDirective }} from './shared.directive';
 
@@ -1732,7 +1734,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                     export class Cmp{idx}Component {{
                         title = 'init-{idx}';
                     }}
-                    "#
+                    "
                 ),
             );
             comp_html_paths.push(abs_html);
@@ -1786,7 +1788,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                 std::fs::write(
                     comp_ts_paths[idx].as_str(),
                     format!(
-                        r#"
+                        r"
                         import {{ Component }} from '@angular/core';
                         import {{ BadgeDirective }} from './shared.directive';
 
@@ -1798,7 +1800,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                         export class Cmp{idx}Component {{
                             title = 'round-{round}';
                         }}
-                        "#
+                        "
                     ),
                 )
                 .unwrap();
@@ -1832,7 +1834,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         // Finally fix `broken.service.ts` and verify clean `exit_code == 0` recovery!
         std::fs::write(
             broken_svc.as_str(),
-            r#"
+            r"
             import { Injectable } from '@angular/core';
 
             @Injectable({ providedIn: 'root' })
@@ -1841,7 +1843,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
                     return fallback;
                 }
             }
-            "#,
+            ",
         )
         .unwrap();
         let recovered = compiler.rebuild(vec![broken_svc.as_str().to_owned()]);
@@ -1886,7 +1888,7 @@ AuthService.ɵprov = i0.ɵɵngDeclareInjectable({
         );
         dir.write(
             "src/app.ts",
-            r#"import { Component } from '@angular/core';
+            r"import { Component } from '@angular/core';
 
 @Component({
   selector: 'used-cmp',
@@ -1912,7 +1914,7 @@ export class UnusedCmp {}
 export class AppComponent {
   selectedImage!: { id: string };
 }
-"#,
+",
         );
 
         let mut prog = NgrsProgram::open_internal(
@@ -1990,7 +1992,7 @@ export class AppComponent {
         let mut spec_src = String::new();
         spec_src.push_str("export interface DummyConfig {\n");
         for i in 0..22 {
-            spec_src.push_str(&format!("  field{i}: string;\n"));
+            let _ = writeln!(spec_src, "  field{i}: string;");
         }
         spec_src.push_str("}\n");
         // Line 25 (0-indexed 24) is blank, line 26 (0-indexed 25) has `export function runSpecCheck()`
@@ -2068,9 +2070,10 @@ export class AppComponent {
             "<div class=\"wrap\">\n  <button (click)=\"onAction()\">One</button>\n  <button (click)=\"onOther()\">Two</button>\n",
         );
         for i in 0..35 {
-            html_src.push_str(&format!(
-                "  <p class=\"row-{i}\">Long template line {i} exceeding TypeScript file length</p>\n"
-            ));
+            let _ = writeln!(
+                html_src,
+                "  <p class=\"row-{i}\">Long template line {i} exceeding TypeScript file length</p>"
+            );
         }
         html_src.push_str("</div>\n");
         proj.write("src/layout.component.html", &html_src);
@@ -2199,65 +2202,65 @@ export declare function ɵɵsetNgModuleScope(type: any, scope: any): void;\n"
         // 1. Barrel-mediated cycle: index.ts re-exports mod-a & mod-b; mod-a imports ModuleB via ./index
         let mod_a = proj.write(
             "src/mod-a.ts",
-            r#"import { NgModule } from '@angular/core';
+            r"import { NgModule } from '@angular/core';
 import { ModuleB } from './index';
 
 @NgModule({ imports: [ModuleB] })
 export class ModuleA {}
-"#,
+",
         );
         proj.write(
             "src/mod-b.ts",
-            r#"import { NgModule } from '@angular/core';
+            r"import { NgModule } from '@angular/core';
 @NgModule({})
 export class ModuleB {}
-"#,
+",
         );
         proj.write(
             "src/index.ts",
-            r#"export * from './mod-a';
+            r"export * from './mod-a';
 export * from './mod-b';
-"#,
+",
         );
 
         // 2. Direct non-barrel cycle: direct-a <-> direct-b
         let direct_a = proj.write(
             "src/direct-a.ts",
-            r#"import { NgModule } from '@angular/core';
+            r"import { NgModule } from '@angular/core';
 import { DirectB } from './direct-b';
 
 @NgModule({ imports: [DirectB] })
 export class DirectA {}
-"#,
+",
         );
         proj.write(
             "src/direct-b.ts",
-            r#"import { NgModule } from '@angular/core';
+            r"import { NgModule } from '@angular/core';
 import { DirectA } from './direct-a';
 
 export const DIRECT_REF = () => DirectA;
 
 @NgModule({})
 export class DirectB {}
-"#,
+",
         );
 
         // 3. Acyclic module: should NOT wrap in forwardRef
         proj.write(
             "src/leaf.ts",
-            r#"import { NgModule } from '@angular/core';
+            r"import { NgModule } from '@angular/core';
 @NgModule({})
 export class LeafModule {}
-"#,
+",
         );
         let acyclic = proj.write(
             "src/acyclic.ts",
-            r#"import { NgModule } from '@angular/core';
+            r"import { NgModule } from '@angular/core';
 import { LeafModule } from './leaf';
 
 @NgModule({ imports: [LeafModule] })
 export class AcyclicModule {}
-"#,
+",
         );
 
         let prog = NgrsProgram::open_internal(
@@ -2312,7 +2315,7 @@ export class AcyclicModule {}
         let out = transform_angular_files(
             vec![VirtualFile {
                 path: "/src/stub.spec.ts".to_owned(),
-                content: r#"
+                content: r"
 import { Component, Input } from '@angular/core';
 class BaseStub {}
 
@@ -2331,7 +2334,7 @@ const mockProvider = {
   }
 };
 export { StubCmp, mockProvider };
-"#
+"
                 .to_owned(),
             }],
             None,

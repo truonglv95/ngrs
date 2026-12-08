@@ -555,14 +555,17 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     // Pre-compile & persist `.angular/cache/ngrs-cache.bin` ONCE in the parent process whenever
     // multiple parallel Bun workers will launch (or `typeCheck: true` is requested), so workers
     // hit warm `ngrs-cache.bin` in ~5ms instead of compiling files redundantly across processes!
+    let prewarmCacheKey = '';
+    let prewarmCacheRoot = '';
+    const wantBunStripStyles = Boolean(options.stripStyles && !options.browsers?.length);
     if (
       !options.watch &&
       resolvedBunTsconfig &&
-      (willSpawnMultipleWorkers || options.typeCheck === true)
+      (willSpawnMultipleWorkers || shouldIsolate || options.typeCheck === true)
     ) {
       try {
         const localReq = createRequire(import.meta.url);
-        const { NgrsProgram } = localReq('@ngrs/compiler');
+        const { NgrsProgram, purgeMemory } = localReq('@ngrs/compiler');
         let canonWsRoot = workspaceRoot;
         let canonTsconfig = resolvedBunTsconfig;
         try {
@@ -580,13 +583,17 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
           skipTypecheck: !wantTc,
           emitOnError: !wantTc,
           oneShot: true,
+          ...(wantBunStripStyles ? { stripStyles: true } : {}),
           ...(bunReplacements.length > 0 ? { fileReplacements: bunReplacements } : {}),
           ...(bunStyleIncludePaths.length > 0 ? { styleIncludePaths: bunStyleIncludePaths } : {}),
         };
-        const prog =
+        let prog =
           typeof NgrsProgram.openAsync === 'function'
             ? await NgrsProgram.openAsync(canonTsconfig, openOpts)
             : NgrsProgram.open(canonTsconfig, openOpts);
+        prewarmCacheKey = typeof prog?.getCacheKey === 'function' ? prog.getCacheKey() : '';
+        prewarmCacheRoot =
+          typeof prog?.getCacheRootDir === 'function' ? prog.getCacheRootDir() : '';
         if (wantTc) {
           const diags = prog.getDiagnostics?.() || [];
           const formatted =
@@ -594,10 +601,14 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
           for (const w of formatted.warnings || []) logger.warn(w);
           if (formatted.errors?.length) {
             for (const e of formatted.errors) logger.error(e);
+            prog = null;
+            if (typeof purgeMemory === 'function') purgeMemory();
             yield { success: false };
             return;
           }
         }
+        prog = null;
+        if (typeof purgeMemory === 'function') purgeMemory();
       } catch {
         // Non-fatal: individual Bun workers fall back gracefully if pre-warming fails
       }
@@ -614,6 +625,9 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
             NGRS_BUN_COMPILATION_MODE: options.typeCheck === true ? 'full' : 'experimental-local',
           }
         : {}),
+      ...(prewarmCacheKey ? { NGRS_BUN_PROGRAM_CACHE_KEY: prewarmCacheKey } : {}),
+      ...(prewarmCacheRoot ? { NGRS_BUN_CACHE_ROOT: prewarmCacheRoot } : {}),
+      ...(wantBunStripStyles ? { NGRS_BUN_STRIP_STYLES: '1' } : {}),
       ...(options.watch ? { NGRS_BUN_WATCH: '1' } : {}),
       ...(options.coverage ? { NGRS_BUN_COVERAGE: '1' } : {}),
       ...(bunStyleIncludePaths.length > 0
@@ -828,6 +842,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     include: relativeDiscovered,
     exclude: excludePatterns,
     ...(options.typeCheck !== undefined ? { typeCheck: options.typeCheck } : {}),
+    ...(options.stripStyles && !rawBrowsers.length ? { stripStyles: true } : {}),
     deferTypecheck: !watch && options.typeCheck !== false,
     suppressViteDiagnosticsLog: !watch,
     onDeferredTypecheckReady(fn) {

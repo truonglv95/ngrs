@@ -50,6 +50,7 @@ BUILD OPTIONS:
       --named-chunks                 Use file name for lazy loaded chunks
       --subresource-integrity        Enable Subresource Integrity (SRI) hashes in index.html
       --stats-json                   Write bundle stats.json to output directory
+      --analyze [path]               Write interactive zero-dep bundle treemap HTML report (stats.html)
   -w, --watch                        Rebuild when files change
       --poll <ms>                    Enable polling file watcher with interval in milliseconds
       --verbose                      Enable verbose build logging
@@ -233,6 +234,19 @@ function parseCliArgs(argv) {
         case '--stats-json':
         case '--statsJson':
           overrides.statsJson = parseBooleanInline(long.value, true);
+          break;
+        case '--analyze':
+        case '--bundle-analyzer':
+          if (
+            long.value !== undefined &&
+            long.value !== '' &&
+            long.value !== 'true' &&
+            long.value !== 'false'
+          ) {
+            overrides.analyze = long.value;
+          } else {
+            overrides.analyze = parseBooleanInline(long.value, true);
+          }
           break;
         case '--watch':
           overrides.watch = parseBooleanInline(long.value, true);

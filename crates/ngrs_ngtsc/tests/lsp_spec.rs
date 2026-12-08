@@ -1209,3 +1209,419 @@ fn lsp_monorepo_evicts_lru_inactive_subprojects_while_pinning_open_overlays() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn lsp_request_coalescing_cancellation_inline_lint_quickfixes_formatting_and_document_highlight() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-allinone-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("index.d.ts"),
+        "export enum ChangeDetectionStrategy { OnPush = 0, Default = 1 }\nexport interface Component { selector?: string; standalone?: boolean; changeDetection?: ChangeDetectionStrategy; template?: string; templateUrl?: string; }\nexport declare function Component(m: Component): ClassDecorator;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{"compilerOptions":{"target":"ES2022","module":"ES2022","moduleResolution":"bundler","experimentalDecorators":true},"angularCompilerOptions":{"strictTemplates":true},"files":["src/app.component.ts"]}"#,
+    )
+    .unwrap();
+
+    let ts_path = src_dir.join("app.component.ts");
+    let html_path = src_dir.join("app.component.html");
+    fs::write(
+        &ts_path,
+        "import { Component } from '@angular/core';\n@Component({ selector: 'app-root', standalone: true, templateUrl: './app.component.html' })\nexport class AppComponent {\n  count = 1;\n}\n",
+    )
+    .unwrap();
+    let initial_html = "<div>{{ count }}</div>\n";
+    fs::write(&html_path, initial_html).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&html_path.to_string_lossy());
+    let final_burst_html =
+        "@if(count > 0){<img src=\"/hero.png\"><app-box></app-box><span>{{ count }}</span>}\n";
+
+    let input_bytes = encode_messages(&[
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "rootUri": root_uri,
+                "initializationOptions": { "lint": true, "format": true },
+                "capabilities": {}
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": initial_html }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": { "textDocument": { "uri": html_uri, "version": 2 }, "contentChanges": [{ "text": "<div>{{ count }} a</div>\n" }] }
+        }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": { "textDocument": { "uri": html_uri, "version": 3 }, "contentChanges": [{ "text": "<div>{{ count }} ab</div>\n" }] }
+        }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": { "textDocument": { "uri": html_uri, "version": 4 }, "contentChanges": [{ "text": final_burst_html }] }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 50, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 5 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "method": "$/cancelRequest",
+            "params": { "id": 50 }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 51, "method": "textDocument/documentHighlight",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 5 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 52, "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "options": { "tabSize": 2, "insertSpaces": true }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 53, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "range": { "start": { "line": 0, "character": 15 }, "end": { "line": 0, "character": 35 } },
+                "context": {
+                    "only": ["quickfix", "source.fixAll"],
+                    "diagnostics": [{
+                        "range": { "start": { "line": 0, "character": 15 }, "end": { "line": 0, "character": 31 } },
+                        "severity": 1,
+                        "code": "@angular-eslint/template/alt-text",
+                        "source": "ngrs-lint",
+                        "message": "<img> elements must have an alt attribute."
+                    }]
+                }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    AngularLanguageServer::new()
+        .run_stdio(&mut reader, &mut output_bytes)
+        .unwrap();
+    let responses = decode_all_messages(&output_bytes);
+
+    let init_resp = responses.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    assert_eq!(init_resp["result"]["capabilities"]["documentFormattingProvider"], json!(true));
+    assert_eq!(init_resp["result"]["capabilities"]["documentHighlightProvider"], json!(true));
+
+    let cancelled_resp = responses.iter().find(|m| m.get("id") == Some(&json!(50))).unwrap();
+    assert_eq!(cancelled_resp["error"]["code"], json!(-32800));
+
+    let html_diag_msgs: Vec<&Value> = responses
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m["params"]["uri"] == json!(html_uri)
+        })
+        .collect();
+    assert_eq!(
+        html_diag_msgs.len(),
+        2,
+        "Expected 1 didOpen + 1 coalesced didChange publishDiagnostics, got {}: {html_diag_msgs:#?}",
+        html_diag_msgs.len()
+    );
+    let burst_diags = html_diag_msgs[1]["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        burst_diags.iter().any(|d| d["source"] == json!("ngrs-lint") && d["code"] == json!("@angular-eslint/template/alt-text")),
+        "Expected real-time ngrs-lint alt-text diagnostic in: {burst_diags:#?}"
+    );
+
+    let hl_resp = responses.iter().find(|m| m.get("id") == Some(&json!(51))).unwrap();
+    let hl_arr = hl_resp["result"].as_array().unwrap();
+    assert_eq!(hl_arr.len(), 2, "Expected 2 document highlights for `count`, got: {hl_arr:#?}");
+
+    let fmt_resp = responses.iter().find(|m| m.get("id") == Some(&json!(52))).unwrap();
+    let fmt_edits = fmt_resp["result"].as_array().unwrap();
+    assert_eq!(fmt_edits.len(), 1);
+    let formatted_new_text = fmt_edits[0]["newText"].as_str().unwrap();
+    assert!(formatted_new_text.contains("@if (count > 0) {\n  <img src=\"/hero.png\">\n  <app-box></app-box>\n  <span>{{ count }}</span>\n}\n"));
+
+    let ca_resp = responses.iter().find(|m| m.get("id") == Some(&json!(53))).unwrap();
+    let ca_arr = ca_resp["result"].as_array().unwrap();
+    assert!(
+        ca_arr.iter().any(|a| a["kind"] == json!("quickfix") && a["title"].as_str().unwrap_or("").contains("alt-text")),
+        "Expected quickfix for alt-text, got: {ca_arr:#?}"
+    );
+    assert!(
+        ca_arr.iter().any(|a| a["kind"] == json!("source.fixAll")),
+        "Expected source.fixAll action, got: {ca_arr:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn lsp_solution_tsconfig_references_spec_routing_watched_files_and_selectorless() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-monorepo-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","typings":"index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("index.d.ts"),
+        r#"
+        export declare function Component(meta: any): any;
+        export type ɵɵComponentDeclaration<T, S, E, I, O, Q, N, St, H> = unknown;
+        export type ɵɵFactoryDeclaration<T, C> = unknown;
+        "#,
+    )
+    .unwrap();
+
+    // Solution-style `tsconfig.json` with `files: []` and `references`
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        r#"{
+          "files": [],
+          "references": [
+            { "path": "./tsconfig.app.json" },
+            { "path": "./tsconfig.spec.json" }
+          ]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+          "compilerOptions": {
+            "target": "ES2022",
+            "module": "ES2022",
+            "moduleResolution": "bundler",
+            "strict": true,
+            "experimentalDecorators": true
+          },
+          "angularCompilerOptions": { "strictTemplates": true },
+          "include": ["src/**/*.ts"],
+          "exclude": ["src/**/*.spec.ts", "src/test-globals.d.ts"]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.spec.json"),
+        r#"{
+          "compilerOptions": {
+            "target": "ES2022",
+            "module": "ES2022",
+            "moduleResolution": "bundler",
+            "strict": true,
+            "experimentalDecorators": true
+          },
+          "angularCompilerOptions": { "strictTemplates": true },
+          "include": ["src/**/*.spec.ts", "src/test-globals.d.ts"]
+        }"#,
+    )
+    .unwrap();
+
+    fs::write(
+        src_dir.join("test-globals.d.ts"),
+        "declare function describe(name: string, fn: () => void): void;\ndeclare function it(name: string, fn: () => void): void;\n",
+    )
+    .unwrap();
+
+    // Selectorless standalone component (no `selector` property!)
+    fs::write(
+        src_dir.join("selectorless-card.component.ts"),
+        r#"
+        import { Component } from '@angular/core';
+        @Component({ standalone: true, template: '<section>Card</section>' })
+        export class SelectorlessCard {}
+        "#,
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    let spec_ts = src_dir.join("app.component.spec.ts");
+    let deleted_ts = src_dir.join("ephemeral.ts");
+
+    fs::write(
+        &app_ts,
+        r#"
+        import { Component } from '@angular/core';
+        @Component({
+            selector: 'app-root',
+            standalone: true,
+            templateUrl: './app.component.html'
+        })
+        export class AppComponent {
+            greeting = 'Hello';
+        }
+        "#,
+    )
+    .unwrap();
+    let app_html_text = "<h1>{{ greeting }}</h1>\n<Sel";
+    fs::write(&app_html, app_html_text).unwrap();
+
+    let spec_ts_text = r#"
+        describe('AppComponent spec', () => {
+            it('works with tsconfig.spec.json globals', () => {});
+        });
+    "#;
+    fs::write(&spec_ts, spec_ts_text).unwrap();
+    fs::write(&deleted_ts, "export const x: number = 'broken';\n").unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+    let ts_uri = fs_path_to_uri(&app_ts.to_string_lossy());
+    let spec_uri = fs_path_to_uri(&spec_ts.to_string_lossy());
+    let deleted_uri = fs_path_to_uri(&deleted_ts.to_string_lossy());
+
+    let mut server = AngularLanguageServer::new();
+
+    // Phase 1: open `spec.ts` (routed to `tsconfig.spec.json`) + `app.component.html` (routed to `tsconfig.app.json`) + Selectorless completion
+    let phase1 = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": spec_uri, "languageId": "typescript", "version": 1, "text": spec_ts_text } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": app_html_text } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 1, "character": 4 } }
+        }),
+    ]);
+    let mut out1 = Vec::new();
+    server.run_stdio(&mut Cursor::new(phase1), &mut out1).unwrap();
+    let msgs1 = decode_all_messages(&out1);
+
+    // 1. Verify `app.component.spec.ts` had ZERO errors because `describe`/`it` came from `tsconfig.spec.json`!
+    let spec_diag_msg = msgs1
+        .iter()
+        .find(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m["params"]["uri"] == json!(spec_uri)
+        })
+        .expect("expected publishDiagnostics for spec.ts");
+    let spec_diags = spec_diag_msg["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        spec_diags.is_empty(),
+        "Expected 0 diagnostics on spec.ts via tsconfig.spec.json routing, got: {spec_diags:#?}"
+    );
+
+    // 2. Verify Selectorless `<SelectorlessCard>` tag completion with auto-import `data`!
+    let comp_resp = msgs1.iter().find(|m| m.get("id") == Some(&json!(10))).unwrap();
+    let comp_items = comp_resp["result"].as_array().unwrap();
+    let selectorless_item = comp_items
+        .iter()
+        .find(|item| item["label"] == json!("SelectorlessCard"))
+        .expect("Expected SelectorlessCard PascalCase tag completion");
+    assert!(
+        selectorless_item["data"].is_object(),
+        "Expected auto-import data on SelectorlessCard: {selectorless_item:#?}"
+    );
+
+    // Phase 2: mutate `app.component.ts` ON DISK (removing `greeting`!) & delete `ephemeral.ts`, then notify `workspace/didChangeWatchedFiles`
+    fs::write(
+        &app_ts,
+        r#"
+        import { Component } from '@angular/core';
+        @Component({
+            selector: 'app-root',
+            standalone: true,
+            templateUrl: './app.component.html'
+        })
+        export class AppComponent {
+            renamedProp = 'Hello';
+        }
+        "#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(&deleted_ts);
+
+    let phase2 = encode_messages(&[
+        json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": {
+                "changes": [
+                    { "uri": ts_uri, "type": 2 },
+                    { "uri": deleted_uri, "type": 3 }
+                ]
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let mut out2 = Vec::new();
+    server.run_stdio(&mut Cursor::new(phase2), &mut out2).unwrap();
+    let msgs2 = decode_all_messages(&out2);
+
+    // 3. Verify deleted file diagnostics cleared (`diagnostics: []`)
+    let del_diag_msg = msgs2
+        .iter()
+        .find(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m["params"]["uri"] == json!(deleted_uri)
+        })
+        .expect("expected publishDiagnostics clear for deleted file");
+    assert_eq!(del_diag_msg["params"]["diagnostics"], json!([]));
+
+    // 4. Verify open `app.component.html` automatically received updated TCB diagnostic for missing `greeting`!
+    let refreshed_html_diags: Vec<&Value> = msgs2
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m["params"]["uri"] == json!(html_uri)
+        })
+        .collect();
+    assert!(!refreshed_html_diags.is_empty(), "Expected republished diagnostics on open html buffer");
+    let latest_html_diags = refreshed_html_diags.last().unwrap()["params"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(
+        latest_html_diags
+            .iter()
+            .any(|d| d["message"].as_str().unwrap_or("").contains("greeting")),
+        "Expected TCB diagnostic mentioning missing `greeting` after external disk change, got: {latest_html_diags:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

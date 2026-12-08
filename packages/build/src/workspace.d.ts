@@ -123,6 +123,7 @@ export interface NormalizedApplicationOptions {
   preserveSymlinks: boolean;
   extractLicenses: boolean;
   statsJson: boolean;
+  analyze?: boolean | string;
   watch: boolean;
   poll?: number;
   verbose: boolean;

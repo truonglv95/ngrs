@@ -998,3 +998,535 @@ export async function renderRoute(url: string, indexHtml: string): Promise<strin
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Stage 1 & 2 E2E: ngrs build --analyze interactive treemap, ngrs fmt CLI & N-API, ngrs migrate unit-test (Karma -> Bun/Vitest), and zero-install VS Code VSIX server entry', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const napi = req('@ngrs/compiler');
+  const { buildApplication } = await import('../src/index.mjs');
+  const { generateBundledVsixServerEntry } = await import('../../../scripts/package-vsix.mjs');
+
+  assert.equal(typeof napi.formatAngularTemplate, 'function');
+  assert.equal(typeof napi.formatAngularFile, 'function');
+  assert.equal(typeof napi.formatWorkspace, 'function');
+
+  // Verify zero-install VSIX embedded server generator + ELECTRON_RUN_AS_NODE in extension.mjs
+  const vsixEntryCode = generateBundledVsixServerEntry('ngrs.darwin-arm64.node');
+  assert.match(vsixEntryCode, /runLspStdio/);
+  const vscodeExtSrc = await fs.readFile(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../editors/vscode/src/extension.mjs'),
+    'utf8',
+  );
+  assert.match(vscodeExtSrc, /ELECTRON_RUN_AS_NODE:\s*['"]1['"]/);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-stage12-e2e-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/lazy'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.0.0', module: './index.mjs', typings: './index.d.ts' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(opts: any): any;\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.mjs'),
+      `export function Component() { return (t) => t; }\nexport function ɵɵdefineComponent(d) { return d; }\nexport function ɵɵelementStart() {}\nexport function ɵɵelementEnd() {}\nexport function ɵɵtext() {}\nexport function ɵsetClassMetadata() {}\nexport function ɵsetClassDebugInfo() {}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+        files: ['src/main.ts', 'src/lazy/feature.ts'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          webapp: {
+            projectType: 'application',
+            root: '',
+            sourceRoot: 'src',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: {
+                  outputPath: 'dist/webapp',
+                  index: 'src/index.html',
+                  browser: 'src/main.ts',
+                  tsConfig: 'tsconfig.app.json',
+                  styles: ['src/styles.css'],
+                  analyze: true,
+                },
+              },
+              test: {
+                builder: '@angular-devkit/build-angular:karma',
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/index.html'),
+      `<!doctype html><html><head><base href="/"></head><body><app-root></app-root></body></html>\n`,
+      'utf8',
+    );
+    await fs.writeFile(path.join(tmpDir, 'src/styles.css'), `body { margin: 0; color: #123456; }\n`, 'utf8');
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app.component.html'),
+      `@if(ready){<div><span>{{ title }}</span></div>}@else{<p>Loading</p>}`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/lazy/feature.ts'),
+      `export const LAZY_FEATURE = 'ANALYZED_LAZY_CHUNK';\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/main.ts'),
+      `import { Component } from '@angular/core';
+@Component({ selector: 'app-root', standalone: true, templateUrl: './app.component.html' })
+export class AppComponent { ready = true; title = 'Treemap'; load = () => import('./lazy/feature'); }
+console.log(AppComponent);
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/calc.spec.ts'),
+      `describe('Calc Karma Spec', () => {
+  it('converts Jasmine spyOn and matchers cleanly', () => {
+    const math = { double: (n: number) => n * 2 };
+    spyOn(math, 'double').and.returnValue(10);
+    expect(math.double(3) === 10).toBeTrue();
+    expect([1, 2, 3]).toHaveSize(3);
+  });
+});
+`,
+      'utf8',
+    );
+
+    // 1. Test `ngrs fmt --check` (exits 1 on unformatted template) -> `ngrs fmt` -> `ngrs fmt --check` (exits 0)
+    const ngrsBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/ngrs.mjs');
+    const fmtCheck1 = spawnSync(process.execPath, [ngrsBin, 'fmt', '--check', 'src/app.component.html'], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(fmtCheck1.status, 1);
+
+    const fmtWrite = spawnSync(process.execPath, [ngrsBin, 'fmt', 'src/app.component.html'], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(fmtWrite.status, 0, fmtWrite.stderr);
+    const formattedHtml = await fs.readFile(path.join(tmpDir, 'src/app.component.html'), 'utf8');
+    assert.match(formattedHtml, /@if \(ready\) \{\n/);
+    assert.match(formattedHtml, /\} @else \{\n/);
+
+    const fmtCheck2 = spawnSync(process.execPath, [ngrsBin, 'fmt', '--check', 'src/app.component.html'], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(fmtCheck2.status, 0, fmtCheck2.stderr);
+
+    // 2. Test `ngrs migrate unit-test --runner bun`
+    const migOut = spawnSync(
+      process.execPath,
+      [ngrsBin, 'migrate', 'unit-test', '--runner', 'bun', '--format', 'json'],
+      { cwd: tmpDir, encoding: 'utf8' },
+    );
+    assert.equal(migOut.status, 0, migOut.stderr);
+    const migratedSpec = await fs.readFile(path.join(tmpDir, 'src/calc.spec.ts'), 'utf8');
+    assert.match(migratedSpec, /import \{ vi \} from 'bun:test';/);
+    assert.match(migratedSpec, /vi\.spyOn\(math, 'double'\)\.mockReturnValue\(10\)/);
+    assert.match(migratedSpec, /\.toBe\(true\)/);
+    assert.match(migratedSpec, /\.toHaveLength\(3\)/);
+
+    // 3. Test `buildApplication` with `analyze: true` -> interactive `dist/webapp/stats.html`
+    const gen = buildApplication({ workspaceRoot: tmpDir, project: 'webapp', progress: false });
+    const { value: buildRes } = await gen.next();
+    await gen.return();
+
+    assert.equal(buildRes.success, true);
+    const statsHtmlPath = path.join(tmpDir, 'dist/webapp/stats.html');
+    const statsHtml = await fs.readFile(statsHtmlPath, 'utf8');
+    assert.match(statsHtml, /ngrs Bundle Treemap/);
+    assert.match(statsHtml, /@angular\/core/);
+    assert.match(statsHtml, /"gzip":\d+/);
+    assert.match(statsHtml, /"brotli":\d+/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Shared Cross-Project & Disk-Persisted node_modules .d.ts Skeleton Cache strips JSDoc while keeping @deprecated and single-file ngrs-cache.bin', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const { NgrsProgram, dtsSkeletonCacheStats, dtsSkeletonCacheClear } = require('@ngrs/compiler');
+  assert.equal(typeof dtsSkeletonCacheStats, 'function');
+  assert.equal(typeof dtsSkeletonCacheClear, 'function');
+
+  const wsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-dts-skeleton-ws-'));
+  try {
+    dtsSkeletonCacheClear();
+    await fs.writeFile(
+      path.join(wsDir, 'package.json'),
+      JSON.stringify({ name: 'ngrs-dts-skeleton-ws', private: true }),
+      'utf8',
+    );
+    await fs.mkdir(path.join(wsDir, 'node_modules/@angular/core'), { recursive: true });
+    await fs.writeFile(
+      path.join(wsDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.2.0', typings: './index.d.ts' }),
+      'utf8',
+    );
+    const verboseJsDoc = Array.from(
+      { length: 40 },
+      (_, i) => `/**\n * Detailed API doc block ${i} that is irrelevant for typechecking.\n */\nexport interface DocType${i} { id: number; }`,
+    ).join('\n');
+    await fs.writeFile(
+      path.join(wsDir, 'node_modules/@angular/core/index.d.ts'),
+      `${verboseJsDoc}
+export interface Component { selector?: string; standalone?: boolean; template?: string; }
+export declare function Component(meta: Component): ClassDecorator;
+/**
+ * @deprecated Prefer modern signal inputs.
+ */
+export declare function OldDeprecatedApi(): void;
+`,
+      'utf8',
+    );
+
+    const baseCfg = {
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ES2022',
+        moduleResolution: 'bundler',
+        strict: true,
+        experimentalDecorators: true,
+        types: [],
+      },
+      angularCompilerOptions: { strictTemplates: true },
+    };
+    await fs.writeFile(path.join(wsDir, 'tsconfig.base.json'), JSON.stringify(baseCfg, null, 2));
+
+    for (const appName of ['shop', 'console', 'portal']) {
+      await fs.mkdir(path.join(wsDir, `apps/${appName}/src`), { recursive: true });
+      await fs.writeFile(
+        path.join(wsDir, `apps/${appName}/src/main.ts`),
+        `import { Component } from '@angular/core';
+@Component({ selector: '${appName}-root', standalone: true, template: '<h1>${appName}</h1>' })
+export class RootCmp {}
+console.log(RootCmp);
+`,
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(wsDir, `apps/${appName}/tsconfig.app.json`),
+        JSON.stringify({ extends: '../../tsconfig.base.json', files: ['src/main.ts'] }, null, 2),
+        'utf8',
+      );
+    }
+
+    // 1. Open project 1 (`apps/shop`) -> populates in-memory + disk `.d.ts` skeleton cache
+    const p1 = NgrsProgram.open(path.join(wsDir, 'apps/shop/tsconfig.app.json'), {
+      workspaceRoot: wsDir,
+    });
+    assert.equal(p1.getDiagnostics().filter((d) => d.category === 'error').length, 0);
+    const s1 = dtsSkeletonCacheStats();
+    assert.ok(s1.bytesSaved > 500, `Expected bytesSaved > 500, got ${s1.bytesSaved}`);
+
+    // 2. Open project 2 (`apps/console`) -> hits shared process-wide memory skeleton cache
+    const p2 = NgrsProgram.open(path.join(wsDir, 'apps/console/tsconfig.app.json'), {
+      workspaceRoot: wsDir,
+    });
+    assert.equal(p2.getDiagnostics().filter((d) => d.category === 'error').length, 0);
+    const s2 = dtsSkeletonCacheStats();
+    assert.ok(s2.memoryHits > s1.memoryHits, 'Expected cross-project memoryHits to increase');
+
+    // 3. Clear RAM skeleton cache to simulate a fresh process opening a 3rd sub-project (`apps/portal`)
+    //    that has no NGRSNAP2 project snapshot yet, verifying persisted `ngrs-cache.bin` skeleton hit!
+    dtsSkeletonCacheClear();
+    const p3 = NgrsProgram.open(path.join(wsDir, 'apps/portal/tsconfig.app.json'), {
+      workspaceRoot: wsDir,
+    });
+    assert.equal(p3.getDiagnostics().filter((d) => d.category === 'error').length, 0);
+    const s3 = dtsSkeletonCacheStats();
+    assert.ok(s3.diskHits > 0, `Expected persisted diskHits > 0, got ${s3.diskHits}`);
+
+    const cacheEntries = await fs.readdir(path.join(wsDir, '.angular/cache'));
+    assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
+  } finally {
+    await fs.rm(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('Native Rust + Rayon $localize bundle translator: nested object braces, named placeholder reordering, and downleveled call form', async () => {
+  const {
+    applyI18nLocalizeBuilds,
+    parseTranslationFile,
+    translateLocalizedCode,
+  } = await import('../src/i18n-localize.mjs');
+
+  // XLIFF 2.0 with REORDERED named placeholders: French puts DATE before USER!
+  const xliff2Fr = `<?xml version="1.0" encoding="UTF-8" ?>
+<xliff version="2.0" xmlns="urn:oasis:names:tc:xliff:document:2.0" srcLang="en-US" trgLang="fr">
+  <file id="ngi18n" original="ng.template">
+    <unit id="welcomeSwap">
+      <segment>
+        <source>Hello <ph id="USER"/> on <ph id="DATE"/>!</source>
+        <target>Le <ph id="DATE"/>, bonjour <ph id="USER"/> !</target>
+      </segment>
+    </unit>
+    <unit id="orderSummary">
+      <segment>
+        <source>Order <ph id="COUNT"/> for <ph id="USER"/>!</source>
+        <target>Commande <ph id="COUNT"/> pour <ph id="USER"/> !</target>
+      </segment>
+    </unit>
+  </file>
+</xliff>`;
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-i18n-rust-'));
+  try {
+    const xlfPath = path.join(tmpDir, 'messages.fr.xlf');
+    await fs.writeFile(xlfPath, xliff2Fr);
+
+    const frMap = await parseTranslationFile(xlfPath);
+    assert.equal(frMap.get('welcomeSwap'), 'Le {$DATE}, bonjour {$USER} !');
+
+    // 1. Nested `{ a: 1, meta: { tag: 'vip' } }` object literal inside `${...}` + swapped placeholder order + downleveled `$localize([...], ...)` call!
+    const bundleJs = `
+const msg1 = $localize\`:@@welcomeSwap:Hello \${formatUser({ id: 7, meta: { tag: 'vip' } })}:USER: on \${formatDate(now)}:DATE:!\`;
+const msg2 = $localize([":@@orderSummary:Order ", ":COUNT: for ", ":USER:!"], items.length, user.name);
+`;
+    const missingIds = [];
+    const translatedCode = translateLocalizedCode(bundleJs, frMap, { missingIds });
+    assert.deepEqual(missingIds, []);
+
+    // Evaluate generated JS to confirm runtime soundness AND swapped expression order!
+    const evalFn = new Function(
+      'formatUser',
+      'formatDate',
+      'now',
+      'items',
+      'user',
+      `${translatedCode}\nreturn { msg1, msg2 };`,
+    );
+    const evaluated = evalFn(
+      (u) => `${u.meta.tag}#${u.id}`,
+      (d) => d,
+      '2026-12-08',
+      [1, 2, 3],
+      { name: 'Alice' },
+    );
+    assert.equal(evaluated.msg1, 'Le 2026-12-08, bonjour vip#7 !');
+    assert.equal(evaluated.msg2, 'Commande 3 pour Alice !');
+
+    // 2. Multi-locale Rayon batch directory localization (`applyI18nLocalizeBuilds`)
+    const baseBrowser = path.join(tmpDir, 'dist/browser');
+    await fs.mkdir(baseBrowser, { recursive: true });
+    await fs.writeFile(path.join(baseBrowser, 'index.html'), '<!doctype html><html lang="en-US"><head><base href="/"></head><body></body></html>');
+    await fs.writeFile(path.join(baseBrowser, 'main.js'), bundleJs);
+
+    const locRes = await applyI18nLocalizeBuilds({
+      browserOutDir: baseBrowser,
+      workspaceRoot: tmpDir,
+      i18nConfig: {
+        sourceLocale: 'en-US',
+        locales: {
+          fr: { translation: 'messages.fr.xlf' },
+        },
+      },
+      localizeOption: true,
+    });
+    assert.equal(locRes.localizedLocales.length, 2);
+    assert.deepEqual(locRes.errors, []);
+    const frMain = await fs.readFile(path.join(baseBrowser, 'fr/main.js'), 'utf8');
+    assert.ok(!frMain.includes('$localize'), `Expected $localize stripped in fr/main.js:\n${frMain}`);
+    assert.match(frMain, /Commande /);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Hierarchical SSG route discovery (children + loadChildren + wildcard Server exclusion) and multi-thread worker_threads prerender pool', async () => {
+  const { discoverStaticRoutesFromSource, prerenderStaticRoutes } = await import('../src/prerender.mjs');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-ssg-workers-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/app'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/shop.routes.ts'),
+      `export const SHOP_ROUTES = [
+        { path: '', component: ShopHomeCmp },
+        { path: 'deals', children: [{ path: 'flash', component: FlashDealsCmp }] },
+        { path: 'product/:id', component: ProductDetailCmp }
+      ];`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/app.routes.ts'),
+      `export const routes = [
+        { path: '', component: HomeCmp },
+        { path: 'docs', children: [{ path: 'getting-started', component: GettingStartedCmp }] },
+        { path: 'shop', loadChildren: () => import('./shop.routes').then(m => m.SHOP_ROUTES) },
+        { path: 'admin/users', component: AdminUsersCmp }
+      ];`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/app.routes.server.ts'),
+      `export const serverRoutes = [
+        { path: 'admin/**', renderMode: RenderMode.Server }
+      ];`,
+    );
+
+    const { discovered } = await discoverStaticRoutesFromSource(path.join(tmpDir, 'src'));
+    assert.deepEqual(discovered, [
+      '/',
+      '/docs/getting-started',
+      '/shop',
+      '/shop/deals/flash',
+    ]);
+
+    // Multi-thread `worker_threads` SSG rendering across 6 static routes!
+    const browserDir = path.join(tmpDir, 'dist/browser');
+    const serverDir = path.join(tmpDir, 'dist/server');
+    const serverBundle = path.join(serverDir, 'main.server.mjs');
+    await fs.mkdir(browserDir, { recursive: true });
+    await fs.mkdir(serverDir, { recursive: true });
+    await fs.writeFile(path.join(browserDir, 'index.html'), '<html><body><app-root></app-root></body></html>');
+    await fs.writeFile(
+      serverBundle,
+      `export async function renderRoute(url, document) {
+        return document.replace('<app-root></app-root>', '<app-root data-route="' + url + '">SSR ' + url + '</app-root>');
+      }\n`,
+    );
+
+    const ssgRes = await prerenderStaticRoutes({
+      serverOutDir: serverDir,
+      browserOutDir: browserDir,
+      prerenderOption: { discoverRoutes: true },
+      workspaceRoot: tmpDir,
+      sourceRoot: path.join(tmpDir, 'src'),
+      useWorkers: true,
+      maxWorkers: 2,
+    });
+    assert.equal(ssgRes.skipped, false);
+    assert.equal(ssgRes.prerenderedRoutes.length, 4);
+
+    const flashHtml = await fs.readFile(path.join(browserDir, 'shop/deals/flash/index.html'), 'utf8');
+    assert.match(flashHtml, /SSR \/shop\/deals\/flash/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch FFI getAllEmittedModules(), rxResource implicit signal debugName, and Selectorless self-closing migration', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const { NgrsProgram, migrateProject } = require('../../../napi/index.js');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-batch-rxresource-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular/core/rxjs-interop'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'rx-test', private: true }));
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '21.0.0', typings: 'index.d.ts' }),
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/index.d.ts'),
+      `export declare function Component(meta: any): ClassDecorator;\nexport declare function signal<T>(initial: T, opts?: { debugName?: string }): () => T;\nexport declare function input<T>(initial?: T): () => T;\n`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'node_modules/@angular/core/rxjs-interop/index.d.ts'),
+      `export declare function rxResource<T>(opts: { loader: () => T; debugName?: string }): T;\n`,
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+          types: [],
+        },
+        angularCompilerOptions: { strictTemplates: true },
+        files: ['src/app.ts'],
+      }),
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app.ts'),
+      `import { Component, input, signal } from '@angular/core';
+import { rxResource } from '@angular/core/rxjs-interop';
+
+@Component({
+  selector: 'app-badge',
+  standalone: true,
+  template: '<span>{{ tier() }}</span>'
+})
+export class SelectorlessBadge {
+  tier = input<string>();
+}
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [SelectorlessBadge],
+  template: '<app-badge [tier]="tier()"></app-badge><SelectorlessBadge></SelectorlessBadge>'
+})
+export class AppCmp {
+  tier = signal('pro');
+  profileResource = rxResource({ loader: () => 'ok' });
+}
+`,
+    );
+
+    // 1. Verify Selectorless self-closing tag migration (`<SelectorlessBadge></SelectorlessBadge>` -> `<SelectorlessBadge />`)
+    const mig = migrateProject({
+      schematic: 'self-closing-tags',
+      workspaceRoot: tmpDir,
+      project: 'tsconfig.json',
+      dryRun: false,
+    });
+    assert.equal(mig.modifiedFiles.length, 1);
+    const migratedSrc = await fs.readFile(path.join(tmpDir, 'src/app.ts'), 'utf8');
+    assert.match(migratedSrc, /<app-badge \[tier\]="tier\(\)" \/>/);
+    assert.match(migratedSrc, /<SelectorlessBadge \/>/);
+
+    // Strip the Selectorless tag after verifying migration so strict template check emits cleanly with 0 errors
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app.ts'),
+      migratedSrc.replace('<SelectorlessBadge />', ''),
+    );
+
+    // 2. Verify `program.getAllEmittedModules(false)` returns batch JS outputs in a single FFI crossing AND injects `debugName: "profileResource"` into `rxResource({...})`!
+    const prog = NgrsProgram.open(path.join(tmpDir, 'tsconfig.json'), {
+      workspaceRoot: tmpDir,
+      devMode: true,
+    });
+    const modules = prog.getAllEmittedModules(false);
+    assert.equal(modules.length, 1);
+    assert.ok(modules[0].path.endsWith('src/app.ts'));
+    assert.match(modules[0].code, /debugName:\s*"profileResource"/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

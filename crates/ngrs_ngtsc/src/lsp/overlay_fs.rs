@@ -57,6 +57,19 @@ impl OverlayFileSystem {
             .unwrap_or_default()
     }
 
+    pub fn has_overlay(&self, abs_path: &str) -> bool {
+        let norm = normalize_key(abs_path);
+        if let Ok(map) = self.overlays.read() {
+            if map.contains_key(&norm) {
+                return true;
+            }
+            if let Some(c) = canonical_overlay_key(abs_path) {
+                return map.contains_key(&c);
+            }
+        }
+        false
+    }
+
     pub fn get_text(&self, abs_path: &str) -> Option<String> {
         let norm = normalize_key(abs_path);
         if let Ok(map) = self.overlays.read() {
@@ -322,7 +335,7 @@ pub fn offset_to_lsp_position(text: &str, offset: usize) -> (u32, u32) {
     let utf16_col: u32 = text
         .get(line_start..slice_end)
         .map(|s| s.chars().map(|c| c.len_utf16() as u32).sum())
-        .unwrap_or(byte_col as u32);
+        .unwrap_or(byte_col);
     (line as u32, utf16_col)
 }
 

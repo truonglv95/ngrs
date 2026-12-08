@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_ngtsc"
-version = "0.3.25"
+version = "0.3.26"
 description = "Angular ngtsc compiler in Rust (@angular/compiler-cli)"
 authors.workspace = true
 repository.workspace = true
@@ -37,6 +37,7 @@ tsrs_declarations = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
 indexmap = { workspace = true }
+memchr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

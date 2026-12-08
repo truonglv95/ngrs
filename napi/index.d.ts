@@ -41,12 +41,16 @@ export declare class NgrsProgram {
    * libuv's worker pool without blocking the Node.js main thread while Rolldown finishes bundling.
    */
   finishDeferredTypecheckAsync(): Promise<Array<NgrsDiagnostic>>
-  /**
-   * Looks up cached emitted JavaScript for `file_path` (accepting `.ts`/`.tsx`/`.mts`/`.cts`
-   * source paths, `.js`/`.mjs`/`.cjs` output paths, relative paths, symlinked or canonical
-   * `realpath` paths, and Vite module IDs with `?` query suffixes).
-   */
   getEmittedJs(filePath: string): string | null
+  /**
+   * Returns a compact 128-bit FNV-1a hex fingerprint of the emitted JS (+ source map) for
+   * `file_path` without cloning or copying multi-KB JavaScript payloads across N-API.
+   */
+  getEmittedJsFingerprint(filePath: string): string | null
+  /** Returns the persistent `.angular/cache/ngrs-cache.bin` snapshot key for this program. */
+  getCacheKey(): string
+  /** Returns the resolved `.angular/cache/ngrs-cache.bin` cache root directory for this program. */
+  getCacheRootDir(): string
   /**
    * Returns separated `{ code, map }` for `file_path` directly without Base64 encoding or regex
    * extraction on the JavaScript side.
@@ -74,6 +78,17 @@ export declare class NgrsProgram {
    * cloning JS or Base64 source-map payloads across N-API.
    */
   getEmittedSourcePaths(): Array<string>
+  /**
+   * Bulk-fetches all emitted JavaScript modules (keyed by input `.ts` source path) in a single
+   * N-API FFI crossing so bundlers (Rolldown / Vite / Bun) can serve every `.ts` module from a
+   * pre-populated JS `Map` with zero per-file FFI round-trips.
+   */
+  getAllEmittedModules(includeMaps?: boolean | undefined | null): Array<SourceEmittedModule>
+  /**
+   * Releases Rust's in-memory `cached_js` and `cached_maps` buffers in one-shot builds after a
+   * bundler has copied all modules via `getAllEmittedModules()` and `startDeferredTypecheck()`.
+   */
+  releaseEmittedJsCache(): void
   /**
    * Returns only emitted `.d.ts` declaration files without cloning JavaScript or
    * Base64-encoding source maps across N-API (used by `@ngrs/build:ng-packagr`).
@@ -228,6 +243,12 @@ export interface DiskCacheStats {
   namespaces: Array<DiskCacheNamespaceStats>
 }
 
+/** Clears the in-process `node_modules/**\/*.d.ts` skeleton memory cache and resets telemetry counters. */
+export declare function dtsSkeletonCacheClear(): void
+
+/** Returns cross-project `node_modules/**\/*.d.ts` skeleton cache hit/miss & byte-saving telemetry. */
+export declare function dtsSkeletonCacheStats(): NapiDtsSkeletonCacheStats
+
 /**
  * Emitted `.d.ts` declaration file returned by [`NgrsProgram::get_all_emitted_dts_files`]
  * without cloning JavaScript or Base64-encoding source maps across N-API.
@@ -275,6 +296,15 @@ export interface FileReplacement {
   replace: string
   with: string
 }
+
+/** Formats either a standalone `.html` file or inline `@Component({ template: `...` })` regions in a `.ts` file. */
+export declare function formatAngularFile(filePath: string, source: string, options?: NapiFormatOptions | undefined | null): NapiFormatResult
+
+/** Formats an Angular HTML & Control-Flow template string in-process in Rust. */
+export declare function formatAngularTemplate(source: string, options?: NapiFormatOptions | undefined | null): NapiFormatResult
+
+/** Multi-core Rayon workspace formatter for `.html` and `.component.ts` files (`ngrs fmt`). */
+export declare function formatWorkspace(options?: NapiFormatWorkspaceOptions | undefined | null): NapiFormatWorkspaceReport
 
 export interface GlobalStyleBundleOptions {
   workspaceRoot: string
@@ -359,11 +389,64 @@ export interface LinkResult {
 /** Runs the native Rust Angular Component & Template Linter (`ngrs lint`) in-process. */
 export declare function lintProject(options?: NapiLintOptions | undefined | null): NapiLintReport
 
+export interface LocalizeLocaleOutput {
+  locale: string
+  files: Array<VirtualFile>
+  missingIds: Array<string>
+  translatedCount: number
+}
+
+export interface LocalizeLocaleSpec {
+  locale: string
+  isSourceLocale: boolean
+  translations: Record<string, string>
+}
+
+export interface LocalizeTranslateResult {
+  code: string
+  missingIds: Array<string>
+  translatedCount: number
+}
+
 /**
  * Runs native Rust Angular bulk AST codemods (`signal-inputs`, `signal-queries`, `inject`,
  * `control-flow`, `self-closing-tags`, `all`) in-process.
  */
 export declare function migrateProject(options: NapiMigrateOptions): NapiMigrateReport
+
+export interface NapiDtsSkeletonCacheStats {
+  memoryEntries: number
+  memoryHits: number
+  diskHits: number
+  misses: number
+  bytesSaved: number
+}
+
+export interface NapiFormatOptions {
+  printWidth?: number
+  tabWidth?: number
+  useTabs?: boolean
+  singleAttributePerLine?: boolean
+}
+
+export interface NapiFormatResult {
+  formatted: string
+  changed: boolean
+}
+
+export interface NapiFormatWorkspaceOptions {
+  targets?: Array<string>
+  checkOnly?: boolean
+  printWidth?: number
+  tabWidth?: number
+  useTabs?: boolean
+  singleAttributePerLine?: boolean
+}
+
+export interface NapiFormatWorkspaceReport {
+  checkedFiles: number
+  changedFiles: Array<string>
+}
 
 export interface NapiLintDiagnostic {
   file: string
@@ -404,6 +487,7 @@ export interface NapiMigrateOptions {
   project?: string
   dryRun?: boolean
   force?: boolean
+  runner?: string
 }
 
 export interface NapiMigrateReport {
@@ -463,6 +547,7 @@ export interface NgrsProgramOptions {
   fast?: boolean
   useDefineForClassFields?: boolean
   extraRootNames?: Array<string>
+  stripStyles?: boolean
 }
 
 /** Related diagnostic note / secondary location attached to an [`NgrsDiagnostic`]. */
@@ -489,6 +574,12 @@ export interface ProjectI18nResult {
  * back to the operating system (`MADV_FREE_REUSABLE` / `MADV_DONTNEED` / `MEM_DECOMMIT`).
  */
 export declare function purgeMemory(): void
+
+/**
+ * Reads pre-compiled workspace JavaScript files directly from a persisted `ngrs-cache.bin`
+ * `NGRSNAP2` snapshot after validating watched file mtimes/sizes without instantiating TypeScript.
+ */
+export declare function readSnapshotEmittedJs(cacheRootDir: string, cacheKey: string): Array<EmittedFile>
 
 /** Output returned by [`NgrsProgram::rebuild`]. */
 export interface RebuildResult {
@@ -518,6 +609,16 @@ export interface SassResult {
  * [`ShadowCss`].
  */
 export declare function shimStyles(css: string, contentAttr: string, hostAttr: string): string
+
+/**
+ * Bulk-fetched emitted JavaScript module keyed by input `.ts` source path, returned by
+ * [`NgrsProgram::get_all_emitted_modules`] in a single N-API crossing.
+ */
+export interface SourceEmittedModule {
+  path: string
+  code: string
+  map?: string
+}
 
 /** Output of [`compile_template`]. */
 export interface TemplateCompileResult {
@@ -550,7 +651,12 @@ export interface TransformOptions {
   additionalFiles?: Array<VirtualFile>
   enableCssVarNamespacing?: boolean
   useDefineForClassFields?: boolean
+  stripStyles?: boolean
 }
+
+export declare function translateLocalizeBundles(files: Array<VirtualFile>, locales: Array<LocalizeLocaleSpec>): Array<LocalizeLocaleOutput>
+
+export declare function translateLocalizeCode(code: string, translations: Record<string, string>): LocalizeTranslateResult
 
 /** Returns the `ngrs_napi` crate version. */
 export declare function version(): string

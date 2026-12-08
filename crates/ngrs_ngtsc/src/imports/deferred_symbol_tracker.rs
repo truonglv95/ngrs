@@ -321,7 +321,7 @@ impl<'a> DeferredSymbolTracker<'a> {
 fn collect_value_identifiers(
     node: P<Node>,
     name: &str,
-    import_decl: P<Node>,
+    _import_decl: P<Node>,
     out: &mut Vec<P<Node>>,
 ) {
     // Skip `ImportDeclaration`s (both `import_decl` itself and any other `import` statements, whose
@@ -337,7 +337,7 @@ fn collect_value_identifiers(
     }
 
     node.for_each_child(&mut |child| {
-        collect_value_identifiers(child, name, import_decl, out);
+        collect_value_identifiers(child, name, _import_decl, out);
         false
     });
 }

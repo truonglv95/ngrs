@@ -643,7 +643,7 @@ fn rewrite_parens(
         }
         o::Expression::WriteKey(w) => {
             *w.receiver = rewrite_parens(take_expr(&mut w.receiver), cur_id, required);
-            *w.index = rewrite_parens(take_expr(&mut k_or_w(&mut w.index)), cur_id, required);
+            *w.index = rewrite_parens(take_expr(k_or_w(&mut w.index)), cur_id, required);
             *w.value = rewrite_parens(take_expr(&mut w.value), cur_id, required);
         }
         o::Expression::InvokeFunction(call) => {

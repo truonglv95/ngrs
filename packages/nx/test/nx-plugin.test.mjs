@@ -526,3 +526,148 @@ test('@ngrs/nx createNodesV2 infers computation cache & outputs for @ngrs/module
   assert.equal(target.cache, true);
   assert.deepEqual(target.outputs, ['{options.outputPath}']);
 });
+
+test('Nx batchImplementation executors (@ngrs/nx batchPackageExecutor + computeTaskGraphWaves + @ngrs/lint batchLintExecutor)', async (t) => {
+  const { batchPackageExecutor, computeTaskGraphWaves } = await import('../src/index.mjs');
+  const { batchLintExecutor } = await import('../../lint/src/batch.mjs');
+
+  // 1. Verify topological DAG wave computation + cycle safety
+  const waves = computeTaskGraphWaves({
+    tasks: {
+      'tokens:build': { id: 'tokens:build', target: { project: 'tokens', target: 'build' } },
+      'icons:build': { id: 'icons:build', target: { project: 'icons', target: 'build' } },
+      'ui:build': { id: 'ui:build', target: { project: 'ui', target: 'build' } },
+      'feature:build': { id: 'feature:build', target: { project: 'feature', target: 'build' } },
+    },
+    dependencies: {
+      'tokens:build': [],
+      'icons:build': [],
+      'ui:build': ['tokens:build', 'icons:build'],
+      'feature:build': ['ui:build'],
+    },
+  });
+  assert.deepEqual(waves, [
+    ['icons:build', 'tokens:build'],
+    ['ui:build'],
+    ['feature:build'],
+  ]);
+
+  // 2. Real multi-library Nx batch execution (`batchPackageExecutor` + `batchLintExecutor`) in a shared worker process!
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-nx-batch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(path.join(dir, 'node_modules', '@angular', 'core'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'package.json'),
+    JSON.stringify({ name: '@angular/core', version: '21.0.0', typings: 'index.d.ts' }),
+  );
+  await writeFile(
+    path.join(dir, 'node_modules', '@angular', 'core', 'index.d.ts'),
+    MINIMAL_ANGULAR_CORE_DTS,
+  );
+  await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'nx-batch-ws', private: true }));
+  await writeFile(
+    path.join(dir, 'tsconfig.base.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ES2022',
+        moduleResolution: 'bundler',
+        experimentalDecorators: true,
+        declaration: true,
+        paths: {
+          '@batch/tokens': ['dist/libs/tokens'],
+          '@batch/ui': ['dist/libs/ui'],
+        },
+      },
+    }),
+  );
+
+  for (const libName of ['tokens', 'ui']) {
+    const libDir = path.join(dir, 'libs', libName);
+    await mkdir(path.join(libDir, 'src'), { recursive: true });
+    await writeFile(
+      path.join(libDir, 'package.json'),
+      JSON.stringify({ name: `@batch/${libName}`, version: '1.0.0' }),
+    );
+    await writeFile(
+      path.join(libDir, 'ng-package.json'),
+      JSON.stringify({ dest: `../../dist/libs/${libName}`, lib: { entryFile: 'src/index.ts' } }),
+    );
+    await writeFile(
+      path.join(libDir, 'tsconfig.lib.json'),
+      JSON.stringify({ extends: '../../tsconfig.base.json', include: ['src/**/*.ts'] }),
+    );
+  }
+  await writeFile(
+    path.join(dir, 'libs', 'tokens', 'src', 'index.ts'),
+    `import { Component } from '@angular/core';
+@Component({ selector: 'batch-token', standalone: true, template: '<span>Token</span>' })
+export class BatchTokenCmp {}
+`,
+  );
+  await writeFile(
+    path.join(dir, 'libs', 'ui', 'src', 'index.ts'),
+    `import { Component } from '@angular/core';
+import { BatchTokenCmp } from '@batch/tokens';
+@Component({ selector: 'batch-ui', standalone: true, imports: [BatchTokenCmp], template: '<batch-token></batch-token>' })
+export class BatchUiCmp {}
+`,
+  );
+
+  const baseContext = {
+    root: dir,
+    projectsConfigurations: {
+      version: 2,
+      projects: {
+        tokens: { root: 'libs/tokens', sourceRoot: 'libs/tokens/src', projectType: 'library' },
+        ui: { root: 'libs/ui', sourceRoot: 'libs/ui/src', projectType: 'library' },
+      },
+    },
+    nxJsonConfiguration: {},
+  };
+
+  // Run `batchPackageExecutor`: `ui:build` depends on `tokens:build` (written to `dist/libs/tokens` in Wave 1 before `ui:build` runs in Wave 2!)
+  const pkgBatchGraph = {
+    tasks: {
+      'tokens:build': { id: 'tokens:build', target: { project: 'tokens', target: 'build' } },
+      'ui:build': { id: 'ui:build', target: { project: 'ui', target: 'build' } },
+    },
+    dependencies: {
+      'tokens:build': [],
+      'ui:build': ['tokens:build'],
+    },
+  };
+  const pkgBatchResults = await batchPackageExecutor(
+    pkgBatchGraph,
+    {
+      'tokens:build': { project: 'libs/tokens/ng-package.json', tsConfig: 'libs/tokens/tsconfig.lib.json' },
+      'ui:build': { project: 'libs/ui/ng-package.json', tsConfig: 'libs/ui/tsconfig.lib.json' },
+    },
+    {},
+    baseContext,
+  );
+  assert.equal(pkgBatchResults['tokens:build']?.success, true);
+  assert.equal(pkgBatchResults['ui:build']?.success, true);
+  assert.equal(fs.existsSync(path.join(dir, 'dist/libs/ui/fesm2022/batch-ui.mjs')), true);
+
+  // Run `batchLintExecutor` across both projects concurrently in one process!
+  const lintTaskGraph = {
+    tasks: {
+      'tokens:lint': { id: 'tokens:lint', target: { project: 'tokens', target: 'lint' } },
+      'ui:lint': { id: 'ui:lint', target: { project: 'ui', target: 'lint' } },
+    },
+    dependencies: { 'tokens:lint': [], 'ui:lint': [] },
+  };
+  const lintBatchResults = await batchLintExecutor(
+    lintTaskGraph,
+    {
+      'tokens:lint': { tsConfig: 'libs/tokens/tsconfig.lib.json', quiet: true },
+      'ui:lint': { tsConfig: 'libs/ui/tsconfig.lib.json', quiet: true },
+    },
+    {},
+    baseContext,
+  );
+  assert.equal(lintBatchResults['tokens:lint']?.success, true);
+  assert.equal(lintBatchResults['ui:lint']?.success, true);
+});

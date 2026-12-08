@@ -171,6 +171,65 @@ export function installTurboCompilerFacade(options = {}) {
     );
   }
 
+  function buildFastFactory(env, Ctor, target, deps) {
+    if (typeof Ctor !== 'function' || !env) return null;
+    if (deps === null) {
+      const getInherited = env['ɵɵgetInheritedFactory'];
+      if (typeof getInherited !== 'function') return null;
+      let baseFactory;
+      return function NgrsFastInheritedFactory(t) {
+        return (baseFactory ||= getInherited(Ctor))(t || Ctor);
+      };
+    }
+    if (!Array.isArray(deps)) return null;
+    if (deps.length === 0) {
+      return function NgrsFastFactory(t) {
+        return new (t || Ctor)();
+      };
+    }
+
+    const isDirectiveTarget = target === 0 || target === 1 || target === 3;
+    const injectFn = isDirectiveTarget ? env['ɵɵdirectiveInject'] : env['ɵɵinject'];
+    const injectAttrFn = env['ɵɵinjectAttribute'];
+    const specs = new Array(deps.length);
+    for (let i = 0; i < deps.length; i++) {
+      const dep = deps[i];
+      if (!dep || dep.token === null || dep.token === undefined) {
+        return null;
+      }
+      if (dep.attribute) {
+        if (typeof dep.token !== 'string' || typeof injectAttrFn !== 'function') {
+          return null;
+        }
+        specs[i] = { isAttr: true, token: dep.token, flags: 0 };
+        continue;
+      }
+      if (typeof injectFn !== 'function') {
+        return null;
+      }
+      let flags =
+        (dep.host ? 1 : 0) |
+        (dep.self ? 2 : 0) |
+        (dep.skipSelf ? 4 : 0) |
+        (dep.optional ? 8 : 0);
+      if (target === 3) flags |= 16;
+      specs[i] = { isAttr: false, token: dep.token, flags };
+    }
+
+    return function NgrsFastDepsFactory(t) {
+      const args = new Array(specs.length);
+      for (let i = 0; i < specs.length; i++) {
+        const s = specs[i];
+        args[i] = s.isAttr
+          ? injectAttrFn(s.token)
+          : s.flags !== 0
+            ? injectFn(s.token, s.flags)
+            : injectFn(s.token);
+      }
+      return new (t || Ctor)(...args);
+    };
+  }
+
   const turboFacade = {
     [TURBO_FACADE_SYM]: true,
     __addResolveDir(dir) {
@@ -228,12 +287,8 @@ export function installTurboCompilerFacade(options = {}) {
     },
 
     compileFactory(angularCoreEnv, sourceMapUrl, meta) {
-      if (Array.isArray(meta.deps) && meta.deps.length === 0) {
-        const Ctor = meta.type;
-        return function NgrsFastFactory(t) {
-          return new (t || Ctor)();
-        };
-      }
+      const fast = meta && buildFastFactory(angularCoreEnv, meta.type, meta.target, meta.deps);
+      if (fast) return fast;
       return ensureRealCompilerFacade().compileFactory(angularCoreEnv, sourceMapUrl, meta);
     },
 
@@ -266,18 +321,27 @@ export function installTurboCompilerFacade(options = {}) {
         decl.useFactory === undefined &&
         decl.useValue === undefined &&
         decl.useExisting === undefined &&
-        decl.deps === undefined &&
         typeof env['ɵɵdefineInjectable'] === 'function'
       ) {
         const Ctor = decl.type;
-        const def = {
-          token: Ctor,
-          factory: (t) => (typeof Ctor.ɵfac === 'function' ? Ctor.ɵfac(t) : new (t || Ctor)()),
-        };
-        if (decl.providedIn !== undefined) {
-          def.providedIn = decl.providedIn;
+        if (decl.deps === undefined) {
+          const def = {
+            token: Ctor,
+            factory: (t) => (typeof Ctor.ɵfac === 'function' ? Ctor.ɵfac(t) : new (t || Ctor)()),
+          };
+          if (decl.providedIn !== undefined) {
+            def.providedIn = decl.providedIn;
+          }
+          return env['ɵɵdefineInjectable'](def);
         }
-        return env['ɵɵdefineInjectable'](def);
+        const fast = buildFastFactory(env, Ctor, 2, decl.deps);
+        if (fast) {
+          const def = { token: Ctor, factory: fast };
+          if (decl.providedIn !== undefined) {
+            def.providedIn = decl.providedIn;
+          }
+          return env['ɵɵdefineInjectable'](def);
+        }
       }
       return ensureRealCompilerFacade().compileInjectableDeclaration(env, url, decl);
     },
@@ -323,12 +387,8 @@ export function installTurboCompilerFacade(options = {}) {
       return ensureRealCompilerFacade().compileServiceDeclaration(env, url, decl);
     },
     compileFactoryDeclaration(env, url, meta) {
-      if (meta && Array.isArray(meta.deps) && meta.deps.length === 0) {
-        const Ctor = meta.type;
-        return function NgrsFastDeclFactory(t) {
-          return new (t || Ctor)();
-        };
-      }
+      const fast = meta && buildFastFactory(env, meta.type, meta.target, meta.deps);
+      if (fast) return fast;
       return ensureRealCompilerFacade().compileFactoryDeclaration(env, url, meta);
     },
     createParseSourceSpan(kind, typeName, sourceUrl) {

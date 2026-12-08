@@ -1,6 +1,8 @@
 //! Stateful Incremental Angular TypeScript Project Compiler (`NgrsProgram`).
 
 use super::*;
+pub(crate) use crate::program_sass_utils::*;
+pub(crate) use crate::program_snapshot::*;
 
 pub(crate) struct SendNgCompiler(Option<NgCompiler>);
 
@@ -307,15 +309,14 @@ impl NgrsProgram {
             .workspace_root
             .clone()
             .unwrap_or_else(|| resolved_paths.base_path.as_str().to_owned());
-        let no_cache_env = std::env::var("NGRS_NO_CACHE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let no_cache_env = std::env::var("NGRS_NO_CACHE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let has_initial_overrides = project_options
             .resource_overrides
             .as_ref()
             .is_some_and(|v| !v.is_empty());
         let disk_cache_enabled =
             !no_cache_env && !has_initial_overrides && cached_config.errors.is_empty();
+        overlay_fs.set_dts_cache_root(disk_cache_enabled.then(|| cache_root_dir.clone()));
         let program_cache_key = if disk_cache_enabled {
             compute_program_cache_key(
                 &resolved_paths.project_file,
@@ -533,28 +534,58 @@ impl NgrsProgram {
     /// Looks up cached emitted JavaScript for `file_path` (accepting `.ts`/`.tsx`/`.mts`/`.cts`
     /// source paths, `.js`/`.mjs`/`.cjs` output paths, relative paths, symlinked or canonical
     /// `realpath` paths, and Vite module IDs with `?` query suffixes).
-    #[napi]
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn get_emitted_js(&self, file_path: String) -> Option<String> {
-        let stripped = strip_query_and_hash(&file_path);
+    fn lookup_cached_js_and_map(
+        &self,
+        file_path: &str,
+    ) -> Option<(&Arc<str>, Option<&Arc<str>>)> {
+        let stripped = strip_query_and_hash(file_path);
         if !stripped.is_empty() && self.os_fs.is_rooted(stripped) {
             let norm_fast = normalize_forward_slashes(stripped);
             if let Some(js) = self.cached_js.get(&norm_fast) {
-                if let Some(map_json) = self.cached_maps.get(&norm_fast) {
-                    return Some(attach_inline_source_map_json(js, map_json));
-                }
-                return Some(js.to_string());
+                return Some((js, self.cached_maps.get(&norm_fast)));
             }
         }
-        for candidate in self.lookup_keys_for_path(&file_path) {
+        for candidate in self.lookup_keys_for_path(file_path) {
             if let Some(js) = self.cached_js.get(&candidate) {
-                if let Some(map_json) = self.cached_maps.get(&candidate) {
-                    return Some(attach_inline_source_map_json(js, map_json));
-                }
-                return Some(js.to_string());
+                return Some((js, self.cached_maps.get(&candidate)));
             }
         }
         None
+    }
+
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_emitted_js(&self, file_path: String) -> Option<String> {
+        let (js, map_opt) = self.lookup_cached_js_and_map(&file_path)?;
+        if let Some(map_json) = map_opt {
+            Some(attach_inline_source_map_json(js, map_json))
+        } else {
+            Some(js.to_string())
+        }
+    }
+
+    /// Returns a compact 128-bit FNV-1a hex fingerprint of the emitted JS (+ source map) for
+    /// `file_path` without cloning or copying multi-KB JavaScript payloads across N-API.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_emitted_js_fingerprint(&self, file_path: String) -> Option<String> {
+        let (js, map_opt) = self.lookup_cached_js_and_map(&file_path)?;
+        Some(fnv1a_128_hex(&[
+            js.as_ref(),
+            map_opt.map_or("", AsRef::as_ref),
+        ]))
+    }
+
+    /// Returns the persistent `.angular/cache/ngrs-cache.bin` snapshot key for this program.
+    #[napi]
+    pub fn get_cache_key(&self) -> String {
+        self.program_cache_key.clone()
+    }
+
+    /// Returns the resolved `.angular/cache/ngrs-cache.bin` cache root directory for this program.
+    #[napi]
+    pub fn get_cache_root_dir(&self) -> String {
+        self.cache_root_dir.clone()
     }
 
     /// Returns separated `{ code, map }` for `file_path` directly without Base64 encoding or regex
@@ -562,27 +593,11 @@ impl NgrsProgram {
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_emitted_module(&self, file_path: String) -> Option<EmittedModule> {
-        let stripped = strip_query_and_hash(&file_path);
-        if !stripped.is_empty() && self.os_fs.is_rooted(stripped) {
-            let norm_fast = normalize_forward_slashes(stripped);
-            if let Some(js) = self.cached_js.get(&norm_fast) {
-                let map = self.cached_maps.get(&norm_fast).map(ToString::to_string);
-                return Some(EmittedModule {
-                    code: js.to_string(),
-                    map,
-                });
-            }
-        }
-        for candidate in self.lookup_keys_for_path(&file_path) {
-            if let Some(js) = self.cached_js.get(&candidate) {
-                let map = self.cached_maps.get(&candidate).map(ToString::to_string);
-                return Some(EmittedModule {
-                    code: js.to_string(),
-                    map,
-                });
-            }
-        }
-        None
+        let (js, map_opt) = self.lookup_cached_js_and_map(&file_path)?;
+        Some(EmittedModule {
+            code: js.to_string(),
+            map: map_opt.map(ToString::to_string),
+        })
     }
 
     /// Returns only the emitted JavaScript `code` for `file_path` without cloning or
@@ -590,19 +605,8 @@ impl NgrsProgram {
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_emitted_code(&self, file_path: String) -> Option<String> {
-        let stripped = strip_query_and_hash(&file_path);
-        if !stripped.is_empty() && self.os_fs.is_rooted(stripped) {
-            let norm_fast = normalize_forward_slashes(stripped);
-            if let Some(js) = self.cached_js.get(&norm_fast) {
-                return Some(js.to_string());
-            }
-        }
-        for candidate in self.lookup_keys_for_path(&file_path) {
-            if let Some(js) = self.cached_js.get(&candidate) {
-                return Some(js.to_string());
-            }
-        }
-        None
+        let (js, _) = self.lookup_cached_js_and_map(&file_path)?;
+        Some(js.to_string())
     }
 
     /// Returns the compiled CSS text produced by native `grass_compiler` for `style_path`, if any.
@@ -649,6 +653,62 @@ impl NgrsProgram {
     #[napi]
     pub fn get_emitted_source_paths(&self) -> Vec<String> {
         self.source_to_output_path.keys().cloned().collect()
+    }
+
+    /// Bulk-fetches all emitted JavaScript modules (keyed by input `.ts` source path) in a single
+    /// N-API FFI crossing so bundlers (Rolldown / Vite / Bun) can serve every `.ts` module from a
+    /// pre-populated JS `Map` with zero per-file FFI round-trips.
+    #[napi]
+    pub fn get_all_emitted_modules(&self, include_maps: Option<bool>) -> Vec<crate::SourceEmittedModule> {
+        let want_maps = include_maps.unwrap_or(false);
+        let mut out = Vec::with_capacity(self.source_to_output_path.len());
+        let mut seen_src = FxHashSet::default();
+        for src_path in self.source_to_output_path.keys() {
+            if !seen_src.insert(src_path.clone()) {
+                continue;
+            }
+            let Some(js) = self
+                .cached_js
+                .get(src_path)
+                .or_else(|| {
+                    self.lookup_keys_for_path(src_path)
+                        .into_iter()
+                        .find_map(|k| self.cached_js.get(&k))
+                })
+            else {
+                continue;
+            };
+            let map = if want_maps {
+                self.cached_maps
+                    .get(src_path)
+                    .cloned()
+                    .or_else(|| {
+                        self.lookup_keys_for_path(src_path)
+                            .into_iter()
+                            .find_map(|k| self.cached_maps.get(&k).cloned())
+                    })
+                    .map(|m| m.to_string())
+            } else {
+                None
+            };
+            out.push(crate::SourceEmittedModule {
+                path: src_path.clone(),
+                code: js.to_string(),
+                map,
+            });
+        }
+        out
+    }
+
+    /// Releases Rust's in-memory `cached_js` and `cached_maps` buffers in one-shot builds after a
+    /// bundler has copied all modules via `getAllEmittedModules()` and `startDeferredTypecheck()`.
+    #[napi]
+    pub fn release_emitted_js_cache(&mut self) {
+        self.cached_js.clear();
+        self.cached_js.shrink_to_fit();
+        self.cached_maps.clear();
+        self.cached_maps.shrink_to_fit();
+        self.canon_cache.lock().unwrap().clear();
     }
 
     /// Returns only emitted `.d.ts` declaration files without cloning JavaScript or
@@ -1244,27 +1304,31 @@ impl NgrsProgram {
                 config.ng_options.clone(),
             )
         } else {
-            let inline_sass_transform = build_native_sass_resource_transform(
-                self.project_options.inline_style_language.as_deref(),
-                self.project_options
-                    .style_include_paths
-                    .as_deref()
-                    .unwrap_or(&[]),
-                self.project_options
-                    .silence_sass_deprecations
-                    .as_deref()
-                    .unwrap_or(&[]),
-                &self.base_path,
-                self.disk_cache_enabled.then_some(self.cache_root_dir.as_str()),
-                self.project_options.disable_native_external_sass == Some(true),
-                self.disk_cache_enabled || (!is_one_shot && self.project_options.hmr != Some(false)),
-                want_resources,
-                Arc::clone(&self.overlay_fs),
-                Arc::clone(&self.compiled_styles),
-                Arc::clone(&self.sass_partials),
-                Arc::clone(&self.sass_warnings),
-                Arc::clone(&self.failed_external_sass),
-            );
+            let inline_sass_transform = if config.ng_options.strip_styles {
+                None
+            } else {
+                build_native_sass_resource_transform(
+                    self.project_options.inline_style_language.as_deref(),
+                    self.project_options
+                        .style_include_paths
+                        .as_deref()
+                        .unwrap_or(&[]),
+                    self.project_options
+                        .silence_sass_deprecations
+                        .as_deref()
+                        .unwrap_or(&[]),
+                    &self.base_path,
+                    self.disk_cache_enabled.then_some(self.cache_root_dir.as_str()),
+                    self.project_options.disable_native_external_sass == Some(true),
+                    self.disk_cache_enabled || (!is_one_shot && self.project_options.hmr != Some(false)),
+                    want_resources,
+                    Arc::clone(&self.overlay_fs),
+                    Arc::clone(&self.compiled_styles),
+                    Arc::clone(&self.sass_partials),
+                    Arc::clone(&self.sass_warnings),
+                    Arc::clone(&self.failed_external_sass),
+                )
+            };
             let mut host = NgCompilerHost::wrap_with_resources(
                 Arc::clone(&self.fs_dyn),
                 config.root_names.iter().cloned(),
@@ -1322,7 +1386,7 @@ impl NgrsProgram {
                         .all(|&sf| {
                             tc_prog
                                 .get_source_file_by_path(sf.path())
-                                .is_some_and(|tsf| std::ptr::eq(&*tsf, &*sf))
+                                .is_some_and(|tsf| std::ptr::eq(&raw const *tsf, &raw const *sf))
                         })
                 {
                     tc_prog
@@ -1868,11 +1932,9 @@ impl NgrsProgram {
                     let map_json_arc: Option<Arc<str>> =
                         if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
                             let map_json = emit_result
-                                .get(&format!("{js_out_path}.map"))
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
+                                .get(&format!("{js_out_path}.map")).map_or_else(|| {
                                     build_source_map_json(raw_js, &js_out_path, sf_name, sf.text())
-                                });
+                                }, str::to_owned);
                             Some(Arc::from(map_json))
                         } else {
                             None
@@ -1969,11 +2031,9 @@ impl NgrsProgram {
                 let map_json_arc: Option<Arc<str>> =
                     if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
                         let map_json = emit_result
-                            .get(&format!("{js_out_path}.map"))
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
+                            .get(&format!("{js_out_path}.map")).map_or_else(|| {
                                 build_source_map_json(raw_js, &js_out_path, sf_name, sf.text())
-                            });
+                            }, str::to_owned);
                         Some(Arc::from(map_json))
                     } else {
                         None
@@ -2194,11 +2254,9 @@ impl NgrsProgram {
             let map_json_arc: Option<Arc<str>> =
                 if attach_inline_sourcemap && !raw_js.contains("sourceMappingURL=") {
                     let map_json = emit_result
-                        .get(&format!("{js_out_path}.map"))
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
+                        .get(&format!("{js_out_path}.map")).map_or_else(|| {
                             build_source_map_json(raw_js, &js_out_path, sf_name, sf.text())
-                        });
+                        }, str::to_owned);
                     Some(Arc::from(map_json))
                 } else {
                     None
@@ -2473,59 +2531,13 @@ impl NgrsProgram {
     }
 
     fn try_restore_from_disk_cache(&mut self) -> bool {
-        if self.program_cache_key.is_empty() {
-            return false;
-        }
-        let cache = disk_cache::NativeDiskCache::open_for(&self.cache_root_dir);
-        let Some(raw_bytes) = cache.get_bytes("program", &self.program_cache_key) else {
-            return false;
-        };
-        let Some(mut snapshot) = decode_persisted_program_snapshot(&raw_bytes) else {
+        let Some(snapshot) = load_validated_snapshot(
+            &self.cache_root_dir,
+            &self.program_cache_key,
+            Some(&self.cached_config.root_names),
+        ) else {
             return false;
         };
-        if snapshot.root_names != self.cached_config.root_names {
-            return false;
-        }
-
-        let healed = std::sync::atomic::AtomicBool::new(false);
-        let check_stamp = |stamp: &mut WatchedFileStamp| -> bool {
-            let Some((cur_secs, cur_nanos, cur_size)) = stat_mtime_and_size(&stamp.path) else {
-                return false;
-            };
-            if cur_secs == stamp.mtime_secs
-                && cur_nanos == stamp.mtime_nanos
-                && cur_size == stamp.size
-            {
-                return true;
-            }
-            if cur_size == stamp.size
-                && let Some(ref expected_hash) = stamp.hash128
-                && let Ok(bytes) = std::fs::read(&stamp.path)
-                && fnv1a_128_bytes(&bytes) == *expected_hash
-            {
-                stamp.mtime_secs = cur_secs;
-                stamp.mtime_nanos = cur_nanos;
-                healed.store(true, std::sync::atomic::Ordering::Relaxed);
-                return true;
-            }
-            false
-        };
-
-        let all_valid = if snapshot.watched_files.len() >= 32 {
-            use rayon::prelude::*;
-            ngrs_ngtsc::worker_pool().install(|| snapshot.watched_files.par_iter_mut().all(check_stamp))
-        } else {
-            snapshot.watched_files.iter_mut().all(check_stamp)
-        };
-        if !all_valid {
-            return false;
-        }
-
-        if healed.load(std::sync::atomic::Ordering::Relaxed) {
-            let updated_bytes = encode_persisted_program_snapshot(&snapshot);
-            cache.set_bytes("program", &self.program_cache_key, &updated_bytes);
-        }
-
         self.apply_persisted_snapshot(snapshot);
         true
     }
@@ -2675,6 +2687,7 @@ pub(crate) struct ProjectOverlayFileSystem {
     reverse_replacements: HashMap<AbsoluteFsPath, Vec<AbsoluteFsPath>>,
     memory_shims: Mutex<HashMap<AbsoluteFsPath, Vec<u8>>>,
     resource_overrides: Mutex<HashMap<AbsoluteFsPath, Vec<u8>>>,
+    dts_cache_root: Mutex<Option<String>>,
 }
 
 impl ProjectOverlayFileSystem {
@@ -2727,7 +2740,12 @@ impl ProjectOverlayFileSystem {
             reverse_replacements,
             memory_shims: Mutex::new(HashMap::new()),
             resource_overrides: Mutex::new(HashMap::new()),
+            dts_cache_root: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn set_dts_cache_root(&self, root: Option<String>) {
+        *self.dts_cache_root.lock().unwrap() = root;
     }
 
     fn upsert_resource_overrides(&self, base_path: &AbsoluteFsPath, files: &[VirtualFile]) {
@@ -2747,7 +2765,7 @@ impl ProjectOverlayFileSystem {
         self.resource_overrides.lock().unwrap().clear();
     }
 
-    fn has_resource_override(&self, raw_path: &str) -> bool {
+    pub(crate) fn has_resource_override(&self, raw_path: &str) -> bool {
         let abs = self.os_fs.resolve(&[raw_path]);
         let guard = self.resource_overrides.lock().unwrap();
         if guard.contains_key(&abs) {
@@ -2848,6 +2866,14 @@ impl ReadonlyFileSystem for ProjectOverlayFileSystem {
                 path: path.as_str().to_owned(),
                 message: e.to_string(),
             });
+        }
+        if crate::dts_skeleton::is_cacheable_node_modules_dts(target.as_str()) {
+            let cache_root = self.dts_cache_root.lock().unwrap().clone();
+            return crate::dts_skeleton::read_cached_node_modules_dts(
+                &self.os_fs,
+                target,
+                cache_root.as_deref(),
+            );
         }
         self.os_fs.read_file(target)
     }
@@ -3044,1249 +3070,87 @@ impl CompilerHost for ProjectSourceFileCacheHost {
     }
 }
 
-pub(crate) fn is_os_or_user_home_dir_str(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    let trimmed = norm.trim_end_matches('/');
-    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':') {
-        return true;
+fn load_validated_snapshot(
+    cache_root_dir: &str,
+    cache_key: &str,
+    expected_root_names: Option<&[String]>,
+) -> Option<PersistedProgramSnapshot> {
+    if cache_key.is_empty() || cache_root_dir.is_empty() {
+        return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "/users" | "/home" | "/var" | "/private" | "/tmp" | "/private/tmp" | "/private/var"
-    ) {
-        return true;
+    let cache = disk_cache::NativeDiskCache::open_for(cache_root_dir);
+    let raw_bytes = cache.get_bytes("program", cache_key)?;
+    let mut snapshot = decode_persisted_program_snapshot(&raw_bytes)?;
+    if let Some(root_names) = expected_root_names
+        && snapshot.root_names != root_names
+    {
+        return None;
     }
-    for prefix in ["/users/", "/home/"] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && !rest.is_empty()
-            && !rest.contains('/')
+
+    let healed = std::sync::atomic::AtomicBool::new(false);
+    let check_stamp = |stamp: &mut WatchedFileStamp| -> bool {
+        let Some((cur_secs, cur_nanos, cur_size)) = stat_mtime_and_size(&stamp.path) else {
+            return false;
+        };
+        if cur_secs == stamp.mtime_secs
+            && cur_nanos == stamp.mtime_nanos
+            && cur_size == stamp.size
         {
             return true;
         }
-    }
-    for env_key in ["HOME", "USERPROFILE"] {
-        if let Ok(home) = std::env::var(env_key) {
-            let home_norm = home.replace('\\', "/");
-            let home_trimmed = home_norm.trim_end_matches('/');
-            if !home_trimmed.is_empty() && trimmed.eq_ignore_ascii_case(home_trimmed) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Walks upward from `tsconfig_path` to discover the enclosing Angular / Nx / monorepo workspace
-/// root (`angular.json`, `nx.json`, `pnpm-workspace.yaml`), or parent `package.json` when the
-/// tsconfig resides in a hidden/config subdirectory (`.storybook`, `.angular`, `config`).
-/// Strictly stops before the OS root or user home directory so `/Users/<user>` is never chosen.
-pub(crate) fn detect_workspace_root_for_tsconfig(tsconfig_path: &str, fs: &dyn FileSystem) -> Option<String> {
-    let resolved = calc_project_file_and_base_path(tsconfig_path, fs);
-    let base_str = resolved.base_path.as_str().to_owned();
-    let mut cur = base_str.clone();
-    let mut nearest_pkg_dir: Option<String> = None;
-
-    for _ in 0..12 {
-        if cur.is_empty() || is_os_or_user_home_dir_str(&cur) {
-            break;
-        }
-        for ws_marker in ["angular.json", "nx.json", "pnpm-workspace.yaml"] {
-            let marker_path = AbsoluteFsPath::new_unchecked(fs.join_str(&cur, &[ws_marker]));
-            if fs.exists(&marker_path) {
-                return Some(cur);
-            }
-        }
-        if nearest_pkg_dir.is_none() {
-            let pkg_path = AbsoluteFsPath::new_unchecked(fs.join_str(&cur, &["package.json"]));
-            if fs.exists(&pkg_path) {
-                nearest_pkg_dir = Some(cur.clone());
-            }
-        }
-        let parent = fs.dirname_str(&cur);
-        if parent == cur {
-            break;
-        }
-        cur = parent;
-    }
-
-    nearest_pkg_dir.or_else(|| (!is_os_or_user_home_dir_str(&base_str)).then_some(base_str))
-}
-
-pub(crate) fn load_project_configuration(
-    tsconfig_path: &str,
-    project_options: &NgrsProgramOptions,
-    fs: &Arc<dyn FileSystem>,
-) -> ParsedConfiguration {
-    let mut config = read_configuration_with_fs(tsconfig_path, None, None, fs);
-
-    let effective_ws_root = project_options
-        .workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| fs.resolve(&[s]).into_string())
-        .or_else(|| detect_workspace_root_for_tsconfig(tsconfig_path, fs.as_ref()));
-    if let Some(ref ws_root) = effective_ws_root {
-        config.ng_options.workspace_root = Some(ws_root.clone());
-    }
-
-    if let Some(ref extras) = project_options.extra_root_names {
-        let base_dir = effective_ws_root.as_deref().unwrap_or(".");
-        for raw_extra in extras {
-            let trimmed = raw_extra.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let resolved = if fs.is_rooted(trimmed) {
-                fs.resolve(&[trimmed]).into_string()
-            } else {
-                fs.resolve(&[base_dir, trimmed]).into_string()
-            };
-            if !config.root_names.contains(&resolved) {
-                config.root_names.push(resolved);
-            }
-        }
-    }
-
-    if let Some(mode_str) = project_options.compilation_mode.as_deref() {
-        config.ng_options.compilation_mode = parse_compilation_mode(Some(mode_str));
-    }
-    if let Some(hmr) = project_options.hmr {
-        config.ng_options.enable_hmr = hmr;
-    }
-    if let Some(stb) = project_options.support_test_bed {
-        config.ng_options.support_test_bed = stb;
-    }
-    if let Some(sjm) = project_options.support_jit_mode {
-        config.ng_options.support_jit_mode = sjm;
-    }
-    if let Some(enable_ns) = project_options.enable_css_var_namespacing {
-        config.ng_options.enable_css_var_namespacing = Some(enable_ns);
-    }
-    if let Some(sm) = project_options.source_map {
-        config.ts_options.source_map = if sm { Tristate::True } else { Tristate::False };
-    }
-    if let Some(udfcf) = project_options.use_define_for_class_fields {
-        config.ts_options.use_define_for_class_fields = if udfcf {
-            Tristate::True
-        } else {
-            Tristate::False
-        };
-    }
-    if project_options.emit_dts == Some(false)
-        || (project_options.emit_dts.is_none() && project_options.hmr == Some(true))
-    {
-        config.ts_options.declaration = Tristate::False;
-        config.ts_options.declaration_map = Tristate::False;
-    }
-
-    let fast_mode = project_options.fast.unwrap_or_else(|| {
-        std::env::var("NGRS_FAST")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    });
-    if fast_mode {
-        tsrs_core::fast::set_enabled(true);
-        tsrs_compiler::enable_lazy_dts();
-    }
-
-    // Keep `single_threaded = False` even when `skip_typecheck == Some(true)` so `tsrs` parsing,
-    // binding, Angular 75-phase template IR compilation, `ShadowCss`, and JS emit stay multi-core.
-    // Default `checkers`: `2` in dev/watch mode (`4` when `fast` is enabled), `4` in one-shot prod
-    // builds (or `tsrs` auto-scaled fast multi-core count when `fast` is enabled), `1` when
-    // `skip_typecheck` is enabled. Configurable via `project_options.checkers`, `tsconfig.json`,
-    // or `NGRS_CHECKERS`.
-    config.ts_options.single_threaded = if project_options.single_threaded == Some(true) {
-        Tristate::True
-    } else {
-        Tristate::False
-    };
-    if config.ts_options.single_threaded != Tristate::True {
-        let explicit_opt_checkers = project_options
-            .checkers
-            .filter(|&n| n > 0)
-            .map(i64::from);
-        if let Some(n) = explicit_opt_checkers {
-            config.ts_options.checkers = Some(n);
-        } else if config.ts_options.checkers.is_none() {
-            let env_checkers = std::env::var("NGRS_CHECKERS")
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&n| n > 0);
-            if let Some(n) = env_checkers {
-                config.ts_options.checkers = Some(n);
-            } else if project_options.skip_typecheck == Some(true) {
-                config.ts_options.checkers = Some(1);
-            } else if fast_mode && project_options.one_shot == Some(true) {
-                // Leave `None` so `tsrs` `--fast` uses its full multi-core `default_checker_count`
-                // with FENNEL locality assignment!
-                config.ts_options.checkers = None;
-            } else if project_options.one_shot == Some(true) || fast_mode {
-                config.ts_options.checkers = Some(4);
-            } else {
-                config.ts_options.checkers = Some(2);
-            }
-        }
-    }
-    // Configure optional `tsrs` checker-recycling memory target (`checkerpool.rs`) ONLY when
-    // explicitly requested via `TSRS_MAX_MEMORY`, `project_options.max_memory`, or `NGRS_MAX_MEMORY`
-    // (disabled by default, matching upstream `tsrs`).
-    if std::env::var_os("TSRS_MAX_MEMORY").is_none() {
-        let configured_bytes = project_options
-            .max_memory
-            .as_deref()
-            .and_then(tsrs_compiler::parse_memory_size)
-            .or_else(|| {
-                std::env::var("NGRS_MAX_MEMORY")
-                    .ok()
-                    .and_then(|v| tsrs_compiler::parse_memory_size(&v))
-            });
-        if let Some(bytes) = configured_bytes {
-            tsrs_compiler::set_max_memory_from_cli(bytes);
-        }
-    }
-    // Ensure in-memory JS emission is never suppressed by `"noEmit": true` or remapped by
-    // `"outDir": "./out-tsc/app"` in Angular CLI Vite/bundler tsconfigs.
-    config.ts_options.no_emit = Tristate::False;
-    config.ts_options.out_dir.clear();
-    if config.ng_options.compilation_mode == CompilationMode::Local {
-        config.ts_options.no_emit_on_error = Tristate::False;
-    }
-    config.ng_options.ts_options = P::new(config.ts_options.clone());
-    config
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct WatchedFileStamp {
-    path: String,
-    mtime_secs: u64,
-    mtime_nanos: u32,
-    size: u64,
-    hash128: Option<String>,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PersistedEmittedSource {
-    sf_name: String,
-    js_out_path: String,
-    js: String,
-    map_json: Option<String>,
-    dts: Option<String>,
-    resources: Vec<String>,
-    hmr_ids: Vec<String>,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PersistedCompiledStyle {
-    path: String,
-    css: String,
-    partials: Vec<String>,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PersistedProgramSnapshot {
-    root_names: Vec<String>,
-    files: Vec<PersistedEmittedSource>,
-    extra_outputs: Vec<EmittedFile>,
-    compiled_styles: Vec<PersistedCompiledStyle>,
-    diagnostics: Vec<NgrsDiagnostic>,
-    watched_files: Vec<WatchedFileStamp>,
-}
-
-pub(crate) struct PendingProgramSnapshot {
-    cache_root_dir: String,
-    program_cache_key: String,
-    root_names: Vec<String>,
-    files: Vec<PersistedEmittedSource>,
-    extra_outputs: Vec<EmittedFile>,
-    compiled_styles: Vec<PersistedCompiledStyle>,
-    candidate_watch_paths: Vec<String>,
-}
-
-pub(crate) fn append_windows_drive_case_variants(keys: &mut Vec<String>) {
-    let orig_len = keys.len();
-    for idx in 0..orig_len {
-        let bytes = keys[idx].as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && bytes[2] == b'/'
+        if cur_size == stamp.size
+            && let Some(ref expected_hash) = stamp.hash128
+            && let Ok(bytes) = std::fs::read(&stamp.path)
+            && fnv1a_128_bytes(&bytes) == *expected_hash
         {
-            let flipped = if bytes[0].is_ascii_uppercase() {
-                bytes[0].to_ascii_lowercase() as char
-            } else {
-                bytes[0].to_ascii_uppercase() as char
-            };
-            let alt = format!("{flipped}{}", &keys[idx][1..]);
-            push_unique_string(keys, alt);
+            stamp.mtime_secs = cur_secs;
+            stamp.mtime_nanos = cur_nanos;
+            healed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
         }
-    }
-}
-
-pub(crate) fn compute_program_cache_key(
-    project_file: &AbsoluteFsPath,
-    os_fs: &OsFileSystem,
-    base_norm: &str,
-    canon_base_norm: &str,
-    cache_root_dir: &str,
-    project_options: &NgrsProgramOptions,
-    cached_config: &ParsedConfiguration,
-) -> String {
-    let canon_project = normalize_forward_slashes(
-        canonicalize_with_existing_ancestor(project_file, os_fs).as_str(),
-    );
-    let opts_json = serde_json::to_string(project_options).unwrap_or_default();
-    let cfg_fingerprint = format!(
-        "{:?}|{:?}|{}",
-        cached_config.ts_options,
-        cached_config.ng_options.compilation_mode,
-        cached_config.ng_options.angular_core_version.as_deref().unwrap_or("")
-    );
-    fnv1a_128_hex(&[
-        "ngrs-program-snapshot-v1",
-        env!("CARGO_PKG_VERSION"),
-        &canon_project,
-        base_norm,
-        canon_base_norm,
-        cache_root_dir,
-        &opts_json,
-        &cfg_fingerprint,
-    ])
-}
-
-const SNAPSHOT_BIN_MAGIC: &[u8; 8] = b"NGRSNAP2";
-
-fn bin_put_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn bin_put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn bin_put_str(out: &mut Vec<u8>, s: &str) {
-    bin_put_u32(out, s.len() as u32);
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn bin_put_opt_str(out: &mut Vec<u8>, opt: Option<&str>) {
-    match opt {
-        Some(s) => {
-            out.push(1);
-            bin_put_str(out, s);
-        }
-        None => out.push(0),
-    }
-}
-
-fn bin_put_str_vec(out: &mut Vec<u8>, list: &[String]) {
-    bin_put_u32(out, list.len() as u32);
-    for s in list {
-        bin_put_str(out, s);
-    }
-}
-
-struct BinCursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinCursor<'a> {
-    fn new(buf: &'a [u8], pos: usize) -> Self {
-        Self { buf, pos }
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        let b = *self.buf.get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn read_u32(&mut self) -> Option<u32> {
-        let end = self.pos.checked_add(4)?;
-        let s = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    fn read_u64(&mut self) -> Option<u64> {
-        let end = self.pos.checked_add(8)?;
-        let s = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-
-    fn read_bytes(&mut self) -> Option<&'a [u8]> {
-        let len = self.read_u32()? as usize;
-        let end = self.pos.checked_add(len)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn read_str(&mut self) -> Option<String> {
-        let bytes = self.read_bytes()?;
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
-    }
-
-    fn read_opt_str(&mut self) -> Option<Option<String>> {
-        match self.read_u8()? {
-            0 => Some(None),
-            1 => self.read_str().map(Some),
-            _ => None,
-        }
-    }
-
-    fn read_str_vec(&mut self) -> Option<Vec<String>> {
-        let count = self.read_u32()? as usize;
-        if count > 1_000_000 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            out.push(self.read_str()?);
-        }
-        Some(out)
-    }
-}
-
-pub(crate) fn encode_persisted_program_snapshot(snap: &PersistedProgramSnapshot) -> Vec<u8> {
-    let approx_js_bytes: usize = snap
-        .files
-        .iter()
-        .map(|f| {
-            64 + f.sf_name.len()
-                + f.js_out_path.len()
-                + f.js.len()
-                + f.map_json.as_ref().map_or(0, String::len)
-                + f.dts.as_ref().map_or(0, String::len)
-        })
-        .sum();
-    let mut out = Vec::with_capacity(256 + approx_js_bytes);
-    out.extend_from_slice(SNAPSHOT_BIN_MAGIC);
-
-    bin_put_str_vec(&mut out, &snap.root_names);
-
-    bin_put_u32(&mut out, snap.files.len() as u32);
-    for f in &snap.files {
-        bin_put_str(&mut out, &f.sf_name);
-        bin_put_str(&mut out, &f.js_out_path);
-        bin_put_str(&mut out, &f.js);
-        bin_put_opt_str(&mut out, f.map_json.as_deref());
-        bin_put_opt_str(&mut out, f.dts.as_deref());
-        bin_put_str_vec(&mut out, &f.resources);
-        bin_put_str_vec(&mut out, &f.hmr_ids);
-    }
-
-    bin_put_u32(&mut out, snap.extra_outputs.len() as u32);
-    for e in &snap.extra_outputs {
-        bin_put_str(&mut out, &e.path);
-        bin_put_str(&mut out, &e.js);
-        bin_put_opt_str(&mut out, e.dts.as_deref());
-    }
-
-    bin_put_u32(&mut out, snap.compiled_styles.len() as u32);
-    for cs in &snap.compiled_styles {
-        bin_put_str(&mut out, &cs.path);
-        bin_put_str(&mut out, &cs.css);
-        bin_put_str_vec(&mut out, &cs.partials);
-    }
-
-    let diag_json = serde_json::to_vec(&snap.diagnostics).unwrap_or_else(|_| b"[]".to_vec());
-    bin_put_u32(&mut out, diag_json.len() as u32);
-    out.extend_from_slice(&diag_json);
-
-    bin_put_u32(&mut out, snap.watched_files.len() as u32);
-    for wf in &snap.watched_files {
-        bin_put_str(&mut out, &wf.path);
-        bin_put_u64(&mut out, wf.mtime_secs);
-        bin_put_u32(&mut out, wf.mtime_nanos);
-        bin_put_u64(&mut out, wf.size);
-        bin_put_opt_str(&mut out, wf.hash128.as_deref());
-    }
-
-    out
-}
-
-pub(crate) fn decode_persisted_program_snapshot(raw: &[u8]) -> Option<PersistedProgramSnapshot> {
-    if !raw.starts_with(SNAPSHOT_BIN_MAGIC) {
-        return serde_json::from_slice::<PersistedProgramSnapshot>(raw).ok();
-    }
-    let mut cur = BinCursor::new(raw, SNAPSHOT_BIN_MAGIC.len());
-    let root_names = cur.read_str_vec()?;
-
-    let files_len = cur.read_u32()? as usize;
-    if files_len > 1_000_000 {
-        return None;
-    }
-    let mut files = Vec::with_capacity(files_len.min(4096));
-    for _ in 0..files_len {
-        files.push(PersistedEmittedSource {
-            sf_name: cur.read_str()?,
-            js_out_path: cur.read_str()?,
-            js: cur.read_str()?,
-            map_json: cur.read_opt_str()?,
-            dts: cur.read_opt_str()?,
-            resources: cur.read_str_vec()?,
-            hmr_ids: cur.read_str_vec()?,
-        });
-    }
-
-    let extra_len = cur.read_u32()? as usize;
-    if extra_len > 1_000_000 {
-        return None;
-    }
-    let mut extra_outputs = Vec::with_capacity(extra_len.min(1024));
-    for _ in 0..extra_len {
-        extra_outputs.push(EmittedFile {
-            path: cur.read_str()?,
-            js: cur.read_str()?,
-            dts: cur.read_opt_str()?,
-        });
-    }
-
-    let styles_len = cur.read_u32()? as usize;
-    if styles_len > 1_000_000 {
-        return None;
-    }
-    let mut compiled_styles = Vec::with_capacity(styles_len.min(1024));
-    for _ in 0..styles_len {
-        compiled_styles.push(PersistedCompiledStyle {
-            path: cur.read_str()?,
-            css: cur.read_str()?,
-            partials: cur.read_str_vec()?,
-        });
-    }
-
-    let diag_bytes = cur.read_bytes()?;
-    let diagnostics: Vec<NgrsDiagnostic> = serde_json::from_slice(diag_bytes).ok()?;
-
-    let watched_len = cur.read_u32()? as usize;
-    if watched_len > 1_000_000 {
-        return None;
-    }
-    let mut watched_files = Vec::with_capacity(watched_len.min(4096));
-    for _ in 0..watched_len {
-        watched_files.push(WatchedFileStamp {
-            path: cur.read_str()?,
-            mtime_secs: cur.read_u64()?,
-            mtime_nanos: cur.read_u32()?,
-            size: cur.read_u64()?,
-            hash128: cur.read_opt_str()?,
-        });
-    }
-
-    Some(PersistedProgramSnapshot {
-        root_names,
-        files,
-        extra_outputs,
-        compiled_styles,
-        diagnostics,
-        watched_files,
-    })
-}
-
-pub(crate) fn finalize_and_persist_snapshot(
-    pending: PendingProgramSnapshot,
-    diagnostics: &[NgrsDiagnostic],
-) {
-    let stamp_one = |raw_p: String| -> Option<WatchedFileStamp> {
-        let (mtime_secs, mtime_nanos, size) = stat_mtime_and_size(&raw_p)?;
-        let norm_p = normalize_forward_slashes(&raw_p);
-        let hash128 = if !norm_p.contains("/node_modules/") && size <= 4 * 1024 * 1024 {
-            std::fs::read(&raw_p)
-                .ok()
-                .map(|bytes| fnv1a_128_bytes(&bytes))
-        } else {
-            None
-        };
-        Some(WatchedFileStamp {
-            path: raw_p,
-            mtime_secs,
-            mtime_nanos,
-            size,
-            hash128,
-        })
+        false
     };
 
-    let watched_opt: Option<Vec<WatchedFileStamp>> = if pending.candidate_watch_paths.len() >= 32 {
+    let all_valid = if snapshot.watched_files.len() >= 32 {
         use rayon::prelude::*;
-        ngrs_ngtsc::worker_pool().install(|| {
-            pending
-                .candidate_watch_paths
-                .into_par_iter()
-                .map(stamp_one)
-                .collect()
-        })
+        ngrs_ngtsc::worker_pool().install(|| snapshot.watched_files.par_iter_mut().all(check_stamp))
     } else {
-        pending
-            .candidate_watch_paths
-            .into_iter()
-            .map(stamp_one)
-            .collect()
+        snapshot.watched_files.iter_mut().all(check_stamp)
     };
-    let Some(watched_files) = watched_opt else {
-        return;
-    };
-
-    let snapshot = PersistedProgramSnapshot {
-        root_names: pending.root_names,
-        files: pending.files,
-        extra_outputs: pending.extra_outputs,
-        compiled_styles: pending.compiled_styles,
-        diagnostics: diagnostics.to_vec(),
-        watched_files,
-    };
-    let bytes = encode_persisted_program_snapshot(&snapshot);
-    disk_cache::NativeDiskCache::open_for(&pending.cache_root_dir).set_bytes(
-        "program",
-        &pending.program_cache_key,
-        &bytes,
-    );
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct DiskSassCacheEntry {
-    css: String,
-    partials: Vec<(String, u64, u32, u64)>,
-}
-
-fn append_unique_sass_warnings(
-    diagnostics: &mut Vec<NgrsDiagnostic>,
-    sass_warnings: &Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>,
-) {
-    let sw_guard = sass_warnings.lock().unwrap();
-    if sw_guard.is_empty() {
-        return;
-    }
-    let mut seen: FxHashSet<(
-        i32,
-        String,
-        Option<String>,
-        Option<u32>,
-        Option<u32>,
-        Option<Vec<NgrsRelatedInformation>>,
-    )> = diagnostics
-        .iter()
-        .map(|d| {
-            (
-                d.code,
-                d.message.clone(),
-                d.file.clone(),
-                d.line,
-                d.column,
-                d.related_information.clone(),
-            )
-        })
-        .collect();
-    for sw in sw_guard.values() {
-        for w in sw {
-            let key = (
-                w.code,
-                w.message.clone(),
-                w.file.clone(),
-                w.line,
-                w.column,
-                w.related_information.clone(),
-            );
-            if seen.insert(key) {
-                diagnostics.push(w.clone());
-            }
-        }
-    }
-}
-
-pub(crate) fn fnv1a_128_bytes(bytes: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for &b in bytes {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
-        h2 ^= u64::from(b).rotate_left(3);
-        h2 = h2.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{h1:016x}{h2:016x}")
-}
-
-pub(crate) fn fnv1a_128_hex(parts: &[&str]) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for part in parts {
-        for &b in part.as_bytes() {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x0100_0000_01b3);
-            h2 ^= u64::from(b).rotate_left(3);
-            h2 = h2.wrapping_mul(0x0100_0000_01b3);
-        }
-        h1 ^= 0xff;
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
-        h2 ^= 0xfe;
-        h2 = h2.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{h1:016x}{h2:016x}")
-}
-
-pub(crate) fn stat_mtime_and_size(path_str: &str) -> Option<(u64, u32, u64)> {
-    let meta = std::fs::metadata(path_str).ok()?;
-    let (secs, nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-    Some((secs, nanos, meta.len()))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_native_sass_resource_transform(
-    inline_style_language: Option<&str>,
-    include_paths: &[String],
-    silence_deprecations: &[String],
-    base_path: &AbsoluteFsPath,
-    cache_root_dir: Option<&str>,
-    disable_external_sass: bool,
-    track_partials: bool,
-    store_compiled_styles: bool,
-    overlay_fs: Arc<ProjectOverlayFileSystem>,
-    compiled_styles: Arc<Mutex<FxHashMap<String, Arc<str>>>>,
-    sass_partials: Arc<Mutex<FxHashMap<String, Arc<[String]>>>>,
-    sass_warnings: Arc<Mutex<IndexMap<String, Vec<NgrsDiagnostic>>>>,
-    failed_external_sass: Arc<Mutex<FxHashSet<String>>>,
-) -> Option<Arc<ngrs_ngtsc::core::ResourceTransformFn>> {
-    let silence_owned: Vec<String> = silence_deprecations.to_vec();
-    let inline_syntax = inline_style_language
-        .map(|s| s.trim().to_ascii_lowercase())
-        .and_then(|lang| match lang.as_str() {
-            "scss" => Some(grass_compiler::InputSyntax::Scss),
-            "sass" => Some(grass_compiler::InputSyntax::Sass),
-            _ => None,
-        });
-
-    if inline_syntax.is_none() && disable_external_sass {
+    if !all_valid {
         return None;
     }
 
-    let mut extra_paths: Vec<std::path::PathBuf> =
-        include_paths.iter().map(std::path::PathBuf::from).collect();
-    let base_pb = std::path::PathBuf::from(base_path.as_str());
-    if !extra_paths.contains(&base_pb) {
-        extra_paths.push(base_pb.clone());
-    }
-    // Walk `base_path` and ancestors to register `node_modules` for `@use '@angular/material'` etc.
-    let mut cursor: Option<&Path> = Some(base_pb.as_path());
-    while let Some(dir) = cursor {
-        let nm = dir.join("node_modules");
-        if nm.is_dir() && !extra_paths.contains(&nm) {
-            extra_paths.push(nm);
-        }
-        cursor = dir.parent();
+    if healed.load(std::sync::atomic::Ordering::Relaxed) {
+        let updated_bytes = encode_persisted_program_snapshot(&snapshot);
+        cache.set_bytes("program", cache_key, &updated_bytes);
     }
 
-    let shared_sass_cache = Arc::new(SharedSassFsCache::default());
-    // Cap concurrent `grass_compiler` invocations (default 4, overridable via
-    // `NGRS_SASS_CONCURRENCY`) so 12-16 Rayon threads do not parse 16 full `@use` graphs into RAM
-    // simultaneously on cold starts.
-    let sass_max_concurrency = std::env::var("NGRS_SASS_CONCURRENCY")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(4);
-    let sass_semaphore = Arc::new((Mutex::new(sass_max_concurrency), std::sync::Condvar::new()));
-    let sass_disk_cache = cache_root_dir.map(disk_cache::NativeDiskCache::open_for);
-    let extra_paths_key: String = extra_paths
-        .iter()
-        .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join("|");
-    let silence_key: String = silence_owned.join("|");
+    Some(snapshot)
+}
 
-    Some(Arc::new(
-        move |data: &str, ctx: &ngrs_ngtsc::resource::ResourceHostContext| {
-            if ctx.resource_type != ngrs_ngtsc::resource::ComponentResourceType::Style {
-                return Ok(None);
-            }
-
-            if let Some(ref res_file) = ctx.resource_file {
-                if disable_external_sass || overlay_fs.has_resource_override(res_file) {
-                    return Ok(None);
-                }
-                let ext_opt = Path::new(res_file)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase);
-                let is_scss = matches!(ext_opt.as_deref(), Some("scss" | "sass"));
-                if !is_scss {
-                    return Ok(None);
-                }
-
-                let norm_style = normalize_forward_slashes(res_file);
-                let canon_style = shared_sass_cache
-                    .canonicalize_cached(Path::new(res_file))
-                    .map(|p| normalize_forward_slashes(&p.to_string_lossy()))
-                    .unwrap_or_else(|_| norm_style.clone());
-
-                let cache_key = fnv1a_128_hex(&[
-                    "ngrs-sass-v1",
-                    &canon_style,
-                    data,
-                    &extra_paths_key,
-                    &silence_key,
-                ]);
-                if let Some(ref disk_cache) = sass_disk_cache
-                    && let Some(raw_entry) = disk_cache.get_string("sass", &cache_key)
-                    && let Ok(cached) = serde_json::from_str::<DiskSassCacheEntry>(&raw_entry)
-                    && cached
-                        .partials
-                        .iter()
-                        .all(|(p, saved_secs, saved_nanos, saved_size)| {
-                            stat_mtime_and_size(p).is_some_and(|(sec, nan, sz)| {
-                                sec == *saved_secs && nan == *saved_nanos && sz == *saved_size
-                            })
-                        })
-                {
-                    let partials: Vec<String> =
-                        cached.partials.into_iter().map(|(p, _, _, _)| p).collect();
-                    sass_warnings.lock().unwrap().shift_remove(&canon_style);
-                    if track_partials {
-                        let css_arc: Arc<str> = Arc::from(cached.css.as_str());
-                        let partials_arc: Arc<[String]> = Arc::from(partials);
-                        {
-                            let mut styles_guard = compiled_styles.lock().unwrap();
-                            styles_guard.insert(norm_style.clone(), Arc::clone(&css_arc));
-                            if canon_style != norm_style {
-                                styles_guard.insert(canon_style.clone(), css_arc);
-                            }
-                        }
-                        {
-                            let mut partials_guard = sass_partials.lock().unwrap();
-                            partials_guard.insert(norm_style.clone(), Arc::clone(&partials_arc));
-                            if canon_style != norm_style {
-                                partials_guard.insert(canon_style, partials_arc);
-                            }
-                        }
-                    } else if store_compiled_styles {
-                        compiled_styles
-                            .lock()
-                            .unwrap()
-                            .insert(norm_style, Arc::from(cached.css.as_str()));
-                    }
-                    return Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(
-                        cached.css,
-                    )));
-                }
-
-                let mut file_load_paths = Vec::with_capacity(extra_paths.len() + 1);
-                if let Some(parent) = Path::new(res_file).parent() {
-                    file_load_paths.push(parent.to_path_buf());
-                }
-                file_load_paths.extend(extra_paths.iter().cloned());
-                let tracking_fs = TrackingSassFs::new_configured(
-                    Some(Arc::clone(&shared_sass_cache)),
-                    true,
-                    Path::new(res_file).parent().map(Path::to_path_buf),
-                    file_load_paths.clone(),
-                    None,
-                );
-                let sass_logger = CollectingSassLogger::default();
-                let opts = grass_compiler::Options::default()
-                    .fs(&tracking_fs)
-                    .style(grass_compiler::OutputStyle::Expanded)
-                    .logger(&sass_logger)
-                    .load_paths(file_load_paths.as_slice());
-
-                let sass_result = {
-                    let (lock, cvar) = &*sass_semaphore;
-                    {
-                        let mut permits = lock.lock().unwrap();
-                        while *permits == 0 {
-                            permits = cvar.wait(permits).unwrap();
-                        }
-                        *permits -= 1;
-                    }
-                    struct PermitGuard<'a>(&'a (Mutex<usize>, std::sync::Condvar));
-                    impl Drop for PermitGuard<'_> {
-                        fn drop(&mut self) {
-                            let (lock, cvar) = self.0;
-                            let mut permits = lock.lock().unwrap();
-                            *permits += 1;
-                            cvar.notify_one();
-                        }
-                    }
-                    let _permit = PermitGuard(&sass_semaphore);
-                    grass_compiler::from_path(res_file, &opts)
-                };
-
-                match sass_result {
-                    Ok(css) => {
-                        let partials: Vec<String> = tracking_fs
-                            .loaded
-                            .into_inner()
-                            .unwrap()
-                            .into_iter()
-                            .filter(|p| p != &norm_style && p != &canon_style)
-                            .collect();
-                        let style_warnings = collect_all_sass_warnings_for_compilation(
-                            res_file,
-                            Some(data),
-                            &partials,
-                            sass_logger.warnings.into_inner().unwrap(),
-                            &silence_owned,
-                        );
-                        let has_warnings = !style_warnings.is_empty();
-                        {
-                            let mut warn_guard = sass_warnings.lock().unwrap();
-                            if !has_warnings {
-                                warn_guard.shift_remove(&canon_style);
-                            } else {
-                                warn_guard.insert(canon_style.clone(), style_warnings);
-                            }
-                        }
-                        if !has_warnings
-                            && let Some(ref disk_cache) = sass_disk_cache
-                        {
-                            let partial_stats: Vec<(String, u64, u32, u64)> = partials
-                                .iter()
-                                .filter_map(|p| {
-                                    stat_mtime_and_size(p)
-                                        .map(|(sec, nan, sz)| (p.clone(), sec, nan, sz))
-                                })
-                                .collect();
-                            if partial_stats.len() == partials.len() {
-                                let disk_entry = DiskSassCacheEntry {
-                                    css: css.clone(),
-                                    partials: partial_stats,
-                                };
-                                if let Ok(json) = serde_json::to_string(&disk_entry) {
-                                    disk_cache.set_bytes("sass", &cache_key, json.as_bytes());
-                                }
-                            }
-                        }
-                        if track_partials {
-                            let css_arc: Arc<str> = Arc::from(css.as_str());
-                            let partials_arc: Arc<[String]> = Arc::from(partials);
-                            {
-                                let mut styles_guard = compiled_styles.lock().unwrap();
-                                styles_guard.insert(norm_style.clone(), Arc::clone(&css_arc));
-                                if canon_style != norm_style {
-                                    styles_guard.insert(canon_style.clone(), css_arc);
-                                }
-                            }
-                            {
-                                let mut partials_guard = sass_partials.lock().unwrap();
-                                partials_guard
-                                    .insert(norm_style.clone(), Arc::clone(&partials_arc));
-                                if canon_style != norm_style {
-                                    partials_guard.insert(canon_style, partials_arc);
-                                }
-                            }
-                        } else if store_compiled_styles {
-                            compiled_styles
-                                .lock()
-                                .unwrap()
-                                .insert(norm_style, Arc::from(css.as_str()));
-                        }
-                        Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css)))
-                    }
-                    Err(_) => {
-                        failed_external_sass
-                            .lock()
-                            .unwrap()
-                            .insert(normalize_forward_slashes(res_file));
-                        Ok(None)
-                    }
-                }
+pub(crate) fn read_snapshot_emitted_js_impl(
+    cache_root_dir: &str,
+    cache_key: &str,
+) -> Vec<EmittedFile> {
+    let Some(snapshot) = load_validated_snapshot(cache_root_dir, cache_key, None) else {
+        return Vec::new();
+    };
+    snapshot
+        .files
+        .into_iter()
+        .map(|entry| {
+            let js = if let Some(ref map_json) = entry.map_json {
+                attach_inline_source_map_json(&entry.js, map_json)
             } else {
-                let Some(syntax) = inline_syntax else {
-                    return Ok(None);
-                };
-                let mut file_load_paths = Vec::with_capacity(extra_paths.len() + 1);
-                if let Some(parent) = Path::new(&ctx.containing_file).parent() {
-                    file_load_paths.push(parent.to_path_buf());
-                }
-                file_load_paths.extend(extra_paths.iter().cloned());
-                let tracking_fs = TrackingSassFs::new_configured(
-                    Some(Arc::clone(&shared_sass_cache)),
-                    false,
-                    Path::new(&ctx.containing_file)
-                        .parent()
-                        .map(Path::to_path_buf),
-                    file_load_paths.clone(),
-                    None,
-                );
-                let opts = grass_compiler::Options::default()
-                    .fs(&tracking_fs)
-                    .input_syntax(syntax)
-                    .logger(&grass_compiler::NullLogger)
-                    .load_paths(file_load_paths.as_slice());
-                match grass_compiler::from_string(data.to_owned(), &opts) {
-                    Ok(css) => Ok(Some(ngrs_ngtsc::resource::TransformResourceResult::new(css))),
-                    Err(err) => Err(err.to_string()),
-                }
+                entry.js
+            };
+            EmittedFile {
+                path: entry.sf_name,
+                js,
+                dts: None,
             }
-        },
-    ))
+        })
+        .collect()
 }
 
-pub(crate) fn tsconfig_has_explicit_files(project_file: &AbsoluteFsPath, fs: &dyn FileSystem) -> bool {
-    let Ok(raw) = fs.read_file(project_file) else {
-        return false;
-    };
-    raw.contains("\"files\"")
-}
-
-pub(crate) fn resolve_project_path(
-    os_fs: &OsFileSystem,
-    base_path: &AbsoluteFsPath,
-    raw: &str,
-) -> AbsoluteFsPath {
-    if os_fs.is_rooted(raw) {
-        return os_fs.resolve(&[raw]);
-    }
-    let from_base = os_fs.resolve(&[base_path.as_str(), raw]);
-    if os_fs.exists(&from_base) {
-        return from_base;
-    }
-    let from_pwd = os_fs.resolve(&[raw]);
-    if os_fs.exists(&from_pwd) {
-        return from_pwd;
-    }
-    from_base
-}
-
-pub(crate) fn canonicalize_with_existing_ancestor(
-    path: &AbsoluteFsPath,
-    os_fs: &OsFileSystem,
-) -> AbsoluteFsPath {
-    if let Ok(real_pb) = std::fs::canonicalize(path.as_str()) {
-        let clean = crate::strip_windows_verbatim_path(real_pb);
-        return os_fs.resolve(&[&clean.to_string_lossy()]);
-    }
-    if let Ok(real) = os_fs.realpath(path) {
-        let clean = crate::strip_windows_verbatim_str(real.as_str());
-        return os_fs.resolve(&[clean]);
-    }
-    let mut current = path.clone();
-    let mut tail_segments: Vec<String> = Vec::new();
-    while !os_fs.is_root(&current) {
-        let base = os_fs.basename(current.as_str(), None).into_string();
-        let parent = os_fs.resolve(&[&os_fs.dirname_str(current.as_str())]);
-        if parent == current {
-            break;
-        }
-        tail_segments.push(base);
-        current = parent;
-        if let Ok(real_pb) = std::fs::canonicalize(current.as_str()) {
-            let mut rebuilt = crate::strip_windows_verbatim_path(real_pb)
-                .to_string_lossy()
-                .into_owned();
-            for seg in tail_segments.iter().rev() {
-                rebuilt = os_fs.join_str(&rebuilt, &[seg.as_str()]);
-            }
-            return os_fs.resolve(&[rebuilt.as_str()]);
-        }
-        if let Ok(real_ancestor) = os_fs.realpath(&current) {
-            let mut rebuilt =
-                crate::strip_windows_verbatim_str(real_ancestor.as_str()).to_owned();
-            for seg in tail_segments.iter().rev() {
-                rebuilt = os_fs.join_str(&rebuilt, &[seg.as_str()]);
-            }
-            return os_fs.resolve(&[rebuilt.as_str()]);
-        }
-    }
-    path.clone()
-}
-
-pub(crate) fn strip_query_and_hash(raw: &str) -> &str {
-    let without_query = raw.split('?').next().unwrap_or(raw);
-    without_query
-        .split('#')
-        .next()
-        .unwrap_or(without_query)
-        .trim()
-}
-
-pub(crate) fn normalize_forward_slashes(path: &str) -> String {
-    let stripped = crate::strip_windows_verbatim_str(path);
-    let forward = stripped.replace('\\', "/");
-    if forward.len() > 1 {
-        forward.trim_end_matches('/').to_owned()
-    } else {
-        forward
-    }
-}
-
-pub(crate) fn push_unique_string(vec: &mut Vec<String>, item: String) {
-    if !vec.contains(&item) {
-        vec.push(item);
-    }
-}
-
-pub(crate) fn extract_hmr_id_from_emitted_js(emitted_js: &str, class_name: &str) -> Option<String> {
-    let fn_marker = format!("function {class_name}_HmrLoad(");
-    let fn_pos = emitted_js.find(&fn_marker)?;
-    let prefix = &emitted_js[..fn_pos];
-    let id_decl_pos = prefix.rfind("const id = ")?;
-    let after_decl = &prefix[id_decl_pos + "const id = ".len()..];
-    let quote = after_decl.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    let rest = &after_decl[quote.len_utf8()..];
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_owned())
-}
-
-pub(crate) fn percent_decode_str(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| encoded.to_owned())
-}
-
-pub(crate) fn fingerprint_source_text(content: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in content.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{}:{hash:016x}", content.len())
-}
-
-pub(crate) fn is_dts_file_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
-}
-
-pub(crate) fn is_non_dts_ts_source_path(path: &str) -> bool {
-    !is_dts_file_path(path) && is_typescript_source_path(path)
-}
-
-pub(crate) fn is_component_resource_path(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("html")
-            || ext.eq_ignore_ascii_case("htm")
-            || ext.eq_ignore_ascii_case("svg")
-            || ext.eq_ignore_ascii_case("css")
-            || ext.eq_ignore_ascii_case("scss")
-            || ext.eq_ignore_ascii_case("sass")
-            || ext.eq_ignore_ascii_case("less")
-    })
-}
-
-pub(crate) fn default_stem_js_path(ts_path: &str) -> String {
-    if let Some(stem) = ts_path.strip_suffix(".tsx") {
-        format!("{stem}.js")
-    } else if let Some(stem) = ts_path.strip_suffix(".mts") {
-        format!("{stem}.mjs")
-    } else if let Some(stem) = ts_path.strip_suffix(".cts") {
-        format!("{stem}.cjs")
-    } else if let Some(stem) = ts_path.strip_suffix(".ts") {
-        format!("{stem}.js")
-    } else {
-        format!("{ts_path}.js")
-    }
-}
-
-pub(crate) fn compute_source_js_output_path(
-    sf: P<SourceFile>,
-    ts_options: &CompilerOptions,
-    program: &Program,
-) -> String {
-    let out_paths = outputpaths::get_output_paths_for(
-        sf,
-        ts_options,
-        program,
-        ForceEmitPaths::default(),
-    );
-    let js_path = out_paths.js_file_path();
-    if !js_path.is_empty() {
-        js_path.to_owned()
-    } else {
-        default_stem_js_path(sf.file_name())
-    }
-}
-
-pub(crate) fn build_source_map_json(
-    js_code: &str,
-    js_out_path: &str,
-    source_path: &str,
-    source_text: &str,
-) -> String {
-    let src_line_count = source_text.lines().count().max(1);
-    let js_lines: Vec<&str> = js_code.lines().collect();
-    let mut line_mappings: Vec<Vec<SourceMapSegment>> = Vec::with_capacity(js_lines.len());
-    for (gen_idx, line) in js_lines.iter().enumerate() {
-        if line.trim().is_empty() {
-            line_mappings.push(Vec::new());
-        } else {
-            let src_line = gen_idx.min(src_line_count - 1);
-            line_mappings.push(vec![SourceMapSegment::mapped(0, 0, src_line, 0)]);
-        }
-    }
-    let file_name = Path::new(js_out_path)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned());
-    let map = RawSourceMap {
-        version: 3,
-        file: file_name,
-        source_root: None,
-        sources: vec![source_path.to_owned()],
-        names: Vec::new(),
-        sources_content: Some(vec![Some(source_text.to_owned())]),
-        mappings: encode_vlq_mappings(&line_mappings),
-    };
-    map.to_json()
-}
-
-pub(crate) fn attach_inline_source_map_json(js_code: &str, map_json: &str) -> String {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = map_json.as_bytes();
-    let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        b64.push(B64[((n >> 18) & 63) as usize] as char);
-        b64.push(B64[((n >> 12) & 63) as usize] as char);
-        b64.push(B64[((n >> 6) & 63) as usize] as char);
-        b64.push(B64[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        b64.push(B64[((n >> 18) & 63) as usize] as char);
-        b64.push(B64[((n >> 12) & 63) as usize] as char);
-        b64.push('=');
-        b64.push('=');
-    } else if rem == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        b64.push(B64[((n >> 18) & 63) as usize] as char);
-        b64.push(B64[((n >> 12) & 63) as usize] as char);
-        b64.push(B64[((n >> 6) & 63) as usize] as char);
-        b64.push('=');
-    }
-    let mut out = String::with_capacity(js_code.len() + b64.len() + 64);
-    out.push_str(js_code);
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("//# sourceMappingURL=data:application/json;base64,");
-    out.push_str(&b64);
-    out.push('\n');
-    out
-}

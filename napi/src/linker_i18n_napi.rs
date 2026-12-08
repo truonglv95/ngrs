@@ -361,7 +361,7 @@ impl napi::Task for LinkFileAsyncTask {
     type JsValue = LinkResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let _id_guard = tsrs_ast::use_id_blocks();
+        tsrs_ast::use_id_blocks();
         let res = link_file(
             std::mem::take(&mut self.path),
             std::mem::take(&mut self.source),
@@ -396,8 +396,7 @@ pub(crate) fn linker_worker_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(4);
+            .map_or(4, std::num::NonZeroUsize::get);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("ngrs-linker-{i}"))
@@ -415,30 +414,32 @@ pub fn link_files(
     options: Option<LinkerOptions>,
 ) -> Vec<LinkResult> {
     use rayon::prelude::*;
-    let cache_dir = options
-        .as_ref()
-        .and_then(|o| o.cache_dir.as_deref())
+    let opts = options.unwrap_or_default();
+    let opts_key = format_linker_options_key(&opts);
+    let disk: Option<Arc<disk_cache::NativeDiskCache>> = opts
+        .cache_dir
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(disk_cache::NativeDiskCache::open_for);
     let run_one = |f: VirtualFile| -> LinkResult {
-        if let Some(ref dir) = cache_dir {
-            link_file_cached(dir.clone(), f.path, Some(f.content), options.clone())
+        if let Some(ref d) = disk {
+            link_file_cached_with_disk(Some(Arc::clone(d)), &opts_key, f.path, Some(f.content), &opts)
         } else {
-            link_file(f.path, f.content, options.clone())
+            link_file(f.path, f.content, Some(opts.clone()))
         }
     };
     if files.len() <= 1 {
         return files.into_iter().map(run_one).collect();
     }
     let mut indexed: Vec<(usize, VirtualFile)> = files.into_iter().enumerate().collect();
-    indexed.sort_unstable_by(|a, b| b.1.content.len().cmp(&a.1.content.len()));
+    indexed.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.content.len()));
     let mut ordered_results: Vec<(usize, LinkResult)> = linker_worker_pool().install(|| {
         indexed
             .into_par_iter()
             .with_max_len(1)
             .map(|(orig_idx, f)| {
-                let _id_guard = tsrs_ast::use_id_blocks();
+                tsrs_ast::use_id_blocks();
                 let res = run_one(f);
                 tsrs_core::ptr::release_own_arena();
                 (orig_idx, res)
@@ -505,6 +506,76 @@ struct PersistedLinkerOutput {
     linked: bool,
 }
 
+const LINKER_STAT_BIN_MAGIC: &[u8; 8] = b"NGRSLST1";
+const LINKER_OUT_BIN_MAGIC: &[u8; 8] = b"NGRSLNK1";
+
+fn encode_linker_stat(stat: &PersistedLinkerStat) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36 + stat.content_key.len());
+    out.extend_from_slice(LINKER_STAT_BIN_MAGIC);
+    out.extend_from_slice(&stat.len.to_le_bytes());
+    out.extend_from_slice(&stat.mtime_ns.to_le_bytes());
+    out.extend_from_slice(&(stat.content_key.len() as u32).to_le_bytes());
+    out.extend_from_slice(stat.content_key.as_bytes());
+    out
+}
+
+fn decode_linker_stat(raw: &[u8]) -> Option<PersistedLinkerStat> {
+    if raw.len() >= 36 && &raw[..8] == LINKER_STAT_BIN_MAGIC {
+        let len = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        let mtime_ns = u128::from_le_bytes(raw[16..32].try_into().ok()?);
+        let klen = u32::from_le_bytes(raw[32..36].try_into().ok()?) as usize;
+        let content_key = std::str::from_utf8(raw.get(36..36 + klen)?).ok()?.to_owned();
+        return Some(PersistedLinkerStat {
+            len,
+            mtime_ns,
+            content_key,
+        });
+    }
+    serde_json::from_slice::<PersistedLinkerStat>(raw).ok()
+}
+
+fn encode_linker_output(code: &str, source_map: Option<&str>, linked: bool) -> Vec<u8> {
+    let map_len = source_map.map_or(u32::MAX, |m| m.len() as u32);
+    let mut out = Vec::with_capacity(17 + code.len() + source_map.map_or(0, str::len));
+    out.extend_from_slice(LINKER_OUT_BIN_MAGIC);
+    out.push(u8::from(linked));
+    out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+    out.extend_from_slice(code.as_bytes());
+    out.extend_from_slice(&map_len.to_le_bytes());
+    if let Some(m) = source_map {
+        out.extend_from_slice(m.as_bytes());
+    }
+    out
+}
+
+fn decode_linker_output(raw: &[u8]) -> Option<PersistedLinkerOutput> {
+    if raw.len() >= 17 && &raw[..8] == LINKER_OUT_BIN_MAGIC {
+        let linked = raw[8] != 0;
+        let mut off = 9usize;
+        let clen = u32::from_le_bytes(raw.get(off..off + 4)?.try_into().ok()?) as usize;
+        off += 4;
+        let code = std::str::from_utf8(raw.get(off..off + clen)?).ok()?.to_owned();
+        off += clen;
+        let mlen = u32::from_le_bytes(raw.get(off..off + 4)?.try_into().ok()?);
+        off += 4;
+        let source_map = if mlen == u32::MAX {
+            None
+        } else {
+            Some(
+                std::str::from_utf8(raw.get(off..off + mlen as usize)?)
+                    .ok()?
+                    .to_owned(),
+            )
+        };
+        return Some(PersistedLinkerOutput {
+            code,
+            source_map,
+            linked,
+        });
+    }
+    serde_json::from_slice::<PersistedLinkerOutput>(raw).ok()
+}
+
 fn linker_file_len_and_mtime_ns(path: &str) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime_ns = meta
@@ -547,7 +618,7 @@ fn lookup_cached_linker_output(
     }
     let disk_ref = disk?;
     let bytes = disk_ref.get_bytes("linker-v2", content_key)?;
-    let parsed = serde_json::from_slice::<PersistedLinkerOutput>(&bytes).ok()?;
+    let parsed = decode_linker_output(&bytes)?;
     let code_arc: Arc<str> = Arc::from(parsed.code.as_str());
     let map_arc: Option<Arc<str>> = parsed.source_map.as_deref().map(Arc::from);
     LINKER_MEM_CACHE.write().unwrap().insert(
@@ -575,7 +646,16 @@ pub fn link_file_cached(
     let opts = options.unwrap_or_default();
     let opts_key = format_linker_options_key(&opts);
     let disk = (!cache_dir.trim().is_empty()).then(|| disk_cache::NativeDiskCache::open_for(&cache_dir));
+    link_file_cached_with_disk(disk, &opts_key, path, source, &opts)
+}
 
+fn link_file_cached_with_disk(
+    disk: Option<Arc<disk_cache::NativeDiskCache>>,
+    opts_key: &str,
+    path: String,
+    source: Option<String>,
+    opts: &LinkerOptions,
+) -> LinkResult {
     let stat_info = (!path.trim().is_empty()).then(|| linker_file_len_and_mtime_ns(&path)).flatten();
     let stat_key = format!("{opts_key}|{path}");
 
@@ -589,7 +669,7 @@ pub fn link_file_cached(
             matched_content_key = Some(c_key.clone());
         } else if let Some(ref d) = disk
             && let Some(raw_stat) = d.get_bytes("linker-stat", &stat_key)
-            && let Ok(p_stat) = serde_json::from_slice::<PersistedLinkerStat>(&raw_stat)
+            && let Some(p_stat) = decode_linker_stat(&raw_stat)
             && p_stat.len == file_len
             && p_stat.mtime_ns == mtime_ns
         {
@@ -644,7 +724,7 @@ pub fn link_file_cached(
     };
 
     // 3. Content-addressed lookup using fast 128-bit FNV-1a in Rust
-    let content_key = fnv1a_128_hex(&[&opts_key, &raw_source]);
+    let content_key = fnv1a_128_hex(&[opts_key, &raw_source]);
     if let Some(mut hit) = lookup_cached_linker_output(disk.as_deref(), &content_key) {
         if !hit.linked && hit.code.is_empty() && !source_was_none {
             hit.code = raw_source;
@@ -654,21 +734,20 @@ pub fn link_file_cached(
                 stat_key.clone(),
                 (file_len, mtime_ns, content_key.clone()),
             );
-            if let Some(ref d) = disk
-                && let Ok(stat_bytes) = serde_json::to_vec(&PersistedLinkerStat {
+            if let Some(ref d) = disk {
+                let stat_bytes = encode_linker_stat(&PersistedLinkerStat {
                     len: file_len,
                     mtime_ns,
                     content_key,
-                })
-            {
+                });
                 d.set_bytes("linker-stat", &stat_key, &stat_bytes);
             }
         }
         return hit;
     }
 
-    // 4. Execute full Partial-Ivy linker & persist clean result
-    let mut res = link_file(path, raw_source, Some(opts));
+    // 4. Execute full Partial-Ivy linker & persist clean binary result
+    let mut res = link_file(path, raw_source, Some(opts.clone()));
     if res.diagnostics.is_empty() {
         if res.linked {
             let code_arc: Arc<str> = Arc::from(res.code.as_str());
@@ -678,20 +757,15 @@ pub fn link_file_cached(
                 (code_arc, map_arc, true),
             );
             if let Some(ref d) = disk {
-                if let Ok(out_bytes) = serde_json::to_vec(&PersistedLinkerOutput {
-                    code: res.code.clone(),
-                    source_map: res.source_map.clone(),
-                    linked: true,
-                }) {
-                    d.set_bytes("linker-v2", &content_key, &out_bytes);
-                }
-                if let Some((file_len, mtime_ns)) = stat_info
-                    && let Ok(stat_bytes) = serde_json::to_vec(&PersistedLinkerStat {
+                let out_bytes =
+                    encode_linker_output(&res.code, res.source_map.as_deref(), true);
+                d.set_bytes("linker-v2", &content_key, &out_bytes);
+                if let Some((file_len, mtime_ns)) = stat_info {
+                    let stat_bytes = encode_linker_stat(&PersistedLinkerStat {
                         len: file_len,
                         mtime_ns,
                         content_key: content_key.clone(),
-                    })
-                {
+                    });
                     LINKER_STAT_CACHE.write().unwrap().insert(
                         stat_key.clone(),
                         (file_len, mtime_ns, content_key),
@@ -732,7 +806,7 @@ impl napi::Task for LinkFileCachedAsyncTask {
     type JsValue = LinkResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let _id_guard = tsrs_ast::use_id_blocks();
+        tsrs_ast::use_id_blocks();
         let res = link_file_cached(
             std::mem::take(&mut self.cache_dir),
             std::mem::take(&mut self.path),

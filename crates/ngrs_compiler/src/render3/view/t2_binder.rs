@@ -640,8 +640,7 @@ fn extract_scoped_node_entities(
 ) {
     let len = arena.scopes.len();
     let mut computed: Vec<IndexMap<String, TemplateEntity>> = Vec::with_capacity(len);
-    for idx in 0..len {
-        let scope = &arena.scopes[idx];
+    for scope in &arena.scopes {
         let mut entities = match scope.parent {
             Some(parent_id) => computed[parent_id.0].clone(),
             None => IndexMap::new(),

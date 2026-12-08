@@ -31,6 +31,7 @@ use crate::core::{
 };
 use crate::diagnostics::{NgDiagnostic, NgDiagnosticCategory};
 use crate::file_system::{AbsoluteFsPath, FileSystem, set_global_file_system};
+use crate::lint::{LspLintOutcome, RuleSeverity, lint_compiler_for_lsp, normalize_lint_rule_name};
 use crate::metadata::MetadataReader;
 use crate::perform_compile::read_configuration_with_fs;
 use crate::reflection::{ClassDeclaration, ReflectionHost, TypeScriptReflectionHost};
@@ -85,6 +86,157 @@ fn configured_max_active_lsp_projects() -> usize {
         .unwrap_or(DEFAULT_MAX_ACTIVE_LSP_PROJECTS)
 }
 
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn is_spec_like_path(file_path: &str) -> bool {
+    let norm = file_path.replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with(".spec.ts")
+        || norm.ends_with(".test.ts")
+        || norm.ends_with(".spec.mts")
+        || norm.ends_with(".test.mts")
+        || norm.contains("/__tests__/")
+        || norm.ends_with("/test-setup.ts")
+        || norm.ends_with("/setup-vitest.ts")
+        || norm.ends_with("/setup-jest.ts")
+}
+
+/// Resolves Solution-style `tsconfig.json` `"references": [{ "path": "./tsconfig.app.json" }, ...]`
+/// so opening either a `.spec.ts` file or a sub-project file under a solution `tsconfig.json`
+/// routes to the matching referenced child `tsconfig` rather than an empty `"files": []` root.
+fn resolve_solution_tsconfig_reference(
+    tsconfig_json_path: &Path,
+    target_file_path: &str,
+    is_spec: bool,
+) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(tsconfig_json_path).ok()?;
+    if !raw.contains("\"references\"") {
+        return None;
+    }
+    let stripped = strip_simple_jsonc(&raw);
+    let parsed: serde_json::Value = serde_json::from_str(&stripped).ok()?;
+    let refs = parsed.get("references")?.as_array()?;
+    if refs.is_empty() {
+        return None;
+    }
+
+    let base_dir = tsconfig_json_path.parent()?;
+    let target_norm = normalize_key(target_file_path);
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for item in refs {
+        let Some(rel) = item.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let joined = base_dir.join(rel);
+        let resolved = if joined.is_dir() {
+            joined.join("tsconfig.json")
+        } else if joined.exists() {
+            joined
+        } else if joined.with_extension("json").exists() {
+            joined.with_extension("json")
+        } else {
+            continue;
+        };
+        if resolved.is_file() {
+            candidates.push(resolved);
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Filter to referenced configs whose parent directory contains `target_file_path`, preferring
+    // the deepest matching directory and spec-vs-app match.
+    let mut best: Option<(usize, bool, PathBuf)> = None;
+    for cand in candidates {
+        let Some(cand_dir) = cand.parent() else {
+            continue;
+        };
+        let dir_norm = normalize_key(&cand_dir.to_string_lossy());
+        let dir_prefix = format!("{}/", dir_norm.trim_end_matches('/'));
+        if !target_norm.starts_with(&dir_prefix) {
+            continue;
+        }
+        let file_name = cand
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let cand_is_spec = file_name.contains(".spec.") || file_name.contains("spec");
+        let role_matches = cand_is_spec == is_spec;
+        let depth = dir_prefix.len();
+        let replace = match &best {
+            None => true,
+            Some((best_depth, best_role, _)) => {
+                (depth > *best_depth) || (depth == *best_depth && role_matches && !*best_role)
+            }
+        };
+        if replace {
+            best = Some((depth, role_matches, cand));
+        }
+    }
+
+    best.map(|(_, _, p)| p)
+}
+
+fn strip_simple_jsonc(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut in_str = false;
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < len {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b',' {
+            let mut look = i + 1;
+            while look < len && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < len && (bytes[look] == b'}' || bytes[look] == b']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
 /// Configuration tunable via LSP `initializationOptions` or `workspace/didChangeConfiguration`.
 #[derive(Debug, Clone)]
 pub struct LspPluginConfig {
@@ -92,6 +244,9 @@ pub struct LspPluginConfig {
     pub suppress_diagnostic_codes: Vec<i32>,
     pub enable_inlay_hints: bool,
     pub enable_code_lens: bool,
+    pub enable_lint: bool,
+    pub enable_format: bool,
+    pub lint_rule_overrides: HashMap<String, RuleSeverity>,
     /// Maximum number of inactive sub-project `NgCompiler` instances retained in RAM simultaneously.
     /// Sub-projects that currently have open editor documents in `OverlayFileSystem` are never evicted.
     pub max_active_projects: usize,
@@ -104,6 +259,9 @@ impl Default for LspPluginConfig {
             suppress_diagnostic_codes: Vec::new(),
             enable_inlay_hints: true,
             enable_code_lens: true,
+            enable_lint: false,
+            enable_format: true,
+            lint_rule_overrides: HashMap::new(),
             max_active_projects: configured_max_active_lsp_projects(),
         }
     }
@@ -243,16 +401,74 @@ impl LspWorkspaceSession {
             {
                 cfg.max_active_projects = max_proj as usize;
             }
+            if let Some(lint_enabled) = lsp_obj
+                .get("lint")
+                .and_then(|v| v.as_bool().or_else(|| v.get("enabled").and_then(|e| e.as_bool())))
+            {
+                cfg.enable_lint = lint_enabled;
+            }
+            if let Some(fmt_enabled) = lsp_obj
+                .get("format")
+                .and_then(|v| v.as_bool().or_else(|| v.get("enabled").and_then(|e| e.as_bool())))
+            {
+                cfg.enable_format = fmt_enabled;
+            }
+            if let Some(rules_obj) = lsp_obj
+                .get("lintRules")
+                .or_else(|| lsp_obj.get("lint").and_then(|v| v.get("rules")))
+                .and_then(serde_json::Value::as_object)
+            {
+                for (rule_name, val) in rules_obj {
+                    let sev_opt = match val.as_str() {
+                        Some("off" | "none") => Some(RuleSeverity::Off),
+                        Some("warn" | "warning") => Some(RuleSeverity::Warn),
+                        Some("error") => Some(RuleSeverity::Error),
+                        _ => match val.as_i64() {
+                            Some(0) => Some(RuleSeverity::Off),
+                            Some(1) => Some(RuleSeverity::Warn),
+                            Some(2) => Some(RuleSeverity::Error),
+                            _ => None,
+                        },
+                    };
+                    if let Some(sev) = sev_opt {
+                        cfg.lint_rule_overrides
+                            .insert(normalize_lint_rule_name(rule_name).to_owned(), sev);
+                    }
+                }
+            }
         }
         self.prune_inactive_projects();
     }
 
     pub fn find_nearest_tsconfig(&self, file_path: &str) -> Option<PathBuf> {
+        let is_spec = is_spec_like_path(file_path);
+        let search_names: [&str; 4] = if is_spec {
+            [
+                "tsconfig.spec.json",
+                "tsconfig.app.json",
+                "tsconfig.lib.json",
+                "tsconfig.json",
+            ]
+        } else {
+            [
+                "tsconfig.app.json",
+                "tsconfig.lib.json",
+                "tsconfig.json",
+                "tsconfig.spec.json",
+            ]
+        };
+
         let mut cur = Path::new(file_path).parent();
         while let Some(dir) = cur {
-            for name in ["tsconfig.app.json", "tsconfig.lib.json", "tsconfig.json"] {
+            for name in search_names {
                 let cand = dir.join(name);
                 if cand.exists() {
+                    if name == "tsconfig.json"
+                        && let Some(resolved_ref) =
+                            resolve_solution_tsconfig_reference(&cand, file_path, is_spec)
+                    {
+                        return Some(resolved_ref);
+                    }
                     return Some(cand);
                 }
             }
@@ -264,14 +480,127 @@ impl LspWorkspaceSession {
             cur = dir.parent();
         }
         if let Some(root) = self.workspace_root.as_deref() {
-            for name in ["tsconfig.app.json", "tsconfig.lib.json", "tsconfig.json"] {
+            for name in search_names {
                 let cand = root.join(name);
                 if cand.exists() {
+                    if name == "tsconfig.json"
+                        && let Some(resolved_ref) =
+                            resolve_solution_tsconfig_reference(&cand, file_path, is_spec)
+                    {
+                        return Some(resolved_ref);
+                    }
                     return Some(cand);
                 }
             }
         }
         None
+    }
+
+    /// Processes `workspace/didChangeWatchedFiles` events (`(abs_path, change_type)` where
+    /// `1 = Created`, `2 = Changed`, `3 = Deleted`).
+    ///
+    /// Returns `(open_files_to_republish, deleted_files_to_clear_diagnostics)`.
+    pub fn handle_watched_files_changed(
+        &self,
+        changes: &[(String, u64)],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut open_to_republish: Vec<String> = Vec::new();
+        let mut deleted_to_clear: Vec<String> = Vec::new();
+        let mut dirty_tsconfigs: FxHashSet<String> = FxHashSet::default();
+        let mut drop_all_projects = false;
+
+        for (raw_abs, change_type) in changes {
+            let norm = normalize_key(raw_abs);
+            if norm.contains("/.git/")
+                || norm.contains("/.angular/")
+                || norm.contains("/dist/")
+                || norm.contains("/out-tsc/")
+                || norm.contains("/target/")
+            {
+                continue;
+            }
+
+            let file_name_lower = Path::new(&norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            let is_tsconfig_json = file_name_lower.starts_with("tsconfig")
+                && Path::new(&file_name_lower)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+
+            if file_name_lower == "package.json"
+                || is_tsconfig_json
+                || norm.contains("/node_modules/")
+            {
+                if let Ok(mut ext) = self.external_package_cache.write() {
+                    *ext = None;
+                }
+                if is_tsconfig_json {
+                    drop_all_projects = true;
+                }
+                continue;
+            }
+
+            if *change_type == 3 {
+                // Deleted on disk
+                self.fs.remove_overlay(raw_abs);
+                if !deleted_to_clear.contains(raw_abs) {
+                    deleted_to_clear.push(raw_abs.clone());
+                }
+                if let Some(ts) = self.find_nearest_tsconfig(raw_abs) {
+                    let ts_key = normalize_key(&ts.to_string_lossy());
+                    self.projects.borrow_mut().remove(&ts_key);
+                    dirty_tsconfigs.insert(ts_key);
+                }
+                continue;
+            }
+
+            // Created (1) or Changed (2): skip if currently managed by an open unsaved editor buffer
+            if self.fs.has_overlay(raw_abs) {
+                continue;
+            }
+
+            let Some(ts) = self.find_nearest_tsconfig(raw_abs) else {
+                continue;
+            };
+            let ts_key = normalize_key(&ts.to_string_lossy());
+            dirty_tsconfigs.insert(ts_key.clone());
+
+            let mut projects = self.projects.borrow_mut();
+            if let Some(proj) = projects.get_mut(&ts_key) {
+                if is_typescript_file(&norm) {
+                    // External `.ts` created/modified (e.g. `git checkout` or `ngrs g component`):
+                    // drop cached session so the next open-tab diagnostic pass rebuilds cleanly with fresh `root_names`.
+                    projects.remove(&ts_key);
+                } else {
+                    let mut changed_res = IndexSet::new();
+                    changed_res.insert(AbsoluteFsPath::new_unchecked(norm));
+                    proj.compiler.update_with_changed_resources(&changed_res);
+                }
+            }
+        }
+
+        if drop_all_projects {
+            self.projects.borrow_mut().clear();
+        }
+
+        for open_path in self.fs.open_overlay_paths() {
+            if drop_all_projects {
+                if !open_to_republish.contains(&open_path) {
+                    open_to_republish.push(open_path);
+                }
+            } else if let Some(ts) = self.find_nearest_tsconfig(&open_path) {
+                let ts_key = normalize_key(&ts.to_string_lossy());
+                if dirty_tsconfigs.contains(&ts_key) && !open_to_republish.contains(&open_path) {
+                    open_to_republish.push(open_path);
+                }
+            }
+        }
+
+        (open_to_republish, deleted_to_clear)
     }
 
     fn create_fresh_project_session(&self, tsconfig_str: &str) -> Result<ProjectCompilerSession, Vec<NgDiagnostic>> {
@@ -414,6 +743,42 @@ impl LspWorkspaceSession {
             .get(&tsconfig_str)
             .and_then(|p| p.last_diagnostics.get(&norm_file).cloned())
             .unwrap_or_default()
+    }
+
+    /// Runs real-time in-memory `@ngrs/lint` rules against `abs_file` (or its owning `.ts`
+    /// component when `abs_file` is an external `.html` template) when `ngrs.lsp.lint` is enabled.
+    pub fn lint_file(&self, abs_file: &str, force_run: bool) -> LspLintOutcome {
+        let (enabled, overrides) = match self.config.read() {
+            Ok(cfg) => (cfg.enable_lint, cfg.lint_rule_overrides.clone()),
+            Err(_) => (false, HashMap::new()),
+        };
+        if !enabled && !force_run {
+            return LspLintOutcome::default();
+        }
+        let Some(tsconfig_path) = self.find_nearest_tsconfig(abs_file) else {
+            return LspLintOutcome::default();
+        };
+        let owner_ts = if is_typescript_file(abs_file) {
+            abs_file.to_owned()
+        } else if let Some(ts) = self.find_companion_ts_for_html(abs_file) {
+            ts
+        } else {
+            return LspLintOutcome::default();
+        };
+
+        let ws_root = self.workspace_root.clone();
+        let fs_ref = self.fs.clone();
+        self.with_compiler_for_file(&owner_ts, |compiler| {
+            lint_compiler_for_lsp(
+                compiler,
+                &|p| fs_ref.get_text(p),
+                ws_root.as_deref(),
+                &tsconfig_path,
+                &owner_ts,
+                &overrides,
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// Borrows the live [`NgCompiler`] owning `abs_file` (creating it on demand if not yet loaded).
@@ -612,7 +977,7 @@ impl LspWorkspaceSession {
                     candidates
                         .par_iter()
                         .map(|(pkg_dir, pkg_spec)| {
-                            let _id_guard = tsrs_ast::use_id_blocks();
+                            tsrs_ast::use_id_blocks();
                             let mut local = Vec::new();
                             scan_npm_package_dir(pkg_dir, pkg_spec, &mut local);
                             tsrs_core::ptr::release_own_arena();

@@ -1050,8 +1050,8 @@ impl AstLocation {
     pub fn from_span(span: &crate::util::ParseSourceSpan) -> Self {
         Self::Span {
             file: std::sync::Arc::clone(&span.start.file),
-            line: span.start.line as u32,
-            col: span.start.col as u32,
+            line: span.start.line,
+            col: span.start.col,
         }
     }
 
@@ -1098,25 +1098,25 @@ impl PartialEq for AstLocation {
 
 impl Eq for AstLocation {}
 
-impl PartialEq<&str> for AstLocation {
-    fn eq(&self, other: &&str) -> bool {
+impl PartialEq<str> for AstLocation {
+    fn eq(&self, other: &str) -> bool {
         match self {
             Self::Empty => other.is_empty(),
-            Self::Custom(s) => &**s == *other,
-            Self::Span { .. } => self.to_location_string() == *other,
+            Self::Custom(s) => &**s == other,
+            Self::Span { .. } => self.to_location_string() == other,
         }
     }
 }
 
-impl PartialEq<str> for AstLocation {
-    fn eq(&self, other: &str) -> bool {
-        self == &other
+impl PartialEq<&str> for AstLocation {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
     }
 }
 
 impl PartialEq<String> for AstLocation {
     fn eq(&self, other: &String) -> bool {
-        self == &other.as_str()
+        self == other.as_str()
     }
 }
 

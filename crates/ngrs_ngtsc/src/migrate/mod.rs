@@ -39,6 +39,8 @@ use crate::reflection::{ClassDeclaration, ReflectionHost, TypeScriptReflectionHo
 use crate::typecheck::api::OptimizeFor;
 use crate::util::node_start;
 
+pub mod unit_test;
+
 #[derive(Debug, Clone)]
 pub struct MigrateOptions {
     pub workspace_root: PathBuf,
@@ -72,7 +74,10 @@ const ALL_SCHEMATICS: &[&str] = &[
     "inject",
     "control-flow",
     "self-closing-tags",
+    "unit-test",
 ];
+
+const EXTRA_VALID_SCHEMATICS: &[&str] = &["unit-test-vitest", "unit-test-bun"];
 
 pub fn migrate_project(opts: &MigrateOptions) -> MigrateReport {
     let passes: Vec<&str> = if opts.schematic == "all" {
@@ -119,6 +124,15 @@ fn collect_pass_edits(
     opts: &MigrateOptions,
     pass: &str,
 ) -> HashMap<String, Vec<(usize, usize, String)>> {
+    if matches!(pass, "unit-test" | "unit-test-vitest" | "unit-test-bun") {
+        let runner = unit_test::detect_unit_test_runner(&opts.workspace_root, pass);
+        return unit_test::collect_unit_test_migration_edits(
+            &opts.workspace_root,
+            opts.project_tsconfig.as_deref(),
+            runner,
+        );
+    }
+
     let tsconfigs = discover_tsconfigs(&opts.workspace_root, opts.project_tsconfig.as_deref());
     let fs: Arc<dyn FileSystem> = Arc::new(OsFileSystem::new());
     let mut edits_by_file: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
@@ -166,7 +180,7 @@ fn collect_pass_edits(
                     unvisited_sfs
                         .par_iter()
                         .map(|&sf| {
-                            let _id_guard = tsrs_ast::use_id_blocks();
+                            tsrs_ast::use_id_blocks();
                             let mut local = HashMap::new();
                             for cls in collect_classes_in_sf(sf) {
                                 migrate_class_constructor_inject(sf, &cls, &mut local);
@@ -201,7 +215,7 @@ fn collect_pass_edits(
                     directive_classes
                         .par_iter()
                         .map(|(sf, cls)| {
-                            let _id_guard = tsrs_ast::use_id_blocks();
+                            tsrs_ast::use_id_blocks();
                             let mut local = HashMap::new();
                             migrate_directive_class_signal_outputs(*sf, cls, force, &mut local);
                             local
@@ -938,7 +952,7 @@ fn migrate_project_standalone(
                             Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral
                         ) =>
                     {
-                        template_text = init.text().to_owned();
+                        init.text().clone_into(&mut template_text);
                     }
                     "templateUrl" if init.kind() == Kind::StringLiteral => {
                         let tpl_path = file_dir.join(init.text());
@@ -987,8 +1001,10 @@ fn migrate_project_standalone(
 
     // Phase 2: Migrate eligible @Component/@Directive/@Pipe declarations to standalone: true
     let mut migrated_classes = HashSet::new();
-    let mut new_top_imports_by_file: HashMap<String, BTreeMap<String, BTreeMap<String, ()>>> =
-        HashMap::new();
+    let mut new_top_imports_by_file: HashMap<
+        String,
+        BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = HashMap::new();
 
     for cname in &candidate_order {
         let Some(cand) = candidates_by_name.get(cname) else {
@@ -1044,7 +1060,7 @@ fn migrate_project_standalone(
                         .or_default()
                         .entry(spec)
                         .or_default()
-                        .insert(dep.clone(), ());
+                        .insert(dep.clone());
                 }
                 needed_comp_imports.push(dep);
             }
@@ -1087,7 +1103,7 @@ fn migrate_project_standalone(
     for (file, by_spec) in new_top_imports_by_file {
         let mut lines = Vec::new();
         for (spec, syms) in by_spec {
-            let names: Vec<&str> = syms.keys().map(String::as_str).collect();
+            let names: Vec<&str> = syms.iter().map(String::as_str).collect();
             lines.push(format!("import {{ {} }} from '{spec}';\n", names.join(", ")));
         }
         if !lines.is_empty() {
@@ -1292,9 +1308,7 @@ fn migrate_class_constructor_inject(
             "private readonly "
         } else if header_prefix.contains("protected") {
             "protected readonly "
-        } else if header_prefix.contains("public") {
-            "readonly "
-        } else if header_prefix.contains("readonly") {
+        } else if header_prefix.contains("public") || header_prefix.contains("readonly") {
             "readonly "
         } else {
             // Parameter is only used inside constructor body if it has no parameter property modifier;
@@ -1679,7 +1693,7 @@ fn try_rewrite_ng_switch_element(
             if let Some(case_attr) = tpl.template_attrs.iter().find_map(|a| match a {
                 TemplateAttr::Bound(b) if b.name == "ngSwitchCase" => b.value.source.as_deref(),
                 TemplateAttr::Text(t) if t.name == "ngSwitchCase" => {
-                    return Some(Box::leak(format!("'{}'", t.value).into_boxed_str()) as &str);
+                    Some(Box::leak(format!("'{}'", t.value).into_boxed_str()) as &str)
                 }
                 _ => None,
             }) {
@@ -1730,7 +1744,9 @@ fn collect_self_closing_tag_edits(
         for n in nodes {
             match n {
                 Node::Element(el) => {
-                    if el.name.contains('-')
+                    let is_custom_or_selectorless = el.name.contains('-')
+                        || el.name.chars().next().is_some_and(char::is_uppercase);
+                    if is_custom_or_selectorless
                         && !el.is_void
                         && !el.is_self_closing
                         && el.children.is_empty()
@@ -1860,13 +1876,14 @@ pub fn run_migrate_cli(
         format: "text".to_owned(),
     };
 
+    let mut explicit_runner: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => {
                 let _ = writeln!(
                     stdout,
-                    "Usage: ngrs migrate <schematic> [options]\n\nSchematics:\n  signal-inputs      Convert @Input() decorators to signal input() / input.required()\n  signal-outputs     Convert @Output() EventEmitter fields to output()\n  signal-queries     Convert @ViewChild/@ContentChild queries to viewChild()/contentChild()\n  inject             Convert constructor parameter DI to inject() field initializers\n  control-flow       Convert *ngIf / *ngFor / [ngSwitch] to @if / @for / @switch\n  self-closing-tags  Convert empty <app-cmp></app-cmp> tags to <app-cmp />\n  standalone         Convert NgModule / standalone:false declarations to standalone\n  all                Run all migrations sequentially\n\nOptions:\n  -p, --project <tsconfig>  Path to tsconfig.json\n  -d, --dry-run             Report planned changes without modifying files\n  --force                   Include best-effort signal migrations\n  --format <text|json>      Output format (default: text)"
+                    "Usage: ngrs migrate <schematic> [options]\n\nSchematics:\n  signal-inputs      Convert @Input() decorators to signal input() / input.required()\n  signal-outputs     Convert @Output() EventEmitter fields to output()\n  signal-queries     Convert @ViewChild/@ContentChild queries to viewChild()/contentChild()\n  inject             Convert constructor parameter DI to inject() field initializers\n  control-flow       Convert *ngIf / *ngFor / [ngSwitch] to @if / @for / @switch\n  self-closing-tags  Convert empty <app-cmp></app-cmp> tags to <app-cmp />\n  standalone         Convert NgModule / standalone:false declarations to standalone\n  unit-test          Convert Karma/Jasmine *.spec.ts & angular.json to Vitest / Bun Test\n  all                Run all migrations sequentially\n\nOptions:\n  -p, --project <tsconfig>  Path to tsconfig.json\n  -d, --dry-run             Report planned changes without modifying files\n  --runner <vitest|bun>     Target test runner for `unit-test` (auto-detected by default)\n  --force                   Include best-effort signal migrations\n  --format <text|json>      Output format (default: text)"
                 );
                 return 0;
             }
@@ -1876,29 +1893,49 @@ pub fn run_migrate_cli(
                 i += 1;
                 opts.project_tsconfig = Some(PathBuf::from(&args[i]));
             }
+            "--runner" if i + 1 < args.len() => {
+                i += 1;
+                explicit_runner = Some(args[i].to_ascii_lowercase());
+            }
+            arg if arg.starts_with("--runner=") => {
+                explicit_runner = Some(arg["--runner=".len()..].to_ascii_lowercase());
+            }
             "--format" if i + 1 < args.len() => {
                 i += 1;
-                opts.format = args[i].clone();
+                opts.format.clone_from(&args[i]);
             }
             arg if !arg.starts_with('-') && opts.schematic.is_empty() => {
-                opts.schematic = arg.to_owned();
+                arg.clone_into(&mut opts.schematic);
             }
             _ => {}
         }
         i += 1;
     }
 
+    if opts.schematic == "unit-test"
+        && let Some(ref r) = explicit_runner
+    {
+        if r == "bun" {
+            "unit-test-bun".clone_into(&mut opts.schematic);
+        } else if r == "vitest" {
+            "unit-test-vitest".clone_into(&mut opts.schematic);
+        }
+    }
+
     if opts.schematic.is_empty() {
         let _ = writeln!(
             stderr,
-            "[ngrs migrate] Missing migration name. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, all."
+            "[ngrs migrate] Missing migration name. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, unit-test, all."
         );
         return 1;
     }
-    if opts.schematic != "all" && !ALL_SCHEMATICS.contains(&opts.schematic.as_str()) {
+    if opts.schematic != "all"
+        && !ALL_SCHEMATICS.contains(&opts.schematic.as_str())
+        && !EXTRA_VALID_SCHEMATICS.contains(&opts.schematic.as_str())
+    {
         let _ = writeln!(
             stderr,
-            "[ngrs migrate] Unknown migration '{}'. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, all.",
+            "[ngrs migrate] Unknown migration '{}'. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, unit-test, all.",
             opts.schematic
         );
         return 1;

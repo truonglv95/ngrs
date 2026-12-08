@@ -53,6 +53,10 @@ export interface AngularTestingPluginOptions extends AngularVitePluginOptions {
    */
   discoveredSpecCount?: number;
   /**
+   * Skip loading and compiling component styles in unit-test mode for maximum test speed.
+   */
+  stripStyles?: boolean;
+  /**
    * Test include globs.
    */
   include?: string[];

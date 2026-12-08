@@ -194,6 +194,7 @@ impl TemplatePresenceSummary {
         }
     }
 
+    #[allow(clippy::case_sensitive_file_extension_comparisons)]
     fn visit_bound_attr(&mut self, attr: &r3_ast::BoundAttribute) {
         if attr.name == "ngSkipHydration" {
             self.has_skip_hydration_attr = true;
@@ -336,11 +337,10 @@ impl TemplatePresenceSummary {
                         self.visit_slice(&e.children);
                     }
                 }
-                r3_ast::Node::DeferredTrigger(dt) => {
-                    if let DeferredTrigger::Bound(b) = dt {
-                        self.visit_ast(&b.value.ast);
-                    }
+                r3_ast::Node::DeferredTrigger(DeferredTrigger::Bound(b)) => {
+                    self.visit_ast(&b.value.ast);
                 }
+                r3_ast::Node::DeferredTrigger(_) => {}
                 r3_ast::Node::DeferredBlockPlaceholder(p) => self.visit_slice(&p.children),
                 r3_ast::Node::DeferredBlockLoading(l) => self.visit_slice(&l.children),
                 r3_ast::Node::DeferredBlockError(e) => self.visit_slice(&e.children),

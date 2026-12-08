@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod foreign_component;
 pub mod handler;
 pub mod metadata;
+mod parallel_worker;
 pub mod resources;
 pub mod symbol;
 pub mod util;

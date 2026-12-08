@@ -58,7 +58,7 @@ impl TemplateCheckWithVisitor for InterpolatedSignalNotInvokedCheck {
                 if !el
                     .inputs
                     .iter()
-                    .any(|inp| bound_attr_has_signal_candidate(inp))
+                    .any(bound_attr_has_signal_candidate)
                 {
                     return Vec::new();
                 }
@@ -87,7 +87,7 @@ impl TemplateCheckWithVisitor for InterpolatedSignalNotInvokedCheck {
                 let any_candidate = tpl
                     .inputs
                     .iter()
-                    .any(|inp| bound_attr_has_signal_candidate(inp))
+                    .any(bound_attr_has_signal_candidate)
                     || tpl.template_attrs.iter().any(|attr| match attr {
                         TemplateAttr::Bound(b) => bound_attr_has_signal_candidate(b),
                         TemplateAttr::Text(_) => false,

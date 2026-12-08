@@ -96,3 +96,8 @@ export {
   createAngularSsrManifestPlugin,
   emitAngularSsrManifests,
 } from './ssr-manifest.mjs';
+export {
+  buildBundleAnalysisModel,
+  renderBundleAnalyzerHtml,
+  writeBundleAnalyzerReport,
+} from './bundle-analyzer.mjs';

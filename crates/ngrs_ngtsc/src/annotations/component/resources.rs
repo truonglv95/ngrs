@@ -1818,6 +1818,7 @@ pub fn extract_component_resources<H: ReflectionHost + ?Sized>(
     options: ExtractTemplateOptions,
     compilation_mode: CompilationMode,
     external_runtime_styles: bool,
+    strip_styles: bool,
     preanalyzed_template: Option<ParsedTemplateWithSource>,
     preanalyzed_styles: Option<Option<Vec<String>>>,
 ) -> Result<ExtractedComponentResources, FatalDiagnosticError> {
@@ -1881,29 +1882,47 @@ pub fn extract_component_resources<H: ReflectionHost + ?Sized>(
 
     let mut styles: Vec<String> = Vec::new();
     let mut external_styles: Vec<String> = Vec::new();
-    let mut style_resources = extract_inline_style_resources(component);
+    let mut style_resources = IndexSet::new();
+    let mut style_urls = Vec::new();
+    let mut inline_styles: Option<Vec<String>> = None;
 
-    let mut style_urls = extract_component_style_urls(evaluator, component)?;
-    style_urls.extend(extract_template_style_urls(&template));
+    if !strip_styles {
+        style_resources = extract_inline_style_resources(component);
 
-    for style_url in &style_urls {
-        if let Ok(resource_url) = resource_loader.resolve(&style_url.url, containing_file) {
-            if external_runtime_styles {
-                external_styles.push(resource_url);
-                continue;
-            }
-            if style_url.source == ResourceTypeForDiagnostics::StylesheetFromDecorator
-                && is_string_literal_like(style_url.expression)
-            {
-                style_resources.insert(Resource::external(
-                    safe_abs_path(&resource_url),
-                    style_url.expression,
-                ));
-            }
-            if let Ok(resource_str) = resource_loader.load(&resource_url) {
-                styles.push(resource_str);
-                if let (Some(tracker), Some(sf)) = (dep_tracker, get_source_file(node.node)) {
-                    tracker.add_resource_dependency(sf, &safe_abs_path(&resource_url));
+        style_urls = extract_component_style_urls(evaluator, component)?;
+        style_urls.extend(extract_template_style_urls(&template));
+
+        for style_url in &style_urls {
+            if let Ok(resource_url) = resource_loader.resolve(&style_url.url, containing_file) {
+                if external_runtime_styles {
+                    external_styles.push(resource_url);
+                    continue;
+                }
+                if style_url.source == ResourceTypeForDiagnostics::StylesheetFromDecorator
+                    && is_string_literal_like(style_url.expression)
+                {
+                    style_resources.insert(Resource::external(
+                        safe_abs_path(&resource_url),
+                        style_url.expression,
+                    ));
+                }
+                if let Ok(resource_str) = resource_loader.load(&resource_url) {
+                    styles.push(resource_str);
+                    if let (Some(tracker), Some(sf)) = (dep_tracker, get_source_file(node.node)) {
+                        tracker.add_resource_dependency(sf, &safe_abs_path(&resource_url));
+                    }
+                } else {
+                    if let (Some(tracker), Some(sf)) = (dep_tracker, get_source_file(node.node)) {
+                        tracker.record_dependency_analysis_failure(sf);
+                    }
+                    diagnostics.push(
+                        make_resource_not_found_error(
+                            &style_url.url,
+                            style_url.expression,
+                            style_url.source,
+                        )
+                        .to_diagnostic(),
+                    );
                 }
             } else {
                 if let (Some(tracker), Some(sf)) = (dep_tracker, get_source_file(node.node)) {
@@ -1918,49 +1937,37 @@ pub fn extract_component_resources<H: ReflectionHost + ?Sized>(
                     .to_diagnostic(),
                 );
             }
-        } else {
-            if let (Some(tracker), Some(sf)) = (dep_tracker, get_source_file(node.node)) {
-                tracker.record_dependency_analysis_failure(sf);
-            }
-            diagnostics.push(
-                make_resource_not_found_error(
-                    &style_url.url,
-                    style_url.expression,
-                    style_url.source,
-                )
-                .to_diagnostic(),
-            );
         }
-    }
 
-    let inline_styles = if let Some(cached_inline) = preanalyzed_styles {
-        if let Some(inlines) = &cached_inline
-            && !inlines.is_empty()
-        {
-            if external_runtime_styles && resource_loader.can_preprocess() {
-                external_styles.extend(inlines.iter().cloned());
-            } else {
-                styles.extend(inlines.iter().cloned());
+        inline_styles = if let Some(cached_inline) = preanalyzed_styles {
+            if let Some(inlines) = &cached_inline
+                && !inlines.is_empty()
+            {
+                if external_runtime_styles && resource_loader.can_preprocess() {
+                    external_styles.extend(inlines.iter().cloned());
+                } else {
+                    styles.extend(inlines.iter().cloned());
+                }
             }
-        }
-        cached_inline
-    } else {
-        assert!(
-            !resource_loader.can_preprocess(),
-            "Inline resource processing requires asynchronous preanalyze."
-        );
-        let mut collected_inline: Option<Vec<String>> = None;
-        if component.contains_key("styles")
-            && let Some(lit_styles) = parse_directive_styles(component, evaluator, compilation_mode)?
-        {
-            styles.extend(lit_styles.iter().cloned());
-            collected_inline = Some(lit_styles);
-        }
-        if !template.parsed.styles.is_empty() {
-            styles.extend(template.parsed.styles.iter().cloned());
-        }
-        collected_inline
-    };
+            cached_inline
+        } else {
+            assert!(
+                !resource_loader.can_preprocess(),
+                "Inline resource processing requires asynchronous preanalyze."
+            );
+            let mut collected_inline: Option<Vec<String>> = None;
+            if component.contains_key("styles")
+                && let Some(lit_styles) = parse_directive_styles(component, evaluator, compilation_mode)?
+            {
+                styles.extend(lit_styles.iter().cloned());
+                collected_inline = Some(lit_styles);
+            }
+            if !template.parsed.styles.is_empty() {
+                styles.extend(template.parsed.styles.iter().cloned());
+            }
+            collected_inline
+        };
+    }
 
     let resources = DirectiveResources {
         template: Some(template_resource),

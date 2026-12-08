@@ -54,7 +54,7 @@ fn rust_linter_detects_component_and_template_a11y_rules_and_applies_fixes() {
 
     fs::write(
         ws.join("src/app/badge.component.ts"),
-        r#"import { Component } from '@angular/core';
+        r"import { Component } from '@angular/core';
 
 @Component({
   selector: 'app-badge',
@@ -62,19 +62,19 @@ fn rust_linter_detects_component_and_template_a11y_rules_and_applies_fixes() {
   template: `<span>Badge</span>`
 })
 export class BadgeComponent {}
-"#,
+",
     )
     .unwrap();
 
     fs::write(
         ws.join("src/app/bad.service.ts"),
-        r#"import { Injectable } from '@angular/core';
+        r"import { Injectable } from '@angular/core';
 
 @Injectable({ providedIn: 'root' })
 export class BadService {
   ngOnInit() {}
 }
-"#,
+",
     )
     .unwrap();
 
@@ -93,7 +93,7 @@ export class BadService {
 
     fs::write(
         ws.join("src/app/card.component.ts"),
-        r#"import { Component, EventEmitter, Output } from '@angular/core';
+        r"import { Component, EventEmitter, Output } from '@angular/core';
 import { BadgeComponent } from './badge.component';
 
 @Component({
@@ -108,7 +108,7 @@ export class CardComponent {
   ngOnInit() {}
   select() {}
 }
-"#,
+",
     )
     .unwrap();
 
@@ -170,14 +170,14 @@ fn rust_migrator_rewrites_signal_inputs_queries_inject_and_control_flow() {
 
     fs::write(
         ws.join("src/app/api.service.ts"),
-        r#"import { Injectable } from '@angular/core';
+        r"import { Injectable } from '@angular/core';
 export class HttpClient {}
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
   constructor(private http: HttpClient) {}
 }
-"#,
+",
     )
     .unwrap();
 
@@ -195,7 +195,7 @@ export class ApiService {
 
     fs::write(
         ws.join("src/app/profile.component.ts"),
-        r#"import { Component, ElementRef, Input, ViewChild } from '@angular/core';
+        r"import { Component, ElementRef, Input, ViewChild } from '@angular/core';
 
 @Component({
   selector: 'app-profile',
@@ -212,7 +212,7 @@ export class ProfileComponent {
     return this.title.toUpperCase();
   }
 }
-"#,
+",
     )
     .unwrap();
 
@@ -270,7 +270,7 @@ fn rust_migrator_rewrites_signal_outputs_and_standalone_ngmodules_and_lint_fixes
 
     fs::write(
         ws.join("src/app/chip.component.ts"),
-        r#"import { Component } from '@angular/core';
+        r"import { Component } from '@angular/core';
 
 @Component({
   selector: 'app-chip',
@@ -278,13 +278,13 @@ fn rust_migrator_rewrites_signal_outputs_and_standalone_ngmodules_and_lint_fixes
   template: `<span>Chip</span>`
 })
 export class ChipComponent {}
-"#,
+",
     )
     .unwrap();
 
     fs::write(
         ws.join("src/app/unused-tag.component.ts"),
-        r#"import { Component } from '@angular/core';
+        r"import { Component } from '@angular/core';
 
 @Component({
   selector: 'app-unused-tag',
@@ -292,13 +292,13 @@ export class ChipComponent {}
   template: `<span>Unused</span>`
 })
 export class UnusedTagComponent {}
-"#,
+",
     )
     .unwrap();
 
     fs::write(
         ws.join("src/app/panel.component.ts"),
-        r#"import { Component, EventEmitter, Output } from '@angular/core';
+        r"import { Component, EventEmitter, Output } from '@angular/core';
 
 @Component({
   selector: 'app-panel',
@@ -309,13 +309,13 @@ export class PanelComponent {
   @Output() saved = new EventEmitter<string>();
   @Output('panelClosed') protected closed = new EventEmitter<void>();
 }
-"#,
+",
     )
     .unwrap();
 
     fs::write(
         ws.join("src/app/app.module.ts"),
-        r#"import { NgModule } from '@angular/core';
+        r"import { NgModule } from '@angular/core';
 import { ChipComponent } from './chip.component';
 import { UnusedTagComponent } from './unused-tag.component';
 import { PanelComponent } from './panel.component';
@@ -325,7 +325,7 @@ import { PanelComponent } from './panel.component';
   exports: [PanelComponent]
 })
 export class AppModule {}
-"#,
+",
     )
     .unwrap();
 
@@ -432,6 +432,163 @@ export class HostComponent {}
         !host_fixed.contains("import { UnusedTagComponent }"),
         "expected unused ES import pruned:\n{host_fixed}"
     );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn rust_formatter_and_karma_jasmine_unit_test_migrator_work_end_to_end() {
+    use ngrs_ngtsc::fmt::{FormatOptions, format_angular_file, format_angular_template};
+
+    // 1. Verify `ngrs fmt` formatting on standalone HTML + modern control flow + `<pre>` + multi-attrs
+    let messy_html = r#"@let   greeting = 'Hello' ;
+@if(isLoggedIn){
+<div class="card" [title]="greeting" (click)="onOpen($event)" data-role="banner" data-testid="hero-panel" aria-label="Primary dashboard banner">
+<h1>  {{ greeting }}   </h1>
+</div>
+}@else{
+<pre>  keep   exact
+   spacing  </pre>
+}
+@for(item of items;track item.id){
+<span>{{ item.name }}</span>
+}@empty{
+<!--empty list-->
+<p>None</p>
+}"#;
+    let fmt_res = format_angular_template(messy_html, &FormatOptions::default());
+    assert!(fmt_res.changed);
+    assert!(fmt_res.formatted.contains("@let greeting = 'Hello';\n"));
+    assert!(fmt_res.formatted.contains("@if (isLoggedIn) {\n"));
+    assert!(fmt_res.formatted.contains("} @else {\n"));
+    assert!(fmt_res.formatted.contains("@for (item of items; track item.id) {\n  <span>{{ item.name }}</span>\n} @empty {\n  <!-- empty list -->\n  <p>None</p>\n}\n"));
+    assert!(fmt_res.formatted.contains("<pre>  keep   exact\n   spacing  </pre>"));
+    assert!(fmt_res.formatted.contains("  <div\n    class=\"card\"\n"));
+    let second_pass = format_angular_template(&fmt_res.formatted, &FormatOptions::default());
+    assert!(!second_pass.changed, "Formatter must be idempotent:\n{}", fmt_res.formatted);
+
+    // Inline `@Component({ template: `...` })` in `.ts`
+    let inline_ts = "import { Component } from '@angular/core';\n@Component({\n  selector: 'app-inline',\n  template: `@if(ok){<span>Yes</span>}@else{<span>No</span>}`\n})\nexport class InlineComp {}\n";
+    let inline_res = format_angular_file("src/inline.component.ts", inline_ts, &FormatOptions::default());
+    assert!(inline_res.changed);
+    assert!(inline_res.formatted.contains("template: `\n    @if (ok) {\n      <span>Yes</span>\n    } @else {\n      <span>No</span>\n    }\n  `"));
+
+    // 2. Verify `ngrs migrate unit-test` (Karma/Jasmine -> Vitest & Bun)
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+    let ws = create_temp_workspace("migrate_unit_test");
+
+    fs::write(
+        ws.join("angular.json"),
+        r#"{
+  "version": 1,
+  "projects": {
+    "demo": {
+      "architect": {
+        "test": {
+          "builder": "@angular-devkit/build-angular:karma"
+        }
+      }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/app/orders.service.spec.ts"),
+        r"interface OrderService {
+  fetchAll(): string[];
+  save(item: any): Promise<boolean>;
+  readonly token: string;
+}
+
+fdescribe('OrderService', () => {
+  let mockSvc: jasmine.SpyObj<OrderService>;
+  let cb: jasmine.Spy;
+
+  beforeEach(() => {
+    jasmine.clock().install();
+    mockSvc = jasmine.createSpyObj<OrderService>('OrderService', ['fetchAll', 'save'], { token: 'abc' });
+    cb = jasmine.createSpy('onDone');
+  });
+
+  afterEach(() => {
+    jasmine.clock().uninstall();
+  });
+
+  fit('migrates spies, matchers, calls, and clock', () => {
+    const local = { ping: () => 0, run: (x: any) => x, seq: () => 'x', boom: () => {} };
+    spyOn(local, 'ping').and.returnValue(99);
+    spyOn(local, 'run').and.callThrough();
+    spyOn(local, 'seq').and.returnValues('first', 'second');
+    spyOn(local, 'boom').and.throwError('bad-state');
+    spyOnProperty(mockSvc, 'token');
+    mockSvc.save.and.resolveTo(true);
+
+    jasmine.clock().tick(250);
+    cb('hello');
+    expect(cb.calls.count()).toBe(1);
+    expect(cb.calls.mostRecent().args).toEqual([jasmine.any(String)]);
+    expect(local.ping() === 99).toBeTrue();
+    expect(false).toBeFalse();
+    expect(['a', 'b']).toHaveSize(2);
+    expect({ id: 1, tag: 'ok' }).toEqual(jasmine.objectContaining({ id: 1 }));
+    cb.calls.reset();
+  });
+
+  xit('handles async done callback', (done: DoneFn) => {
+    setTimeout(() => {
+      if (false) {
+        done.fail('err');
+      }
+      done();
+    }, 5);
+  });
+});
+",
+    )
+    .unwrap();
+
+    let rep = migrate_project(&MigrateOptions {
+        workspace_root: ws.clone(),
+        project_tsconfig: None,
+        schematic: "unit-test".to_owned(),
+        dry_run: false,
+        force: false,
+        format: "json".to_owned(),
+    });
+    assert!(rep.total_edits >= 18, "Expected >=18 edits, got {}", rep.total_edits);
+
+    let migrated_ng = fs::read_to_string(ws.join("angular.json")).unwrap();
+    assert!(migrated_ng.contains("\"@ngrs/build:unit-test\""));
+
+    let migrated_spec = fs::read_to_string(ws.join("src/app/orders.service.spec.ts")).unwrap();
+    assert!(migrated_spec.contains("import { vi } from 'vitest';"), "missing vitest import:\n{migrated_spec}");
+    assert!(migrated_spec.contains("describe.only('OrderService'"), "missing describe.only:\n{migrated_spec}");
+    assert!(migrated_spec.contains("(OrderService & Record<string, any>)"), "missing SpyObj type:\n{migrated_spec}");
+    assert!(migrated_spec.contains("ReturnType<typeof vi.fn>"), "missing Spy type:\n{migrated_spec}");
+    assert!(migrated_spec.contains("vi.useFakeTimers()"));
+    assert!(migrated_spec.contains("vi.useRealTimers()"));
+    assert!(migrated_spec.contains("vi.advanceTimersByTime(250)"));
+    assert!(migrated_spec.contains("({ fetchAll: vi.fn(), save: vi.fn(), token: 'abc' } as unknown as (OrderService & Record<string, any>))"));
+    assert!(migrated_spec.contains("cb = vi.fn();"));
+    assert!(migrated_spec.contains("vi.spyOn(local, 'ping').mockReturnValue(99)"));
+    assert!(migrated_spec.contains("vi.spyOn(local, 'run');"));
+    assert!(migrated_spec.contains("vi.spyOn(local, 'seq').mockReturnValueOnce('first').mockReturnValueOnce('second')"));
+    assert!(migrated_spec.contains("vi.spyOn(local, 'boom').mockImplementation(() => { throw new Error('bad-state'); })"));
+    assert!(migrated_spec.contains("vi.spyOn(mockSvc, 'token', 'get')"));
+    assert!(migrated_spec.contains("mockSvc.save.mockResolvedValue(true)"));
+    assert!(migrated_spec.contains("cb.mock.calls.length"));
+    assert!(migrated_spec.contains("cb.mock.lastCall"));
+    assert!(migrated_spec.contains("expect.any(String)"));
+    assert!(migrated_spec.contains(".toBe(true)"));
+    assert!(migrated_spec.contains(".toBe(false)"));
+    assert!(migrated_spec.contains(".toHaveLength(2)"));
+    assert!(migrated_spec.contains("expect.objectContaining({ id: 1 })"));
+    assert!(migrated_spec.contains("cb.mockClear()"));
+    assert!(migrated_spec.contains("it.skip('handles async done callback', () => new Promise<void>((done, __ngrsReject) => {"));
+    assert!(migrated_spec.contains("__ngrsReject('err')"));
 
     let _ = fs::remove_dir_all(&ws);
 }

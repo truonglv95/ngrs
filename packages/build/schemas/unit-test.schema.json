@@ -120,6 +120,11 @@
       "type": "boolean",
       "description": "Enable TypeScript and Angular template type-checking during test execution."
     },
+    "stripStyles": {
+      "type": "boolean",
+      "default": false,
+      "description": "Skip loading and compiling component styles during non-browser unit-test execution for maximum speed."
+    },
     "providersFile": {
       "type": "string"
     },

@@ -4,6 +4,9 @@ Head-to-head, apples-to-apples performance benchmarks comparing **`ngrs`** (100%
 
 All official Angular baseline packages (`@angular/core`, `@angular/common`, `@angular/router`, `@angular/forms`, `@angular/platform-browser`, `@angular/compiler`, `@angular/compiler-cli`, `@angular/build`, `@babel/core`, `typescript`, `rxjs`, `zone.js`, `sass`) are isolated inside `benchmarks/package.json` (`private: true`, outside root npm workspaces) so the root workspace remains dependency-free of `@babel/core` and TypeScript compiler toolchains.
 
+6. **Suite 6 — Unit-Test Execution (`@ngrs/build:unit-test` vs `@angular/build:unit-test`)**
+   - [`bench-unit-test.mjs`](./bench-unit-test.mjs) (`BENCH_UNIT_COMPONENTS=50`): Generates a 50-component Angular 21 SCSS + DI `TestBed` test suite and benchmarks Cold/Warm wall-clock time & OS Kernel Peak RSS across `@angular/build:unit-test` (Vitest default), `@ngrs/build:unit-test` (`runner: 'vitest'` default & `typeCheck: false, stripStyles: true`), and `@ngrs/build:unit-test` (`runner: 'bun'` default & `stripStyles: true`).
+
 ---
 
 ## Benchmark Suites
@@ -43,6 +46,9 @@ All official Angular baseline packages (`@angular/core`, `@angular/common`, `@an
    - [`bench-material-enterprise.mjs`](./bench-material-enterprise.mjs): Heavy Angular Material Enterprise app with 19 `@angular/material` modules, `@angular/cdk`, Material M3 SCSS theme (`@use '@angular/material' as mat`), `moment`, `lodash`, `SharedModule`, and 50 lazy Feature NgModules (600 components).
    - Measures Cold & Warm Production Build time, Dev-Server Ready time (`typeCheck=true`, `typeCheck=async`, `typeCheck=false`), OS Kernel Peak RSS (`/usr/bin/time -l`), Steady-State RSS, and Component HMR edit latency.
 
+6. **Suite 6 — Unit-Test Execution (`@ngrs/build:unit-test` vs `@angular/build:unit-test`)**
+   - [`bench-unit-test.mjs`](./bench-unit-test.mjs) (`BENCH_UNIT_COMPONENTS=50`): Generates a 50-component Angular 21 SCSS + DI `TestBed` test suite and benchmarks Cold/Warm wall-clock time & OS Kernel Peak RSS across `@angular/build:unit-test` (Vitest default), `@ngrs/build:unit-test` (`runner: 'vitest'` default & `typeCheck: false, stripStyles: true`), and `@ngrs/build:unit-test` (`runner: 'bun'` default & `stripStyles: true`).
+
 ---
 
 ## Reproducing the Benchmarks
@@ -76,6 +82,9 @@ node benchmarks/run-benchmarks.mjs
 BENCH_COMPONENTS=2000 node benchmarks/bench-dev-and-build.mjs
 node benchmarks/bench-ngmodule.mjs
 node benchmarks/bench-material-enterprise.mjs
+
+# Suite 6: Unit-Test head-to-head benchmark (@angular/build:unit-test vs @ngrs/build Vitest & Bun)
+BENCH_UNIT_COMPONENTS=50 node benchmarks/bench-unit-test.mjs
 ```
 
 Machine-readable results (system specs, tool versions, per-iteration samples, median/min/max latencies, Peak RSS MiB, and bundle sizes) are written to [`results.json`](./results.json).

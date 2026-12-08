@@ -33,12 +33,13 @@ ngrs v${pkgJson.version} — Native Rust Angular Compiler, Language Server, Lint
 USAGE:
   ngrs new <project-name> [--bun] [--ssr] [--zoneless] [--style css|scss] [--skip-install]
   ngrs init [project] [--dry-run]
-  ngrs build [project] [options]
+  ngrs build [project] [--analyze] [options]
   ngrs serve [project] [options]
   ngrs test [project] [options]
   ngrs generate|g <component|service|pipe|directive|guard|interceptor> <name> [options]
   ngrs lint [project] [-p <tsconfig.json>] [--fix] [--quiet] [--format stylish|json|sarif] [--max-warnings <n>]
-  ngrs migrate <signal-inputs|signal-outputs|signal-queries|inject|control-flow|self-closing-tags|standalone|all> [--dry-run]
+  ngrs migrate <signal-inputs|signal-outputs|signal-queries|inject|control-flow|self-closing-tags|standalone|unit-test|all> [--dry-run] [--runner vitest|bun]
+  ngrs fmt [files-or-dirs...] [--check] [--write] [--print-width <n>] [--tab-width <n>]
   ngrs lsp [--stdio]
   ngrs cache <info|clean|compact> [--namespace <ns>] [--json]
   ngrs compile [-p <tsconfig.json>]
@@ -358,6 +359,7 @@ function runMigrateCommand(argv) {
   let dryRun = false;
   let force = false;
   let format = 'text';
+  let runner;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -370,6 +372,10 @@ function runMigrateCommand(argv) {
       force = true;
     } else if ((a === '-p' || a === '--project') && i + 1 < argv.length) {
       project = argv[++i];
+    } else if (a === '--runner' && i + 1 < argv.length) {
+      runner = argv[++i];
+    } else if (a.startsWith('--runner=')) {
+      runner = a.slice('--runner='.length);
     } else if (a === '--format' && i + 1 < argv.length) {
       format = argv[++i];
     } else if (!a.startsWith('-') && !schematic) {
@@ -379,7 +385,7 @@ function runMigrateCommand(argv) {
 
   if (!schematic) {
     console.error(
-      'error: Missing schematic name. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, all.',
+      'error: Missing schematic name. Available: signal-inputs, signal-outputs, signal-queries, inject, control-flow, self-closing-tags, standalone, unit-test, all.',
     );
     return 1;
   }
@@ -390,6 +396,7 @@ function runMigrateCommand(argv) {
     project,
     dryRun,
     force,
+    runner,
   });
 
   if (format === 'json') {
@@ -404,6 +411,80 @@ function runMigrateCommand(argv) {
       `\nMigration '${report.schematic}'${report.dryRun ? ' (dry-run)' : ''} complete: ${report.modifiedFiles.length} file(s), ${report.totalEdits} total edit(s).\n`,
     );
   }
+  return 0;
+}
+
+function runFmtCommand(argv) {
+  const napi = localRequire('@ngrs/compiler');
+  if (typeof napi.formatWorkspace !== 'function') {
+    console.error(
+      'error: @ngrs/compiler does not expose formatWorkspace(). Rebuild or update @ngrs/compiler.',
+    );
+    return 1;
+  }
+  let checkOnly = false;
+  let printWidth;
+  let tabWidth;
+  let useTabs = false;
+  let singleAttributePerLine = false;
+  const targets = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      process.stdout.write(
+        `ngrs fmt — Native Rust Angular HTML & Control-Flow Template Formatter\n\nUsage:\n  ngrs fmt [files-or-dirs...] [--check] [--write] [--print-width <n>] [--tab-width <n>] [--use-tabs] [--single-attribute-per-line]\n`,
+      );
+      return 0;
+    } else if (a === '--check' || a === '-c') {
+      checkOnly = true;
+    } else if (a === '--write' || a === '-w') {
+      checkOnly = false;
+    } else if (a === '--use-tabs') {
+      useTabs = true;
+    } else if (a === '--single-attribute-per-line') {
+      singleAttributePerLine = true;
+    } else if (a === '--print-width' && i + 1 < argv.length) {
+      printWidth = Number(argv[++i]) || 100;
+    } else if (a.startsWith('--print-width=')) {
+      printWidth = Number(a.slice('--print-width='.length)) || 100;
+    } else if (a === '--tab-width' && i + 1 < argv.length) {
+      tabWidth = Number(argv[++i]) || 2;
+    } else if (a.startsWith('--tab-width=')) {
+      tabWidth = Number(a.slice('--tab-width='.length)) || 2;
+    } else if (!a.startsWith('-')) {
+      targets.push(a);
+    }
+  }
+
+  const report = napi.formatWorkspace({
+    targets,
+    checkOnly,
+    printWidth,
+    tabWidth,
+    useTabs,
+    singleAttributePerLine,
+  });
+
+  if (checkOnly) {
+    if ((report.changedFiles || []).length === 0) {
+      process.stdout.write(
+        `All ${report.checkedFiles} Angular template file(s) are properly formatted.\n`,
+      );
+      return 0;
+    }
+    for (const f of report.changedFiles) {
+      process.stderr.write(`[warn] ${f}\n`);
+    }
+    process.stderr.write(
+      `Found ${report.changedFiles.length} unformatted file(s) out of ${report.checkedFiles} checked. Run \`ngrs fmt\` to fix.\n`,
+    );
+    return 1;
+  }
+
+  process.stdout.write(
+    `Formatted ${(report.changedFiles || []).length} file(s) (${report.checkedFiles} checked).\n`,
+  );
   return 0;
 }
 
@@ -668,6 +749,9 @@ async function main() {
   }
   if (first === 'migrate') {
     return runMigrateCommand(argv.slice(1));
+  }
+  if (first === 'fmt' || first === 'format') {
+    return runFmtCommand(argv.slice(1));
   }
   if (first === 'generate' || first === 'g') {
     return runGenerateCommand(argv.slice(1));

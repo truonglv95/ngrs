@@ -943,6 +943,10 @@ export function normalizeApplicationOptions(
         ? rawOptions.maxMemory.trim()
         : undefined,
     statsJson: Boolean(rawOptions.statsJson ?? false),
+    analyze:
+      typeof rawOptions.analyze === 'string' && rawOptions.analyze.trim()
+        ? rawOptions.analyze.trim()
+        : Boolean(rawOptions.analyze ?? false),
     watch: Boolean(rawOptions.watch ?? false),
     poll: rawOptions.poll,
     verbose: Boolean(rawOptions.verbose ?? false),

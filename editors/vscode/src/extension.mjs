@@ -16,12 +16,51 @@ let outputChannel;
 const tcbDocuments = new Map();
 const tcbEmitter = new vscode.EventEmitter();
 
+function makeNodeScriptExecutable(scriptPath, scriptArgs, displayLabel) {
+  return {
+    command: process.execPath,
+    args: [scriptPath, ...scriptArgs],
+    options: {
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+      },
+    },
+    label: displayLabel,
+  };
+}
+
+function findBundledVsixNodeServer(extensionPath) {
+  const serverDir = path.join(extensionPath, 'server');
+  const entryScript = path.join(serverDir, 'ngrs-lsp.cjs');
+  if (!fs.existsSync(entryScript)) {
+    return null;
+  }
+  try {
+    const hasAddon = fs.readdirSync(serverDir).some((f) => f.endsWith('.node'));
+    if (hasAddon) {
+      return makeNodeScriptExecutable(
+        entryScript,
+        ['--stdio'],
+        'bundled zero-install ngrs-lsp (.node)',
+      );
+    }
+  } catch {
+    // Ignore missing server directory
+  }
+  return null;
+}
+
 function resolveLspExecutable(context) {
   const cfg = vscode.workspace.getConfiguration('ngrs.lsp');
   const configured = (cfg.get('path', '') || '').trim();
   if (configured && configured !== 'ngrs') {
-    if (configured.endsWith('.mjs') || configured.endsWith('.js')) {
-      return { command: 'node', args: [configured, '--stdio'], label: `node ${configured}` };
+    if (
+      configured.endsWith('.mjs') ||
+      configured.endsWith('.js') ||
+      configured.endsWith('.cjs')
+    ) {
+      return makeNodeScriptExecutable(configured, ['--stdio'], `node ${configured}`);
     }
     return { command: configured, args: ['lsp'], label: `${configured} lsp` };
   }
@@ -29,23 +68,9 @@ function resolveLspExecutable(context) {
   const isWin = process.platform === 'win32';
   const exeName = isWin ? 'ngrs.exe' : 'ngrs';
 
-  // 1. Bundled platform binary inside VSIX (`bin/ngrs-<platform>-<arch>` or `bin/ngrs`)
-  const extCandidates = [
-    path.join(
-      context.extensionPath,
-      'bin',
-      `ngrs-${process.platform}-${process.arch}${isWin ? '.exe' : ''}`,
-    ),
-    path.join(context.extensionPath, 'bin', exeName),
-  ];
-  for (const cand of extCandidates) {
-    if (fs.existsSync(cand)) {
-      return { command: cand, args: ['lsp'], label: `${cand} lsp` };
-    }
-  }
-
-  // 2. Workspace local Cargo binary OR zero-Cargo npm N-API packages (`@ngrs/language-server` / `@ngrs/build`),
-  //    walking up parent directories so opening a sub-project inside an Nx/pnpm/npm monorepo still finds root `node_modules`!
+  // 1. Workspace local Cargo binary OR workspace npm N-API packages (`@ngrs/language-server` / `@ngrs/build`),
+  //    walking up parent directories so opening a sub-project inside an Nx/pnpm/npm monorepo finds root `node_modules`
+  //    and honors the workspace-pinned `@ngrs/*` version!
   for (const folder of vscode.workspace.workspaceFolders || []) {
     let cur = folder.uri.fsPath;
     for (let depth = 0; depth < 6 && cur; depth++) {
@@ -66,11 +91,11 @@ function resolveLspExecutable(context) {
       ]) {
         const absScript = path.join(cur, scriptRel);
         if (fs.existsSync(absScript)) {
-          return {
-            command: 'node',
-            args: [absScript, ...scriptArgs],
-            label: `node ${scriptRel} ${scriptArgs.join(' ')}`,
-          };
+          return makeNodeScriptExecutable(
+            absScript,
+            scriptArgs,
+            `${scriptRel} ${scriptArgs.join(' ')}`,
+          );
         }
       }
 
@@ -78,6 +103,27 @@ function resolveLspExecutable(context) {
       if (!parent || parent === cur) break;
       cur = parent;
     }
+  }
+
+  // 2. Zero-install bundled binary or embedded N-API `.node` server inside platform-specific VSIX!
+  //    Works on ANY Angular repository without `@ngrs/*` in `node_modules` and without global `node` on PATH!
+  const extCandidates = [
+    path.join(
+      context.extensionPath,
+      'bin',
+      `ngrs-${process.platform}-${process.arch}${isWin ? '.exe' : ''}`,
+    ),
+    path.join(context.extensionPath, 'bin', exeName),
+  ];
+  for (const cand of extCandidates) {
+    if (fs.existsSync(cand)) {
+      return { command: cand, args: ['lsp'], label: `${cand} lsp` };
+    }
+  }
+
+  const bundledNodeServer = findBundledVsixNodeServer(context.extensionPath);
+  if (bundledNodeServer) {
+    return bundledNodeServer;
   }
 
   const fallback = configured || 'ngrs';
@@ -90,6 +136,9 @@ function readInitializationOptions() {
     strictTemplates: cfg.get('strictTemplates', false),
     inlayHints: cfg.get('inlayHints', true),
     codeLens: cfg.get('codeLens', true),
+    lint: cfg.get('lint', true),
+    lintRules: cfg.get('lintRules', {}),
+    format: cfg.get('format', true),
     suppressDiagnosticCodes: cfg.get('suppressDiagnosticCodes', []),
   };
 }
@@ -119,9 +168,15 @@ async function startLanguageClient(context) {
   }
 
   const resolved = resolveLspExecutable(context);
+  const execSpec = {
+    command: resolved.command,
+    args: resolved.args,
+    ...(resolved.options ? { options: resolved.options } : {}),
+    transport: TransportKind.stdio,
+  };
   const serverOptions = {
-    run: { command: resolved.command, args: resolved.args, transport: TransportKind.stdio },
-    debug: { command: resolved.command, args: resolved.args, transport: TransportKind.stdio },
+    run: execSpec,
+    debug: execSpec,
   };
 
   const clientOptions = {
@@ -262,6 +317,13 @@ export function activate(context) {
         return;
       }
       await openLocation(loc.uri, loc.range);
+    }),
+  );
+
+  // Command: Format Angular Template (`textDocument/formatting`)
+  context.subscriptions.push(
+    vscode.commands.registerCommand('ngrs.formatTemplate', async () => {
+      await vscode.commands.executeCommand('editor.action.formatDocument');
     }),
   );
 

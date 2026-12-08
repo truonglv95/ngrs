@@ -2,16 +2,19 @@
   "executors": {
     "application": {
       "implementation": "./src/executors/application/index.cjs",
+      "batchImplementation": "./src/executors/application/batch.cjs",
       "schema": "./src/executors/application/schema.json",
       "description": "Build an Angular application in an Nx workspace using @ngrs/build & Vite Rolldown."
     },
     "browser-esbuild": {
       "implementation": "./src/executors/application/index.cjs",
+      "batchImplementation": "./src/executors/application/batch.cjs",
       "schema": "./src/executors/application/schema.json",
       "description": "Build an Angular browser application (esbuild-compatible) in an Nx workspace."
     },
     "browser": {
       "implementation": "./src/executors/application/index.cjs",
+      "batchImplementation": "./src/executors/application/batch.cjs",
       "schema": "./src/executors/application/schema.json",
       "description": "Build an Angular browser application (legacy browser executor compatible) in an Nx workspace."
     },
@@ -32,6 +35,7 @@
     },
     "package": {
       "implementation": "./src/executors/package/index.cjs",
+      "batchImplementation": "./src/executors/package/batch.cjs",
       "schema": "./src/executors/package/schema.json",
       "description": "Build a publishable/buildable Nx Angular library with native Rust Ivy partial/full compilation."
     }

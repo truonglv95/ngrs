@@ -93,6 +93,15 @@ impl OsFileSystem {
         }
     }
 
+    /// Reads raw file text directly from `std::fs` / embedded libs without `.d.ts` skeleton compaction.
+    pub fn read_file_raw(&self, path: &AbsoluteFsPath) -> FsResult<String> {
+        if let Some(embedded) = tsrs_vfs::bundled::embedded_file(path.as_str()) {
+            return Ok(embedded.to_string());
+        }
+        fs::read_to_string(path.as_str())
+            .map_err(|err| FileSystemError::from_io_error(path.as_str(), &err))
+    }
+
     /// Returns the underlying `tsrs_vfs::osvfs::fs()` singleton.
     pub fn os_vfs(&self) -> &'static dyn FS {
         tsrs_vfs::osvfs::fs()
@@ -187,11 +196,10 @@ impl ReadonlyFileSystem for OsFileSystem {
     }
 
     fn read_file(&self, path: &AbsoluteFsPath) -> FsResult<String> {
-        if let Some(embedded) = tsrs_vfs::bundled::embedded_file(path.as_str()) {
-            return Ok(embedded.to_string());
+        if super::dts_skeleton::is_cacheable_node_modules_dts(path.as_str()) {
+            return super::dts_skeleton::read_cached_node_modules_dts_mem(self, path);
         }
-        fs::read_to_string(path.as_str())
-            .map_err(|err| FileSystemError::from_io_error(path.as_str(), &err))
+        self.read_file_raw(path)
     }
 
     fn read_file_buffer(&self, path: &AbsoluteFsPath) -> FsResult<Vec<u8>> {

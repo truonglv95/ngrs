@@ -246,13 +246,9 @@ fn resolve_css_import_specifier(
 }
 
 fn relative_posix_path(from_dir: &Path, to_file: &Path) -> Option<String> {
-    let from_abs = std::fs::canonicalize(from_dir)
-        .map(crate::strip_windows_verbatim_path)
-        .unwrap_or_else(|_| from_dir.to_path_buf());
+    let from_abs = std::fs::canonicalize(from_dir).map_or_else(|_| from_dir.to_path_buf(), crate::strip_windows_verbatim_path);
     let to_abs = if let Some(parent) = to_file.parent() {
-        let canon_parent = std::fs::canonicalize(parent)
-            .map(crate::strip_windows_verbatim_path)
-            .unwrap_or_else(|_| parent.to_path_buf());
+        let canon_parent = std::fs::canonicalize(parent).map_or_else(|_| parent.to_path_buf(), crate::strip_windows_verbatim_path);
         match to_file.file_name() {
             Some(name) => canon_parent.join(name),
             None => to_file.to_path_buf(),
@@ -567,7 +563,7 @@ fn scan_css_imports(css: &str) -> Vec<ParsedCssImport> {
                         p += 1;
                     }
                 }
-                spec = css[s_start..p.min(len)].trim().to_owned();
+                css[s_start..p.min(len)].trim().clone_into(&mut spec);
                 if p < len && bytes[p] == q {
                     p += 1;
                 }
@@ -587,7 +583,7 @@ fn scan_css_imports(css: &str) -> Vec<ParsedCssImport> {
                             p += 1;
                         }
                     }
-                    spec = css[s_start..p.min(len)].trim().to_owned();
+                    css[s_start..p.min(len)].trim().clone_into(&mut spec);
                     if p < len && bytes[p] == q {
                         p += 1;
                     }
@@ -602,7 +598,7 @@ fn scan_css_imports(css: &str) -> Vec<ParsedCssImport> {
                     while p < len && bytes[p] != b')' {
                         p += 1;
                     }
-                    spec = css[s_start..p.min(len)].trim().to_owned();
+                    css[s_start..p.min(len)].trim().clone_into(&mut spec);
                     if p < len && bytes[p] == b')' {
                         p += 1;
                     }
@@ -706,9 +702,7 @@ fn inline_css_imports_in_text(
             continue;
         };
 
-        let canon = std::fs::canonicalize(&resolved.file_path)
-            .map(crate::strip_windows_verbatim_path)
-            .unwrap_or_else(|_| resolved.file_path.clone());
+        let canon = std::fs::canonicalize(&resolved.file_path).map_or_else(|_| resolved.file_path.clone(), crate::strip_windows_verbatim_path);
         if !visited.insert(canon.clone()) {
             continue;
         }
@@ -762,12 +756,11 @@ pub fn minify_css_native(css: &str, remove_special_comments: bool) -> String {
         return String::new();
     }
     // Try `grass_compiler` compressed output first when special comments can be removed
-    if remove_special_comments {
-        if let Ok(compressed) = compile_sass_string(css.to_owned(), None, Some(true), Some(false)) {
+    if remove_special_comments
+        && let Ok(compressed) = compile_sass_string(css.to_owned(), None, Some(true), Some(false)) {
             let stripped = strip_all_css_comments(&compressed, true);
             return stripped.trim().to_owned();
         }
-    }
     compact_css_whitespace(&strip_all_css_comments(css, remove_special_comments))
 }
 
@@ -930,9 +923,7 @@ pub fn bundle_global_style_native(input: &GlobalStyleBundleInput) -> Result<Sass
         let canon_entry = std::fs::canonicalize(&abs_file).unwrap_or_else(|_| abs_file.clone());
         loaded_files.insert(to_posix_string(&canon_entry), ());
         let entry_dir = abs_file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| ws_root.clone());
+            .parent().map_or_else(|| ws_root.clone(), Path::to_path_buf);
 
         let ext_lower = abs_file
             .extension()
@@ -1981,7 +1972,7 @@ fn parse_tag_attr(tag: &str, target_attr_lower: &str) -> Option<String> {
                 while i < len && bytes[i] != q {
                     i += 1;
                 }
-                val = tag[v_start..i.min(len)].to_owned();
+                tag[v_start..i.min(len)].clone_into(&mut val);
                 if i < len && bytes[i] == q {
                     i += 1;
                 }
@@ -1994,7 +1985,7 @@ fn parse_tag_attr(tag: &str, target_attr_lower: &str) -> Option<String> {
                 {
                     i += 1;
                 }
-                val = tag[v_start..i].to_owned();
+                tag[v_start..i].clone_into(&mut val);
             }
         }
         if name == target_attr_lower {
@@ -2215,22 +2206,24 @@ pub fn inline_critical_css_native(input: &CriticalCssInlineInput) -> String {
         let critical_css = extract_critical_css_with_doc(&doc, &css_text, input.minify);
         inlined_any = true;
 
+        use std::fmt::Write as _;
         if use_csp && !inserted_csp_script {
             inserted_csp_script = true;
             if let Some(ref nonce) = doc.csp_nonce {
-                result.push_str(&format!(
+                let _ = write!(
+                    result,
                     "<script nonce=\"{nonce}\">{LINK_LOAD_SCRIPT_CONTENT}</script>"
-                ));
+                );
             } else {
-                result.push_str(&format!("<script>{LINK_LOAD_SCRIPT_CONTENT}</script>"));
+                let _ = write!(result, "<script>{LINK_LOAD_SCRIPT_CONTENT}</script>");
             }
         }
 
         if !critical_css.is_empty() {
             if let Some(ref nonce) = doc.csp_nonce {
-                result.push_str(&format!("<style nonce=\"{nonce}\">{critical_css}</style>"));
+                let _ = write!(result, "<style nonce=\"{nonce}\">{critical_css}</style>");
             } else {
-                result.push_str(&format!("<style>{critical_css}</style>"));
+                let _ = write!(result, "<style>{critical_css}</style>");
             }
         }
 
@@ -2254,7 +2247,7 @@ pub fn inline_critical_css_native(input: &CriticalCssInlineInput) -> String {
         let noscript_link = strip_attr_from_tag(&link.raw_tag, "onload");
 
         result.push_str(&async_link);
-        result.push_str(&format!("<noscript>{noscript_link}</noscript>"));
+        let _ = write!(result, "<noscript>{noscript_link}</noscript>");
     }
 
     result.push_str(&input.html[last_idx..]);
@@ -2269,7 +2262,7 @@ mod tests {
     #[test]
     fn critical_css_inliner_matches_root_tags_classes_keyframes_fonts_and_csp_nonce() {
         let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <base href=\"/\">\n  <link rel=\"stylesheet\" href=\"styles-1234.css\" crossorigin=\"anonymous\">\n</head>\n<body>\n  <app-root ngCspNonce=\"sec-123\" class=\"shell-ready\"></app-root>\n</body>\n</html>\n";
-        let css = r#"
+        let css = r"
             @font-face { font-family: 'Inter'; src: url('./media/inter.woff2') format('woff2'); }
             @font-face { font-family: 'UnusedFont'; src: url('./media/unused.woff2') format('woff2'); }
             @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
@@ -2282,7 +2275,7 @@ mod tests {
               app-root { min-height: 100vh; }
               .unused-desktop { display: grid; }
             }
-        "#;
+        ";
 
         let mut stylesheets = HashMap::new();
         stylesheets.insert("styles-1234.css".to_owned(), css.to_owned());

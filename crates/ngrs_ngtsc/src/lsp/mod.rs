@@ -33,10 +33,10 @@ pub mod signature_help;
 pub mod template_target;
 pub mod utils;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use serde_json::{Value, json};
 
@@ -133,274 +133,481 @@ impl AngularLanguageServer {
         fs_path_to_uri(path)
     }
 
-    pub fn run_stdio<R: BufRead, W: Write>(
+    pub fn run_stdio<R: BufRead + Send, W: Write>(
         &mut self,
         reader: &mut R,
         writer: &mut W,
     ) -> std::io::Result<()> {
-        while let Some(msg) = read_lsp_message(reader)? {
-            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-            let id = msg.get("id").cloned();
-            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let (tx, rx) = mpsc::channel::<std::io::Result<Option<Value>>>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                loop {
+                    match read_lsp_message(reader) {
+                        Ok(Some(msg)) => {
+                            if tx.send(Ok(Some(msg))).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = tx.send(Ok(None));
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
 
-            match method {
-                "initialize" => {
-                    if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str)
-                        && let Some(p) = uri_to_fs_path(root_uri)
-                    {
-                        self.session.set_workspace_root(PathBuf::from(p));
-                    } else if let Some(root_path) = params.get("rootPath").and_then(Value::as_str) {
-                        self.session.set_workspace_root(PathBuf::from(root_path));
+            let mut queue: VecDeque<Value> = VecDeque::new();
+            let mut cancelled_ids: HashSet<String> = HashSet::new();
+            let mut eof = false;
+
+            loop {
+                if queue.is_empty() {
+                    if eof {
+                        break;
                     }
-                    if let Some(init_opts) = params.get("initializationOptions") {
-                        self.session.update_config(init_opts);
+                    match rx.recv() {
+                        Ok(Ok(Some(first))) => queue.push_back(first),
+                        Ok(Ok(None)) | Err(_) => break,
+                        Ok(Err(err)) => return Err(err),
                     }
-                    let result = json!({
-                        "capabilities": {
-                            "textDocumentSync": 2,
-                            "hoverProvider": true,
-                            "definitionProvider": true,
-                            "typeDefinitionProvider": true,
-                            "referencesProvider": true,
-                            "renameProvider": { "prepareProvider": true },
-                            "codeActionProvider": {
-                                "codeActionKinds": [
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.rewrite",
-                                    "source.fixAll"
-                                ],
-                                "resolveProvider": true
-                            },
-                            "codeLensProvider": { "resolveProvider": false },
-                            "documentSymbolProvider": true,
-                            "workspaceSymbolProvider": true,
-                            "foldingRangeProvider": true,
-                            "linkedEditingRangeProvider": true,
-                            "inlayHintProvider": true,
-                            "selectionRangeProvider": true,
-                            "signatureHelpProvider": {
-                                "triggerCharacters": ["(", ","],
-                                "retriggerCharacters": [","]
-                            },
-                            "completionProvider": {
-                                "resolveProvider": true,
-                                "triggerCharacters": ["@", ".", "<", "[", "(", "|", " ", "/", "'", "\""]
-                            },
-                            "semanticTokensProvider": {
-                                "legend": {
-                                    "tokenTypes": editor_features::SEMANTIC_TOKEN_TYPES,
-                                    "tokenModifiers": editor_features::SEMANTIC_TOKEN_MODIFIERS
-                                },
-                                "full": true
-                            }
-                        },
-                        "serverInfo": {
-                            "name": "ngrs-lsp",
-                            "version": env!("CARGO_PKG_VERSION")
+                }
+
+                // Drain all messages currently waiting in the channel so we can extract
+                // `$/cancelRequest` immediately and coalesce consecutive `didChange` bursts!
+                while let Ok(next_item) = rx.try_recv() {
+                    match next_item {
+                        Ok(Some(m)) => queue.push_back(m),
+                        Ok(None) => {
+                            eof = true;
+                            break;
                         }
-                    });
-                    self.reply(writer, id, result)?;
-                }
-                "initialized" => {}
-                "workspace/didChangeConfiguration" => {
-                    if let Some(settings) = params.get("settings") {
-                        self.session.update_config(settings);
+                        Err(err) => return Err(err),
                     }
                 }
-                "shutdown" => {
-                    self.shutdown_requested = true;
-                    self.reply(writer, id, Value::Null)?;
-                }
-                "exit" => break,
-                "textDocument/didOpen" => {
-                    if let Some(td) = params.get("textDocument")
-                        && let (Some(uri), Some(text)) = (
-                            td.get("uri").and_then(Value::as_str),
-                            td.get("text").and_then(Value::as_str),
-                        )
-                        && let Some(abs) = uri_to_fs_path(uri)
-                    {
-                        self.remember_client_uri(&abs, uri);
-                        self.session.fs.set_overlay(&abs, text.to_owned());
-                        self.publish_diagnostics_for(&abs, writer)?;
-                    }
-                }
-                "textDocument/didChange" => {
-                    if let Some(uri) = params
-                        .get("textDocument")
-                        .and_then(|t| t.get("uri"))
-                        .and_then(Value::as_str)
-                        && let Some(changes) =
-                            params.get("contentChanges").and_then(Value::as_array)
-                        && let Some(abs) = uri_to_fs_path(uri)
-                    {
-                        self.remember_client_uri(&abs, uri);
-                        let mut current = self.session.fs.get_text(&abs).unwrap_or_default();
-                        for change in changes {
-                            let Some(new_text) = change.get("text").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            if let Some(range) = change.get("range") {
-                                let sl = range["start"]["line"].as_u64().unwrap_or(0) as u32;
-                                let sc = range["start"]["character"].as_u64().unwrap_or(0) as u32;
-                                let el = range["end"]["line"].as_u64().unwrap_or(0) as u32;
-                                let ec = range["end"]["character"].as_u64().unwrap_or(0) as u32;
-                                current = apply_incremental_text_edit(
-                                    &current, sl, sc, el, ec, new_text,
-                                );
-                            } else {
-                                current = new_text.to_owned();
-                            }
+
+                // Hoist any `$/cancelRequest` notifications in the batch immediately
+                let mut retained = VecDeque::with_capacity(queue.len());
+                while let Some(m) = queue.pop_front() {
+                    if m.get("method").and_then(Value::as_str) == Some("$/cancelRequest") {
+                        if let Some(cid) = m.get("params").and_then(|p| p.get("id")) {
+                            cancelled_ids.insert(canonical_request_id_key(cid));
                         }
-                        self.session.fs.set_overlay(&abs, current);
-                        self.publish_diagnostics_for(&abs, writer)?;
+                    } else {
+                        retained.push_back(m);
                     }
                 }
-                "textDocument/didSave" => {
-                    if let Some(uri) = params
-                        .get("textDocument")
-                        .and_then(|t| t.get("uri"))
-                        .and_then(Value::as_str)
-                        && let Some(abs) = uri_to_fs_path(uri)
-                    {
-                        if let Some(text) = params.get("text").and_then(Value::as_str) {
-                            self.session.fs.set_overlay(&abs, text.to_owned());
-                        }
-                        self.publish_diagnostics_for(&abs, writer)?;
+                queue = retained;
+
+                let Some(msg) = queue.pop_front() else {
+                    continue;
+                };
+
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+                if let Some(ref req_id) = id {
+                    let id_key = canonical_request_id_key(req_id);
+                    if cancelled_ids.remove(&id_key) {
+                        self.reply_cancelled(writer, req_id.clone())?;
+                        continue;
                     }
                 }
-                "textDocument/didClose" => {
-                    if let Some(uri) = params
-                        .get("textDocument")
-                        .and_then(|t| t.get("uri"))
-                        .and_then(Value::as_str)
-                        && let Some(abs) = uri_to_fs_path(uri)
-                    {
-                        self.session.fs.remove_overlay(&abs);
-                        self.session.prune_inactive_projects();
-                    }
-                }
-                "textDocument/completion" => {
-                    let result = completions::handle_completion(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "completionItem/resolve" => {
-                    let result = completions::handle_completion_resolve(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/hover" => {
-                    let result = quick_info::handle_hover(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/definition" => {
-                    let result = definitions::handle_definition(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/typeDefinition" => {
-                    let result = definitions::handle_type_definition(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/signatureHelp" => {
-                    let result = signature_help::handle_signature_help(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/references" => {
-                    let result = references_rename::handle_references(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/prepareRename" => {
-                    let result = references_rename::handle_prepare_rename(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/rename" => {
-                    let result = references_rename::handle_rename(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/codeAction" => {
-                    let result = code_actions::handle_code_action(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "codeAction/resolve" => {
-                    let result = code_actions::handle_code_action_resolve(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/codeLens" => {
-                    let result = protocol_ext::handle_code_lens(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/documentSymbol" => {
-                    let result = editor_features::handle_document_symbols(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/foldingRange" => {
-                    let result = editor_features::handle_folding_ranges(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/linkedEditingRange" => {
-                    let result =
-                        editor_features::handle_linked_editing_range(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/semanticTokens/full" => {
-                    let result = editor_features::handle_semantic_tokens(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/inlayHint" => {
-                    let result = editor_features::handle_inlay_hints(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "textDocument/selectionRange" => {
-                    let result = editor_features::handle_selection_range(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "angular/getTcb" => {
-                    let result = protocol_ext::handle_get_tcb(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "angular/getComponentsWithTemplateFile" => {
-                    let result =
-                        protocol_ext::handle_get_components_for_template(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "angular/getTemplateLocationForComponent" => {
-                    let result =
-                        protocol_ext::handle_get_template_for_component(&self.session, &params);
-                    self.reply(writer, id, result)?;
-                }
-                "workspace/symbol" => {
-                    let query = params
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let mut syms = Vec::new();
-                    for dir in self.session.scan_workspace_directives() {
-                        if query.is_empty()
-                            || dir.selector.to_lowercase().contains(&query)
-                            || dir.class_name.to_lowercase().contains(&query)
+
+                match method {
+                    "initialize" => {
+                        if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str)
+                            && let Some(p) = uri_to_fs_path(root_uri)
                         {
-                            syms.push(json!({
-                                "name": format!("{} ({})", dir.class_name, dir.selector),
-                                "kind": if dir.is_pipe { 12 } else { 5 },
-                                "location": {
-                                    "uri": fs_path_to_uri(&dir.file_path),
-                                    "range": {
-                                        "start": { "line": dir.line, "character": dir.character },
-                                        "end": { "line": dir.line, "character": dir.character + (dir.class_name.len() as u32) }
-                                    }
+                            self.session.set_workspace_root(PathBuf::from(p));
+                        } else if let Some(root_path) =
+                            params.get("rootPath").and_then(Value::as_str)
+                        {
+                            self.session.set_workspace_root(PathBuf::from(root_path));
+                        }
+                        if let Some(init_opts) = params.get("initializationOptions") {
+                            self.session.update_config(init_opts);
+                        }
+                        let result = json!({
+                            "capabilities": {
+                                "textDocumentSync": 2,
+                                "hoverProvider": true,
+                                "definitionProvider": true,
+                                "typeDefinitionProvider": true,
+                                "referencesProvider": true,
+                                "documentHighlightProvider": true,
+                                "documentFormattingProvider": true,
+                                "documentRangeFormattingProvider": true,
+                                "renameProvider": { "prepareProvider": true },
+                                "codeActionProvider": {
+                                    "codeActionKinds": [
+                                        "quickfix",
+                                        "refactor",
+                                        "refactor.rewrite",
+                                        "source.fixAll"
+                                    ],
+                                    "resolveProvider": true
+                                },
+                                "codeLensProvider": { "resolveProvider": false },
+                                "documentSymbolProvider": true,
+                                "workspaceSymbolProvider": true,
+                                "foldingRangeProvider": true,
+                                "linkedEditingRangeProvider": true,
+                                "inlayHintProvider": true,
+                                "selectionRangeProvider": true,
+                                "signatureHelpProvider": {
+                                    "triggerCharacters": ["(", ","],
+                                    "retriggerCharacters": [","]
+                                },
+                                "completionProvider": {
+                                    "resolveProvider": true,
+                                    "triggerCharacters": ["@", ".", "<", "[", "(", "|", " ", "/", "'", "\""]
+                                },
+                                "semanticTokensProvider": {
+                                    "legend": {
+                                        "tokenTypes": editor_features::SEMANTIC_TOKEN_TYPES,
+                                        "tokenModifiers": editor_features::SEMANTIC_TOKEN_MODIFIERS
+                                    },
+                                    "full": true
                                 }
-                            }));
+                            },
+                            "serverInfo": {
+                                "name": "ngrs-lsp",
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
+                        });
+                        self.reply(writer, id, result)?;
+                    }
+                    "initialized" => {}
+                    "$/cancelRequest" => {
+                        if let Some(cid) = params.get("id") {
+                            cancelled_ids.insert(canonical_request_id_key(cid));
                         }
                     }
-                    self.reply(writer, id, json!(syms))?;
+                    "workspace/didChangeConfiguration" => {
+                        if let Some(settings) = params.get("settings") {
+                            self.session.update_config(settings);
+                        }
+                    }
+                    "workspace/didChangeWatchedFiles" => {
+                        let mut changes: Vec<(String, u64)> = Vec::new();
+                        if let Some(arr) = params.get("changes").and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(uri) = item.get("uri").and_then(Value::as_str)
+                                    && let Some(abs) = uri_to_fs_path(uri)
+                                {
+                                    let ctype = item
+                                        .get("type")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(2);
+                                    self.remember_client_uri(&abs, uri);
+                                    changes.push((abs, ctype));
+                                }
+                            }
+                        }
+                        if !changes.is_empty() {
+                            let (to_republish, deleted_to_clear) =
+                                self.session.handle_watched_files_changed(&changes);
+                            for del_abs in deleted_to_clear {
+                                let uri = self.resolve_uri_for_path(&del_abs);
+                                self.published_uris.remove(&uri);
+                                write_lsp_message(
+                                    writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "textDocument/publishDiagnostics",
+                                        "params": { "uri": uri, "diagnostics": [] }
+                                    }),
+                                )?;
+                            }
+                            for open_abs in to_republish {
+                                self.publish_diagnostics_for(&open_abs, writer)?;
+                            }
+                        }
+                    }
+                    "shutdown" => {
+                        self.shutdown_requested = true;
+                        self.reply(writer, id, Value::Null)?;
+                    }
+                    "exit" => break,
+                    "textDocument/didOpen" => {
+                        if let Some(td) = params.get("textDocument")
+                            && let (Some(uri), Some(text)) = (
+                                td.get("uri").and_then(Value::as_str),
+                                td.get("text").and_then(Value::as_str),
+                            )
+                            && let Some(abs) = uri_to_fs_path(uri)
+                        {
+                            self.remember_client_uri(&abs, uri);
+                            self.session.fs.set_overlay(&abs, text.to_owned());
+                            self.publish_diagnostics_for(&abs, writer)?;
+                        }
+                    }
+                    "textDocument/didChange" => {
+                        let mut dirty_paths: Vec<String> = Vec::new();
+                        if let Some(abs) = self.apply_did_change_params(&params) {
+                            dirty_paths.push(abs);
+                        }
+
+                        // Coalesce consecutive `textDocument/didChange` notifications in the burst
+                        // into a single incremental compiler & TCB diagnostic pass!
+                        while queue
+                            .front()
+                            .and_then(|m| m.get("method"))
+                            .and_then(Value::as_str)
+                            == Some("textDocument/didChange")
+                        {
+                            let next_change = queue.pop_front().unwrap();
+                            let next_params =
+                                next_change.get("params").cloned().unwrap_or(Value::Null);
+                            if let Some(abs) = self.apply_did_change_params(&next_params)
+                                && !dirty_paths.contains(&abs)
+                            {
+                                dirty_paths.push(abs);
+                            }
+                        }
+
+                        // Priority fast-path: if interactive latency-sensitive requests (`completion`,
+                        // `hover`, `signatureHelp`) are queued right behind the keystroke burst,
+                        // service them immediately before emitting background `publishDiagnostics`!
+                        while queue.front().is_some_and(is_latency_priority_request) {
+                            let prio_msg = queue.pop_front().unwrap();
+                            let prio_id = prio_msg.get("id").cloned();
+                            if let Some(ref req_id) = prio_id {
+                                let id_key = canonical_request_id_key(req_id);
+                                if cancelled_ids.remove(&id_key) {
+                                    self.reply_cancelled(writer, req_id.clone())?;
+                                    continue;
+                                }
+                            }
+                            let prio_method =
+                                prio_msg.get("method").and_then(Value::as_str).unwrap_or("");
+                            let prio_params =
+                                prio_msg.get("params").cloned().unwrap_or(Value::Null);
+                            self.dispatch_request_method(prio_method, prio_id, &prio_params, writer)?;
+                        }
+
+                        for dirty in dirty_paths {
+                            self.publish_diagnostics_for(&dirty, writer)?;
+                        }
+                    }
+                    "textDocument/didSave" => {
+                        if let Some(uri) = params
+                            .get("textDocument")
+                            .and_then(|t| t.get("uri"))
+                            .and_then(Value::as_str)
+                            && let Some(abs) = uri_to_fs_path(uri)
+                        {
+                            if let Some(text) = params.get("text").and_then(Value::as_str) {
+                                self.session.fs.set_overlay(&abs, text.to_owned());
+                            }
+                            self.publish_diagnostics_for(&abs, writer)?;
+                        }
+                    }
+                    "textDocument/didClose" => {
+                        if let Some(uri) = params
+                            .get("textDocument")
+                            .and_then(|t| t.get("uri"))
+                            .and_then(Value::as_str)
+                            && let Some(abs) = uri_to_fs_path(uri)
+                        {
+                            self.session.fs.remove_overlay(&abs);
+                            self.session.prune_inactive_projects();
+                        }
+                    }
+                    other => {
+                        self.dispatch_request_method(other, id, &params, writer)?;
+                    }
                 }
-                _ => {
-                    self.reply(writer, id, Value::Null)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_did_change_params(&mut self, params: &Value) -> Option<String> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|t| t.get("uri"))
+            .and_then(Value::as_str)?;
+        let changes = params.get("contentChanges").and_then(Value::as_array)?;
+        let abs = uri_to_fs_path(uri)?;
+        self.remember_client_uri(&abs, uri);
+        let mut current = self.session.fs.get_text(&abs).unwrap_or_default();
+        for change in changes {
+            let Some(new_text) = change.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(range) = change.get("range") {
+                let sl = range["start"]["line"].as_u64().unwrap_or(0) as u32;
+                let sc = range["start"]["character"].as_u64().unwrap_or(0) as u32;
+                let el = range["end"]["line"].as_u64().unwrap_or(0) as u32;
+                let ec = range["end"]["character"].as_u64().unwrap_or(0) as u32;
+                current = apply_incremental_text_edit(&current, sl, sc, el, ec, new_text);
+            } else {
+                new_text.clone_into(&mut current);
+            }
+        }
+        self.session.fs.set_overlay(&abs, current);
+        Some(abs)
+    }
+
+    fn dispatch_request_method<W: Write>(
+        &self,
+        method: &str,
+        id: Option<Value>,
+        params: &Value,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        match method {
+            "textDocument/completion" => {
+                let result = completions::handle_completion(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "completionItem/resolve" => {
+                let result = completions::handle_completion_resolve(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/hover" => {
+                let result = quick_info::handle_hover(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/definition" => {
+                let result = definitions::handle_definition(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/typeDefinition" => {
+                let result = definitions::handle_type_definition(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/signatureHelp" => {
+                let result = signature_help::handle_signature_help(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/references" => {
+                let result = references_rename::handle_references(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/documentHighlight" => {
+                let result = editor_features::handle_document_highlight(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/formatting" => {
+                let result = editor_features::handle_document_formatting(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/rangeFormatting" => {
+                let result =
+                    editor_features::handle_document_range_formatting(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/prepareRename" => {
+                let result = references_rename::handle_prepare_rename(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/rename" => {
+                let result = references_rename::handle_rename(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/codeAction" => {
+                let result = code_actions::handle_code_action(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "codeAction/resolve" => {
+                let result = code_actions::handle_code_action_resolve(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/codeLens" => {
+                let result = protocol_ext::handle_code_lens(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/documentSymbol" => {
+                let result = editor_features::handle_document_symbols(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/foldingRange" => {
+                let result = editor_features::handle_folding_ranges(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/linkedEditingRange" => {
+                let result = editor_features::handle_linked_editing_range(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/semanticTokens/full" => {
+                let result = editor_features::handle_semantic_tokens(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/inlayHint" => {
+                let result = editor_features::handle_inlay_hints(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "textDocument/selectionRange" => {
+                let result = editor_features::handle_selection_range(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "angular/getTcb" => {
+                let result = protocol_ext::handle_get_tcb(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "angular/getComponentsWithTemplateFile" => {
+                let result =
+                    protocol_ext::handle_get_components_for_template(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "angular/getTemplateLocationForComponent" => {
+                let result =
+                    protocol_ext::handle_get_template_for_component(&self.session, params);
+                self.reply(writer, id, result)?;
+            }
+            "workspace/symbol" => {
+                let query = params
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                let mut syms = Vec::new();
+                for dir in self.session.scan_workspace_directives() {
+                    if query.is_empty()
+                        || dir.selector.to_lowercase().contains(&query)
+                        || dir.class_name.to_lowercase().contains(&query)
+                    {
+                        syms.push(json!({
+                            "name": format!("{} ({})", dir.class_name, dir.selector),
+                            "kind": if dir.is_pipe { 12 } else { 5 },
+                            "location": {
+                                "uri": fs_path_to_uri(&dir.file_path),
+                                "range": {
+                                    "start": { "line": dir.line, "character": dir.character },
+                                    "end": { "line": dir.line, "character": dir.character + (dir.class_name.len() as u32) }
+                                }
+                            }
+                        }));
+                    }
                 }
+                self.reply(writer, id, json!(syms))?;
+            }
+            _ => {
+                self.reply(writer, id, Value::Null)?;
             }
         }
         Ok(())
+    }
+
+    fn reply_cancelled<W: Write>(&self, writer: &mut W, req_id: Value) -> std::io::Result<()> {
+        write_lsp_message(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32800,
+                    "message": "Request cancelled"
+                }
+            }),
+        )
     }
 
     fn reply<W: Write>(
@@ -433,6 +640,47 @@ impl AngularLanguageServer {
                 if !list.contains(&lsp_diag) {
                     list.push(lsp_diag);
                 }
+            }
+        }
+
+        // Merge real-time `@ngrs/lint` diagnostics when `ngrs.lsp.lint` is enabled!
+        let lint_outcome = self.session.lint_file(abs_file, false);
+        for ld in &lint_outcome.diagnostics {
+            if ld.severity == crate::lint::RuleSeverity::Off {
+                continue;
+            }
+            let uri = self.resolve_uri_for_path(&ld.file);
+            let start_line = ld.line.saturating_sub(1);
+            let start_col = ld.column.saturating_sub(1);
+            let file_text = self
+                .session
+                .fs
+                .get_text(&ld.file)
+                .or_else(|| std::fs::read_to_string(&ld.file).ok())
+                .unwrap_or_default();
+            let line_len = file_text
+                .lines()
+                .nth(start_line as usize)
+                .map_or(start_col + 1, |l| (l.len() as u32).max(start_col + 1));
+            let end_col = (start_col + 16).min(line_len).max(start_col + 1);
+            let sev_num = match ld.severity {
+                crate::lint::RuleSeverity::Error => 1,
+                crate::lint::RuleSeverity::Warn => 2,
+                crate::lint::RuleSeverity::Off => continue,
+            };
+            let lsp_diag = json!({
+                "range": {
+                    "start": { "line": start_line, "character": start_col },
+                    "end": { "line": start_line, "character": end_col }
+                },
+                "severity": sev_num,
+                "code": ld.rule,
+                "source": "ngrs-lint",
+                "message": ld.message
+            });
+            let list = by_uri.entry(uri).or_default();
+            if !list.contains(&lsp_diag) {
+                list.push(lsp_diag);
             }
         }
 
@@ -523,9 +771,8 @@ impl Default for AngularLanguageServer {
 
 /// Entry point for `ngrs lsp` — runs the JSON-RPC 2.0 Angular Language Server over stdio.
 pub fn run_lsp_stdio() -> i32 {
-    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let mut server = AngularLanguageServer::new();
     match server.run_stdio(&mut reader, &mut writer) {
@@ -535,4 +782,19 @@ pub fn run_lsp_stdio() -> i32 {
             1
         }
     }
+}
+
+fn canonical_request_id_key(id: &Value) -> String {
+    match id {
+        Value::Number(n) => format!("n:{n}"),
+        Value::String(s) => format!("s:{s}"),
+        other => other.to_string(),
+    }
+}
+
+fn is_latency_priority_request(msg: &Value) -> bool {
+    matches!(
+        msg.get("method").and_then(Value::as_str),
+        Some("textDocument/completion" | "textDocument/hover" | "textDocument/signatureHelp")
+    )
 }
