@@ -135,7 +135,8 @@ jobs:
           key: bench-ng-${{ runner.os }}-${{ hashFiles('benchmarks/package.json') }}
 
       - name: Install real Angular 21 dependencies in benchmarks/
-        run: npm install --prefix benchmarks --no-audit --no-fund
+        working-directory: benchmarks
+        run: npm install --no-audit --no-fund --legacy-peer-deps
 
       - name: Build host N-API binary
         run: node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
