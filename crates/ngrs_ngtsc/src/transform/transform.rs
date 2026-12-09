@@ -23,7 +23,7 @@ use tsrs_transformers::{ReferenceResolverRef, TransformOptions, tstransforms};
 
 use crate::imports::{
     DefaultImportTracker, ImportRewriter, LocalCompilationExtraImportsTracker, ReferenceEmitter,
-    ReferencedAliasDeclarations, get_default_import_declaration,
+    ReferencedAliasDeclarations, get_alias_import_declaration, get_default_import_declaration,
 };
 use crate::perf::{NOOP_PERF_RECORDER, PerfPhase, PerfRecorder};
 use crate::reflection::{Decorator, ReflectionHost};
@@ -112,7 +112,6 @@ struct IvyTransformationVisitor<'a, 'c, 'e> {
     used_default_imports: &'a RefCell<Vec<P<Node>>>,
     is_closure_compiler_enabled: bool,
     is_core: bool,
-    deferrable_imports: &'a FxHashSet<P<Node>>,
     ref_emitter: Option<&'a ReferenceEmitter<'e>>,
     enable_type_reification: bool,
     emit_context: P<EmitContext>,
@@ -218,7 +217,9 @@ impl Visitor for IvyTransformationVisitor<'_, '_, '_> {
             let used_imports = self.used_default_imports;
             let expr_opts = TranslatorOptions {
                 record_wrapped_node: Some(Box::new(move |wrapped| {
-                    if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                    if let Some(import_decl) = get_default_import_declaration(wrapped)
+                        .or_else(|| get_alias_import_declaration(wrapped))
+                    {
                         used_imports.borrow_mut().push(import_decl);
                     }
                 })),
@@ -274,7 +275,9 @@ impl Visitor for IvyTransformationVisitor<'_, '_, '_> {
             for stmt in &field.statements {
                 let stmt_opts = TranslatorOptions {
                     record_wrapped_node: Some(Box::new(move |wrapped| {
-                        if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                        if let Some(import_decl) = get_default_import_declaration(wrapped)
+                            .or_else(|| get_alias_import_declaration(wrapped))
+                        {
                             used_imports.borrow_mut().push(import_decl);
                         }
                     })),
@@ -335,12 +338,6 @@ impl Visitor for IvyTransformationVisitor<'_, '_, '_> {
     }
 
     fn visit_other_node(&mut self, node: P<Node>, _factory: &NodeFactory) -> P<Node> {
-        if is_import_declaration(node) {
-            let orig = self.emit_context.most_original(Some(node)).unwrap_or(node);
-            if self.deferrable_imports.contains(&node) || self.deferrable_imports.contains(&orig) {
-                return self.emit_context.new_not_emitted_statement(node);
-            }
-        }
         node
     }
 }
@@ -363,6 +360,48 @@ struct FileOverviewMeta {
 ///
 /// Mirrors `ivyTransformFactory` / `transformIvySourceFile` in
 /// `@angular/compiler-cli/src/ngtsc/transform/src/transform.ts`.
+fn filter_deferrable_imports_in_source_file(
+    sf: P<SourceFile>,
+    deferrable_imports: &FxHashSet<P<Node>>,
+    used_default_imports: &[P<Node>],
+    emit_context: P<EmitContext>,
+    factory: &NodeFactory,
+) -> P<SourceFile> {
+    if deferrable_imports.is_empty() {
+        return sf;
+    }
+    let mut tracker = DefaultImportTracker::new();
+    for &decl in used_default_imports {
+        tracker.record_used_import(decl);
+    }
+    let mut changed = false;
+    let mut kept_stmts = Vec::with_capacity(sf.statements().nodes().len());
+    for &stmt in sf.statements().nodes() {
+        if is_import_declaration(stmt) {
+            let orig = emit_context.most_original(Some(stmt)).unwrap_or(stmt);
+            if deferrable_imports.contains(&stmt) || deferrable_imports.contains(&orig) {
+                changed = true;
+                if let Some(filtered) = tracker.filter_used_import(stmt, emit_context) {
+                    kept_stmts.push(filtered);
+                }
+                continue;
+            }
+        }
+        kept_stmts.push(stmt);
+    }
+    if changed {
+        factory
+            .update_source_file(
+                sf.as_node(),
+                factory.new_node_list(kept_stmts),
+                sf.end_of_file_token,
+            )
+            .as_source_file_p()
+    } else {
+        sf
+    }
+}
+
 pub fn ivy_source_file_transformer(
     file: P<SourceFile>,
     compilation: &mut TraitCompiler<'_>,
@@ -442,7 +481,6 @@ fn transform_ivy_source_file_inner(
         used_default_imports: &used_default_imports,
         is_closure_compiler_enabled: options.is_closure_compiler_enabled,
         is_core: options.is_core,
-        deferrable_imports: &deferrable_imports,
         ref_emitter: options.ref_emitter,
         enable_type_reification: options.enable_type_reification,
         emit_context: ctx,
@@ -450,26 +488,7 @@ fn transform_ivy_source_file_inner(
     let mut sf = visit_with_emit_context(file.as_node(), &mut transformation_visitor, ctx)
         .as_source_file_p();
 
-    // Filter out any top-level `NotEmittedStatement` placeholders produced for elided deferrable imports.
-    if !deferrable_imports.is_empty() {
-        let orig_len = sf.statements().nodes().len();
-        let kept_stmts: Vec<P<Node>> = sf
-            .statements()
-            .nodes()
-            .iter()
-            .copied()
-            .filter(|&stmt| !tsrs_ast::is_not_emitted_statement(stmt))
-            .collect();
-        if kept_stmts.len() != orig_len {
-            sf = factory
-                .update_source_file(
-                    sf.as_node(),
-                    factory.new_node_list(kept_stmts),
-                    sf.end_of_file_token,
-                )
-                .as_source_file_p();
-        }
-    }
+
 
     // Translate `ConstantPool` statements.
     let downlevel_translated = options.target == ScriptTarget::ES5;
@@ -478,7 +497,9 @@ fn transform_ivy_source_file_inner(
         let used_ref = &used_default_imports;
         let const_opts = TranslatorOptions {
             record_wrapped_node: Some(Box::new(move |wrapped| {
-                if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                if let Some(import_decl) = get_default_import_declaration(wrapped)
+                    .or_else(|| get_alias_import_declaration(wrapped))
+                {
                     used_ref.borrow_mut().push(import_decl);
                 }
             })),
@@ -494,6 +515,14 @@ fn transform_ivy_source_file_inner(
             const_opts,
         ));
     }
+
+    sf = filter_deferrable_imports_in_source_file(
+        sf,
+        &deferrable_imports,
+        &used_default_imports.borrow(),
+        ctx,
+        &factory,
+    );
 
     if let Some(tracker) = options.default_import_tracker.as_deref_mut() {
         for decl in used_default_imports.into_inner() {
@@ -824,7 +853,6 @@ struct PreparedIvyTransformationVisitor<'a> {
     import_manager: &'a mut ImportManager,
     used_default_imports: &'a RefCell<Vec<P<Node>>>,
     is_closure_compiler_enabled: bool,
-    deferrable_imports: &'a FxHashSet<P<Node>>,
     emit_context: P<EmitContext>,
 }
 
@@ -915,7 +943,9 @@ impl Visitor for PreparedIvyTransformationVisitor<'_> {
             let used_imports = self.used_default_imports;
             let expr_opts = TranslatorOptions {
                 record_wrapped_node: Some(Box::new(move |wrapped| {
-                    if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                    if let Some(import_decl) = get_default_import_declaration(wrapped)
+                        .or_else(|| get_alias_import_declaration(wrapped))
+                    {
                         used_imports.borrow_mut().push(import_decl);
                     }
                 })),
@@ -957,7 +987,9 @@ impl Visitor for PreparedIvyTransformationVisitor<'_> {
             for stmt in &field.statements {
                 let stmt_opts = TranslatorOptions {
                     record_wrapped_node: Some(Box::new(move |wrapped| {
-                        if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                        if let Some(import_decl) = get_default_import_declaration(wrapped)
+                            .or_else(|| get_alias_import_declaration(wrapped))
+                        {
                             used_imports.borrow_mut().push(import_decl);
                         }
                     })),
@@ -1022,12 +1054,6 @@ impl Visitor for PreparedIvyTransformationVisitor<'_> {
     }
 
     fn visit_other_node(&mut self, node: P<Node>, _factory: &NodeFactory) -> P<Node> {
-        if is_import_declaration(node) {
-            let orig = self.emit_context.most_original(Some(node)).unwrap_or(node);
-            if self.deferrable_imports.contains(&node) || self.deferrable_imports.contains(&orig) {
-                return self.emit_context.new_not_emitted_statement(node);
-            }
-        }
         node
     }
 }
@@ -1084,31 +1110,10 @@ pub fn execute_prepared_ivy_source_file_transform(
         import_manager: &mut import_manager,
         used_default_imports: &used_default_imports,
         is_closure_compiler_enabled,
-        deferrable_imports: &deferrable_imports,
         emit_context: ctx,
     };
     let mut sf = visit_with_emit_context(pre_signal_sf.as_node(), &mut transformation_visitor, ctx)
         .as_source_file_p();
-
-    if !deferrable_imports.is_empty() {
-        let orig_len = sf.statements().nodes().len();
-        let kept_stmts: Vec<P<Node>> = sf
-            .statements()
-            .nodes()
-            .iter()
-            .copied()
-            .filter(|&stmt| !tsrs_ast::is_not_emitted_statement(stmt))
-            .collect();
-        if kept_stmts.len() != orig_len {
-            sf = factory
-                .update_source_file(
-                    sf.as_node(),
-                    factory.new_node_list(kept_stmts),
-                    sf.end_of_file_token,
-                )
-                .as_source_file_p();
-        }
-    }
 
     let downlevel_translated = target == ScriptTarget::ES5;
     let mut constants = Vec::with_capacity(constant_pool.statements.len());
@@ -1116,7 +1121,9 @@ pub fn execute_prepared_ivy_source_file_transform(
         let used_ref = &used_default_imports;
         let const_opts = TranslatorOptions {
             record_wrapped_node: Some(Box::new(move |wrapped| {
-                if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                if let Some(import_decl) = get_default_import_declaration(wrapped)
+                    .or_else(|| get_alias_import_declaration(wrapped))
+                {
                     used_ref.borrow_mut().push(import_decl);
                 }
             })),
@@ -1132,6 +1139,14 @@ pub fn execute_prepared_ivy_source_file_transform(
             const_opts,
         ));
     }
+
+    sf = filter_deferrable_imports_in_source_file(
+        sf,
+        &deferrable_imports,
+        &used_default_imports.borrow(),
+        ctx,
+        &factory,
+    );
 
     for module_name in &extra_side_effect_imports {
         import_manager.add_side_effect_import(sf, module_name);
@@ -1541,7 +1556,9 @@ impl Visitor for PostLowerIvySpliceVisitor<'_> {
             let wrapped_idents = self.wrapped_ident_names;
             let expr_opts = TranslatorOptions {
                 record_wrapped_node: Some(Box::new(move |wrapped| {
-                    if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                    if let Some(import_decl) = get_default_import_declaration(wrapped)
+                        .or_else(|| get_alias_import_declaration(wrapped))
+                    {
                         used_imports.borrow_mut().push(import_decl);
                     }
                     if let Some(wn) =
@@ -1581,7 +1598,9 @@ impl Visitor for PostLowerIvySpliceVisitor<'_> {
             for stmt in &field.statements {
                 let stmt_opts = TranslatorOptions {
                     record_wrapped_node: Some(Box::new(move |wrapped| {
-                        if let Some(import_decl) = get_default_import_declaration(wrapped) {
+                        if let Some(import_decl) = get_default_import_declaration(wrapped)
+                            .or_else(|| get_alias_import_declaration(wrapped))
+                        {
                             used_imports.borrow_mut().push(import_decl);
                         }
                         if let Some(wn) =

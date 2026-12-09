@@ -8,7 +8,19 @@ import path from 'node:path';
  * (`angular-app-manifest` and `angular-app-engine-manifest`) to the emitted `.mjs`
  * manifest files in `dist/<project>/server/`.
  */
-export function createAngularSsrManifestPlugin() {
+export function createAngularSsrManifestPlugin(options = {}) {
+  const norm = (p) => {
+    if (!p) return null;
+    try {
+      return fs.realpathSync(p).replace(/\\/g, '/');
+    } catch {
+      return path.resolve(p).replace(/\\/g, '/');
+    }
+  };
+  const normServerEntry = norm(options.serverEntry);
+  const normMainServerEntry = norm(options.mainServerEntry);
+  const hasAngularSsr = Boolean(options.hasAngularSsr);
+
   return {
     name: 'ngrs:angular-ssr-manifests',
     resolveId(id) {
@@ -17,6 +29,37 @@ export function createAngularSsrManifestPlugin() {
       }
       if (id === 'angular-app-engine-manifest' || id === './angular-app-engine-manifest.mjs') {
         return { id: './angular-app-engine-manifest.mjs', external: true };
+      }
+      return null;
+    },
+    transform(code, id) {
+      if (!hasAngularSsr) return null;
+      const cleanId = norm(id.split('?')[0]);
+      if (
+        normServerEntry &&
+        cleanId === normServerEntry &&
+        !code.includes('ɵsetAngularAppEngineManifest')
+      ) {
+        return {
+          code:
+            `import { ɵsetAngularAppEngineManifest as __ngrsSetEngineManifest } from '@angular/ssr';\n` +
+            `import __ngrsEngineManifest from './angular-app-engine-manifest.mjs';\n` +
+            `__ngrsSetEngineManifest(__ngrsEngineManifest);\n` +
+            code,
+          map: null,
+        };
+      }
+      if (
+        normMainServerEntry &&
+        cleanId === normMainServerEntry &&
+        !code.includes('ɵgetOrCreateAngularServerApp')
+      ) {
+        return {
+          code:
+            code +
+            `\nexport { ɵsetAngularAppManifest, ɵgetOrCreateAngularServerApp, ɵdestroyAngularServerApp, ɵextractRoutesAndCreateRouteTree } from '@angular/ssr';\n`,
+          map: null,
+        };
       }
       return null;
     },
@@ -87,7 +130,8 @@ export async function emitAngularSsrManifests({
     ? bootstrapChunkFile
     : `./${bootstrapChunkFile}`;
 
-  const appManifestCode = `export default {
+  const appManifestCode = `import * as __ngrsBootstrap from ${JSON.stringify(cleanBootstrap)};
+const manifest = {
   bootstrap: () => import(${JSON.stringify(cleanBootstrap)}).then((m) => m.default ?? m),
   inlineCriticalCss: ${Boolean(inlineCriticalCss)},
   baseHref: ${JSON.stringify(normalizedBase)},
@@ -98,6 +142,11 @@ export async function emitAngularSsrManifests({
 ${assetEntries.join(',\n')}
   },
 };
+__ngrsBootstrap.ɵsetAngularAppManifest?.(manifest);
+export const ɵgetOrCreateAngularServerApp = __ngrsBootstrap.ɵgetOrCreateAngularServerApp;
+export const ɵdestroyAngularServerApp = __ngrsBootstrap.ɵdestroyAngularServerApp;
+export const ɵextractRoutesAndCreateRouteTree = __ngrsBootstrap.ɵextractRoutesAndCreateRouteTree;
+export default manifest;
 `;
 
   const cleanBasePath =

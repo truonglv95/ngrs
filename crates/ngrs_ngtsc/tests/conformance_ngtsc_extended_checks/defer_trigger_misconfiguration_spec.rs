@@ -270,3 +270,20 @@ fn should_emit_when_prefetch_when_is_configured_without_a_main_trigger() {
         ng_error_code(ErrorCode::DeferTriggerMisconfiguration)
     );
 }
+
+#[test]
+fn should_emit_when_prefetch_when_matches_main_when_expression() {
+    let diags = get_diags("@defer (when cond; prefetch when cond) { <div></div> }");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].category, NgDiagnosticCategory::Warning);
+    assert_eq!(
+        diags[0].code,
+        ng_error_code(ErrorCode::DeferTriggerMisconfiguration)
+    );
+}
+
+#[test]
+fn should_not_emit_when_prefetch_when_differs_from_main_when_expression() {
+    let diags = get_diags("@defer (when cond; prefetch when preCond) { <div></div> }");
+    assert_eq!(diags.len(), 0);
+}

@@ -245,9 +245,9 @@ fn create_host_directives(host_directives: &[R3HostDirectiveMetadata]) -> o::Lit
         .iter()
         .map(|current| {
             let dir_expr = if current.is_forward_reference {
-                generate_forward_ref(current.directive.r#type.clone())
+                generate_forward_ref(current.directive.value.clone())
             } else {
-                current.directive.r#type.clone()
+                current.directive.value.clone()
             };
             let mut keys = vec![("directive".to_string(), dir_expr, false)];
 

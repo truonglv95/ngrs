@@ -2988,6 +2988,7 @@ export function angularCompilerPlugin(options = {}) {
       return [];
     }
     tsEvent.kind = 'reload';
+    activeHmrUpdates.clear();
     await options.onDevServerUpdate?.(tsEvent, prepared);
 
     if (tsEvent.hasErrors) {

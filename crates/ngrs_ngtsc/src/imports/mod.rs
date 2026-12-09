@@ -29,7 +29,8 @@ pub use core_symbols::{
     CORE_MODULE, CORE_SUPPORTED_SYMBOLS, lookup_core_symbol, try_validate_and_rewrite_core_symbol,
 };
 pub use default::{
-    DefaultImportTracker, attach_default_import_declaration, get_default_import_declaration,
+    DefaultImportTracker, attach_alias_import_declaration, attach_default_import_declaration,
+    get_alias_import_declaration, get_default_import_declaration,
 };
 pub use deferred_symbol_tracker::DeferredSymbolTracker;
 pub use emitter::{
@@ -1017,5 +1018,63 @@ export class MyCmp {}
             .filter(|&n| is_import_declaration(n))
             .collect();
         assert_eq!(last_imports.len(), 5);
+    }
+
+    #[test]
+    fn import_manager_ignores_non_binding_property_names_and_avoids_colliding_aliases() {
+        let parse_and_add_input = |src: &str| {
+            let sf = parse_ts("/test.ts", src);
+            let mut manager = ImportManager::new(ImportManagerConfig::default());
+            let expr = manager.add_named_import(sf, "@angular/core", "input");
+            let transformed = manager.transform_ts_file(sf, &[]);
+            let printed = print_sf(transformed);
+            (expr, printed)
+        };
+
+        // Non-binding positions must NOT force `input as input_1`
+        for src in [
+            "const x = { input: 1 }; x.input;",
+            "const { input: a } = x;",
+            "enum E { input = 1 }",
+            "import { input as a } from './x';",
+            "export { a as input };",
+            "export { input } from './x';",
+            "type T = [input: string];",
+            "input: for (;;) { break input; }",
+        ] {
+            let (expr, printed) = parse_and_add_input(src);
+            assert_eq!(print_expr_or_type(expr), "input", "src={src}");
+            assert!(
+                printed.contains("import { input } from '@angular/core';")
+                    || printed.contains("import { input } from \"@angular/core\";"),
+                "src={src}\nprinted:\n{printed}"
+            );
+        }
+
+        // Binding positions MUST force `input as input_1`
+        for src in [
+            "const x = { input };",
+            "const x = { [input]: 1 };",
+            "input.foo;",
+            "const { input } = x;",
+            "export { input };",
+        ] {
+            let (expr, printed) = parse_and_add_input(src);
+            assert_eq!(print_expr_or_type(expr), "input_1", "src={src}");
+            assert!(
+                printed.contains("import { input as input_1 } from '@angular/core';")
+                    || printed.contains("import { input as input_1 } from \"@angular/core\";"),
+                "src={src}\nprinted:\n{printed}"
+            );
+        }
+
+        // Alias generation must still skip names already used as property names (`input_1` -> `input_2`)
+        let (expr, printed) = parse_and_add_input("const input = 1; const x = { input_1: 2 };");
+        assert_eq!(print_expr_or_type(expr), "input_2");
+        assert!(
+            printed.contains("import { input as input_2 } from '@angular/core';")
+                || printed.contains("import { input as input_2 } from \"@angular/core\";"),
+            "printed:\n{printed}"
+        );
     }
 }

@@ -2302,12 +2302,20 @@ export async function setupAngularBunTestEnv(options = {}) {
 
   // 4. Fast rebind on 2nd+ `--isolate` contexts when TestBed was already initialized in this worker!
   if (cachedWorkerTestBed && !options.providersFile) {
-    const { testBed, coreTesting } = cachedWorkerTestBed;
+    const { testBed, coreTesting, ngCore } = cachedWorkerTestBed;
     try {
       testBed.resetTestingModule();
     } catch {}
+    const beforeAllFn = globalThis.beforeAll || bunTest?.beforeAll;
     const beforeEachFn = globalThis.beforeEach || bunTest?.beforeEach;
     const afterEachFn = globalThis.afterEach || bunTest?.afterEach;
+    if (typeof beforeAllFn === 'function' && typeof ngCore?.ɵflushModuleScopingQueueAsMuchAsPossible === 'function') {
+      beforeAllFn(() => {
+        try {
+          ngCore.ɵflushModuleScopingQueueAsMuchAsPossible();
+        } catch {}
+      });
+    }
     if (typeof coreTesting.ɵgetCleanupHook === 'function') {
       if (typeof beforeEachFn === 'function') beforeEachFn(coreTesting.ɵgetCleanupHook(false));
       if (typeof afterEachFn === 'function') afterEachFn(coreTesting.ɵgetCleanupHook(true));
@@ -2363,8 +2371,17 @@ export async function setupAngularBunTestEnv(options = {}) {
       pbTesting.platformBrowserTesting || pbTesting.platformBrowserDynamicTesting;
 
     if (testBed && TestingModule && platformTesting) {
+      const beforeAllFn = globalThis.beforeAll || bunTest?.beforeAll;
       const beforeEachFn = globalThis.beforeEach || bunTest?.beforeEach;
       const afterEachFn = globalThis.afterEach || bunTest?.afterEach;
+
+      if (typeof beforeAllFn === 'function' && typeof ngCore?.ɵflushModuleScopingQueueAsMuchAsPossible === 'function') {
+        beforeAllFn(() => {
+          try {
+            ngCore.ɵflushModuleScopingQueueAsMuchAsPossible();
+          } catch {}
+        });
+      }
 
       if (typeof coreTesting.ɵgetCleanupHook === 'function') {
         if (typeof beforeEachFn === 'function') beforeEachFn(coreTesting.ɵgetCleanupHook(false));
@@ -2462,7 +2479,7 @@ export async function setupAngularBunTestEnv(options = {}) {
 
       // Install Turbo TestBed runtime optimizer (reflection cache, graph memoization, TView reuse)
       installTurboTestBed({ ngCore, coreTesting });
-      cachedWorkerTestBed = { testBed, coreTesting };
+      cachedWorkerTestBed = { testBed, coreTesting, ngCore };
 
       // Cooperative re-init if user setup files call `TestBed.initTestEnvironment(...)` again.
       // Only attach `NgrsRendererModule` (never force `provideZoneChangeDetection()` so user

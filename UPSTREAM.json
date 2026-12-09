@@ -5,9 +5,9 @@
       "localPath": "_submodules/angular",
       "remote": "https://github.com/angular/angular.git",
       "branch": "main",
-      "commit": "3492295b9a75878e4221e7588df2dd5635402df9",
-      "commitDate": "2026-11-23 12:31:12 +0100",
-      "commitSubject": "fix(compiler-cli): handle typeof when analyzing imports in preprocessor",
+      "commit": "0af5e2a2b8b56d7a63557985bb77873e7f95f3f9",
+      "commitDate": "2026-12-08 15:16:38 -0800",
+      "commitSubject": "fix(core): avoid leaking TracingSnapshot on no-op notify and ApplicationRef destroy",
       "trackedPaths": [
         "packages/compiler",
         "packages/compiler-cli"
@@ -23,8 +23,8 @@
       "localPath": "_submodules/angular-cli",
       "remote": "https://github.com/angular/angular-cli.git",
       "branch": "main",
-      "commit": "8535d7ad4f42422e88a9b1de504d1443ddfeaa37",
-      "commitDate": "2026-11-24 13:20:47 +0100",
+      "commit": "ad095f3b7a66ce28c21086f4eeb6b6a7b677c9cd",
+      "commitDate": "2026-12-08 12:49:08 -0800",
       "commitSubject": "build: update cross-repo angular dependencies",
       "trackedPaths": [
         "packages/angular/build",

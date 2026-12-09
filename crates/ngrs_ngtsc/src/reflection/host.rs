@@ -276,6 +276,8 @@ pub enum TypeValueReference {
         value_declaration: Option<DeclarationNode>,
         /// `true` in local compilation when runtime value existence could not be verified.
         value_unverified: bool,
+        /// Author import binding (`ImportSpecifier | NamespaceImport`) to reuse in generated code.
+        reusable_import: Option<P<Node>>,
     },
     /// No runtime value reference could be synthesized for the type annotation.
     Unresolved {

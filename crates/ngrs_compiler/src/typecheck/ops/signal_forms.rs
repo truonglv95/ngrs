@@ -131,67 +131,61 @@ impl TcbNativeFieldOp {
             tcb,
         );
 
-        let raw_expected_type = self.get_expected_type_from_dom_node();
+        let (expected_str, check_signal) = self.get_expected_type_from_dom_node();
         let span = field_binding
             .value_span
             .as_ref()
             .unwrap_or(&field_binding.source_span);
 
-        match raw_expected_type {
-            None => {
-                let signal = extract_field_value_signal(&field_binding.value.ast, tcb, self.scope);
-                let id = TcbExpr::new(tcb.allocate_id());
-                let union_type = TcbExpr::new(
-                    "{ (): string; set: (v: string) => void; } | { (): number | null; set: (v: number | null) => void; }",
-                );
-                let assignment = TcbExpr::new(format!("{} = {}", id.print(), signal.print()))
-                    .with_parse_span_info(span);
-                self.scope
-                    .add_statement(tcb, declare_variable(&id, union_type));
-                self.scope.add_statement(tcb, assignment);
-            }
-            Some(expected_str) => {
-                let expected_type = TcbExpr::new(expected_str);
-                let value = extract_field_value(&field_binding.value.ast, tcb, self.scope);
-                let id = TcbExpr::new(tcb.allocate_id());
-                let assignment = TcbExpr::new(format!("{} = {}", id.print(), value.print()))
-                    .with_parse_span_info(span);
-                self.scope
-                    .add_statement(tcb, declare_variable(&id, expected_type));
-                self.scope.add_statement(tcb, assignment);
-            }
-        }
+        let expr = if check_signal {
+            extract_field_value_signal(&field_binding.value.ast, tcb, self.scope)
+        } else {
+            extract_field_value(&field_binding.value.ast, tcb, self.scope)
+        };
+        let expected_type = TcbExpr::new(expected_str);
+        let id = TcbExpr::new(tcb.allocate_id());
+        let assignment =
+            TcbExpr::new(format!("{} = {}", id.print(), expr.print())).with_parse_span_info(span);
+        self.scope
+            .add_statement(tcb, declare_variable(&id, expected_type));
+        self.scope.add_statement(tcb, assignment);
     }
 
-    fn get_expected_type_from_dom_node(&self) -> Option<&'static str> {
-        if self.node.name == "textarea" || self.node.name == "select" {
-            return Some("string");
+    fn get_expected_type_from_dom_node(&self) -> (&'static str, bool) {
+        if self.node.name == "textarea" {
+            return ("string", false);
+        }
+        if self.node.name == "select" {
+            return ("(() => string) | (() => number | null)", true);
         }
         if self.node.name != "input" {
-            return Some("never");
+            return ("never", false);
         }
 
         match self.input_type.as_deref() {
-            Some("checkbox") => return Some("boolean"),
-            Some("radio") => return Some("string"),
+            Some("checkbox") => return ("boolean", false),
+            Some("radio") => return ("string", false),
             Some("number" | "range" | "datetime-local") => {
-                return Some("string | number | null");
+                return ("string | number | null", false);
             }
             Some("date" | "month" | "time" | "week") => {
-                return Some("string | number | Date | null");
+                return ("string | number | Date | null", false);
             }
             _ => {}
         }
 
         if self.has_dynamic_type {
-            return Some("string | number | boolean | Date | null");
+            return ("string | number | boolean | Date | null", false);
         }
 
         if matches!(self.input_type.as_deref(), Some("text") | None) {
-            return None;
+            return (
+                "{ (): string; set: (v: string) => void; } | { (): number | null; set: (v: number | null) => void; }",
+                true,
+            );
         }
 
-        Some("string")
+        ("string", false)
     }
 }
 

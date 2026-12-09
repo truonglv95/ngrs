@@ -1214,6 +1214,7 @@ struct TemplateBinder<'a> {
     eager_pipes: &'a mut IndexSet<String>,
     defer_blocks: &'a mut Vec<(DeferredBlock, ScopeId)>,
     pipes: &'a mut BucketMap<ExprSpanKey, BindingPipe, Vec<DeferredBlock>>,
+    arrow_param_scopes: Vec<Vec<String>>,
 }
 
 impl<'a> TemplateBinder<'a> {
@@ -1246,6 +1247,7 @@ impl<'a> TemplateBinder<'a> {
             eager_pipes,
             defer_blocks,
             pipes,
+            arrow_param_scopes: Vec::new(),
         };
         binder.ingest(input);
     }
@@ -1373,7 +1375,13 @@ impl<'a> TemplateBinder<'a> {
                     }
                     self.set_nesting(scoped, self.level);
                 }
-                ScopedNode::HostElement(_) => {
+                ScopedNode::HostElement(h) => {
+                    for binding in &h.bindings {
+                        self.visit_bound_attribute(binding);
+                    }
+                    for listener in &h.listeners {
+                        self.visit_bound_event(listener);
+                    }
                     self.set_nesting(scoped, 0);
                 }
             },
@@ -1602,13 +1610,26 @@ impl TemplateBinder<'_> {
             eager_pipes: self.eager_pipes,
             defer_blocks: self.defer_blocks,
             pipes: self.pipes,
+            arrow_param_scopes: Vec::new(),
         };
         let root_copy = child_binder.root_node.clone().unwrap();
         child_binder.ingest(ScopeInput::Scoped(&root_copy));
     }
+    fn is_arrow_param(&self, name: &str) -> bool {
+        self.arrow_param_scopes
+            .iter()
+            .rev()
+            .any(|params| params.iter().any(|p| p == name))
+    }
 }
 
 impl RecursiveAstVisitor for TemplateBinder<'_> {
+    fn visit_arrow_function(&mut self, ast: &crate::expression_parser::ast::ArrowFunction) {
+        let params: Vec<String> = ast.parameters.iter().map(|p| p.name.clone()).collect();
+        self.arrow_param_scopes.push(params);
+        self.visit(&ast.body);
+        self.arrow_param_scopes.pop();
+    }
     fn visit_pipe(&mut self, ast: &BindingPipe) {
         if !self.used_pipes.contains(&ast.name) {
             self.used_pipes.insert(ast.name.clone());
@@ -1630,6 +1651,7 @@ impl RecursiveAstVisitor for TemplateBinder<'_> {
 
     fn visit_property_read(&mut self, ast: &PropertyRead) {
         if matches!(*ast.receiver, AST::ImplicitReceiver(_))
+            && !self.is_arrow_param(&ast.name)
             && let Some(target) = self.arena.lookup(self.scope_id, &ast.name)
         {
             let full_ast = AST::PropertyRead(ast.clone());
@@ -1641,6 +1663,7 @@ impl RecursiveAstVisitor for TemplateBinder<'_> {
 
     fn visit_safe_property_read(&mut self, ast: &SafePropertyRead) {
         if matches!(*ast.receiver, AST::ImplicitReceiver(_))
+            && !self.is_arrow_param(&ast.name)
             && let Some(target) = self.arena.lookup(self.scope_id, &ast.name)
         {
             let full_ast = AST::SafePropertyRead(ast.clone());
@@ -2508,6 +2531,32 @@ mod tests {
         assert_eq!(
             bound_host.get_nesting_level(&ScopedNode::HostElement(host_el)),
             0
+        );
+    }
+
+    #[test]
+    fn t2_binder_arrow_function_parameter_shadows_outer_let_and_for_variables() {
+        let nodes = parse_template_nodes(
+            "@let outerLet = 10; @for (item of items; track (outerLet) => outerLet.id) { {{ ((item) => item.name)(x) }} }",
+        );
+
+        let binder = R3TargetBinder::<SimpleDirectiveMeta>::new(None, None);
+        let bound = binder.bind(Target::from_template(nodes.clone()));
+
+        // Inside `(outerLet) => outerLet.id`, `outerLet` must NOT bind to `@let outerLet`
+        let crate::render3::r3_ast::Node::ForLoopBlock(for_block) = &nodes[1] else {
+            panic!("expected ForLoopBlock");
+        };
+        let track_ast = &for_block.track_by.as_ref().unwrap().ast;
+        let AST::ArrowFunction(track_arrow) = track_ast else {
+            panic!("expected ArrowFunction in track_by");
+        };
+        let AST::PropertyRead(outer_access) = track_arrow.body.as_ref() else {
+            panic!("expected PropertyRead in arrow body");
+        };
+        assert!(
+            bound.get_expression_target(&outer_access.receiver).is_none(),
+            "arrow param `outerLet` must shadow outer @let declaration"
         );
     }
 }

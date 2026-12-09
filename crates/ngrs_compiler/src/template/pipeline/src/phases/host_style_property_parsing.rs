@@ -9,8 +9,6 @@ use super::super::compilation::CompilationJob;
 
 const STYLE_DOT: &str = "style.";
 const CLASS_DOT: &str = "class.";
-const STYLE_BANG: &str = "style!";
-const CLASS_BANG: &str = "class!";
 const BANG_IMPORTANT: &str = "!important";
 
 /// Parses host style and class property bindings (`style.foo`, `style.foo.px`, `class.bar`, etc.)
@@ -25,10 +23,6 @@ pub fn parse_host_style_properties(job: &mut (impl CompilationJob + ?Sized)) {
             return;
         }
 
-        if let Some(stripped) = binding.name.strip_suffix(BANG_IMPORTANT) {
-            binding.name = stripped.to_string();
-        }
-
         if let Some(after_style) = binding.name.strip_prefix(STYLE_DOT) {
             binding.binding_kind = ir::BindingKind::StyleProperty;
             let normalized = if !is_css_custom_property(after_style) {
@@ -41,13 +35,7 @@ pub fn parse_host_style_properties(job: &mut (impl CompilationJob + ?Sized)) {
             let (property, suffix) = parse_property(&normalized);
             binding.name = property;
             binding.unit = suffix;
-        } else if binding.name.starts_with(STYLE_BANG) {
-            binding.binding_kind = ir::BindingKind::StyleProperty;
-            binding.name = "style".to_string();
         } else if let Some(after_class) = binding.name.strip_prefix(CLASS_DOT) {
-            binding.binding_kind = ir::BindingKind::ClassName;
-            binding.name = strip_important(after_class);
-        } else if let Some(after_class) = binding.name.strip_prefix(CLASS_BANG) {
             binding.binding_kind = ir::BindingKind::ClassName;
             binding.name = strip_important(after_class);
         }
@@ -76,8 +64,7 @@ fn hyphenate(value: &str) -> String {
 
 fn strip_important(name: &str) -> String {
     match name.find(BANG_IMPORTANT) {
-        Some(idx) if idx > 0 => name[..idx].to_string(),
-        Some(_) => String::new(),
+        Some(idx) => name[..idx].to_string(),
         None => name.to_string(),
     }
 }

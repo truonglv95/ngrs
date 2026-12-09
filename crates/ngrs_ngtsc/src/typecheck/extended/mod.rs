@@ -126,7 +126,7 @@ mod tests {
                         <li *ngFor="items">item</li>
                         <div [attr.width.px]="10">suffix</div>
                         <span>{{ countSig }}</span>
-                        <button (click)="onSave">Save</button>
+                        <button (click)="() => onSave()">Save</button>
                         @let unusedLet = 42;
                         <section [ngSkipHydration]="true">hyd</section>
                         @defer (on immediate; prefetch on timer(100ms)) {

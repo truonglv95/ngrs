@@ -71,7 +71,7 @@ fn ng_compiler_surfaces_template_type_errors_and_extended_diagnostics_end_to_end
             r#"
             <app-counter-badge [count]="wrongType" />
             <p>{{ titleSig }}</p>
-            <button (click)="save">Save</button>
+            <button (click)="() => save()">Save</button>
             @let unusedLocal = 99;
             @defer (on timer(100ms); prefetch on timer(250ms)) {
                 <div [style.padding]="16">Deferred body</div>
@@ -134,7 +134,7 @@ fn ng_compiler_surfaces_template_type_errors_and_extended_diagnostics_end_to_end
         .find(|d| d.code == ng_error_code(ErrorCode::UninvokedFunctionInEventBinding))
         .expect("Expected NG8111 UninvokedFunctionInEventBinding");
     assert_eq!(evt_diag.category, NgDiagnosticCategory::Error);
-    assert!(evt_diag.flatten_message().contains("save()"));
+    assert!(evt_diag.flatten_message().contains("Arrow function will not be invoked"));
 
     // 4. NG8112 (`UnusedLetDeclaration`), NG8021 (`DeferTriggerMisconfiguration`), NG8119 (`NumericCssPropertyRequiresUnit`)
     assert!(codes.contains(&ng_error_code(ErrorCode::UnusedLetDeclaration)));

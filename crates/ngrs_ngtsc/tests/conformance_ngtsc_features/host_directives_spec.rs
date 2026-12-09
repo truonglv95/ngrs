@@ -457,7 +457,8 @@ fn should_generate_a_host_directives_definition_referring_to_external_directives
 
     assert!(
         js_contents.contains(r#"import * as i1 from "external";"#)
-            || js_contents.contains(r#"import { ExternalDir } from "external";"#),
+            || js_contents.contains(r#"import { ExternalDir } from "external";"#)
+            || js_contents.contains(r#"import { ExternalDir } from 'external';"#),
         "js:\n{js_contents}"
     );
     assert!(
@@ -524,7 +525,8 @@ fn should_reference_host_directives_by_their_external_name() {
 
     assert!(
         js_contents.contains(r#"import * as i1 from "external";"#)
-            || js_contents.contains(r#"import { ExternalDir } from "external";"#),
+            || js_contents.contains(r#"import { ExternalDir } from "external";"#)
+            || js_contents.contains(r#"import { ExternalDir } from 'external';"#),
         "js:\n{js_contents}"
     );
     assert!(

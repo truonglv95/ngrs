@@ -1052,6 +1052,33 @@ fn should_emit_type_declarations_when_using_an_input_decorator_with_a_transform_
 }
 
 #[test]
+fn should_emit_type_declarations_when_using_an_input_decorator_with_a_namespace_imported_transform_function(
+) {
+    let env = setup_env();
+    env.write(
+        "test.ts",
+        r"
+        import * as core from '@angular/core';
+
+        @core.Component({template: '', selector: 'comp'})
+        export class Comp {
+          @core.Input({ transform: core.booleanAttribute }) decoratedInput!: boolean;
+        }
+        ",
+    );
+
+    env.drive_main();
+    let dts_content = env.get_contents("test.d.ts");
+
+    assert!(
+        dts_content
+            .contains("static ngAcceptInputType_decoratedInput: Parameters<typeof ")
+            && dts_content.contains(".booleanAttribute>[0];"),
+        "dts:\n{dts_content}"
+    );
+}
+
+#[test]
 fn should_emit_type_declarations_when_using_an_input_decorator_with_an_inline_transform_function() {
     let env = setup_env();
     env.write(

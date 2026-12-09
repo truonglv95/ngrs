@@ -58,6 +58,8 @@ pub struct ReferenceInner {
     pub best_guess_owning_module: Option<OwningModule>,
     /// Identifiers in various source files known to refer to `node`.
     identifiers: Vec<P<Node>>,
+    /// Module-scoped `ns.Foo` property access expressions known to refer to `node`.
+    expressions: Vec<P<Node>>,
     /// Indicates that the [`Reference`] was created synthetically rather than via natural value resolution.
     pub synthetic: bool,
     /// Optional alias expression attached to this [`Reference`].
@@ -172,6 +174,7 @@ impl<T: ReferenceNode> Reference<T> {
             inner: std::sync::Arc::new(ReferenceInner {
                 best_guess_owning_module: effective_owning,
                 identifiers,
+                expressions: Vec::new(),
                 synthetic: false,
                 alias: None,
                 is_ambient,
@@ -212,6 +215,12 @@ impl<T: ReferenceNode> Reference<T> {
         &self.identifiers
     }
 
+    /// Returns all recorded module-scoped `ns.Foo` expressions associated with this [`Reference`].
+    #[inline]
+    pub fn expressions(&self) -> &[P<Node>] {
+        &self.expressions
+    }
+
     /// Records a TypeScript `Identifier` node by which it is valid to refer to `node`.
     pub fn add_identifier(&mut self, identifier: P<Node>) {
         debug_assert!(
@@ -228,6 +237,23 @@ impl<T: ReferenceNode> Reference<T> {
             .iter()
             .copied()
             .find(|&id| get_source_file(id) == Some(context))
+    }
+
+    /// Records a module-scoped `ns.Foo` property access on a namespace import by which it is
+    /// valid to refer to `node` within its source file.
+    pub fn add_expression(&mut self, expr: P<Node>) {
+        self.expressions.push(expr);
+    }
+
+    /// Gets either a local `Identifier` or a recorded namespace property access expression within
+    /// this [`Reference`] that can be used to refer to it in `context`, if any.
+    pub fn get_expression_in(&self, context: P<SourceFile>) -> Option<P<Node>> {
+        self.get_identity_in(context).or_else(|| {
+            self.expressions
+                .iter()
+                .copied()
+                .find(|&expr| get_source_file(expr) == Some(context))
+        })
     }
 
     /// Finds an `Identifier` for this [`Reference`] whose source span lies within `expr`.
@@ -278,6 +304,7 @@ impl<T: ReferenceNode> Reference<T> {
         let inner = std::sync::Arc::make_mut(&mut cloned.inner);
         inner.synthetic = false;
         inner.identifiers.clear();
+        inner.expressions.clear();
         cloned
     }
 

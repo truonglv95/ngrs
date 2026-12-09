@@ -1411,3 +1411,41 @@ fn should_generate_an_hmr_initializer_and_update_function_for_a_class_with_node_
         "{hmr_contents}"
     );
 }
+
+#[test]
+fn should_capture_the_imports_that_constructor_dependencies_are_referred_to_through() {
+    let env = setup();
+    enable_hmr(&env, json!({"supportTestBed": false}), None);
+    env.write("dep.ts", "export class Dep {}");
+    env.write(
+        "test.ts",
+        r"
+          import {Component} from '@angular/core';
+          import {Dep, Dep as Aliased} from './dep';
+          import * as deps from './dep';
+
+          @Component({template: ''})
+          export class Cmp {
+            constructor(dep: Dep, aliased: Aliased, member: deps.Dep) {}
+          }
+        ",
+    );
+
+    env.drive_main();
+
+    let js_contents = env.get_contents("test.js");
+    let hmr_contents = env.drive_hmr("test.ts", "Cmp").expect("hmr update module");
+
+    assert!(
+        js_contents.contains(
+            "ɵɵreplaceMetadata(Cmp, m.default, [i0], [Dep, Aliased, deps], import.meta, id)"
+        ),
+        "js:\n{js_contents}"
+    );
+    assert!(
+        hmr_contents.contains(
+            "export default function Cmp_UpdateMetadata(Cmp, ɵɵnamespaces, Dep, Aliased, deps) {"
+        ),
+        "hmr:\n{hmr_contents}"
+    );
+}

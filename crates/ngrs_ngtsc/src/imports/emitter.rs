@@ -502,9 +502,9 @@ impl ReferenceEmitStrategy for LocalIdentifierStrategy {
             )));
         }
 
-        let identifier = ref_.get_identity_in(context)?;
+        let local_expr = ref_.get_expression_in(context)?;
         Some(ReferenceEmitResult::Emitted(EmittedReference::new(
-            Expression::WrappedNode(WrappedNodeExpr::new(identifier)),
+            Expression::WrappedNode(WrappedNodeExpr::new(local_expr)),
             ImportedFile::None,
         )))
     }

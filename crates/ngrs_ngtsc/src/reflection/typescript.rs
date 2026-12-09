@@ -779,6 +779,12 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                                 imported_name: exported_name.to_owned(),
                                 nested_path: None,
                                 value_unverified: false,
+                                reusable_import: (!self.is_local_compilation
+                                    && !matches!(
+                                        es.name().text(),
+                                        "__ngFactoryType__" | "__ngConditionalFactory__"
+                                    ))
+                                .then_some(binding),
                             });
                         }
                     }
@@ -828,6 +834,12 @@ impl<'a, B: ReflectionBackend> TypeScriptReflectionHost<'a, B> {
                                 imported_name: right.text().to_owned(),
                                 nested_path: None,
                                 value_unverified: false,
+                                reusable_import: (!self.is_local_compilation
+                                    && !matches!(
+                                        left.text(),
+                                        "__ngFactoryType__" | "__ngConditionalFactory__"
+                                    ))
+                                .then_some(binding),
                             });
                         }
                     }

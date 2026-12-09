@@ -953,7 +953,10 @@ mod imports {
             ),
             "cleaned:\n{cleaned}"
         );
-        assert!(!js_contents.contains("import { Cmp }"), "js:\n{js_contents}");
+        // `TestCmp` also injects `Cmp` via constructor DI (`ɵɵdirectiveInject(Cmp)`), so the
+        // named `import { Cmp }` is retained instead of synthesizing `import * as i1`.
+        assert!(js_contents.contains("import { Cmp }"), "js:\n{js_contents}");
+        assert!(!js_contents.contains("import * as i1"), "js:\n{js_contents}");
     }
 
     #[test]
@@ -3264,6 +3267,52 @@ mod block_specific_deferred_imports_type_checking {
                 ]
             ),
             "cleaned:\n{cleaned}"
+        );
+    }
+
+    #[test]
+    fn should_drop_uninjected_deferred_symbols_from_a_shared_import_declaration() {
+        let env = setup_env();
+        env.write(
+            "cmp.ts",
+            r"
+          import { Component } from '@angular/core';
+
+          @Component({selector: 'deferred-cmp', template: ''})
+          export class DeferredCmp {}
+
+          @Component({selector: 'injected-cmp', template: ''})
+          export class InjectedCmp {}
+        ",
+        );
+
+        env.write(
+            "test.ts",
+            r"
+          import { Component } from '@angular/core';
+          import { DeferredCmp, InjectedCmp } from './cmp';
+
+          @Component({
+            imports: [DeferredCmp, InjectedCmp],
+            template: '@defer { <deferred-cmp /><injected-cmp /> }',
+          })
+          export class TestCmp {
+            constructor(param: InjectedCmp) {}
+          }
+        ",
+        );
+
+        env.drive_main();
+
+        let js_contents = env.get_contents("test.js");
+        assert!(
+            js_contents.contains("import { InjectedCmp }"),
+            "js:\n{js_contents}"
+        );
+        assert!(
+            !js_contents.contains("import { DeferredCmp")
+                && !js_contents.contains("DeferredCmp, InjectedCmp }"),
+            "js:\n{js_contents}"
         );
     }
 }

@@ -1931,7 +1931,13 @@ async function executeDirectRolldownServerBuild({
         },
       },
       plugins: [
-        createAngularSsrManifestPlugin(),
+        createAngularSsrManifestPlugin({
+          serverEntry: appOptions.ssrEntry || appOptions.serverEntry,
+          mainServerEntry: appOptions.serverEntry,
+          hasAngularSsr: fs.existsSync(
+            path.join(appOptions.workspaceRoot, 'node_modules/@angular/ssr'),
+          ),
+        }),
         {
           name: 'ngrs:angular-compiler-ssr',
           load: {
@@ -2735,7 +2741,13 @@ export async function executeApplicationBuild(
                 })),
               },
               plugins: [
-                createAngularSsrManifestPlugin(),
+                createAngularSsrManifestPlugin({
+                  serverEntry: appOptions.serverEntry || appOptions.ssrEntry,
+                  mainServerEntry: appOptions.server,
+                  hasAngularSsr: fs.existsSync(
+                    path.join(appOptions.workspaceRoot, 'node_modules/@angular/ssr'),
+                  ),
+                }),
                 ...srvAngular({
                   tsconfig: appOptions.tsconfigPath,
                   workspaceRoot: appOptions.workspaceRoot,

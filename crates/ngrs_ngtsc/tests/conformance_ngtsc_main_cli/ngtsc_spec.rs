@@ -1035,6 +1035,62 @@ fn should_run_jit_transform_for_components_marked_as_jit_true() {
 }
 
 #[test]
+fn should_not_wrap_signal_query_predicates_in_forward_ref_for_components_marked_as_jit_true() {
+    let mut env = setup_env();
+    env.write(
+        "test.ts",
+        r#"
+        import {Component, contentChild, contentChildren, forwardRef, viewChild, viewChildren} from '@angular/core';
+
+        @Component({selector: 'child', template: ''})
+        export class ChildComponent {}
+
+        @Component({
+          template: '<child />',
+          imports: [ChildComponent],
+          jit: true,
+        })
+        export class JitHostComponent {
+          child = viewChild.required(ChildComponent);
+          children = viewChildren(ChildComponent);
+          projected = contentChild(ChildComponent);
+          projectedAll = contentChildren(ChildComponent);
+          explicitForward = viewChild(forwardRef(() => ChildComponent));
+        }
+      "#,
+    );
+
+    env.drive_main();
+
+    let js = trim(&env.get_contents("test.js"));
+    assert!(
+        js.contains("child: [{ type: i0.ViewChild, args: [ChildComponent,"),
+        "{js}"
+    );
+    assert!(
+        js.contains("children: [{ type: i0.ViewChildren, args: [ChildComponent,"),
+        "{js}"
+    );
+    assert!(
+        js.contains("projected: [{ type: i0.ContentChild, args: [ChildComponent,"),
+        "{js}"
+    );
+    assert!(
+        js.contains("projectedAll: [{ type: i0.ContentChildren, args: [ChildComponent,"),
+        "{js}"
+    );
+    assert!(
+        js.contains("explicitForward: [{ type: i0.ViewChild, args: [forwardRef(() => ChildComponent),"),
+        "{js}"
+    );
+    assert_eq!(
+        js.matches("forwardRef(() => ChildComponent)").count(),
+        2,
+        "{js}"
+    );
+}
+
+#[test]
 fn should_run_jit_transform_for_ngmodule_marked_as_jit_true() {
     let mut env = setup_env();
     env.write(
@@ -6149,6 +6205,159 @@ fn should_allow_host_binding_with_colon_variant_class_and_style_bindings() {
 }
 
 #[test]
+fn should_report_diagnostics_for_event_bindings_with_style_or_class_prefix() {
+    let mut env = setup_env();
+    env.tsconfig(json!({ "typeCheckHostBindings": false }), None, None);
+    env.write(
+        "test.ts",
+        r#"
+        import {Directive} from '@angular/core';
+
+        @Directive({
+          selector: '[test1]',
+          host: {
+            '[style!:onclick]': 'handler',
+          },
+        })
+        export class Dir1 {
+          handler = 'alert(1)';
+        }
+
+        @Directive({
+          selector: '[test2]',
+          host: {
+            '[class!:onclick]': 'handler',
+          },
+        })
+        export class Dir2 {
+          handler = 'alert(1)';
+        }
+      "#,
+    );
+
+    let errors = env.drive_diagnostics();
+    let messages: Vec<String> = errors.iter().map(|e| e.message_text.to_string()).collect();
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(messages[0].contains("style!:onclick"), "{messages:#?}");
+    assert!(messages[1].contains("class!:onclick"), "{messages:#?}");
+}
+
+#[test]
+fn should_emit_important_and_style_class_host_property_bindings_without_special_styling_handling()
+{
+    let mut env = setup_env();
+    env.tsconfig(json!({ "typeCheckHostBindings": false }), None, None);
+    env.write(
+        "test.ts",
+        r#"
+        import {Directive, HostBinding} from '@angular/core';
+
+        @Directive({
+          selector: '[test]',
+          host: {
+            '[innerHTML!important]': 'html',
+            '[style!important]': 'styles',
+            '[class!important]': 'classes',
+            '[style!foo]': 'styleFoo',
+            '[class!foo]': 'classFoo',
+            '[style.width!important]': 'width',
+            '[style.width.px!important]': 'widthPx',
+            '[style.backgroundColor!important]': 'bgColor',
+            '[style.--myVar!important]': 'myVar',
+            '[class.active!important]': 'isActive',
+          },
+        })
+        export class Dir {
+          html = '<b>bold</b>';
+          styles = {color: 'red'};
+          classes = {active: true};
+          styleFoo = 'red';
+          classFoo = true;
+          width = '100px';
+          widthPx = 100;
+          bgColor = 'red';
+          myVar = 'blue';
+          isActive = true;
+
+          @HostBinding('href!important') href = 'javascript:alert(1)';
+        }
+      "#,
+    );
+
+    env.drive_main();
+    let js_contents = env.get_contents("test.js");
+    assert!(
+        js_contents.contains(
+            r#"i0.ɵɵdomProperty("innerHTML!important", ctx.html)("style!important", ctx.styles)("class!important", ctx.classes)("style!foo", ctx.styleFoo)("class!foo", ctx.classFoo)("href!important", ctx.href);"#
+        ),
+        "js:\n{js_contents}"
+    );
+    assert!(!js_contents.contains("ɵɵstyleMap"), "js:\n{js_contents}");
+    assert!(!js_contents.contains("ɵɵclassMap"), "js:\n{js_contents}");
+    assert!(
+        js_contents.contains(
+            r#"i0.ɵɵstyleProp("width", ctx.width)("width", ctx.widthPx, "px")("background-color", ctx.bgColor)("--myVar", ctx.myVar);"#
+        ),
+        "js:\n{js_contents}"
+    );
+    assert!(
+        js_contents.contains(r#"i0.ɵɵclassProp("active", ctx.isActive);"#),
+        "js:\n{js_contents}"
+    );
+}
+
+#[test]
+fn should_report_ng8002_diagnostics_for_important_and_style_class_host_property_bindings_when_type_check_host_bindings_is_enabled(
+) {
+    let mut env = setup_env();
+    env.tsconfig(json!({ "typeCheckHostBindings": true }), None, None);
+    env.write(
+        "test.ts",
+        r#"
+        import {Directive, HostBinding} from '@angular/core';
+
+        @Directive({
+          selector: '[test]',
+          host: {
+            '[innerHTML!important]': 'html',
+            '[style!important]': 'styles',
+            '[class!important]': 'classes',
+            '[style!foo]': 'styleFoo',
+            '[class!foo]': 'classFoo',
+            '[style.width!important]': 'width',
+            '[style.width.px!important]': 'widthPx',
+            '[style.backgroundColor!important]': 'bgColor',
+            '[style.--myVar!important]': 'myVar',
+            '[class.active!important]': 'isActive',
+          },
+        })
+        export class Dir {
+          html = '<b>bold</b>';
+          styles = {color: 'red'};
+          classes = {active: true};
+          styleFoo = 'red';
+          classFoo = true;
+          width = '100px';
+          widthPx = 100;
+          bgColor = 'red';
+          myVar = 'blue';
+          isActive = true;
+
+          @HostBinding('href!important') href = 'javascript:alert(1)';
+        }
+      "#,
+    );
+
+    let errors = env.drive_diagnostics();
+    let codes: Vec<i32> = errors.iter().map(|e| e.code).collect();
+    assert_eq!(
+        codes,
+        vec![ng_error_code(ErrorCode::SchemaInvalidAttribute); 6],
+        "{errors:#?}"
+    );
+}
+
+#[test]
 fn should_use_proper_default_value_for_preserve_whitespaces_config_param() {
     let mut env = setup_env();
     env.write(
@@ -7219,6 +7428,110 @@ fn should_use_undefined_in_set_class_metadata_if_types_originate_from_type_only_
     assert!(!js.contains("TypeOnlyOne"));
     assert!(!js.contains("TypeOnlyTwo"));
     assert!(set_class_metadata_reg_exp("type: undefined").is_match(&js));
+}
+
+#[test]
+fn should_refer_to_reused_imports_through_their_module_in_common_js() {
+    let mut env = setup_env();
+    env.tsconfig(json!({}), Some(json!({ "module": "commonjs" })), None);
+    env.write("types.ts", "export class Dep {}");
+    env.write(
+        "test.ts",
+        r#"
+            import {Injectable} from '@angular/core';
+            import {Dep, Dep as Aliased} from './types';
+            import * as types from './types';
+
+            @Injectable()
+            export class Service {
+              constructor(dep: Dep, aliased: Aliased, member: types.Dep) {}
+            }
+         "#,
+    );
+
+    env.drive_main();
+    let js_contents = trim(&env.get_contents("test.js"));
+    assert!(
+        js_contents.contains(
+            "ɵɵinject(types_1.Dep), i0.ɵɵinject(types_1.Dep), i0.ɵɵinject(types.Dep)"
+        ),
+        "js:\n{js_contents}"
+    );
+    assert!(
+        set_class_metadata_reg_exp(
+            r"type: types_1\.Dep \}, \{ type: types_1\.Dep \}, \{ type: types\.Dep"
+        )
+        .is_match(&js_contents),
+        "js:\n{js_contents}"
+    );
+}
+
+#[test]
+fn should_not_reuse_an_import_that_is_shadowed_where_the_class_is_declared() {
+    let mut env = setup_env();
+    env.write("types.ts", "export class Dep {}");
+    env.write(
+        "test.ts",
+        r#"
+            import {Injectable} from '@angular/core';
+            import {Dep} from './types';
+
+            export function createService() {
+              const Dep = 'shadows the import';
+
+              @Injectable()
+              class Service {
+                constructor(dep: Dep) {}
+              }
+              return [Service, Dep];
+            }
+         "#,
+    );
+
+    env.drive_main();
+    let js_contents = trim(&env.get_contents("test.js"));
+    assert!(
+        js_contents.contains("import * as i1 from './types'")
+            || js_contents.contains(r#"import * as i1 from "./types""#),
+        "js:\n{js_contents}"
+    );
+    assert!(
+        js_contents.contains("i0.ɵɵinject(i1.Dep)"),
+        "js:\n{js_contents}"
+    );
+    assert!(
+        set_class_metadata_reg_exp(r"type: i1\.Dep").is_match(&js_contents),
+        "js:\n{js_contents}"
+    );
+}
+
+#[test]
+fn should_not_reuse_an_import_of_a_type_only_re_export() {
+    let mut env = setup_env();
+    env.write("types.ts", "export class Dep {} export class StarDep {}");
+    env.write("barrel.ts", "export type {Dep} from './types';");
+    env.write("star_barrel.ts", "export type * from './types';");
+    env.write(
+        "test.ts",
+        r#"
+           import {Inject, Injectable} from '@angular/core';
+           import {Dep} from './barrel';
+           import {StarDep} from './star_barrel';
+
+           @Injectable()
+           export class Service {
+             constructor(@Inject('token') dep: Dep, @Inject('token') starDep: StarDep) {}
+           }
+        "#,
+    );
+
+    env.drive_main();
+    let js_contents = trim(&env.get_contents("test.js"));
+    assert!(!js_contents.contains("import { Dep } from"), "js:\n{js_contents}");
+    assert!(
+        !js_contents.contains("import { StarDep } from"),
+        "js:\n{js_contents}"
+    );
 }
 
 #[test]

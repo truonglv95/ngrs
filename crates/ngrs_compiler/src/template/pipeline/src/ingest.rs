@@ -148,8 +148,6 @@ pub fn ingest_host_binding<'a>(
         } else if binding_kind == ir::BindingKind::Property
             && !property.name.starts_with("class.")
             && !property.name.starts_with("style.")
-            && !property.name.starts_with("class!")
-            && !property.name.starts_with("style!")
         {
             let report = dom_schema.validate_property(&property.name);
             if report.error

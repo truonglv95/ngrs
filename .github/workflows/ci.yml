@@ -98,3 +98,47 @@ jobs:
 
       - name: Run cleanroom npm tarball verification
         run: npm run pack:verify
+
+  real-angular-e2e:
+    name: Real Angular 21 E2E (Build, Dev-Server, Bun TestBed & Module Federation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace JS dependencies
+        run: npm ci
+
+      - name: Cache benchmark real Angular dependencies
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/node_modules
+          key: bench-ng-${{ runner.os }}-${{ hashFiles('benchmarks/package-lock.json') }}
+
+      - name: Install real Angular 21 dependencies in benchmarks/
+        run: npm ci --prefix benchmarks
+
+      - name: Build host N-API binary
+        run: node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
+
+      - name: Run full test:js including real Angular E2E & Bun TestBed suites
+        run: npm run test:js

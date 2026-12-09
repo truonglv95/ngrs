@@ -222,6 +222,11 @@ pub(crate) fn promote_to_class_reference(
             typed.add_identifier(id);
         }
     }
+    for &expr in raw.expressions() {
+        if !typed.expressions().contains(&expr) {
+            typed.add_expression(expr);
+        }
+    }
     typed.alias.clone_from(&raw.alias);
     typed.synthetic = raw.synthetic || mark_synthetic;
     typed

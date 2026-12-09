@@ -916,3 +916,54 @@ fn should_infer_an_input_with_a_dynamic_type_as_being_any_of_the_other_types() {
         "Type '{ test: boolean; }' is not assignable to type 'string | number | boolean | Date | null'."
     );
 }
+
+#[test]
+fn should_allow_string_number_and_nullable_number_fields_on_a_select() {
+    for field_init in ["form(signal('a'))", "form(signal(1))", "form(signal<number | null>(null))"]
+    {
+        let env = setup_env();
+        env.write(
+            "test.ts",
+            &format!(
+                r#"
+                  import {{Component, signal}} from '@angular/core';
+                  import {{FormField, form}} from '@angular/forms/signals';
+
+                  @Component({{
+                    template: '<select [formField]="f"></select>',
+                    imports: [FormField]
+                  }})
+                  export class Comp {{
+                    f = {field_init};
+                  }}
+                "#
+            ),
+        );
+
+        let diags = env.drive_diagnostics();
+        assert_eq!(diags.len(), 0, "field_init={field_init}, diags: {diags:#?}");
+    }
+}
+
+#[test]
+fn should_disallow_mixed_string_or_number_union_field_on_a_select() {
+    let env = setup_env();
+    env.write(
+        "test.ts",
+        r#"
+          import {Component, signal} from '@angular/core';
+          import {FormField, form} from '@angular/forms/signals';
+
+          @Component({
+            template: '<select [formField]="f"></select>',
+            imports: [FormField]
+          })
+          export class Comp {
+            f = form(signal<string | number>('a'));
+          }
+        "#,
+    );
+
+    let diags = env.drive_diagnostics();
+    assert_eq!(diags.len(), 1, "diags: {diags:#?}");
+}

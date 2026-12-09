@@ -750,11 +750,7 @@ fn validate_no_event_bindings(
     source_span: &ParseSourceSpan,
 ) {
     for prop in bindings.properties.keys() {
-        if prop.starts_with("class.")
-            || prop.starts_with("style.")
-            || prop.starts_with("class!")
-            || prop.starts_with("style!")
-        {
+        if prop.starts_with("class.") || prop.starts_with("style.") {
             continue;
         }
         let is_attr = prop.starts_with("attr.");
@@ -862,11 +858,11 @@ fn create_host_directives_feature_arg(
 
     for current in host_directives {
         if current.inputs.is_none() && current.outputs.is_none() {
-            expressions.push(current.directive.r#type.clone());
+            expressions.push(current.directive.value.clone());
         } else {
             let mut keys = vec![(
                 "directive".to_string(),
-                current.directive.r#type.clone(),
+                current.directive.value.clone(),
                 false,
             )];
 

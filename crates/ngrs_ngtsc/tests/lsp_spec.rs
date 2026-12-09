@@ -1625,3 +1625,92 @@ fn lsp_solution_tsconfig_references_spec_routing_watched_files_and_selectorless(
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn lsp_multi_attribute_selector_completions() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-multi-attr-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "target": "ES2022", "module": "ES2022" } }"#,
+    )
+    .unwrap();
+
+    let dir_ts = src_dir.join("multi-attr.directive.ts");
+    fs::write(
+        &dir_ts,
+        r#"
+        import { Directive, Input } from '@angular/core';
+        @Directive({
+            selector: '[foo][bar]',
+            standalone: true,
+        })
+        export class MultiAttrDirective {
+            @Input() bar = '';
+        }
+        "#,
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    fs::write(
+        &app_ts,
+        r#"
+        import { Component } from '@angular/core';
+        import { MultiAttrDirective } from './multi-attr.directive';
+        @Component({
+            selector: 'app-root',
+            standalone: true,
+            imports: [MultiAttrDirective],
+            templateUrl: './app.component.html',
+        })
+        export class AppComponent {}
+        "#,
+    )
+    .unwrap();
+
+    let html_text = "<div foo ></div>\n";
+    fs::write(&app_html, html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": html_text } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 9 } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    AngularLanguageServer::new().run_stdio(&mut reader, &mut output_bytes).unwrap();
+    let responses = decode_all_messages(&output_bytes);
+    let comp_resp = responses.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    let items = comp_resp["result"].as_array().unwrap();
+    let labels: Vec<&str> = items.iter().filter_map(|i| i["label"].as_str()).collect();
+    assert!(
+        labels.contains(&"bar") || labels.contains(&"[bar]"),
+        "Expected `[foo][bar]` attribute completion (`bar` or `[bar]`) on `<div foo >`, got: {labels:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

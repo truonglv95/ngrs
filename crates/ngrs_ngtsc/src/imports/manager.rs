@@ -218,8 +218,14 @@ struct AppendedImportSymbol {
 }
 
 #[derive(Default)]
+struct ScannedFileIdentifiers {
+    binding_names: FxHashSet<String>,
+    all_names: FxHashSet<String>,
+}
+
+#[derive(Default)]
 struct UniqueIdentifierTracker {
-    parsed_identifiers_per_file: FxHashMap<P<SourceFile>, FxHashSet<String>>,
+    parsed_identifiers_per_file: FxHashMap<P<SourceFile>, ScannedFileIdentifiers>,
     generated_identifiers: FxHashSet<(String, String)>,
 }
 
@@ -228,9 +234,9 @@ impl UniqueIdentifierTracker {
         if self.parsed_identifiers_per_file.contains_key(&sf) {
             return;
         }
-        let mut set = FxHashSet::default();
-        collect_file_identifiers(sf.as_node(), &mut set);
-        self.parsed_identifiers_per_file.insert(sf, set);
+        let mut scanned = ScannedFileIdentifiers::default();
+        collect_file_identifiers(sf.as_node(), &mut scanned);
+        self.parsed_identifiers_per_file.insert(sf, scanned);
     }
 
     fn generate(
@@ -246,12 +252,11 @@ impl UniqueIdentifierTracker {
             .get(&sf)
             .expect("scanned above");
 
-        let is_unique = |candidate: &str, generated: &FxHashSet<(String, String)>| {
-            !parsed.contains(candidate)
-                && !generated.contains(&(file_name.clone(), candidate.to_owned()))
-        };
-
-        if is_unique(symbol_name, &self.generated_identifiers) {
+        if !parsed.binding_names.contains(symbol_name)
+            && !self
+                .generated_identifiers
+                .contains(&(file_name.clone(), symbol_name.to_owned()))
+        {
             self.generated_identifiers
                 .insert((file_name, symbol_name.to_owned()));
             return None;
@@ -261,7 +266,11 @@ impl UniqueIdentifierTracker {
         let unique_name = loop {
             let candidate = format!("{symbol_name}_{counter}");
             counter += 1;
-            if is_unique(&candidate, &self.generated_identifiers) {
+            if !parsed.all_names.contains(&candidate)
+                && !self
+                    .generated_identifiers
+                    .contains(&(file_name.clone(), candidate.clone()))
+            {
                 break candidate;
             }
         };
@@ -272,7 +281,40 @@ impl UniqueIdentifierTracker {
     }
 }
 
-fn collect_file_identifiers(node: P<Node>, out: &mut FxHashSet<String>) {
+fn collect_file_identifiers(node: P<Node>, out: &mut ScannedFileIdentifiers) {
+    match node.kind() {
+        Kind::Identifier => {
+            let text = node.text().to_owned();
+            out.all_names.insert(text.clone());
+            if !node.parent().is_some_and(|p| is_non_binding_name(node, p)) {
+                out.binding_names.insert(text);
+            }
+        }
+        Kind::PrivateIdentifier
+        | Kind::StringLiteral
+        | Kind::NumericLiteral
+        | Kind::BigIntLiteral
+        | Kind::NoSubstitutionTemplateLiteral => {
+            let text = node.text().to_owned();
+            out.all_names.insert(text.clone());
+            out.binding_names.insert(text);
+        }
+        Kind::ExportDeclaration if node.as_export_declaration().module_specifier().is_some() => {
+            node.for_each_child(&mut |child| {
+                collect_all_identifiers(child, &mut out.all_names);
+                false
+            });
+            return;
+        }
+        _ => {}
+    }
+    node.for_each_child(&mut |child| {
+        collect_file_identifiers(child, out);
+        false
+    });
+}
+
+fn collect_all_identifiers(node: P<Node>, out: &mut FxHashSet<String>) {
     match node.kind() {
         Kind::Identifier
         | Kind::PrivateIdentifier
@@ -285,9 +327,38 @@ fn collect_file_identifiers(node: P<Node>, out: &mut FxHashSet<String>) {
         _ => {}
     }
     node.for_each_child(&mut |child| {
-        collect_file_identifiers(child, out);
+        collect_all_identifiers(child, out);
         false
     });
+}
+
+fn is_non_binding_name(node: P<Node>, parent: P<Node>) -> bool {
+    match parent.kind() {
+        Kind::QualifiedName => parent.as_qualified_name().right() == node,
+        Kind::BindingElement => parent.as_binding_element().property_name() == Some(node),
+        Kind::ImportSpecifier => parent.as_import_specifier().property_name() == Some(node),
+        Kind::ExportSpecifier => {
+            let es = parent.as_export_specifier();
+            es.property_name().is_some() && es.name() == node
+        }
+        Kind::LabeledStatement => parent.as_labeled_statement().label() == node,
+        Kind::BreakStatement => parent.as_break_statement().label() == Some(node),
+        Kind::ContinueStatement => parent.as_continue_statement().label() == Some(node),
+        Kind::PropertyAccessExpression => {
+            parent.as_property_access_expression().name() == node
+        }
+        Kind::PropertyAssignment => parent.as_property_assignment().name() == node,
+        Kind::PropertyDeclaration => parent.as_property_declaration().name() == node,
+        Kind::PropertySignature => parent.as_property_signature_declaration().name() == node,
+        Kind::MethodDeclaration => parent.as_method_declaration().name() == node,
+        Kind::MethodSignature => parent.as_method_signature_declaration().name() == node,
+        Kind::GetAccessor => parent.as_get_accessor_declaration().name() == node,
+        Kind::SetAccessor => parent.as_set_accessor_declaration().name() == node,
+        Kind::EnumMember => parent.as_enum_member().name() == node,
+        Kind::NamedTupleMember => parent.as_named_tuple_member().name() == node,
+        Kind::JsxAttribute => parent.as_jsx_attribute().name() == node,
+        _ => false,
+    }
 }
 
 /// Finalized import edits computed by [`ImportManager::finalize`].

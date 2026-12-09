@@ -1242,6 +1242,30 @@ fn is_template_ref_token(
                 .get_import_of_identifier(id)
                 .is_some_and(|imp| imp.from == CORE_MODULE && imp.name == "TemplateRef")
         }
+        Expression::ReadProp(read_prop) => {
+            if read_prop.name != "TemplateRef" {
+                return false;
+            }
+            let Expression::WrappedNode(wrapped) = read_prop.receiver.as_ref() else {
+                return false;
+            };
+            let Some(&node) = wrapped.node.downcast_ref::<P<Node>>() else {
+                return false;
+            };
+            if !is_identifier(node) {
+                return false;
+            }
+            reflector.get_import_of_identifier(node).is_some_and(|imp| {
+                imp.from == CORE_MODULE
+                    && tsrs_ast::is_import_declaration(imp.node)
+                    && imp
+                        .node
+                        .as_import_declaration()
+                        .import_clause()
+                        .and_then(|ic| ic.as_import_clause().named_bindings())
+                        .is_some_and(tsrs_ast::is_namespace_import)
+            })
+        }
         _ => false,
     }
 }
@@ -2011,7 +2035,7 @@ pub fn parse_decorator_input_transform_function(
         }
 
         let ident_node = match (ref_opt, clazz_sf) {
-            (Some(r), Some(sf)) => r.get_identity_in(sf),
+            (Some(r), Some(sf)) => r.get_expression_in(sf),
             _ => Some(val_node),
         };
         if let Some(expr_node) = ident_node
@@ -2043,7 +2067,7 @@ pub fn parse_decorator_input_transform_function(
 
     if compilation_mode == CompilationMode::Local {
         let node = match (ref_opt, clazz_sf) {
-            (Some(r), Some(sf)) => r.get_identity_in(sf),
+            (Some(r), Some(sf)) => r.get_expression_in(sf),
             _ => Some(val_node),
         };
         let Some(node) = node else {
@@ -2101,7 +2125,7 @@ pub fn parse_decorator_input_transform_function(
     }
 
     let node = match (ref_opt, clazz_sf) {
-        (Some(r), Some(sf)) => r.get_identity_in(sf),
+        (Some(r), Some(sf)) => r.get_expression_in(sf),
         _ => Some(val_node),
     };
     let Some(node) = node else {
@@ -3110,6 +3134,11 @@ fn extract_host_directives<H: ReflectionHost + ?Sized>(
                 for &id in r.identifiers() {
                     if !typed_ref.identifiers().contains(&id) {
                         typed_ref.add_identifier(id);
+                    }
+                }
+                for &expr in r.expressions() {
+                    if !typed_ref.expressions().contains(&expr) {
+                        typed_ref.add_expression(expr);
                     }
                 }
                 (

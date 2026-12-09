@@ -1612,11 +1612,22 @@ function createDevServerPlugin(
                   ssrHtml = await ssrMod.default(reqUrl, html);
                 } else if (typeof ssrMod?.angularAppEngine?.handle === 'function') {
                   const hostHeader = req.headers?.host || 'localhost';
-                  const ssrRes = await ssrMod.angularAppEngine.handle(
-                    new Request(`http://${hostHeader}${reqUrl}`),
-                  );
-                  if (ssrRes) {
-                    ssrHtml = await ssrRes.text();
+                  const abortCtrl = new AbortController();
+                  const onClose = () => abortCtrl.abort();
+                  req.on?.('close', onClose);
+                  try {
+                    const signal =
+                      typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function'
+                        ? AbortSignal.any([abortCtrl.signal, AbortSignal.timeout(30_000)])
+                        : abortCtrl.signal;
+                    const ssrRes = await ssrMod.angularAppEngine.handle(
+                      new Request(`http://${hostHeader}${reqUrl}`, { signal }),
+                    );
+                    if (ssrRes) {
+                      ssrHtml = await ssrRes.text();
+                    }
+                  } finally {
+                    req.off?.('close', onClose);
                   }
                 }
                 if (typeof ssrHtml === 'string' && ssrHtml.length > 0) {

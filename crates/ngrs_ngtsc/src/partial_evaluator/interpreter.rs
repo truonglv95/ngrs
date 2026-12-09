@@ -601,8 +601,29 @@ impl<'a, H: ReflectionHost + ?Sized> StaticInterpreter<'a, H> {
         if pa.question_dot_token().is_some() && lhs.is_null_or_undefined() {
             return ResolvedValue::Undefined;
         }
+        let lhs_is_module = matches!(lhs, ResolvedValue::Module(_));
         let rhs = pa.name().text().to_owned();
-        self.access_helper(node, lhs, PropertyKey::String(rhs), context)
+        let mut result = self.access_helper(node, lhs, PropertyKey::String(rhs), context);
+        if lhs_is_module
+            && let ResolvedValue::Reference(ref mut ref_) = result
+            && !ref_.synthetic
+            && tsrs_ast::is_identifier(pa.expression())
+            && self
+                .host
+                .get_import_of_identifier(pa.expression())
+                .is_some_and(|imp| {
+                    tsrs_ast::is_import_declaration(imp.node)
+                        && imp
+                            .node
+                            .as_import_declaration()
+                            .import_clause()
+                            .and_then(|ic| ic.as_import_clause().named_bindings())
+                            .is_some_and(tsrs_ast::is_namespace_import)
+                })
+        {
+            ref_.add_expression(node);
+        }
+        result
     }
 
     fn visit_source_file(&self, node: P<Node>, context: &EvalContext<'a>) -> ResolvedValue {

@@ -25,7 +25,9 @@ use tsrs_ast::{
 use tsrs_core::{CompilerOptions, P};
 use tsrs_printer::{EmitContext, PrintHandlers, Printer, PrinterOptions, new_printer};
 
-use crate::imports::{DefaultImportTracker, get_default_import_declaration};
+use crate::imports::{
+    DefaultImportTracker, get_alias_import_declaration, get_default_import_declaration,
+};
 use crate::translator::typescript_ast_factory::unwrap_node_from_wrapped;
 
 use super::declaration::IvyDeclarationField;
@@ -1889,7 +1891,9 @@ impl<'a> DirectJsEmitter<'a> {
             return;
         }
         Self::emit_leading_comments(out, &w.leading_comments, indent, false);
-        if let Some(import_decl) = get_default_import_declaration(w) {
+        if let Some(import_decl) = get_default_import_declaration(w)
+            .or_else(|| get_alias_import_declaration(w))
+        {
             self.used_default_imports.push(import_decl);
         }
         let wn = unwrap_node_from_wrapped(&w.node)

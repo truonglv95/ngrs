@@ -295,7 +295,7 @@ fn test3_extended_template_diagnostics() {
     let html = concat!(
         "<input ([value])=\"name\" />\n",
         "@let unusedVar = 123;\n",
-        "<button (click)=\"onSave\">Save</button>\n",
+        "<button (click)=\"() => onSave()\">Save</button>\n",
         "<div class.active=\"true\"></div>\n",
         "<p *ngIf=\"show\">Conditional</p>\n",
     );
@@ -348,7 +348,7 @@ export class ExtendedChecksComponent {
     );
     assert_eq!(diag_snippet(html, ng8112), "@let unusedVar = 123;");
 
-    // 3. Uninvoked function in event listener `(click)="onSave"` -> NG8111
+    // 3. Arrow function in event listener `(click)="() => onSave()"` -> NG8111
     let ng8111 = diags
         .iter()
         .find(|d| d.code == ng_error_code(ErrorCode::UninvokedFunctionInEventBinding))
@@ -359,9 +359,9 @@ export class ExtendedChecksComponent {
     assert!(
         ng8111
             .flatten_message()
-            .contains("Function in event binding should be invoked: onSave()")
+            .contains("Arrow function will not be invoked in this event listener.")
     );
-    assert_eq!(diag_snippet(html, ng8111), "(click)=\"onSave\"");
+    assert_eq!(diag_snippet(html, ng8111), "(click)=\"() => onSave()\"");
 
     // 4. Text attribute not binding `class.active="true"` -> NG8104
     let ng8104 = diags

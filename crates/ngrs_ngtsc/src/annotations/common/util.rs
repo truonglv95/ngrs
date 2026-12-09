@@ -62,12 +62,39 @@ pub fn value_reference_to_expression(value_ref: &TypeValueReference) -> Option<E
             module_name,
             imported_name,
             nested_path,
+            reusable_import,
             ..
         } => {
-            let mut expr = import_expr(ExternalReference::new(
-                Some(module_name.clone()),
-                Some(imported_name.clone()),
-            ));
+            let mut expr = if let Some(alias_decl) = reusable_import {
+                let name_node = if tsrs_ast::is_namespace_import(*alias_decl) {
+                    alias_decl.as_namespace_import().name()
+                } else if tsrs_ast::is_import_specifier(*alias_decl) {
+                    alias_decl.as_import_specifier().name()
+                } else {
+                    alias_decl
+                        .as_import_clause()
+                        .name()
+                        .unwrap_or(*alias_decl)
+                };
+                let wrapped = WrappedNodeExpr::new(name_node);
+                crate::imports::attach_alias_import_declaration(&wrapped, *alias_decl);
+                let local = Expression::WrappedNode(wrapped);
+                if tsrs_ast::is_namespace_import(*alias_decl) {
+                    Expression::ReadProp(ReadPropExpr::new(
+                        local,
+                        imported_name.clone(),
+                        None,
+                        None,
+                    ))
+                } else {
+                    local
+                }
+            } else {
+                import_expr(ExternalReference::new(
+                    Some(module_name.clone()),
+                    Some(imported_name.clone()),
+                ))
+            };
             if let Some(path) = nested_path {
                 for prop in path {
                     expr = Expression::ReadProp(ReadPropExpr::new(expr, prop.clone(), None, None));
@@ -123,6 +150,11 @@ fn erase_reference<T: ReferenceNode>(ref_: &Reference<T>) -> Reference<P<Node>> 
     for &id in ref_.identifiers() {
         if !erased.identifiers().contains(&id) {
             erased.add_identifier(id);
+        }
+    }
+    for &expr in ref_.expressions() {
+        if !erased.expressions().contains(&expr) {
+            erased.add_expression(expr);
         }
     }
     erased

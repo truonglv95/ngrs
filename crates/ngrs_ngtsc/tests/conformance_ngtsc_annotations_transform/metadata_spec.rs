@@ -138,7 +138,7 @@ fn should_convert_decorated_class_constructor_parameter_metadata() {
     );
     assert!(
         res.contains(
-            "(): any => [{ type: undefined, decorators: [{ type: Inject, args: [FOO] }] }, { type: i0.Injector }], null);"
+            "(): any => [{ type: undefined, decorators: [{ type: Inject, args: [FOO] }] }, { type: Injector }], null);"
         ),
         "actual: {res}"
     );

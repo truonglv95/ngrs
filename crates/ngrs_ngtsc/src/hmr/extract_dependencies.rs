@@ -89,7 +89,11 @@ impl WrappedNodeReadsExtractor<P<Node>> for TypeScriptWrappedNodeReadsExtractor 
         all_reads: &mut Vec<HmrReadItem<P<Node>>>,
     ) {
         if let Some(ts_node) = unwrap_ts_node_from_wrapped(node) {
-            add_all_top_level_identifiers(ts_node, all_reads);
+            if is_identifier(ts_node) {
+                all_reads.push(HmrReadItem::Wrapped(ts_node));
+            } else {
+                add_all_top_level_identifiers(ts_node, all_reads);
+            }
         }
     }
 }

@@ -2993,8 +2993,8 @@ fn signal_forms_should_generate_a_string_field_for_a_textarea() {
 #[test]
 fn signal_forms_should_generate_a_string_field_for_a_select() {
     let block = tcb(r#"<select [formField]="f"></select>"#, &[field_mock()]);
-    assert_contains(&block, "var _t1 = null! as string;");
-    assert_contains(&block, "_t1 = ((this).f)().value();");
+    assert_contains(&block, "var _t1 = null! as (() => string) | (() => number | null);");
+    assert_contains(&block, "_t1 = ((this).f)().value;");
     assert_contains(&block, "var _t2 = null! as i0.FormField;");
     assert_contains(&block, "_t2.field = (((this).f));");
 }

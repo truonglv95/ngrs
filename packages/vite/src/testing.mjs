@@ -200,7 +200,7 @@ import * as i0 from '@angular/core';
 import { getTestBed, ɵgetCleanupHook as getCleanupHook, TestComponentRenderer } from '@angular/core/testing';
 import { BrowserTestingModule, platformBrowserTesting } from '@angular/platform-browser/testing';
 import { ɵgetDOM } from '@angular/common';
-import { afterEach, beforeEach } from 'vitest';
+import { afterEach, beforeAll, beforeEach } from 'vitest';
 import { installTurboTestBed } from ${JSON.stringify(TURBO_TESTBED_MOD_PATH)};
 ${providersStmt}
 
@@ -213,6 +213,13 @@ if (globalThis[ANGULAR_TESTBED_SETUP]) {
   }
 }
 
+if (typeof beforeAll === 'function') {
+  beforeAll(() => {
+    try {
+      i0.ɵflushModuleScopingQueueAsMuchAsPossible?.();
+    } catch {}
+  });
+}
 beforeEach(getCleanupHook(false));
 afterEach(getCleanupHook(true));
 

@@ -155,6 +155,15 @@ impl TemplateCheckWithVisitor for DeferTriggerMisconfigurationCheck {
                             push_matching_prefetch_diag(ctx, pre, "viewport", &mut diags);
                         }
                     }
+                    (DeferredTrigger::Bound(m), DeferredTrigger::Bound(p)) => {
+                        let main_src = m.value.source.as_deref().map(str::trim);
+                        let pre_src = p.value.source.as_deref().map(str::trim);
+                        if let Some(ms) = main_src
+                            && Some(ms) == pre_src
+                        {
+                            push_matching_prefetch_diag(ctx, pre, "when", &mut diags);
+                        }
+                    }
                     (DeferredTrigger::Immediate(_), DeferredTrigger::Immediate(_)) => {
                         push_matching_prefetch_diag(ctx, pre, "immediate", &mut diags);
                     }

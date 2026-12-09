@@ -85,6 +85,8 @@ pub fn type_to_value(
             &symbol_names,
             decl.value_declaration(),
             value_unverified,
+            is_local_compilation,
+            Some(checker),
         ) {
             return import_ref;
         }
@@ -195,6 +197,8 @@ pub fn type_to_value_syntactic(
             &symbol_names,
             value_decl,
             value_unverified,
+            is_local_compilation,
+            None,
         ) {
             return import_ref;
         }
@@ -379,12 +383,103 @@ fn check_local_import_restrictions(
     None
 }
 
+fn is_local_name_shadowed_at(type_node: P<Node>, local_name: &str) -> bool {
+    if matches!(local_name, "__ngFactoryType__" | "__ngConditionalFactory__") {
+        return true;
+    }
+    let mut enclosing_class: Option<P<Node>> = None;
+    let mut walk = type_node.parent();
+    while let Some(node) = walk {
+        if tsrs_ast::is_class_declaration(node) {
+            enclosing_class = Some(node);
+            if let Some(name) = node.name()
+                && format!("{}_Factory", name.text()) == local_name
+            {
+                return true;
+            }
+            break;
+        }
+        walk = node.parent();
+    }
+
+    let mut curr = enclosing_class.or_else(|| type_node.parent());
+    while let Some(node) = curr {
+        if tsrs_ast::is_source_file(node) {
+            break;
+        }
+        if let Some(locals) = node.locals()
+            && let Some(sym) = locals.lookup(local_name)
+            && sym
+                .flags()
+                .intersects(SymbolFlags::Value | SymbolFlags::Alias)
+        {
+            return true;
+        }
+        curr = node.parent();
+    }
+    false
+}
+
+fn has_value_export(
+    import_decl: P<Node>,
+    imported_name: &str,
+    checker: &mut Checker,
+) -> bool {
+    let module_spec = import_decl.as_import_declaration().module_specifier();
+    let Some(module_symbol) = checker
+        .get_symbol_at_location_exported(module_spec)
+        .filter(|&s| !checker.is_unknown_symbol(s))
+    else {
+        return false;
+    };
+    let exports = checker.get_exports_of_module_exported(module_symbol);
+    let has_non_type_export = exports
+        .iter()
+        .any(|&sym| sym.name() == imported_name && !is_type_only_export_symbol(sym));
+    if !has_non_type_export {
+        return false;
+    }
+    let Some(module_type) = checker.get_type_of_symbol_at_location(module_symbol, Some(module_spec))
+    else {
+        return false;
+    };
+    checker
+        .get_property_of_type_exported(module_type, imported_name)
+        .is_some()
+}
+
+fn is_type_only_export_symbol(sym: P<Symbol>) -> bool {
+    let decls = sym.declarations();
+    if decls.is_empty() {
+        return false;
+    }
+    decls.iter().all(|&d| {
+        if tsrs_ast::is_export_specifier(d) {
+            if d.as_export_specifier().is_type_only() {
+                return true;
+            }
+            if let Some(ed) = d
+                .parent()
+                .and_then(|p| p.parent())
+                .filter(|&n| tsrs_ast::is_export_declaration(n))
+            {
+                return ed.as_export_declaration().is_type_only();
+            }
+        } else if tsrs_ast::is_export_declaration(d) {
+            return d.as_export_declaration().is_type_only();
+        }
+        false
+    })
+}
+
 fn resolve_from_local_import_decl(
     type_node: P<Node>,
     first_decl: P<Node>,
     symbol_names: &[String],
     value_declaration: Option<DeclarationNode>,
     value_unverified: bool,
+    is_local_compilation: bool,
+    checker: Option<&mut Checker>,
 ) -> Option<TypeValueReference> {
     if tsrs_ast::is_import_clause(first_decl)
         && let Some(default_name) = first_decl.as_import_clause().name()
@@ -435,6 +530,13 @@ fn resolve_from_local_import_decl(
             .to_string();
         let rest: Vec<String> = symbol_names.iter().skip(1).cloned().collect();
         let nested_path = (!rest.is_empty()).then_some(rest);
+        let local_name = spec.name().text();
+        let can_reuse = !is_local_compilation
+            && value_declaration.is_some()
+            && !is_local_name_shadowed_at(type_node, local_name)
+            && checker
+                .map(|c| has_value_export(import_decl, &imported_name, c))
+                .unwrap_or(false);
 
         return Some(TypeValueReference::Imported {
             module_name: module_name.to_string(),
@@ -442,6 +544,7 @@ fn resolve_from_local_import_decl(
             nested_path,
             value_declaration,
             value_unverified,
+            reusable_import: can_reuse.then_some(first_decl),
         });
     }
 
@@ -471,6 +574,13 @@ fn resolve_from_local_import_decl(
         let imported_name = symbol_names[1].clone();
         let rest: Vec<String> = symbol_names.iter().skip(2).cloned().collect();
         let nested_path = (!rest.is_empty()).then_some(rest);
+        let local_name = first_decl.as_namespace_import().name().text();
+        let can_reuse = !is_local_compilation
+            && value_declaration.is_some()
+            && !is_local_name_shadowed_at(type_node, local_name)
+            && checker
+                .map(|c| has_value_export(import_decl, &imported_name, c))
+                .unwrap_or(false);
 
         return Some(TypeValueReference::Imported {
             module_name: module_name.to_string(),
@@ -478,6 +588,7 @@ fn resolve_from_local_import_decl(
             nested_path,
             value_declaration,
             value_unverified,
+            reusable_import: can_reuse.then_some(first_decl),
         });
     }
 

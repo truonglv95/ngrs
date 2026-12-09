@@ -21,6 +21,7 @@ pub fn generate_arrow_functions(job: &mut dyn CompilationJob) {
                     | ir::OpKind::AnimationListener
                     | ir::OpKind::Listener
                     | ir::OpKind::TwoWayListener
+                    | ir::OpKind::RepeaterCreate
             ) {
                 ir::transform_expressions_in_create_op(
                     op,
