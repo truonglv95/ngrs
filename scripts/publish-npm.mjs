@@ -60,11 +60,30 @@ async function publishPackageDir(pkgDir, { dryRun, tag, otp, provenance }) {
   }
 
   console.log(`\n=== Publishing ${pkgJson.name}@${pkgJson.version} (${dryRun ? 'dry-run' : 'live'}) ===`);
-  const res = spawnSync(IS_WIN ? 'npm.cmd' : 'npm', args, {
-    cwd: pkgDir,
-    stdio: 'inherit',
-    shell: IS_WIN,
-  });
+  const runNpmPublish = (publishArgs) => {
+    const res = spawnSync(IS_WIN ? 'npm.cmd' : 'npm', publishArgs, {
+      cwd: pkgDir,
+      encoding: 'utf8',
+      shell: IS_WIN,
+    });
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    return res;
+  };
+
+  let res = runNpmPublish(args);
+  if (res.status !== 0 && !dryRun) {
+    if (await isVersionAlreadyPublished(pkgJson.name, pkgJson.version)) {
+      console.log(`\n[skip] ${pkgJson.name}@${pkgJson.version} became live concurrently on registry.npmjs.org`);
+      return 'skipped';
+    }
+    const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+    if (provenance && /TLOG_CREATE_ENTRY_ERROR|already exists in the transparency log/i.test(combined)) {
+      console.warn(`\n[retry] Sigstore Rekor returned 409 for ${pkgJson.name}@${pkgJson.version}; retrying publish without --provenance...`);
+      const fallbackArgs = args.filter((a) => a !== '--provenance');
+      res = runNpmPublish(fallbackArgs);
+    }
+  }
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
   }
