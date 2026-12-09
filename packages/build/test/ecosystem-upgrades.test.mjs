@@ -1365,6 +1365,95 @@ const msg2 = $localize([":@@orderSummary:Order ", ":COUNT: for ", ":USER:!"], it
   }
 });
 
+test('i18n $localize parallel multi-chunk translator handles multi-byte UTF-8 (ɵ, Vietnamese, emoji) adjacent to $, escaped templates, XLIFF 2.0, and JSON', async () => {
+  const { applyI18nLocalizeBuilds } = await import('../src/i18n-localize.mjs');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-i18n-utf8-'));
+  try {
+    const baseBrowser = path.join(tmpDir, 'dist', 'browser');
+    await fs.mkdir(baseBrowser, { recursive: true });
+
+    await fs.writeFile(
+      path.join(tmpDir, 'messages.vi.xlf'),
+      `<?xml version="1.0" encoding="UTF-8" ?>
+<xliff version="2.0" xmlns="urn:oasis:names:tc:xliff:document:2.0" srcLang="en-US" trgLang="vi">
+  <file id="ngi18n" original="ng.template">
+    <unit id="shellGreeting">
+      <segment>
+        <source>Hello <ph id="0" equiv="USER"/>!</source>
+        <target>Xin chào <ph id="0" equiv="USER"/> — hệ thống sẵn sàng!</target>
+      </segment>
+    </unit>
+    <unit id="badgeCount">
+      <segment>
+        <source>Items: <ph id="0" equiv="COUNT"/></source>
+        <target>Số mục: <ph id="0" equiv="COUNT"/></target>
+      </segment>
+    </unit>
+  </file>
+</xliff>`,
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'messages.ja.json'),
+      JSON.stringify({
+        locale: 'ja',
+        translations: {
+          shellGreeting: 'こんにちは {$USER}！',
+          badgeCount: '件数: {$COUNT}',
+        },
+      }),
+    );
+
+    // Generate 16 parallel chunks containing Angular Ivy `ɵɵdefineComponent`, `$ɵ`, `$localiɵ`,
+    // `$a🎉`, and escaped `\ɵ` inside template literals to exercise Rayon worker UTF-8 boundaries.
+    for (let i = 0; i < 16; i++) {
+      await fs.writeFile(
+        path.join(baseBrowser, `chunk-${i}.js`),
+        `export class Shell${i} { static ɵcmp = {}; }
+const $ɵ = ${i};
+const $aɵb = 'ɵ';
+const $localiɵ = 'tricky-prefix';
+const $emoji🎉 = '🎉';
+const tplWithEsc = \`prefix\\ɵ \\🎉 \${$localize\`:@@shellGreeting:Hello \${userName}:USER:!\`}\`;
+const badge = $localize(__makeTemplateObject([":@@badgeCount:Items: ", ":COUNT:"], [":@@badgeCount:Items: ", ":COUNT:"]), items.length);
+export { $ɵ, $aɵb, $localiɵ, $emoji🎉, tplWithEsc, badge };
+`,
+      );
+    }
+
+    const res = await applyI18nLocalizeBuilds({
+      browserOutDir: baseBrowser,
+      workspaceRoot: tmpDir,
+      i18nConfig: {
+        sourceLocale: 'en-US',
+        locales: {
+          vi: { translation: 'messages.vi.xlf' },
+          ja: { translation: 'messages.ja.json' },
+        },
+      },
+      localizeOption: true,
+    });
+
+    assert.equal(res.localizedLocales.length, 3);
+    assert.deepEqual(res.errors, []);
+
+    const viChunk = await fs.readFile(path.join(baseBrowser, 'vi/chunk-7.js'), 'utf8');
+    assert.match(viChunk, /Xin chào \$\{userName\} — hệ thống sẵn sàng!/);
+    assert.match(viChunk, /Số mục: \$\{items\.length\}/);
+    assert.ok(!viChunk.includes('$localize'), `Expected $localize stripped in vi/chunk-7.js:\n${viChunk}`);
+
+    const jaChunk = await fs.readFile(path.join(baseBrowser, 'ja/chunk-15.js'), 'utf8');
+    assert.match(jaChunk, /こんにちは \$\{userName\}！/);
+    assert.match(jaChunk, /件数: \$\{items\.length\}/);
+
+    const enChunk = await fs.readFile(path.join(baseBrowser, 'en-US/chunk-0.js'), 'utf8');
+    assert.match(enChunk, /Hello \$\{userName\}!/);
+    assert.match(enChunk, /Items: \$\{items\.length\}/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Hierarchical SSG route discovery (children + loadChildren + wildcard Server exclusion) and multi-thread worker_threads prerender pool', async () => {
   const { discoverStaticRoutesFromSource, prerenderStaticRoutes } = await import('../src/prerender.mjs');
 

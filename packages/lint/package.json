@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/lint",
-  "version": "0.3.26",
+  "version": "0.3.27",
   "description": "Ultra-fast native Rust Angular Component & Template Linter (50-100x faster than JS linters, with A11y & --fix support)",
   "license": "MIT",
   "type": "module",
@@ -43,7 +43,7 @@
     "node": ">=18.19.0"
   },
   "dependencies": {
-    "@ngrs/compiler": "0.3.26"
+    "@ngrs/compiler": "0.3.27"
   },
   "keywords": [
     "angular",

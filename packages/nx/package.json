@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/nx",
-  "version": "0.3.26",
+  "version": "0.3.27",
   "description": "First-class Nx Monorepo plugin, executors, and generators for @ngrs (Angular build, Vite dev-server, Vitest unit-test, and APF library compilation)",
   "type": "module",
   "executors": "./executors.json",
@@ -39,9 +39,9 @@
     "src"
   ],
   "dependencies": {
-    "@ngrs/build": "0.3.26",
-    "@ngrs/compiler": "0.3.26",
-    "@ngrs/vite": "0.3.26",
+    "@ngrs/build": "0.3.27",
+    "@ngrs/compiler": "0.3.27",
+    "@ngrs/vite": "0.3.27",
     "jsonc-parser": "^3.3.1",
     "picomatch": "^4.0.2"
   },

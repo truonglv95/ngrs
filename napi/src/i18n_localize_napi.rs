@@ -122,6 +122,19 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+#[inline]
+fn utf8_char_width_at(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
 fn translate_js_str(
     src: &str,
     translations: &HashMap<String, String>,
@@ -175,10 +188,10 @@ fn translate_js_str(
             continue;
         }
 
-        // 5. Check for `$localize` identifier boundary
+        // 5. Check for `$localize` identifier boundary (compare raw bytes to avoid slicing inside multi-byte UTF-8 like `ɵ`)
         if b == b'$'
             && i + 9 <= len
-            && &src[i..i + 9] == "$localize"
+            && &bytes[i..i + 9] == b"$localize"
             && (i == 0 || !is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.')
             && (i + 9 == len || !is_ident_char(bytes[i + 9]))
         {
@@ -240,7 +253,11 @@ fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while i < len {
         if bytes[i] == b'\\' {
-            i = (i + 2).min(len);
+            if i + 1 < len {
+                i = (i + 1 + utf8_char_width_at(bytes[i + 1])).min(len);
+            } else {
+                i += 1;
+            }
             continue;
         }
         if bytes[i] == quote {
@@ -268,9 +285,14 @@ fn skip_template_literal(
     let mut i = start + 1;
     while i < len {
         if bytes[i] == b'\\' {
-            let next_end = (i + 2).min(len);
-            out.push_str(&src[i..next_end]);
-            i = next_end;
+            out.push('\\');
+            if i + 1 < len {
+                let ch = src[i + 1..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += 1 + ch.len_utf8().max(1);
+            } else {
+                i += 1;
+            }
             continue;
         }
         if bytes[i] == b'`' {
@@ -355,7 +377,11 @@ fn skip_raw_template(bytes: &[u8], start_backtick: usize) -> usize {
     let mut i = start_backtick + 1;
     while i < len {
         if bytes[i] == b'\\' {
-            i = (i + 2).min(len);
+            if i + 1 < len {
+                i = (i + 1 + utf8_char_width_at(bytes[i + 1])).min(len);
+            } else {
+                i += 1;
+            }
             continue;
         }
         if bytes[i] == b'`' {
@@ -816,9 +842,26 @@ fn render_localized_parts_and_exprs(
             }
         }
 
+        // Literal `${` inside translated message -> escape as `\${` without splitting `$` and `{`
+        if t_bytes[k] == b'$' && k + 1 < t_len && t_bytes[k + 1] == b'{' {
+            out.push_str("\\${");
+            k += 2;
+            continue;
+        }
+
         // Regular literal character inside translated message -> escape backticks and `${`
         let next_brace = translated[k..].find('{').map_or(t_len, |r| k + r);
-        let seg_end = if next_brace == k { k + 1 } else { next_brace };
+        let seg_end = if next_brace == k {
+            k + 1
+        } else if next_brace > k && t_bytes[next_brace - 1] == b'$' {
+            if next_brace - 1 > k {
+                next_brace - 1
+            } else {
+                next_brace + 1
+            }
+        } else {
+            next_brace
+        };
         out.push_str(&escape_for_backtick_literal(&translated[k..seg_end]));
         k = seg_end;
     }
@@ -862,5 +905,84 @@ const b = $localize([":@@libBtn:Save (", "):COUNT:"], items.filter(x => x.ok).le
             "actual: {}",
             res.code
         );
+    }
+
+    #[test]
+    fn handles_dollar_adjacent_to_multibyte_utf8_and_escaped_unicode_without_panicking() {
+        let mut vi = HashMap::new();
+        vi.insert("helloId".to_owned(), "Xin chào {$NAME} — `thử` ${ok}".to_owned());
+
+        // Exact repro class: `$` followed within < 9 bytes by `'ɵ'` (2-byte UTF-8), `'ệ'` (3-byte),
+        // `'🎉'` (4-byte emoji), plus `\ɵ` inside template literals and quoted strings!
+        let js = concat!(
+            "const $ɵ = 1; const $aɵb = 2; const $locɵ = 3; const $localiɵ = 4;\n",
+            "const $việ = 5; const $e🎉 = 6;\n",
+            "const tplEsc = `ok\\ɵ \\🎉 \\ệ ${$localize`:@@helloId:Hi ${userName}:NAME:!`}`;\n",
+            "const strEsc = \"quote \\ɵ $localize`ignored`\";\n",
+            "const prop = obj.$localize`:@@ignoredProp:Stay`;\n",
+            "const pref = my$localize`:@@ignoredPref:Stay`;\n",
+            "const missing = $localize`:@@missingKey:Fallback ${x}:VAL:`;\n",
+        );
+
+        let res = translate_js_str(js, &vi, false);
+        assert_eq!(res.translated_count, 2);
+        assert_eq!(res.missing_ids, vec!["missingKey".to_owned()]);
+        assert!(res.code.contains("const $ɵ = 1;"));
+        assert!(res.code.contains("const $localiɵ = 4;"));
+        assert!(res.code.contains("`Xin chào ${userName} — \\`thử\\` \\${ok}`"));
+        assert!(res.code.contains("obj.$localize`:@@ignoredProp:Stay`"));
+        assert!(res.code.contains("my$localize`:@@ignoredPref:Stay`"));
+        assert!(res.code.contains("const missing = `Fallback ${x}`;"));
+
+        // Source-locale mode strips metadata without requiring translation lookup
+        let src_res = translate_js_str(js, &HashMap::new(), true);
+        assert_eq!(src_res.translated_count, 2);
+        assert!(src_res.missing_ids.is_empty());
+        assert!(src_res.code.contains("`Hi ${userName}!`"));
+        assert!(src_res.code.contains("const missing = `Fallback ${x}`;"));
+    }
+
+    #[test]
+    fn translates_parallel_bundles_with_angular_theta_symbols_make_template_object_and_arb_placeholders() {
+        let mut fr = HashMap::new();
+        fr.insert("nav.title".to_owned(), "Tableau ({COUNT})".to_owned());
+        fr.insert("indexed".to_owned(), "B={{1}} A={{0}}".to_owned());
+
+        let files: Vec<VirtualFile> = (0..12)
+            .map(|idx| VirtualFile {
+                path: format!("chunk-{idx}.js"),
+                content: format!(
+                    "function Cmp{idx}() {{}} Cmp{idx}.ɵcmp = 1; const $ɵ{idx} = 0;\n\
+                     export const t{idx} = $localize(__makeTemplateObject([\":@@nav.title:Board (\", \":COUNT:)\"], [\":@@nav.title:Board (\", \":COUNT:)\"]), count{idx});\n\
+                     export const r{idx} = $localize`:@@indexed:A=${{a{idx}}} B=${{b{idx}}}`;\n"
+                ),
+            })
+            .collect();
+
+        let out = translate_localize_bundles(
+            files,
+            vec![
+                LocalizeLocaleSpec {
+                    locale: "en-US".to_owned(),
+                    is_source_locale: true,
+                    translations: HashMap::new(),
+                },
+                LocalizeLocaleSpec {
+                    locale: "fr".to_owned(),
+                    is_source_locale: false,
+                    translations: fr,
+                },
+            ],
+        );
+
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].translated_count, 24);
+        assert!(out[0].missing_ids.is_empty());
+        assert!(out[0].files[0].content.contains("`Board (${count0})`"));
+
+        assert_eq!(out[1].translated_count, 24);
+        assert!(out[1].missing_ids.is_empty());
+        assert!(out[1].files[5].content.contains("`Tableau (${count5})`"));
+        assert!(out[1].files[5].content.contains("`B=${b5} A=${a5}`"));
     }
 }
