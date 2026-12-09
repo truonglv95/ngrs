@@ -1729,6 +1729,250 @@ test('@ngrs/bun supports custom project preloads in bunfig.toml AND angular.json
   }
 });
 
+test('@ngrs/bun/testing provides full Vitest vi.* parity, happy-dom Web APIs (ResizeObserver/SVG/matchMedia), cross-spec vi.mock isolation, and real Zoneless TestBed + HttpClientTesting', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+  const benchCore = path.join(REPO_ROOT, 'benchmarks/node_modules/@angular/core');
+  if (!fsSync.existsSync(benchCore)) {
+    t.skip('benchmarks/node_modules/@angular/* not installed');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-vitest-parity-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src/app'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules/@angular'), { recursive: true });
+    for (const pkg of ['core', 'common', 'compiler', 'platform-browser']) {
+      await fs.symlink(
+        path.join(REPO_ROOT, 'benchmarks/node_modules/@angular', pkg),
+        path.join(tmpDir, 'node_modules/@angular', pkg),
+        'dir',
+      );
+    }
+    for (const pkg of ['rxjs', 'tslib', 'zone.js', 'happy-dom']) {
+      await fs.symlink(
+        path.join(REPO_ROOT, 'benchmarks/node_modules', pkg),
+        path.join(tmpDir, 'node_modules', pkg),
+        'dir',
+      );
+    }
+
+    await fs.writeFile(
+      path.join(tmpDir, 'tsconfig.spec.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ES2022',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+          strict: true,
+          skipLibCheck: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        defaultProject: 'app',
+        projects: {
+          app: {
+            root: '',
+            sourceRoot: 'src',
+            projectType: 'application',
+            architect: {
+              build: {
+                builder: '@ngrs/build:application',
+                options: { polyfills: ['zone.js'], tsConfig: 'tsconfig.spec.json' },
+              },
+              test: {
+                builder: '@ngrs/build:unit-test',
+                options: {
+                  runner: 'bun',
+                  tsConfig: 'tsconfig.spec.json',
+                  setupFiles: ['src/test-setup.ts'],
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/test-setup.ts'),
+      `import { NgModule, provideZonelessChangeDetection } from '@angular/core';
+import { getTestBed } from '@angular/core/testing';
+import { BrowserTestingModule, platformBrowserTesting } from '@angular/platform-browser/testing';
+
+@NgModule({
+  providers: [provideZonelessChangeDetection()],
+})
+class ZonelessSetupModule {}
+
+getTestBed().initTestEnvironment(
+  [BrowserTestingModule, ZonelessSetupModule],
+  platformBrowserTesting(),
+);
+`,
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/auth.service.ts'),
+      `import { HttpClient } from '@angular/common/http';
+import { inject, Injectable } from '@angular/core';
+
+@Injectable({ providedIn: 'root' })
+export class AuthService {
+  private http = inject(HttpClient);
+  status() {
+    return 'REAL-AUTH';
+  }
+  fetchUser() {
+    return this.http.get<{ name: string }>('/api/me');
+  }
+}
+`,
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/gantt.component.ts'),
+      `import { Component, signal } from '@angular/core';
+
+@Component({
+  selector: 'app-gantt',
+  standalone: true,
+  template: '<div class="wrap">{{ width() }}</div>',
+})
+export class GanttComponent {
+  readonly width = signal(0);
+  constructor() {
+    const ro = new ResizeObserver(() => {});
+    ro.disconnect();
+    const mm = window.matchMedia('(min-width: 768px)');
+    this.width.set(typeof mm.matches === 'boolean' ? 100 : 0);
+  }
+}
+`,
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/a-mocked.spec.ts'),
+      `import { describe, it, expect, vi } from 'vitest';
+import { TestBed } from '@angular/core/testing';
+import { AuthService } from './auth.service';
+import { GanttComponent } from './gantt.component';
+
+vi.mock('./auth.service', () => ({
+  AuthService: class MockAuth {
+    status() {
+      return 'MOCKED-AUTH';
+    }
+  },
+}));
+
+describe('Vitest parity + happy-dom Web APIs + Zoneless TestBed', () => {
+  it('supports vi.mock, vi.mocked, vi.stubGlobal, vi.stubEnv, vi.setSystemTime, and fake timers async', async () => {
+    const svc = new (AuthService as any)();
+    expect(svc.status()).toBe('MOCKED-AUTH');
+
+    const spy = vi.fn((x: number) => x * 2);
+    expect(vi.isMockFunction(spy)).toBe(true);
+    vi.mocked(spy).mockReturnValue(99);
+    expect(spy(5)).toBe(99);
+
+    vi.stubGlobal('__CUSTOM_FLAG__', 42);
+    expect((globalThis as any).__CUSTOM_FLAG__).toBe(42);
+    vi.unstubAllGlobals();
+    expect((globalThis as any).__CUSTOM_FLAG__).toBeUndefined();
+
+    vi.stubEnv('MY_TEST_ENV', 'hello');
+    expect(process.env['MY_TEST_ENV']).toBe('hello');
+    vi.unstubAllEnvs();
+    expect(process.env['MY_TEST_ENV']).toBeUndefined();
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+    expect(new Date().getUTCFullYear()).toBe(2026);
+    let fired = false;
+    setTimeout(() => { fired = true; }, 500);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fired).toBe(true);
+    vi.useRealTimers();
+
+    let ready = false;
+    setTimeout(() => { ready = true; }, 10);
+    await vi.waitFor(() => {
+      if (!ready) throw new Error('not yet');
+    });
+    expect(ready).toBe(true);
+  });
+
+  it('exposes ResizeObserver, IntersectionObserver, SVGElement, DOMParser, KeyboardEvent, and mounts Zoneless component', () => {
+    expect(typeof ResizeObserver).toBe('function');
+    expect(typeof IntersectionObserver).toBe('function');
+    expect(typeof SVGElement).toBe('function');
+    expect(typeof DOMParser).toBe('function');
+    expect(typeof KeyboardEvent).toBe('function');
+
+    const fix = TestBed.createComponent(GanttComponent);
+    fix.detectChanges();
+    expect(fix.nativeElement.textContent).toContain('100');
+  });
+});
+`,
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'src/app/b-http.spec.ts'),
+      `import { TestBed } from '@angular/core/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { AuthService } from './auth.service';
+
+describe('HttpClientTesting + vi.mock non-leakage under isolate:false', () => {
+  it('sees real AuthService and mocks HTTP request via HttpTestingController', () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const auth = TestBed.inject(AuthService);
+    const httpMock = TestBed.inject(HttpTestingController);
+
+    expect(auth.status()).toBe('REAL-AUTH');
+
+    let userName = '';
+    auth.fetchUser().subscribe((u) => { userName = u.name; });
+    const req = httpMock.expectOne('/api/me');
+    req.flush({ name: 'Ada' });
+    expect(userName).toBe('Ada');
+    httpMock.verify();
+  });
+});
+`,
+    );
+
+    const { executeUnitTestBuilder } = await import('../../build/src/index.mjs');
+    const prevBunBin = process.env.BUN_BIN;
+    process.env.BUN_BIN = bunBin;
+    try {
+      const res = (
+        await executeUnitTestBuilder({ workspaceRoot: tmpDir, project: 'app', watch: false }).next()
+      ).value;
+      assert.equal(res?.success, true, 'Vitest-parity + Zoneless TestBed + HttpClientTesting must pass in @ngrs/bun');
+    } finally {
+      if (prevBunBin === undefined) delete process.env.BUN_BIN;
+      else process.env.BUN_BIN = prevBunBin;
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('@ngrs/build:unit-test runner:"bun" with stripStyles:true + isolate:true shares pre-warmed NGRSNAP2 snapshot cache', async (t) => {
   const bunBin = resolveBunBinary();
   if (!bunBin) {

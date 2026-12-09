@@ -248,7 +248,12 @@ function hoistViMocksInSpecJs(filePath, code) {
         const openIdx = i + mockMatch[0].length - 1;
         const closeIdx = findBalancedCallEnd(code, openIdx);
         if (closeIdx !== -1) {
-          const innerArgs = code.slice(openIdx + 1, closeIdx);
+          let innerArgs = code.slice(openIdx + 1, closeIdx);
+          // Support Vitest 4 `vi.mock(import('./foo'), ...)` by unwrapping `import(<spec>)` -> `<spec>`
+          const dynImpMatch = /^\s*import\s*\(\s*(['"][^'"\r\n]+['"])\s*\)/.exec(innerArgs);
+          if (dynImpMatch) {
+            innerArgs = dynImpMatch[1] + innerArgs.slice(dynImpMatch[0].length);
+          }
           let endIdx = closeIdx + 1;
           while (endIdx < len && (code[endIdx] === ' ' || code[endIdx] === '\t')) endIdx += 1;
           if (code[endIdx] === ';') endIdx += 1;
@@ -277,24 +282,106 @@ function hoistViMocksInSpecJs(filePath, code) {
   }
   stripped += code.slice(cursor);
 
+  const hoistedBlock = extracted.map((e) => e.replacement).join('\n');
   const runnerImports = [];
   let uid = 0;
-  const STATIC_IMPORT_RE =
-    /(^|\n)\s*import\s+(?:([\s\S]*?)\s+from\s+)?(['"][^'"\n]+['"])\s*;?/g;
-  const bodyRewritten = stripped.replace(
-    STATIC_IMPORT_RE,
-    (_full, leadingNl, clause, specLit) => {
-      const rawSpec = specLit.slice(1, -1);
-      const stmt = rewriteStaticImportClauseToAwait(clause || '', specLit, uid++);
-      if (rawSpec === 'vitest' || rawSpec === 'bun:test') {
-        runnerImports.push(stmt);
-        return leadingNl;
-      }
-      return `${leadingNl}${stmt}`;
-    },
-  );
 
-  const hoistedBlock = extracted.map((e) => e.replacement).join('\n');
+  // Scan top-level static `import` statements outside strings, templates, and comments
+  const rewrittenChunks = [];
+  let scanIdx = 0;
+  let copyStart = 0;
+  let sDepth = 0;
+  const sLen = stripped.length;
+
+  while (scanIdx < sLen) {
+    const ch = stripped[scanIdx];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      scanIdx += 1;
+      while (scanIdx < sLen) {
+        if (stripped[scanIdx] === '\\') {
+          scanIdx += 2;
+          continue;
+        }
+        if (q === '`' && stripped[scanIdx] === '$' && stripped[scanIdx + 1] === '{') {
+          scanIdx += 2;
+          let td = 1;
+          while (scanIdx < sLen && td > 0) {
+            if (stripped[scanIdx] === '\\') {
+              scanIdx += 2;
+              continue;
+            }
+            if (stripped[scanIdx] === '{') td += 1;
+            else if (stripped[scanIdx] === '}') td -= 1;
+            scanIdx += 1;
+          }
+          continue;
+        }
+        if (stripped[scanIdx] === q) {
+          scanIdx += 1;
+          break;
+        }
+        scanIdx += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && stripped[scanIdx + 1] === '/') {
+      scanIdx += 2;
+      while (scanIdx < sLen && stripped[scanIdx] !== '\n') scanIdx += 1;
+      continue;
+    }
+    if (ch === '/' && stripped[scanIdx + 1] === '*') {
+      scanIdx += 2;
+      while (scanIdx + 1 < sLen && !(stripped[scanIdx] === '*' && stripped[scanIdx + 1] === '/')) {
+        scanIdx += 1;
+      }
+      scanIdx += 2;
+      continue;
+    }
+    if (ch === '{') {
+      sDepth += 1;
+      scanIdx += 1;
+      continue;
+    }
+    if (ch === '}') {
+      sDepth = Math.max(0, sDepth - 1);
+      scanIdx += 1;
+      continue;
+    }
+
+    if (
+      sDepth === 0 &&
+      stripped.startsWith('import', scanIdx) &&
+      (scanIdx === 0 || /[\s;{}]/.test(stripped[scanIdx - 1])) &&
+      /[\s{*'"/]/.test(stripped[scanIdx + 6] || '')
+    ) {
+      const sliceFrom = stripped.slice(scanIdx);
+      const sideEffectMatch = /^import\s*(['"][^'"\n]+['"])\s*;?/.exec(sliceFrom);
+      const fromImpMatch = !sideEffectMatch
+        ? /^import\s+([^;]+?)\s+from\s+(['"][^'"\n]+['"])\s*;?/.exec(sliceFrom)
+        : null;
+      const impMatch = sideEffectMatch || fromImpMatch;
+      if (impMatch) {
+        const clause = sideEffectMatch ? '' : fromImpMatch[1];
+        const specLit = sideEffectMatch ? sideEffectMatch[1] : fromImpMatch[2];
+        const rawSpec = specLit.slice(1, -1);
+        const stmt = rewriteStaticImportClauseToAwait(clause, specLit, uid++);
+        rewrittenChunks.push(stripped.slice(copyStart, scanIdx));
+        if (rawSpec === 'vitest' || rawSpec === 'bun:test') {
+          runnerImports.push(stmt);
+        } else {
+          rewrittenChunks.push(stmt);
+        }
+        scanIdx += impMatch[0].length;
+        copyStart = scanIdx;
+        continue;
+      }
+    }
+    scanIdx += 1;
+  }
+  rewrittenChunks.push(stripped.slice(copyStart));
+  const bodyRewritten = rewrittenChunks.join('');
+
   return `${runnerImports.join('\n')}\n${hoistedBlock}\n${bodyRewritten}`;
 }
 
@@ -328,9 +415,17 @@ function rewriteTsconfigPathImports(code, pathMappings) {
 
 function injectSpecGlobalBindings(filePath, code) {
   const pathMappings = globalThis.__ngrsBunPathMappings;
-  const aliasRewritten =
+  let aliasRewritten =
     pathMappings && pathMappings.length > 0 ? rewriteTsconfigPathImports(code, pathMappings) : code;
   if (!SPEC_FILE_RE.test(filePath)) return aliasRewritten;
+  // Bun's native C++ `'vitest'` module exports `describe` but omits `suite`: rewrite `suite`
+  // inside `import { ... } from 'vitest'` to `describe as suite` so zero resolution shims fail!
+  if (aliasRewritten.includes('vitest') && /\bsuite\b/.test(aliasRewritten)) {
+    aliasRewritten = aliasRewritten.replace(
+      /(\bimport\s*\{[^}]*?)\bsuite\b(?:\s+as\s+([A-Za-z_$][\w$]*))?([^}]*\}\s*from\s*['"]vitest['"])/g,
+      (_m, pre, alias, post) => `${pre}describe as ${alias || 'suite'}${post}`,
+    );
+  }
   const needed = SPEC_HOOK_IDENTIFIERS.filter((id) => {
     const declRe = new RegExp(
       `\\b(?:import\\s*\\{[^}]*\\b${id}\\b|(?:const|let|var|function)\\s+${id}\\b)`,
@@ -603,6 +698,51 @@ function discoverWorkspaceTestingConfig(workspaceRoot) {
     } catch {}
   }
 
+  // Fallback: inspect `vitest.config.*` / `vitest-base.config.*` for `setupFiles` when none
+  // were declared in `angular.json` / `workspace.json`
+  if (setupFiles.length === 0) {
+    for (const vCfgName of [
+      'vitest.config.ts',
+      'vitest.config.mts',
+      'vitest.config.mjs',
+      'vitest.config.js',
+      'vitest-base.config.ts',
+      'vitest-base.config.mts',
+    ]) {
+      const vCfgPath = path.join(workspaceRoot, vCfgName);
+      if (!fs.existsSync(vCfgPath)) continue;
+      try {
+        const vRaw = fs.readFileSync(vCfgPath, 'utf8');
+        const sfMatch = /\bsetupFiles\s*:\s*(\[[\s\S]*?\]|['"][^'"\r\n]+['"])/.exec(vRaw);
+        if (sfMatch) {
+          for (const lit of sfMatch[1].matchAll(/(['"])([^'"\r\n]+)\1/g)) {
+            const absSf = path.resolve(workspaceRoot, lit[2].trim());
+            if (!seenSetup.has(absSf) && fs.existsSync(absSf)) {
+              seenSetup.add(absSf);
+              setupFiles.push(absSf);
+            }
+          }
+        }
+      } catch {}
+      if (setupFiles.length > 0) break;
+    }
+  }
+
+  let setupFilesUseZoneless = false;
+  for (const sf of setupFiles) {
+    try {
+      const sfSrc = fs.readFileSync(sf, 'utf8');
+      if (
+        sfSrc.includes('provideZonelessChangeDetection') ||
+        sfSrc.includes('provideExperimentalZonelessChangeDetection') ||
+        sfSrc.includes('setupZonelessTestEnv')
+      ) {
+        setupFilesUseZoneless = true;
+        break;
+      }
+    } catch {}
+  }
+
   return {
     sassIncludePaths: [...sassPaths],
     providersFile,
@@ -610,7 +750,7 @@ function discoverWorkspaceTestingConfig(workspaceRoot) {
     tsConfig: tsConfig || buildTsConfig,
     fileReplacements,
     setupFiles,
-    zoneless: sawExplicitEmptyPolyfills && !sawZonePolyfill,
+    zoneless: setupFilesUseZoneless || (sawExplicitEmptyPolyfills && !sawZonePolyfill),
   };
 }
 
@@ -881,6 +1021,7 @@ export function registerAngularBunTestPlugin(options = {}) {
         contents: `
 export const vi = globalThis.vi;
 export const describe = globalThis.describe;
+export const suite = globalThis.describe;
 export const fdescribe = globalThis.fdescribe;
 export const xdescribe = globalThis.xdescribe;
 export const it = globalThis.it;
@@ -893,10 +1034,51 @@ export const beforeEach = globalThis.beforeEach;
 export const afterEach = globalThis.afterEach;
 export const beforeAll = globalThis.beforeAll;
 export const afterAll = globalThis.afterAll;
-export default { vi, describe, it, test, expect, beforeEach, afterEach, beforeAll, afterAll };
+export const onTestFinished = globalThis.onTestFinished || ((fn) => globalThis.afterEach?.(fn));
+export const expectTypeOf = globalThis.expectTypeOf;
+export default { vi, describe, suite, it, test, expect, beforeEach, afterEach, beforeAll, afterAll };
 `,
         loader: 'js',
       }));
+
+      build.onResolve({ filter: /\?(?:raw|inline|url)$/ }, (args) => {
+        const qIdx = args.path.indexOf('?');
+        const rawBase = qIdx >= 0 ? args.path.slice(0, qIdx) : args.path;
+        const query = qIdx >= 0 ? args.path.slice(qIdx) : '';
+        const baseDir = args.importer ? path.dirname(args.importer) : args.resolveDir || process.cwd();
+        const absBase = path.isAbsolute(rawBase) ? rawBase : path.resolve(baseDir, rawBase);
+        return { path: `${absBase}${query}`, namespace: 'ngrs-asset-query' };
+      });
+      build.onLoad({ filter: /.*/, namespace: 'ngrs-asset-query' }, async (args) => {
+        const qIdx = args.path.indexOf('?');
+        const absBase = qIdx >= 0 ? args.path.slice(0, qIdx) : args.path;
+        const query = qIdx >= 0 ? args.path.slice(qIdx) : '';
+        if (query === '?url') {
+          return { contents: `export default ${JSON.stringify(absBase)};`, loader: 'js' };
+        }
+        let text = '';
+        try {
+          if (query === '?inline' && /\.(?:scss|sass)$/i.test(absBase)) {
+            text = compileSass(absBase, [path.dirname(absBase), ...sassIncludePaths], false);
+          } else {
+            text = await readFile(absBase, 'utf8');
+          }
+        } catch {}
+        return { contents: `export default ${JSON.stringify(text)};`, loader: 'js' };
+      });
+
+      // Handle direct CSS/SCSS/Less and static asset imports in workspace specs/components
+      build.onLoad({ filter: /\.(?:css|scss|sass|less)$/ }, () => ({
+        contents: 'export default "";',
+        loader: 'js',
+      }));
+      build.onLoad(
+        { filter: /\.(?:svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot)$/ },
+        (args) => ({
+          contents: `export default ${JSON.stringify(args.path)};`,
+          loader: 'js',
+        }),
+      );
 
       if (pathMappings.length > 0) {
         build.onResolve({ filter: /^[^./\\]/ }, (args) => {
@@ -1058,8 +1240,43 @@ async function installBunTestGlobalsOnContext() {
     const enhancedVi = baseVi ? Object.create(baseVi) : {};
     enhancedVi.hoisted = hoistHelper;
 
-    const registerViMock = async (importerDir, spec, factory) => {
-      if (!spec || typeof bunTest.mock?.module !== 'function') return;
+    const autoMockModuleExports = (actualMod) => {
+      const mocked = {};
+      if (!actualMod || typeof actualMod !== 'object') return mocked;
+      for (const [k, v] of Object.entries(actualMod)) {
+        if (typeof v === 'function') {
+          const isClassLike =
+            v.prototype && Object.getOwnPropertyNames(v.prototype).length > 1;
+          if (isClassLike) {
+            const protoMethods = {};
+            for (const pk of Object.getOwnPropertyNames(v.prototype)) {
+              if (pk === 'constructor') continue;
+              const desc = Object.getOwnPropertyDescriptor(v.prototype, pk);
+              if (typeof desc?.value === 'function') {
+                protoMethods[pk] = bunTest.mock(() => undefined);
+              }
+            }
+            const MockCtor = function (...args) {
+              Object.assign(this, protoMethods);
+              return MockCtor.__fn?.apply(this, args);
+            };
+            MockCtor.__fn = bunTest.mock(() => undefined);
+            MockCtor.prototype = v.prototype;
+            mocked[k] = MockCtor;
+          } else {
+            mocked[k] = bunTest.mock(() => undefined);
+          }
+        } else {
+          mocked[k] = v;
+        }
+      }
+      return mocked;
+    };
+
+    /** @type {Map<string, any>} */
+    const activeMockOriginalBackups = new Map();
+    let scheduledRestoreAfterAll = false;
+    const resolveMockSpecifier = (importerDir, spec) => {
       let resolvedPath = null;
       const mappings = globalThis.__ngrsBunPathMappings || [];
       if (mappings.length > 0 && !spec.startsWith('.') && !spec.startsWith('/')) {
@@ -1070,41 +1287,280 @@ async function installBunTestGlobalsOnContext() {
           resolvedPath = globalThis.Bun.resolveSync(spec, importerDir || process.cwd());
         } catch {}
       }
+      return resolvedPath;
+    };
 
+    const registerViMock = async (importerDir, spec, factory) => {
+      if (!spec || typeof bunTest.mock?.module !== 'function') return;
+      const resolvedPath = resolveMockSpecifier(importerDir, spec);
       const importTarget = resolvedPath ? pathToFileURL(resolvedPath).href : spec;
       let actualSnapshot = null;
-      if (!factory || factory.length >= 1) {
-        try {
-          const origMod = await import(importTarget);
-          actualSnapshot = Object.assign({}, origMod);
-        } catch {}
-      }
+      try {
+        const origMod = await import(importTarget);
+        actualSnapshot = Object.assign({}, origMod);
+      } catch {}
 
-      const importOriginal = async () => actualSnapshot || Object.assign({}, await import(importTarget));
+      const importOriginal = async () =>
+        actualSnapshot || Object.assign({}, await import(importTarget));
 
       let mockedExports;
       if (typeof factory === 'function') {
         mockedExports = await factory(importOriginal);
       } else if (actualSnapshot) {
-        mockedExports = {};
-        for (const [k, v] of Object.entries(actualSnapshot)) {
-          mockedExports[k] = typeof v === 'function' ? bunTest.mock(() => undefined) : v;
-        }
+        mockedExports = autoMockModuleExports(actualSnapshot);
       } else {
         mockedExports = {};
       }
 
       const targetKey = resolvedPath || spec;
+      if (actualSnapshot && !activeMockOriginalBackups.has(targetKey)) {
+        activeMockOriginalBackups.set(targetKey, actualSnapshot);
+      }
+      if (!scheduledRestoreAfterAll && typeof bunTest.afterAll === 'function') {
+        scheduledRestoreAfterAll = true;
+        bunTest.afterAll(() => {
+          scheduledRestoreAfterAll = false;
+          return restoreAllModuleMocks();
+        });
+      }
       await bunTest.mock.module(targetKey, () => mockedExports);
       if (resolvedPath && spec !== resolvedPath && !spec.startsWith('.')) {
+        if (actualSnapshot && !activeMockOriginalBackups.has(spec)) {
+          activeMockOriginalBackups.set(spec, actualSnapshot);
+        }
         try {
           await bunTest.mock.module(spec, () => mockedExports);
         } catch {}
       }
     };
 
+    const unmockModule = async (importerDir, spec) => {
+      if (!spec || typeof bunTest.mock?.module !== 'function') return;
+      const resolvedPath = resolveMockSpecifier(importerDir, spec);
+      const targetKey = resolvedPath || spec;
+      for (const k of [targetKey, spec]) {
+        const orig = activeMockOriginalBackups.get(k);
+        if (orig) {
+          activeMockOriginalBackups.delete(k);
+          try {
+            await bunTest.mock.module(k, () => orig);
+          } catch {}
+        }
+      }
+    };
+
+    const restoreAllModuleMocks = async () => {
+      if (activeMockOriginalBackups.size === 0 || typeof bunTest.mock?.module !== 'function') {
+        return;
+      }
+      const entries = [...activeMockOriginalBackups.entries()];
+      activeMockOriginalBackups.clear();
+      for (const [k, orig] of entries) {
+        try {
+          await bunTest.mock.module(k, () => orig);
+        } catch {}
+      }
+    };
+
+    /** @type {Map<string, PropertyDescriptor | undefined>} */
+    const stubbedGlobals = new Map();
+    /** @type {Map<string, string | undefined>} */
+    const stubbedEnvs = new Map();
+    const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
+    const flushAsyncMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+      }
+      const inFakeTimers =
+        typeof enhancedVi.isFakeTimers === 'function' && enhancedVi.isFakeTimers();
+      if (!inFakeTimers) {
+        await new Promise((r) => nativeSetTimeout(r, 0));
+      }
+    };
+
+    const findOwnOrProtoDescriptor = (obj, prop) => {
+      let cur = obj;
+      while (cur && cur !== Object.prototype) {
+        const desc = Object.getOwnPropertyDescriptor(cur, prop);
+        if (desc) return { desc, isOwn: cur === obj };
+        cur = Object.getPrototypeOf(cur);
+      }
+      return null;
+    };
+    /** @type {Array<() => void>} */
+    const activeAccessorSpyRestores = [];
+    const origSpyOn =
+      (typeof baseVi?.spyOn === 'function' && baseVi.spyOn.bind(baseVi)) ||
+      (typeof bunTest.spyOn === 'function' && bunTest.spyOn.bind(bunTest));
+    const origRestoreAllMocks =
+      (typeof baseVi?.restoreAllMocks === 'function' && baseVi.restoreAllMocks.bind(baseVi)) ||
+      (() => {});
+
+    enhancedVi.spyOn = (target, prop, accessType) => {
+      const found = target && (typeof target === 'object' || typeof target === 'function')
+        ? findOwnOrProtoDescriptor(target, prop)
+        : null;
+      const isAccessor =
+        accessType === 'get' ||
+        accessType === 'set' ||
+        Boolean(found && (found.desc.get || found.desc.set));
+      if (!isAccessor) {
+        return origSpyOn(target, prop);
+      }
+      const origDesc = found?.desc || { configurable: true, enumerable: true };
+      const isOwn = Boolean(found?.isOwn);
+      const mode = accessType === 'set' ? 'set' : 'get';
+      const origFn = mode === 'set' ? origDesc.set : origDesc.get;
+      const spy = bunTest.mock(origFn || (() => undefined));
+      const restore = () => {
+        try {
+          if (isOwn && found) {
+            Object.defineProperty(target, prop, origDesc);
+          } else {
+            delete target[prop];
+          }
+        } catch {}
+      };
+      Object.defineProperty(spy, 'mockRestore', {
+        value: () => {
+          restore();
+          return spy;
+        },
+        configurable: true,
+        writable: true,
+      });
+      activeAccessorSpyRestores.push(restore);
+      Object.defineProperty(target, prop, {
+        configurable: true,
+        enumerable: origDesc.enumerable ?? true,
+        get: mode === 'get' ? function () { return spy.call(this); } : origDesc.get,
+        set: mode === 'set' ? function (v) { return spy.call(this, v); } : origDesc.set,
+      });
+      return spy;
+    };
+
+    enhancedVi.restoreAllMocks = () => {
+      while (activeAccessorSpyRestores.length > 0) {
+        const fn = activeAccessorSpyRestores.pop();
+        try {
+          fn?.();
+        } catch {}
+      }
+      return origRestoreAllMocks();
+    };
+
     globalThis.__ngrsViMock = registerViMock;
+    globalThis.__ngrsRestoreViMocks = restoreAllModuleMocks;
     enhancedVi.mock = (spec, factory) => registerViMock(process.cwd(), spec, factory);
+    enhancedVi.doMock = (spec, factory) => registerViMock(process.cwd(), spec, factory);
+    enhancedVi.unmock = (spec) => unmockModule(process.cwd(), spec);
+    enhancedVi.doUnmock = (spec) => unmockModule(process.cwd(), spec);
+    enhancedVi.mocked = (item) => item;
+    enhancedVi.isMockFunction = (fn) => Boolean(fn && (fn._isMockFunction || fn.mock));
+    enhancedVi.setSystemTime = (date) => {
+      if (typeof bunTest.setSystemTime === 'function') return bunTest.setSystemTime(date);
+      if (typeof bunTest.jest?.setSystemTime === 'function') return bunTest.jest.setSystemTime(date);
+    };
+    enhancedVi.getRealSystemTime = () => Date.now();
+    enhancedVi.getMockedSystemTime = () => new Date();
+    enhancedVi.advanceTimersByTimeAsync = async (ms) => {
+      if (typeof enhancedVi.advanceTimersByTime === 'function') {
+        enhancedVi.advanceTimersByTime(ms);
+      }
+      await flushAsyncMicrotasks();
+    };
+    enhancedVi.runAllTimersAsync = async () => {
+      if (typeof enhancedVi.runAllTimers === 'function') {
+        enhancedVi.runAllTimers();
+      }
+      await flushAsyncMicrotasks();
+    };
+    enhancedVi.runOnlyPendingTimersAsync = async () => {
+      if (typeof enhancedVi.runOnlyPendingTimers === 'function') {
+        enhancedVi.runOnlyPendingTimers();
+      }
+      await flushAsyncMicrotasks();
+    };
+    enhancedVi.advanceTimersToNextTimerAsync = async (steps) => {
+      if (typeof enhancedVi.advanceTimersToNextTimer === 'function') {
+        enhancedVi.advanceTimersToNextTimer(steps);
+      }
+      await flushAsyncMicrotasks();
+    };
+    enhancedVi.stubGlobal = (name, value) => {
+      if (!stubbedGlobals.has(name)) {
+        stubbedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+      }
+      Object.defineProperty(globalThis, name, {
+        value,
+        configurable: true,
+        writable: true,
+        enumerable: true,
+      });
+      return enhancedVi;
+    };
+    enhancedVi.unstubAllGlobals = () => {
+      for (const [name, desc] of stubbedGlobals.entries()) {
+        try {
+          if (desc === undefined) {
+            delete globalThis[name];
+          } else {
+            Object.defineProperty(globalThis, name, desc);
+          }
+        } catch {}
+      }
+      stubbedGlobals.clear();
+      return enhancedVi;
+    };
+    enhancedVi.stubEnv = (name, value) => {
+      if (!stubbedEnvs.has(name)) {
+        stubbedEnvs.set(
+          name,
+          Object.prototype.hasOwnProperty.call(process.env, name) ? process.env[name] : undefined,
+        );
+      }
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = String(value);
+      return enhancedVi;
+    };
+    enhancedVi.unstubAllEnvs = () => {
+      for (const [name, orig] of stubbedEnvs.entries()) {
+        if (orig === undefined) delete process.env[name];
+        else process.env[name] = orig;
+      }
+      stubbedEnvs.clear();
+      return enhancedVi;
+    };
+    enhancedVi.dynamicImportSettled = () => flushAsyncMicrotasks();
+    enhancedVi.resetModules = () => enhancedVi;
+    enhancedVi.waitFor = async (cb, opts) => {
+      const timeout = opts?.timeout ?? 1000;
+      const interval = opts?.interval ?? 25;
+      const deadline = Date.now() + timeout;
+      let lastErr;
+      while (true) {
+        try {
+          return await cb();
+        } catch (err) {
+          lastErr = err;
+          if (Date.now() >= deadline) throw lastErr;
+          await new Promise((r) => nativeSetTimeout(r, interval));
+        }
+      }
+    };
+    enhancedVi.waitUntil = async (cb, opts) => {
+      const timeout = opts?.timeout ?? 1000;
+      const interval = opts?.interval ?? 25;
+      const deadline = Date.now() + timeout;
+      while (true) {
+        const res = await cb();
+        if (res) return res;
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out in vi.waitUntil after ${timeout}ms`);
+        }
+        await new Promise((r) => nativeSetTimeout(r, interval));
+      }
+    };
     enhancedVi.importActual = async (spec) => {
       const mappings = globalThis.__ngrsBunPathMappings || [];
       const aliased =
@@ -1114,6 +1570,51 @@ async function installBunTestGlobalsOnContext() {
       const target = aliased ? pathToFileURL(aliased).href : spec;
       return Object.assign({}, await import(target));
     };
+    enhancedVi.importMock = async (spec) => autoMockModuleExports(await enhancedVi.importActual(spec));
+
+    // Patch Bun's native `bunTest.vi` in-place as well so specs doing `import { vi } from 'vitest'`
+    // (which Bun intercepts natively in C++ before `Bun.plugin`) receive all Vitest 4 APIs!
+    if (baseVi && (typeof baseVi === 'object' || typeof baseVi === 'function')) {
+      for (const k of [
+        'hoisted',
+        'mock',
+        'doMock',
+        'unmock',
+        'doUnmock',
+        'spyOn',
+        'restoreAllMocks',
+        'mocked',
+        'isMockFunction',
+        'setSystemTime',
+        'getRealSystemTime',
+        'getMockedSystemTime',
+        'advanceTimersByTimeAsync',
+        'runAllTimersAsync',
+        'runOnlyPendingTimersAsync',
+        'advanceTimersToNextTimerAsync',
+        'stubGlobal',
+        'unstubAllGlobals',
+        'stubEnv',
+        'unstubAllEnvs',
+        'dynamicImportSettled',
+        'resetModules',
+        'waitFor',
+        'waitUntil',
+        'importActual',
+        'importMock',
+      ]) {
+        if (typeof enhancedVi[k] === 'function') {
+          try {
+            Object.defineProperty(baseVi, k, {
+              value: enhancedVi[k],
+              configurable: true,
+              writable: true,
+              enumerable: true,
+            });
+          } catch {}
+        }
+      }
+    }
 
     // Note: in Bun, accessing `.only` eagerly when `CI=1` throws `.only is disabled in CI environments`.
     // Wrap `fdescribe` and `fit` lazily so `.only` is only accessed if a spec actually invokes them!
@@ -1138,7 +1639,9 @@ async function installBunTestGlobalsOnContext() {
       afterEach: bunTest.afterEach,
       beforeAll: bunTest.beforeAll,
       afterAll: bunTest.afterAll,
-      spyOn: bunTest.spyOn,
+      spyOn: enhancedVi.spyOn || bunTest.spyOn,
+      expectTypeOf: bunTest.expectTypeOf,
+      onTestFinished: bunTest.onTestFinished,
       jest: bunTest.jest,
       vi: enhancedVi,
     };
@@ -1222,23 +1725,156 @@ function setDomGlobalOnCurrentContext(k, v) {
   }
 }
 
+const BUN_NATIVE_PRESERVED_GLOBALS = new Set([
+  'Array',
+  'ArrayBuffer',
+  'Atomics',
+  'BigInt',
+  'BigInt64Array',
+  'BigUint64Array',
+  'Boolean',
+  'Buffer',
+  'Bun',
+  'DataView',
+  'Date',
+  'Error',
+  'EvalError',
+  'Float32Array',
+  'Float64Array',
+  'Function',
+  'Infinity',
+  'Int8Array',
+  'Int16Array',
+  'Int32Array',
+  'Intl',
+  'JSON',
+  'Map',
+  'Math',
+  'NaN',
+  'Number',
+  'Object',
+  'Promise',
+  'Proxy',
+  'RangeError',
+  'ReferenceError',
+  'Reflect',
+  'RegExp',
+  'Set',
+  'SharedArrayBuffer',
+  'String',
+  'Symbol',
+  'SyntaxError',
+  'TypeError',
+  'URIError',
+  'Uint8Array',
+  'Uint8ClampedArray',
+  'Uint16Array',
+  'Uint32Array',
+  'WeakMap',
+  'WeakSet',
+  'WebAssembly',
+  'clearInterval',
+  'clearTimeout',
+  'console',
+  'decodeURI',
+  'decodeURIComponent',
+  'encodeURI',
+  'encodeURIComponent',
+  'escape',
+  'eval',
+  'fetch',
+  'global',
+  'globalThis',
+  'isFinite',
+  'isNaN',
+  'parseFloat',
+  'parseInt',
+  'process',
+  'queueMicrotask',
+  'setInterval',
+  'setTimeout',
+  'structuredClone',
+  'undefined',
+  'unescape',
+  'URL',
+  'URLSearchParams',
+  'crypto',
+]);
+
 function bindWindowToGlobalThis(win) {
   setDomGlobalOnCurrentContext('window', win);
-  setDomGlobalOnCurrentContext('document', win.document);
-  setDomGlobalOnCurrentContext('navigator', win.navigator);
-  setDomGlobalOnCurrentContext('location', win.location);
-  setDomGlobalOnCurrentContext('history', win.history);
-  setDomGlobalOnCurrentContext('localStorage', win.localStorage);
-  setDomGlobalOnCurrentContext('sessionStorage', win.sessionStorage);
-  setDomGlobalOnCurrentContext('CustomEvent', win.CustomEvent);
-  setDomGlobalOnCurrentContext('Event', win.Event);
-  setDomGlobalOnCurrentContext('HTMLElement', win.HTMLElement);
-  setDomGlobalOnCurrentContext('Element', win.Element);
-  setDomGlobalOnCurrentContext('Node', win.Node);
-  setDomGlobalOnCurrentContext('MutationObserver', win.MutationObserver);
-  setDomGlobalOnCurrentContext('getComputedStyle', win.getComputedStyle.bind(win));
-  setDomGlobalOnCurrentContext('requestAnimationFrame', win.requestAnimationFrame.bind(win));
-  setDomGlobalOnCurrentContext('cancelAnimationFrame', win.cancelAnimationFrame.bind(win));
+  setDomGlobalOnCurrentContext('self', win);
+
+  // Populate all happy-dom Window constructors & Web APIs (ResizeObserver, IntersectionObserver,
+  // matchMedia, SVGElement, DOMParser, KeyboardEvent, HTMLInputElement, XMLHttpRequest, etc.)
+  const seen = new Set(['window', 'self']);
+  let proto = win;
+  while (proto && proto !== Object.prototype) {
+    for (const k of Object.getOwnPropertyNames(proto)) {
+      if (seen.has(k) || BUN_NATIVE_PRESERVED_GLOBALS.has(k)) continue;
+      seen.add(k);
+      if (k === 'constructor' || k.startsWith('_')) continue;
+      try {
+        const desc = Object.getOwnPropertyDescriptor(proto, k);
+        if (!desc) continue;
+        if (typeof desc.value === 'function') {
+          // Bind window-context methods (`matchMedia`, `getComputedStyle`, `scrollTo`, etc.)
+          // while preserving class/constructor functions intact!
+          const isCtor = /^[A-Z]/.test(k) && desc.value.prototype;
+          setDomGlobalOnCurrentContext(k, isCtor ? desc.value : desc.value.bind(win));
+        } else if (desc.get) {
+          Object.defineProperty(globalThis, k, {
+            configurable: true,
+            enumerable: desc.enumerable ?? false,
+            get: () => win[k],
+            set: desc.set ? (v) => { win[k] = v; } : undefined,
+          });
+        } else {
+          setDomGlobalOnCurrentContext(k, desc.value);
+        }
+      } catch {}
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+
+  for (const explicitKey of [
+    'document',
+    'navigator',
+    'location',
+    'history',
+    'localStorage',
+    'sessionStorage',
+    'CustomEvent',
+    'Event',
+    'HTMLElement',
+    'Element',
+    'Node',
+    'SVGElement',
+    'MutationObserver',
+    'ResizeObserver',
+    'IntersectionObserver',
+    'DOMParser',
+    'XMLSerializer',
+    'XMLHttpRequest',
+  ]) {
+    if (win[explicitKey] !== undefined) {
+      setDomGlobalOnCurrentContext(explicitKey, win[explicitKey]);
+    }
+  }
+  for (const methodKey of [
+    'getComputedStyle',
+    'matchMedia',
+    'requestAnimationFrame',
+    'cancelAnimationFrame',
+    'scrollTo',
+    'scrollBy',
+    'scroll',
+    'getSelection',
+  ]) {
+    if (typeof win[methodKey] === 'function') {
+      setDomGlobalOnCurrentContext(methodKey, win[methodKey].bind(win));
+    }
+  }
 }
 
 function snapshotWindowBaselineKeys(state) {
@@ -1252,6 +1888,10 @@ function scrubSharedWindow(state, fullOwnKeyScan = false) {
   const win = state.win;
   const resetBodyAndState = () => {
     try {
+      try {
+        globalThis.vi?.unstubAllGlobals?.();
+        globalThis.vi?.unstubAllEnvs?.();
+      } catch {}
       if (win.document?.body?.firstChild !== null) {
         win.document.body.innerHTML = '';
       }
@@ -1743,7 +2383,8 @@ export async function setupAngularBunTestEnv(options = {}) {
       }
 
       const initModules = [TestingModule];
-      let NgrsTestProvidersModule = null;
+      let NgrsRendererModule = null;
+      let NgrsZoneDefaultModule = null;
 
       if (
         typeof ngCore.ɵɵdefineNgModule === 'function' &&
@@ -1780,22 +2421,31 @@ export async function setupAngularBunTestEnv(options = {}) {
           });
         }
 
-        NgrsTestProvidersModule = class NgrsTestProvidersModule {};
-        NgrsTestProvidersModule.ɵfac = function NgrsTestProvidersModule_Factory(t) {
-          return new (t || NgrsTestProvidersModule)();
+        NgrsRendererModule = class NgrsRendererModule {};
+        NgrsRendererModule.ɵfac = function NgrsRendererModule_Factory(t) {
+          return new (t || NgrsRendererModule)();
         };
-        NgrsTestProvidersModule.ɵmod = ngCore.ɵɵdefineNgModule({ type: NgrsTestProvidersModule });
-        NgrsTestProvidersModule.ɵinj = ngCore.ɵɵdefineInjector({
-          providers: [
-            ...(typeof globalThis.Zone !== 'undefined' &&
-            typeof ngCore.provideZoneChangeDetection === 'function'
-              ? [ngCore.provideZoneChangeDetection()]
-              : []),
-            ...extraProviders,
-            ...rendererProviders,
-          ],
+        NgrsRendererModule.ɵmod = ngCore.ɵɵdefineNgModule({ type: NgrsRendererModule });
+        NgrsRendererModule.ɵinj = ngCore.ɵɵdefineInjector({
+          providers: [...extraProviders, ...rendererProviders],
         });
-        initModules.push(NgrsTestProvidersModule);
+        initModules.push(NgrsRendererModule);
+
+        if (
+          !isZoneless &&
+          typeof globalThis.Zone !== 'undefined' &&
+          typeof ngCore.provideZoneChangeDetection === 'function'
+        ) {
+          NgrsZoneDefaultModule = class NgrsZoneDefaultModule {};
+          NgrsZoneDefaultModule.ɵfac = function NgrsZoneDefaultModule_Factory(t) {
+            return new (t || NgrsZoneDefaultModule)();
+          };
+          NgrsZoneDefaultModule.ɵmod = ngCore.ɵɵdefineNgModule({ type: NgrsZoneDefaultModule });
+          NgrsZoneDefaultModule.ɵinj = ngCore.ɵɵdefineInjector({
+            providers: [ngCore.provideZoneChangeDetection()],
+          });
+          initModules.push(NgrsZoneDefaultModule);
+        }
       }
 
       const ngrsInitOptions = {
@@ -1814,14 +2464,16 @@ export async function setupAngularBunTestEnv(options = {}) {
       installTurboTestBed({ ngCore, coreTesting });
       cachedWorkerTestBed = { testBed, coreTesting };
 
-      // Cooperative re-init if user setup files call `TestBed.initTestEnvironment(...)` again
+      // Cooperative re-init if user setup files call `TestBed.initTestEnvironment(...)` again.
+      // Only attach `NgrsRendererModule` (never force `provideZoneChangeDetection()` so user
+      // zoneless setups with `provideZonelessChangeDetection()` work seamlessly!).
       testBed.initTestEnvironment = (ngModule, platform, userOpts) => {
         try {
           testBed.resetTestEnvironment();
         } catch {}
         const modules = Array.isArray(ngModule) ? [...ngModule] : [ngModule];
-        if (NgrsTestProvidersModule && !modules.includes(NgrsTestProvidersModule)) {
-          modules.push(NgrsTestProvidersModule);
+        if (NgrsRendererModule && !modules.includes(NgrsRendererModule)) {
+          modules.push(NgrsRendererModule);
         }
         const res = originalInit(modules, platform, { ...ngrsInitOptions, ...(userOpts || {}) });
         installTurboTestBed({ ngCore, coreTesting });
