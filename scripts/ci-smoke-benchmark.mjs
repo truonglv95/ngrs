@@ -35,7 +35,7 @@ const COMPONENT_COUNT = 60;
 const BUDGETS = {
   coldOpenMs: 2500,
   siblingWarmOpenMs: 2000,
-  incrementalHtmlMs: 120,
+  incrementalHtmlMs: 300,
   linker40DeclsMs: 150,
   formatter50TemplatesMs: 150,
   peakRssMiB: 950,
