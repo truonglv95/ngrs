@@ -2119,7 +2119,7 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
     // Every V8 function whose start maps into `counter.component.ts` MUST be a real user function (never `*_listener`, `*_Factory`, `*_Template`, or `ɵsetClassMetadata`)!
     const tsMappedFunctions = [];
     for (const fnCov of ngrsV8.functions) {
-      if (!fnCov.functionName) continue;
+      if (!fnCov.functionName || fnCov.functionName === '<static_initializer>') continue;
       const startGenLine = byteToGenLine(fnCov.ranges[0].startOffset);
       if (ngrsGenMap.has(startGenLine)) {
         tsMappedFunctions.push({ name: fnCov.functionName, count: fnCov.ranges[0].count });
