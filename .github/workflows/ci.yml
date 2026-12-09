@@ -132,10 +132,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: benchmarks/node_modules
-          key: bench-ng-${{ runner.os }}-${{ hashFiles('benchmarks/package-lock.json') }}
+          key: bench-ng-${{ runner.os }}-${{ hashFiles('benchmarks/package.json') }}
 
       - name: Install real Angular 21 dependencies in benchmarks/
-        run: npm ci --prefix benchmarks
+        run: npm install --prefix benchmarks --no-audit --no-fund
 
       - name: Build host N-API binary
         run: node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
