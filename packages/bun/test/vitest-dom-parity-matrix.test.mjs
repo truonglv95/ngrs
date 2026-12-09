@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -13,9 +14,15 @@ const require = createRequire(import.meta.url);
 
 function resolveBunBinary() {
   if (process.env.BUN_BIN) return process.env.BUN_BIN;
-  const fromPath = spawnSync('which', ['bun'], { encoding: 'utf8' });
-  if (fromPath.status === 0 && fromPath.stdout.trim()) return fromPath.stdout.trim();
-  return null;
+  if (typeof globalThis.Bun !== 'undefined') return process.execPath;
+  const exeName = process.platform === 'win32' ? 'bun.exe' : 'bun';
+  const homeBun = path.join(os.homedir(), '.bun', 'bin', exeName);
+  if (fsSync.existsSync(homeBun)) return homeBun;
+  const check = spawnSync('bun', ['--version'], {
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  return check.status === 0 ? 'bun' : null;
 }
 
 test('Comprehensive 3,000+ case matrix: Vitest vi.* API parity, accessor spyOn, module mocks, and happy-dom Web/DOM/SVG APIs in @ngrs/bun', async (t) => {
@@ -32,7 +39,7 @@ test('Comprehensive 3,000+ case matrix: Vitest vi.* API parity, accessor spyOn, 
     await fs.symlink(
       path.dirname(require.resolve('happy-dom/package.json')),
       path.join(tmpDir, 'node_modules/happy-dom'),
-      'dir',
+      process.platform === 'win32' ? 'junction' : 'dir',
     );
 
     await fs.writeFile(
