@@ -775,6 +775,9 @@ export class AppComponent {}
                 >
                   <span class="file-badge" [attr.data-ext]="fileExt(node.path)">{{ fileBadge(node.path) }}</span>
                   <span class="file-name">{{ node.name }}</span>
+                  @if (isFileDirty(node.path)) {
+                    <span class="dirty-dot" title="Modified (not saved to R2)"></span>
+                  }
                   @if (diagCountForFile(node.path) > 0) {
                     <span class="err-pill">{{ diagCountForFile(node.path) }}</span>
                   }
@@ -842,6 +845,9 @@ export class AppComponent {}
               >
                 <span class="file-badge" [attr.data-ext]="fileExt(tab)">{{ fileBadge(tab) }}</span>
                 <span>{{ baseName(tab) }}</span>
+                @if (isFileDirty(tab)) {
+                  <span class="dirty-dot" title="Modified (not saved to R2)"></span>
+                }
                 @if (openTabs().length > 1) {
                   <button type="button" class="tab-close" (click)="closeTab(tab, $event)">×</button>
                 }
@@ -934,15 +940,27 @@ export class AppComponent {}
             <span class="term-sub">ngrs serve --playground ({{ consoleLogs().length }})</span>
           </div>
           <div class="terminal-actions" (click)="$event.stopPropagation()">
+            <button type="button" class="btn-mini term-filter" [class.active]="terminalFilter() === 'all'" (click)="terminalFilter.set('all')">
+              All ({{ consoleLogs().length }})
+            </button>
+            <button type="button" class="btn-mini term-filter" [class.active]="terminalFilter() === 'log'" (click)="terminalFilter.set('log')">
+              Log ({{ terminalLogCount() }})
+            </button>
+            <button type="button" class="btn-mini term-filter warn" [class.active]="terminalFilter() === 'warn'" (click)="terminalFilter.set('warn')">
+              Warn ({{ terminalWarnCount() }})
+            </button>
+            <button type="button" class="btn-mini term-filter err" [class.active]="terminalFilter() === 'error'" (click)="terminalFilter.set('error')">
+              Error ({{ terminalErrCount() }})
+            </button>
             <button type="button" class="btn-mini" (click)="consoleLogs.set([])">Clear</button>
           </div>
         </div>
         @if (terminalOpen()) {
           <div #terminalBody class="terminal-body">
-            @if (consoleLogs().length === 0) {
-              <div class="term-empty">Waiting for ngrs serve output...</div>
+            @if (filteredConsoleLogs().length === 0) {
+              <div class="term-empty">{{ consoleLogs().length === 0 ? 'Waiting for ngrs serve output...' : 'No logs matching current filter.' }}</div>
             } @else {
-              @for (c of consoleLogs(); track $index) {
+              @for (c of filteredConsoleLogs(); track $index) {
                 <div class="console-line" [attr.data-level]="c.level">
                   <span class="c-time">{{ c.time }}</span>
                   <span class="c-text">{{ c.text }}</span>
@@ -1588,6 +1606,33 @@ export class AppComponent {}
       cursor: pointer;
       user-select: none;
     }
+    .terminal-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .term-filter.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .term-filter.warn.active {
+      border-color: #f59e0b;
+      color: #f59e0b;
+      background: color-mix(in srgb, #f59e0b 14%, transparent);
+    }
+    .term-filter.err.active {
+      border-color: #ef4444;
+      color: #ef4444;
+      background: color-mix(in srgb, #ef4444 14%, transparent);
+    }
+    .dirty-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
     .terminal-title {
       display: flex;
       align-items: center;
@@ -1659,6 +1704,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly activePath = signal('/src/app/app.component.ts');
   readonly activeOut = signal<'preview' | 'js' | 'diag'>('preview');
   readonly terminalOpen = signal(true);
+  readonly terminalFilter = signal<'all' | 'log' | 'warn' | 'error'>('all');
+  readonly savedBaselineFiles = signal<Record<string, string>>({ ...PRESETS[0].files });
 
   readonly wasmReady = signal(false);
   readonly wasmStatus = signal('Loading WASM...');
@@ -1669,6 +1716,22 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly compiledStyles = signal<Record<string, string>>({});
   readonly diagnostics = signal<WorkspaceDiag[]>([]);
   readonly consoleLogs = signal<ConsoleEntry[]>([]);
+  readonly terminalLogCount = computed(
+    () => this.consoleLogs().filter((c) => c.level === 'log' || c.level === 'info').length,
+  );
+  readonly terminalWarnCount = computed(
+    () => this.consoleLogs().filter((c) => c.level === 'warn').length,
+  );
+  readonly terminalErrCount = computed(
+    () => this.consoleLogs().filter((c) => c.level === 'error').length,
+  );
+  readonly filteredConsoleLogs = computed(() => {
+    const f = this.terminalFilter();
+    const list = this.consoleLogs();
+    if (f === 'all') return list;
+    if (f === 'log') return list.filter((c) => c.level === 'log' || c.level === 'info');
+    return list.filter((c) => c.level === f);
+  });
   readonly previewHtml = signal<SafeHtml | null>(null);
 
   readonly creatingFile = signal(false);
@@ -2167,6 +2230,51 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       const val = model?.getValue() ?? '';
       this.updateFileContent(this.activePath(), val);
     });
+
+    if (this.monacoApi?.KeyMod && this.monacoApi?.KeyCode) {
+      this.monacoEditor.addCommand(
+        this.monacoApi.KeyMod.CtrlCmd | this.monacoApi.KeyCode.KeyS,
+        () => this.handleSaveShortcut(),
+      );
+      this.monacoEditor.addCommand(
+        this.monacoApi.KeyMod.Shift | this.monacoApi.KeyMod.Alt | this.monacoApi.KeyCode.KeyF,
+        () => this.formatActiveFile(),
+      );
+    }
+  }
+
+  isFileDirty(path: string): boolean {
+    const cur = this.files()[path];
+    const base = this.savedBaselineFiles()[path];
+    return cur !== undefined && cur !== base;
+  }
+
+  private handleSaveShortcut() {
+    this.persistWorkspace();
+    this.compileNow();
+    if (this.cloudId() && this.canEditCloud()) {
+      void this.saveToCloud();
+    } else {
+      this.setTransientCloudStatus('Saved locally');
+    }
+  }
+
+  private formatActiveFile() {
+    const path = this.activePath();
+    if (path.endsWith('.html')) {
+      this.formatActiveHtml();
+      return;
+    }
+    if (path.endsWith('.json')) {
+      try {
+        const formatted = JSON.stringify(JSON.parse(this.activeFileContent()), null, 2) + '\n';
+        this.updateFileContent(path, formatted);
+        this.syncEditorDocument(path);
+        this.setTransientCloudStatus('Formatted JSON');
+      } catch {}
+      return;
+    }
+    this.monacoEditor?.getAction?.('editor.action.formatDocument')?.run?.();
   }
 
   private ensureMonacoAttached() {
@@ -2301,6 +2409,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.hasBootedIframe = false;
     this.presetId.set(found.id);
     this.files.set({ ...found.files });
+    this.savedBaselineFiles.set({ ...found.files });
     const firstTabs = Object.keys(found.files).filter((f) => f.includes('app.component') || f === '/src/main.ts').slice(0, 3);
     this.openTabs.set(firstTabs.length > 0 ? firstTabs : [Object.keys(found.files)[0]]);
     const nextActive = found.files['/src/app/app.component.ts']
@@ -3300,6 +3409,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
           body: JSON.stringify({ presetId: this.presetId(), files: this.files() }),
         });
         if (resp.ok) {
+          this.savedBaselineFiles.set({ ...this.files() });
           this.setTransientCloudStatus('Updated R2');
           return;
         }
@@ -3327,6 +3437,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         await this.idbSet('tokens', tokens);
         this.cloudId.set(data.id);
         this.canEditCloud.set(true);
+        this.savedBaselineFiles.set({ ...this.files() });
         const shareUrl = `${window.location.origin}${window.location.pathname}?id=${data.id}`;
         window.history.replaceState(null, '', `${window.location.pathname}?id=${data.id}`);
         navigator.clipboard?.writeText(shareUrl).catch(() => {});
@@ -3364,6 +3475,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         await this.idbSet('tokens', tokens);
         this.cloudId.set(data.id);
         this.canEditCloud.set(true);
+        this.savedBaselineFiles.set({ ...this.files() });
         const shareUrl = `${window.location.origin}${window.location.pathname}?id=${data.id}`;
         window.history.replaceState(null, '', `${window.location.pathname}?id=${data.id}`);
         navigator.clipboard?.writeText(shareUrl).catch(() => {});
@@ -3565,6 +3677,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
           const data = await resp.json();
           if (data?.files && typeof data.files === 'object') {
             this.applyRestoredWorkspace(data);
+            this.savedBaselineFiles.set({ ...data.files });
             this.cloudId.set(data.id || id);
             const tokens = (await this.idbGet<Record<string, string>>('tokens')) || {};
             this.canEditCloud.set(Boolean(tokens[data.id || id]));
