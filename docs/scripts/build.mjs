@@ -31,11 +31,80 @@ async function ensureAngularDeps() {
   );
 }
 
+async function ensurePrelinkedAngularVendor() {
+  const outDir = path.join(DOCS_DIR, 'public/vendor/angular');
+  const stampPath = path.join(outDir, '.stamp.json');
+  const corePkg = JSON.parse(
+    await fs.readFile(path.join(DOCS_NM, '@angular/core/package.json'), 'utf8'),
+  );
+  const wantStamp = { angularVersion: corePkg.version, format: 'full-aot-v3' };
+  try {
+    const cur = JSON.parse(await fs.readFile(stampPath, 'utf8'));
+    if (cur.angularVersion === wantStamp.angularVersion && cur.format === wantStamp.format) {
+      return;
+    }
+  } catch {}
+
+  const { rolldown } = await import('rolldown');
+  const { createRolldownLinkerPlugin } = await import('../../packages/vite/src/index.mjs');
+
+  const entries = {
+    core: '@angular/core',
+    common: '@angular/common',
+    'common-http': '@angular/common/http',
+    'platform-browser': '@angular/platform-browser',
+    router: '@angular/router',
+    forms: '@angular/forms',
+    rxjs: 'rxjs',
+    'rxjs-operators': 'rxjs/operators',
+    tslib: 'tslib',
+  };
+
+  await fs.rm(outDir, { recursive: true, force: true });
+  await fs.mkdir(outDir, { recursive: true });
+
+  const linkerPlugin = createRolldownLinkerPlugin({
+    sourceMapping: false,
+    linkerJitMode: false,
+    unknownDeclarationVersionHandling: 'ignore',
+  });
+
+  for (const [name, pkgSpec] of Object.entries(entries)) {
+    const isCore = name === 'core';
+    const isRxjs = name === 'rxjs';
+    const bundle = await rolldown({
+      input: pkgSpec,
+      cwd: DOCS_DIR,
+      resolve: {
+        conditionNames: ['esm2022', 'es2022', 'import', 'module', 'browser', 'default'],
+        mainFields: ['esm2022', 'fesm2022', 'module', 'main'],
+      },
+      external: (id) => {
+        if (id === pkgSpec || id.startsWith('.') || path.isAbsolute(id)) return false;
+        if (isCore && id.startsWith('@angular/core/primitives/')) return false;
+        if (isRxjs && id.startsWith('rxjs/') && id !== 'rxjs/operators') return false;
+        return id.startsWith('@angular/') || id === 'rxjs' || id.startsWith('rxjs/') || id === 'tslib';
+      },
+      plugins: [linkerPlugin],
+    });
+    await bundle.write({
+      file: path.join(outDir, `${name}.mjs`),
+      format: 'esm',
+      minify: true,
+    });
+    await bundle.close();
+  }
+
+  await fs.writeFile(stampPath, JSON.stringify(wantStamp, null, 2), 'utf8');
+  console.log(`[docs] Pre-linked Angular ${corePkg.version} Full-AOT vendor ESM -> docs/public/vendor/angular/`);
+}
+
 async function main() {
   execFileSync(process.execPath, [path.join(__dirname, 'build-docs.mjs')], {
     stdio: 'inherit',
   });
   await ensureAngularDeps();
+  await ensurePrelinkedAngularVendor();
 
   const { buildApplication, serveApplication } = await import('../../packages/build/src/index.mjs');
   const isServe = process.argv.includes('--serve');

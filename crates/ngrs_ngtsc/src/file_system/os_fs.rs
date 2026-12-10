@@ -321,6 +321,17 @@ impl FileSystem for OsFileSystem {
             };
             res.map_err(|err| FileSystemError::from_io_error(path.as_str(), &err))
         }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = target;
+            Err(FileSystemError::from_io_error(
+                path.as_str(),
+                &std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "symlinks are unsupported on this platform",
+                ),
+            ))
+        }
     }
 
     fn copy_file(&self, from: &AbsoluteFsPath, to: &AbsoluteFsPath) -> FsResult<()> {

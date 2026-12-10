@@ -3,7 +3,32 @@
 //! Port of `@angular/compiler-cli/src/ngtsc/perf/src/recorder.ts` and `clock.ts`.
 
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type ClockInstant = std::time::Instant;
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug)]
+pub struct ClockInstant;
+
+#[cfg(target_arch = "wasm32")]
+impl ClockInstant {
+    pub fn now() -> Self {
+        Self
+    }
+
+    pub fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    pub fn duration_since(&self, _earlier: Self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    pub fn saturating_duration_since(&self, _earlier: Self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
 
 use indexmap::IndexMap;
 
@@ -26,13 +51,13 @@ struct ActivePerfState {
     counters: [u64; PerfEvent::COUNT],
     phase_time_micros: [u64; PerfPhase::COUNT],
     bytes: [u64; PerfCheckpoint::COUNT],
-    zero_time: Instant,
+    zero_time: ClockInstant,
     current_phase: PerfPhase,
-    current_phase_entered: Instant,
+    current_phase_entered: ClockInstant,
 }
 
 impl ActivePerfState {
-    fn new(now: Instant, initial_bytes: u64) -> Self {
+    fn new(now: ClockInstant, initial_bytes: u64) -> Self {
         let mut bytes = [0u64; PerfCheckpoint::COUNT];
         bytes[PerfCheckpoint::Initial.as_usize()] = initial_bytes;
         Self {
@@ -64,7 +89,7 @@ impl ActivePerfRecorder {
 
     /// Creates an `ActivePerfRecorder` with a custom memory sampler (useful in deterministic tests).
     pub fn with_memory_sampler(memory_sampler: MemorySampler) -> Self {
-        let now = Instant::now();
+        let now = ClockInstant::now();
         let initial_bytes = memory_sampler();
         Self {
             state: Mutex::new(ActivePerfState::new(now, initial_bytes)),
@@ -81,7 +106,7 @@ impl ActivePerfRecorder {
     }
 
     /// Returns the instant to which this recorder was zeroed.
-    pub fn zero_time(&self) -> Instant {
+    pub fn zero_time(&self) -> ClockInstant {
         self.state
             .lock()
             .expect("ActivePerfRecorder mutex poisoned")
@@ -156,7 +181,7 @@ impl Default for ActivePerfRecorder {
 
 impl PerfRecorder for ActivePerfRecorder {
     fn phase(&self, phase: PerfPhase) -> PerfPhase {
-        let now = Instant::now();
+        let now = ClockInstant::now();
         let mut guard = self
             .state
             .lock()
@@ -187,7 +212,7 @@ impl PerfRecorder for ActivePerfRecorder {
     }
 
     fn reset(&self) {
-        let now = Instant::now();
+        let now = ClockInstant::now();
         let mut guard = self
             .state
             .lock()

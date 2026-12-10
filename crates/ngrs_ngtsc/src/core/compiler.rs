@@ -1512,14 +1512,14 @@ pub(crate) fn current_and_max_rss_mib() -> (f64, f64) {
     (0.0, 0.0)
 }
 
-pub(crate) fn log_phase(label: &str, timer: &mut std::time::Instant) {
+pub(crate) fn log_phase(label: &str, timer: &mut crate::perf::recorder::ClockInstant) {
     if !phase_timing_enabled() {
         return;
     }
     let ms = timer.elapsed().as_secs_f64() * 1000.0;
     let (cur_mib, max_mib) = current_and_max_rss_mib();
     eprintln!("[NGRS_PHASE] {label:<42} {ms:>8.2} ms | cur_rss={cur_mib:>7.1} MiB | max_rss={max_mib:>7.1} MiB");
-    *timer = std::time::Instant::now();
+    *timer = crate::perf::recorder::ClockInstant::now();
 }
 
 // ============================================================================
@@ -2083,7 +2083,7 @@ impl NgCompiler {
         let _ = NOOP_PERF_RECORDER.phase(PerfPhase::Analysis);
 
         let is_parallel_analysis = !program.single_threaded() && project_files.len() > 1;
-        let mut sub_t = std::time::Instant::now();
+        let mut sub_t = crate::perf::recorder::ClockInstant::now();
 
         if is_parallel_analysis {
             program.bind_source_files();
@@ -2159,7 +2159,7 @@ impl NgCompiler {
         }
 
         // 2. Whole-program resolution (`resolve` on all analyzed records)
-        let mut res_t = std::time::Instant::now();
+        let mut res_t = crate::perf::recorder::ClockInstant::now();
         if !program.single_threaded() {
             let l1 = unsafe { &*pipeline.layer1 };
             let l2 = unsafe { &*pipeline.layer2 };
@@ -2438,13 +2438,13 @@ impl NgCompiler {
         if effective_mode != CompilationMode::Local && use_single_file_incremental {
             all.extend(self.collect_global_ts_diagnostics());
         } else if effective_mode != CompilationMode::Local {
-            let mut diag_t = std::time::Instant::now();
+            let mut diag_t = crate::perf::recorder::ClockInstant::now();
             let program = self.program;
             let options_ref = &self.options;
             let root_dirs = self.adapter.root_dirs().to_vec();
             let case_sensitive = self.adapter.use_case_sensitive_file_names();
             if let Some(pipeline) = &mut self.pipeline {
-                let mut prebind_t = std::time::Instant::now();
+                let mut prebind_t = crate::perf::recorder::ClockInstant::now();
                 let l1 = unsafe { &*pipeline.layer1 };
                 let l2 = unsafe { &*pipeline.layer2 };
                 let l3a = unsafe { &*pipeline.layer3a };
@@ -2768,7 +2768,7 @@ impl NgCompiler {
                         None;
 
                 if !self.program.single_threaded() && uncached_sfs.len() > 4 {
-                    let mut ext_t = std::time::Instant::now();
+                    let mut ext_t = crate::perf::recorder::ClockInstant::now();
                     let l1 = unsafe { &*pipeline.layer1 };
                     let l2 = unsafe { &*pipeline.layer2 };
                     let l3a = unsafe { &*pipeline.layer3a };
@@ -2909,7 +2909,7 @@ impl NgCompiler {
                         }
 
                         if run_extended && !entries.is_empty() {
-                            let mut ext_t = std::time::Instant::now();
+                            let mut ext_t = crate::perf::recorder::ClockInstant::now();
                             let trait_compiler = unsafe { &(*pipeline.layer4).trait_compiler };
                             let ttc = &mut *pipeline.layer5.template_type_checker;
                             let mut ext_checker =
@@ -3149,7 +3149,7 @@ impl NgCompiler {
         let case_sensitive = self.adapter.use_case_sensitive_file_names();
 
         let is_parallel = !self.program.single_threaded();
-        let mut emit_t = std::time::Instant::now();
+        let mut emit_t = crate::perf::recorder::ClockInstant::now();
         let prog_const_enum_names = if !emit_declaration_only {
             collect_program_const_enum_names(self.program)
         } else {

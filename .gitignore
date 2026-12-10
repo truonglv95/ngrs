@@ -9,5 +9,6 @@ benchmarks/.tmp/
 benchmarks/package-lock.json
 dist/
 .angular/
+.wrangler/
 .DS_Store
 _submodules/

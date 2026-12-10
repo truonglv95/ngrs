@@ -23,6 +23,7 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
 
         <nav class="top-nav">
           <a routerLink="/docs/getting-started" routerLinkActive="active">Docs</a>
+          <a routerLink="/playground" routerLinkActive="active">Playground</a>
           <a routerLink="/docs/benchmarks" routerLinkActive="active">Benchmarks</a>
           <a routerLink="/docs/deploy-cloudflare" routerLinkActive="active">Cloudflare</a>
           <a href="https://github.com/truonglv95/ngrs" target="_blank" rel="noopener">GitHub</a>

@@ -12,7 +12,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::perf::recorder::ClockInstant;
 
 use rustc_hash::FxHashMap;
 
@@ -25,7 +27,7 @@ struct CachedDtsEntry {
     mtime_secs: u64,
     mtime_nanos: u32,
     orig_size: u64,
-    verified_at: Instant,
+    verified_at: ClockInstant,
     skeleton: Arc<str>,
 }
 
@@ -106,7 +108,7 @@ pub fn stat_mtime_and_size(path: &str) -> Option<(u64, u32, u64)> {
 }
 
 pub fn lookup_dts_skeleton_mem(norm_key: &str, raw_target_path: &str) -> Option<Arc<str>> {
-    let now = Instant::now();
+    let now = ClockInstant::now();
     let guard = global_dts_mem_cache().read().ok()?;
     let entry = guard.get(norm_key)?;
     if now.duration_since(entry.verified_at).as_millis() < 2000 {
@@ -131,7 +133,7 @@ pub fn store_dts_skeleton_mem(
     orig_size: u64,
     skeleton: Arc<str>,
 ) {
-    let verified_at = Instant::now();
+    let verified_at = ClockInstant::now();
     if let Ok(mut guard) = global_dts_mem_cache().write() {
         if guard.len() >= MAX_IN_MEMORY_DTS_ENTRIES && !guard.contains_key(&key) {
             guard.clear();

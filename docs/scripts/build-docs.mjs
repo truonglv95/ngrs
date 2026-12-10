@@ -232,7 +232,7 @@ async function main() {
     'utf8',
   );
 
-  const routes = ['/', '/docs', ...docs.map((d) => `/docs/${d.slug}`)];
+  const routes = ['/', '/docs', '/playground', ...docs.map((d) => `/docs/${d.slug}`)];
   await fs.writeFile(OUT_ROUTES, `${routes.join('\n')}\n`, 'utf8');
   console.log(`[docs] Compiled ${docs.length} markdown pages -> src/app/data/docs.generated.ts (${routes.length} routes)`);
 }

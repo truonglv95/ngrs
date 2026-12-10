@@ -1,5 +1,6 @@
 /
 /docs
+/playground
 /docs/getting-started
 /docs/architecture
 /docs/cli-and-builders

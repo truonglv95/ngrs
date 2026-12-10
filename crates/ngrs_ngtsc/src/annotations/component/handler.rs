@@ -3715,7 +3715,7 @@ impl<H: ReflectionHost + ?Sized> DecoratorHandler for ComponentDecoratorHandler<
             return;
         }
 
-        let mut prep_t = std::time::Instant::now();
+        let mut prep_t = crate::perf::recorder::ClockInstant::now();
         let mut resource_requests: Vec<(String, String)> = Vec::new();
         let mut pending_components: Vec<PendingComponent> = Vec::new();
 

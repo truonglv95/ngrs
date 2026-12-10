@@ -4,16 +4,19 @@
 //! 1:1 port of `@angular/compiler-cli/src/perform_compile.ts` and `EmitFlags` from
 //! `@angular/compiler-cli/src/transformers/api.ts`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, Not, Sub};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use crate::perf::recorder::ClockInstant as Instant;
 
 use indexmap::{IndexMap, IndexSet};
+#[cfg(not(target_arch = "wasm32"))]
 use ngrs_compiler::i18n::MessageBundle;
+#[cfg(not(target_arch = "wasm32"))]
 use ngrs_compiler::ml_parser::html_parser::HtmlParser;
 use rustc_hash::FxHashSet;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -43,6 +46,7 @@ use crate::diagnostics::{
     NgDiagnosticMessageChain, NgDiagnosticMessageText, NgRelatedInformation,
     absolute_error_code_from_diagnostic_code, ng_error_code, replace_ts_with_ng_in_errors,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::extract_i18n::i18n_extract;
 use crate::file_system::{
     AbsoluteFsPath, FileSystem, NgtscCompilerHost, OsFileSystem, get_file_system,
@@ -2729,6 +2733,7 @@ pub fn perform_compilation(mut opts: PerformCompilationOptions) -> PerformCompil
         let mut combined_emitted_files: IndexMap<String, String> = IndexMap::new();
 
         // 2. Honor `EmitFlags::I18nBundle`: extract i18n messages from all component templates and serialize!
+        #[cfg(not(target_arch = "wasm32"))]
         if opts.emit_flags.contains(EmitFlags::I18nBundle) {
             let base_path = infer_base_path(&opts.ts_options, &*fs);
             let mut bundle = MessageBundle::new(

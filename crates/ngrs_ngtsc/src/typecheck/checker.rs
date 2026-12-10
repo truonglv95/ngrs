@@ -430,7 +430,7 @@ where
             .with_parallel_codegen(!original_program.single_threaded())
             .with_parallel_analysis_context(par_ctx.is_some(), fast_exported_ts_ok);
 
-            let mut tcb_sub = std::time::Instant::now();
+            let mut tcb_sub = crate::perf::recorder::ClockInstant::now();
             for (sf, _) in &files_to_check {
                 self.type_check_adapter.type_check(*sf, &mut ctx);
             }
@@ -441,7 +441,7 @@ where
             res
         });
 
-        let mut upd_t = std::time::Instant::now();
+        let mut upd_t = crate::perf::recorder::ClockInstant::now();
         for (_, sf_path) in files_to_check {
             self.get_or_insert_file_data(&sf_path).is_complete = true;
         }

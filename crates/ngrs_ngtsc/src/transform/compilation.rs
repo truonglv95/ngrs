@@ -1106,7 +1106,7 @@ impl<'a> TraitCompiler<'a> {
         files: &[P<SourceFile>],
         is_closure_compiler_enabled: bool,
     ) -> FxHashMap<P<SourceFile>, ConstantPool> {
-        let mut pre_t = std::time::Instant::now();
+        let mut pre_t = crate::perf::recorder::ClockInstant::now();
         let file_jobs = self.extract_precompile_file_jobs(files);
         crate::core::compiler::log_phase("    04a1_prepare_precompile_jobs", &mut pre_t);
         if file_jobs.len() <= 1 {

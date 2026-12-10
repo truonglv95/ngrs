@@ -70,7 +70,9 @@ pub mod translator;
 pub mod typecheck;
 
 // Phase 6: Top-Level Compiler-CLI Orchestration (`perform_compile`, `perform_watch`, `extract_i18n`, `cli`), Ivy Linker (`linker`), Formatter (`fmt`), Language Server (`lsp`), Linter (`lint`) & Migrator (`migrate`)
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod extract_i18n;
 pub mod fmt;
 pub mod linker;
@@ -78,6 +80,7 @@ pub mod lint;
 pub mod lsp;
 pub mod migrate;
 pub mod perform_compile;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod perform_watch;
 
 /// Dedicated Rayon worker pool for `ngrs` parallel analysis, template compilation, Sass/resource

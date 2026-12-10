@@ -6,6 +6,9 @@ on:
       - main
     paths:
       - 'docs/**'
+      - 'crates/ngrs_wasm/**'
+      - 'crates/ngrs_ngtsc/**'
+      - 'crates/ngrs_compiler/**'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
 
@@ -34,7 +37,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          targets: x86_64-unknown-linux-gnu
+          targets: x86_64-unknown-linux-gnu, wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 
@@ -54,6 +57,11 @@ jobs:
       - name: Build host N-API binary
         run: node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
 
+      - name: Install wasm-pack & build browser WASM
+        run: |
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+          wasm-pack build crates/ngrs_wasm --target web --release --out-dir ../../docs/public/wasm
+
       - name: Build & Prerender docs SSG site
         run: npm run docs:build
 
@@ -62,4 +70,5 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy docs/dist/docs/browser --project-name=ngrs-docs --branch=main
+          workingDirectory: docs
+          command: pages deploy dist/docs/browser --project-name=ngrs-docs --branch=main
