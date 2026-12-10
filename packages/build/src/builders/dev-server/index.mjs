@@ -1609,7 +1609,19 @@ function createDevServerPlugin(
                 if (typeof ssrMod?.renderRoute === 'function') {
                   ssrHtml = await ssrMod.renderRoute(reqUrl, html);
                 } else if (typeof ssrMod?.default === 'function') {
-                  ssrHtml = await ssrMod.default(reqUrl, html);
+                  if (ssrMod.default.length >= 2) {
+                    ssrHtml = await ssrMod.default(reqUrl, html);
+                  } else {
+                    const ps = await server.ssrLoadModule('@angular/platform-server');
+                    if (typeof ps?.renderApplication === 'function') {
+                      ssrHtml = await ps.renderApplication(ssrMod.default, {
+                        document: html,
+                        url: reqUrl,
+                      });
+                    } else {
+                      ssrHtml = await ssrMod.default(reqUrl, html);
+                    }
+                  }
                 } else if (typeof ssrMod?.angularAppEngine?.handle === 'function') {
                   const hostHeader = req.headers?.host || 'localhost';
                   const abortCtrl = new AbortController();

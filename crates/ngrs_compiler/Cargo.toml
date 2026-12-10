@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_compiler"
-version = "0.3.29"
+version = "0.3.30"
 description = "Angular template compiler in Rust (@angular/compiler)"
 authors.workspace = true
 repository.workspace = true

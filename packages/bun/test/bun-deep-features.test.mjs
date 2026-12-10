@@ -2086,3 +2086,142 @@ describe('Second spec', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('@ngrs/bun fixes es2015 __awaiter hoisting, URL.createObjectURL, iframe.srcdoc/print, GET Request empty body, and workspace-relative node:fs reads', async (t) => {
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    t.skip('Bun binary not installed on this machine');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngrs-bun-enterprise-fixes-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'apps/web/src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'node_modules'), { recursive: true });
+    await fs.symlink(
+      path.join(REPO_ROOT, 'node_modules/happy-dom'),
+      path.join(tmpDir, 'node_modules/happy-dom'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/web/src/index.html'),
+      '<!doctype html><html><body><div>\${API_BASE_URL}</div></body></html>',
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/web/tsconfig.spec.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'es2015',
+          module: 'esnext',
+          moduleResolution: 'bundler',
+          strict: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        defaultProject: 'web',
+        projects: {
+          web: {
+            root: 'apps/web',
+            sourceRoot: 'apps/web/src',
+            projectType: 'application',
+            architect: {
+              test: {
+                builder: '@ngrs/build:unit-test',
+                options: {
+                  runner: 'bun',
+                  tsConfig: 'apps/web/tsconfig.spec.json',
+                  polyfills: [],
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    await fs.writeFile(path.join(tmpDir, 'apps/web/src/dep.ts'), `export const depVal = () => 'real';\n`);
+
+    await fs.writeFile(
+      path.join(tmpDir, 'apps/web/src/enterprise-parity.spec.ts'),
+      `import { describe, expect, it, vi } from 'vitest';
+import { depVal } from './dep';
+
+vi.mock('./dep', async () => ({
+  depVal: () => 'mocked-async-es2015',
+}));
+
+describe('enterprise bun/happy-dom parity fixes', () => {
+  it('supports target:es2015 async vi.mock without __awaiter TDZ error', () => {
+    expect(depVal()).toBe('mocked-async-es2015');
+  });
+
+  it('provides URL.createObjectURL and URL.revokeObjectURL on window.URL and globalThis.URL', () => {
+    const blob = new Blob(['csv,data'], { type: 'text/csv' });
+    const u1 = URL.createObjectURL(blob);
+    const u2 = window.URL.createObjectURL(blob);
+    expect(typeof u1).toBe('string');
+    expect(u1.startsWith('blob:')).toBe(true);
+    expect(typeof u2).toBe('string');
+    URL.revokeObjectURL(u1);
+    window.URL.revokeObjectURL(u2);
+  });
+
+  it('supports iframe.srcdoc, iframe.contentWindow.print(), window.print(), and afterprint event', () => {
+    let afterPrintCount = 0;
+    window.addEventListener('afterprint', () => {
+      afterPrintCount += 1;
+    });
+
+    const iframe = document.createElement('iframe');
+    iframe.srcdoc = '<div id="receipt">PRINT-OK</div>';
+    document.body.appendChild(iframe);
+    expect(iframe.contentDocument?.body?.innerHTML).toContain('PRINT-OK');
+
+    iframe.contentWindow?.print();
+    window.print();
+    expect(afterPrintCount).toBe(2);
+    iframe.remove();
+  });
+
+  it('allows GET/HEAD Request with body: null or body: "" without throwing InvalidStateError', () => {
+    const rNull = new Request('http://localhost/api/profile', { method: 'GET', body: null as any });
+    const rEmpty = new window.Request('http://localhost/api/profile', { method: 'HEAD', body: '' });
+    expect(rNull.method).toBe('GET');
+    expect(rEmpty.method).toBe('HEAD');
+  });
+
+  it('resolves both project-relative and workspace-relative paths in node:fs', async () => {
+    const fsMod = await import('node:fs');
+    const viaProjRel = fsMod.readFileSync('src/index.html', 'utf8');
+    const viaWsRel = fsMod.readFileSync('apps/web/src/index.html', 'utf8');
+    expect(viaProjRel).toContain('API_BASE_URL');
+    expect(viaWsRel).toContain('API_BASE_URL');
+    expect(fsMod.existsSync('apps/web/src/index.html')).toBe(true);
+  });
+});
+`,
+    );
+
+    const { executeUnitTestBuilder } = await import('../../build/src/index.mjs');
+    const prevBunBin = process.env.BUN_BIN;
+    process.env.BUN_BIN = bunBin;
+    try {
+      const res = (
+        await executeUnitTestBuilder({ workspaceRoot: tmpDir, project: 'web', watch: false }).next()
+      ).value;
+      assert.equal(res?.success, true);
+    } finally {
+      if (prevBunBin === undefined) delete process.env.BUN_BIN;
+      else process.env.BUN_BIN = prevBunBin;
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

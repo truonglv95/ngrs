@@ -1262,3 +1262,36 @@ console.log(WidgetComponent);`,
   assert.equal(emitted.map ?? null, null, 'Non-watch non-coverage test run omits sourcemap by default');
   assert.equal(keyGenFn({ id: widgetAbs }), fp, 'configureVitest must return native 32-char fingerprint');
 });
+
+test('Dev SSR auto-discovers non-@angular/* Partial-Ivy APF packages in ssr.noExternal', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-vite-ssr-noext-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(path.join(dir, 'node_modules/@acme/ui-kit/fesm2022'), { recursive: true });
+  await mkdir(path.join(dir, 'node_modules/ngx-thirdparty'), { recursive: true });
+  await mkdir(path.join(dir, 'node_modules/plain-lodash'), { recursive: true });
+
+  await writeFile(
+    path.join(dir, 'node_modules/@acme/ui-kit/package.json'),
+    JSON.stringify({ name: '@acme/ui-kit', module: './fesm2022/ui-kit.mjs' }),
+  );
+  await writeFile(
+    path.join(dir, 'node_modules/ngx-thirdparty/package.json'),
+    JSON.stringify({ name: 'ngx-thirdparty', peerDependencies: { '@angular/core': '^21.0.0' } }),
+  );
+  await writeFile(
+    path.join(dir, 'node_modules/plain-lodash/package.json'),
+    JSON.stringify({ name: 'plain-lodash', version: '1.0.0' }),
+  );
+
+  const [compilerPlugin] = angular({ workspaceRoot: dir });
+  const cfg = compilerPlugin.config({}, { command: 'serve', mode: 'development' });
+  const noExt = cfg?.ssr?.noExternal;
+  assert.ok(Array.isArray(noExt), 'Expected ssr.noExternal array');
+  const matches = (pkg) => noExt.some((p) => (p instanceof RegExp ? p.test(pkg) : p === pkg));
+
+  assert.equal(matches('@angular/common'), true);
+  assert.equal(matches('@acme/ui-kit'), true);
+  assert.equal(matches('ngx-thirdparty'), true);
+  assert.equal(matches('plain-lodash'), false);
+});

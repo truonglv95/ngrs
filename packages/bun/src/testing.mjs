@@ -382,7 +382,38 @@ function hoistViMocksInSpecJs(filePath, code) {
   rewrittenChunks.push(stripped.slice(copyStart));
   const bodyRewritten = rewrittenChunks.join('');
 
-  return `${runnerImports.join('\n')}\n${hoistedBlock}\n${bodyRewritten}`;
+  const hoistedWithHelpers = [];
+  let remainingBody = bodyRewritten;
+  const helperRe = /^\s*(?:var|let|const)\s+__(?:awaiter|generator|decorate|param|metadata|spreadArray|assign|rest|values|read|importStar|importDefault)\b/;
+  if (helperRe.test(remainingBody)) {
+    const bodyLines = remainingBody.split('\n');
+    let idx = 0;
+    while (idx < bodyLines.length) {
+      const line = bodyLines[idx];
+      if (!line.trim()) {
+        idx += 1;
+        continue;
+      }
+      if (!helperRe.test(line)) break;
+      let depth = 0;
+      const startIdx = idx;
+      while (idx < bodyLines.length) {
+        const cur = bodyLines[idx];
+        for (let k = 0; k < cur.length; k++) {
+          if (cur[k] === '{') depth += 1;
+          else if (cur[k] === '}') depth -= 1;
+        }
+        idx += 1;
+        if (depth <= 0 && cur.trimEnd().endsWith(';')) break;
+      }
+      hoistedWithHelpers.push(bodyLines.slice(startIdx, idx).join('\n'));
+    }
+    if (hoistedWithHelpers.length > 0) {
+      remainingBody = bodyLines.slice(idx).join('\n');
+    }
+  }
+
+  return `${runnerImports.join('\n')}\n${hoistedWithHelpers.join('\n')}\n${hoistedBlock}\n${remainingBody}`;
 }
 
 /**
@@ -413,11 +444,34 @@ function rewriteTsconfigPathImports(code, pathMappings) {
   );
 }
 
+const bunTsTranspilers = new Map();
+function transpileTsForBun(source, loader) {
+  if (loader !== 'ts' && loader !== 'tsx') return { contents: source, loader };
+  const TranspilerCtor = globalThis.Bun?.Transpiler;
+  if (typeof TranspilerCtor !== 'function') return { contents: source, loader };
+  try {
+    let t = bunTsTranspilers.get(loader);
+    if (!t) {
+      t = new TranspilerCtor({ loader, target: 'bun' });
+      bunTsTranspilers.set(loader, t);
+    }
+    return { contents: t.transformSync(source), loader: 'js' };
+  } catch {
+    return { contents: source, loader };
+  }
+}
+
 function injectSpecGlobalBindings(filePath, code) {
   const pathMappings = globalThis.__ngrsBunPathMappings;
   let aliasRewritten =
     pathMappings && pathMappings.length > 0 ? rewriteTsconfigPathImports(code, pathMappings) : code;
   if (!SPEC_FILE_RE.test(filePath)) return aliasRewritten;
+  if (aliasRewritten.includes('node:fs') || aliasRewritten.includes("'fs'") || aliasRewritten.includes('"fs"')) {
+    aliasRewritten = aliasRewritten
+      .replace(/\bimport\s*\(\s*(['"])(?:node:)?fs\/promises\1\s*\)/g, 'Promise.resolve(globalThis.__ngrsWrappedNodeFs.promises)')
+      .replace(/\bimport\s*\(\s*(['"])(?:node:)?fs\1\s*\)/g, 'Promise.resolve(globalThis.__ngrsWrappedNodeFs)')
+      .replace(/(\bfrom\s*)(['"])(?:node:)?fs\2/g, '$1"ngrs-node-fs"');
+  }
   // Bun's native C++ `'vitest'` module exports `describe` but omits `suite`: rewrite `suite`
   // inside `import { ... } from 'vitest'` to `describe as suite` so zero resolution shims fail!
   if (aliasRewritten.includes('vitest') && /\bsuite\b/.test(aliasRewritten)) {
@@ -1041,6 +1095,29 @@ export default { vi, describe, suite, it, test, expect, beforeEach, afterEach, b
         loader: 'js',
       }));
 
+      build.onResolve({ filter: /^(?:(?:node:)?fs|ngrs-node-fs)$/ }, (args) => {
+        if (
+          args.namespace === 'ngrs-node-fs' ||
+          (args.importer && args.importer.includes('node_modules'))
+        ) {
+          return undefined;
+        }
+        return { path: 'ngrs-node-fs', namespace: 'ngrs-node-fs' };
+      });
+      build.onLoad({ filter: /.*/, namespace: 'ngrs-node-fs' }, () => {
+        const fsObj = globalThis.__ngrsWrappedNodeFs || fs;
+        const keys = Object.keys(fsObj).filter(
+          (k) => /^[A-Za-z_$][\w$]*$/.test(k) && k !== 'default',
+        );
+        const exportsCode = keys
+          .map((k) => `export const ${k} = __fs[${JSON.stringify(k)}];`)
+          .join('\n');
+        return {
+          contents: `const __fs = globalThis.__ngrsWrappedNodeFs;\n${exportsCode}\nexport default __fs;\n`,
+          loader: 'js',
+        };
+      });
+
       build.onResolve({ filter: /\?(?:raw|inline|url)$/ }, (args) => {
         const qIdx = args.path.indexOf('?');
         const rawBase = qIdx >= 0 ? args.path.slice(0, qIdx) : args.path;
@@ -1107,9 +1184,10 @@ export default { vi, describe, suite, it, test, expect, beforeEach, afterEach, b
         const memHit = inMemoryTransformCache.get(args.path);
         if (memHit && memHit.mtimeMs === fileStat.mtimeMs && memHit.size === fileStat.size) {
           if (!memHit.isAngular) {
+            const out = transpileTsForBun(memHit.source, defaultLoader);
             return {
-              contents: injectSpecGlobalBindings(args.path, memHit.source),
-              loader: defaultLoader,
+              contents: injectSpecGlobalBindings(args.path, out.contents),
+              loader: out.loader,
             };
           }
           const currentCompSig = memHit.hasCompanions
@@ -1135,7 +1213,8 @@ export default { vi, describe, suite, it, test, expect, beforeEach, afterEach, b
             isAngular: false,
             source,
           });
-          return { contents: injectSpecGlobalBindings(args.path, source), loader: defaultLoader };
+          const out = transpileTsForBun(source, defaultLoader);
+          return { contents: injectSpecGlobalBindings(args.path, out.contents), loader: out.loader };
         }
 
         const { additionalFiles, companionSig } = hasAngularImport
@@ -1191,7 +1270,8 @@ export default { vi, describe, suite, it, test, expect, beforeEach, afterEach, b
           }
           return { contents: injectSpecGlobalBindings(args.path, js), loader: 'js' };
         }
-        return { contents: injectSpecGlobalBindings(args.path, source), loader: defaultLoader };
+        const out = transpileTsForBun(source, defaultLoader);
+        return { contents: injectSpecGlobalBindings(args.path, out.contents), loader: out.loader };
       });
 
       // 2. Link `@angular/*`, `file://` symlinks, and `dist/*` APF `fesm2022` Partial-Ivy `.mjs` runtime modules on demand.
@@ -1874,6 +1954,222 @@ function bindWindowToGlobalThis(win) {
     if (typeof win[methodKey] === 'function') {
       setDomGlobalOnCurrentContext(methodKey, win[methodKey].bind(win));
     }
+  }
+
+  applyDomParityShims(win);
+  installRelativeFsFallback();
+}
+
+function installRelativeFsFallback() {
+  const marker = Symbol.for('ngrs:bun-fs-fallback');
+  if (globalThis[marker]) return;
+  globalThis[marker] = true;
+
+  const wsRoot = process.env.NGRS_BUN_TEST_WORKSPACE_ROOT || process.cwd();
+  const projRoot = process.env.NGRS_BUN_TEST_PROJECT_ROOT || process.cwd();
+  const candidateRoots = [];
+  for (const r of [projRoot, wsRoot, process.cwd()]) {
+    if (r && !candidateRoots.includes(r)) candidateRoots.push(r);
+  }
+  if (candidateRoots.length <= 1) return;
+
+  const nodeFs = require('node:fs');
+  globalThis.__ngrsWrappedNodeFs = nodeFs;
+  const origExists = nodeFs.existsSync.bind(nodeFs);
+  const resolveRelFallback = (p) => {
+    if (typeof p !== 'string' || !p || path.isAbsolute(p)) return null;
+    if (origExists(p)) return null;
+    for (const root of candidateRoots) {
+      const cand = path.resolve(root, p);
+      if (origExists(cand)) return cand;
+    }
+    return null;
+  };
+  nodeFs.existsSync = (p) => origExists(p) || Boolean(resolveRelFallback(p));
+
+  for (const syncMethod of ['readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'accessSync']) {
+    const orig = nodeFs[syncMethod]?.bind(nodeFs);
+    if (!orig) continue;
+    nodeFs[syncMethod] = (p, ...rest) => {
+      try {
+        return orig(p, ...rest);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          const alt = resolveRelFallback(p);
+          if (alt) return orig(alt, ...rest);
+        }
+        throw err;
+      }
+    };
+  }
+
+  for (const asyncMethod of ['readFile', 'stat', 'lstat', 'readdir', 'access']) {
+    const orig = nodeFs.promises?.[asyncMethod]?.bind(nodeFs.promises);
+    if (!orig) continue;
+    nodeFs.promises[asyncMethod] = async (p, ...rest) => {
+      try {
+        return await orig(p, ...rest);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          const alt = resolveRelFallback(p);
+          if (alt) return orig(alt, ...rest);
+        }
+        throw err;
+      }
+    };
+  }
+}
+
+const NATIVE_URL_CTOR = globalThis.URL;
+const NGRS_BUN_BLOB_REGISTRY = new Map();
+let ngrsBunBlobCounter = 0;
+
+function applyDomParityShims(win) {
+  if (!win) return;
+
+  // 1. Ensure `URL.createObjectURL` & `URL.revokeObjectURL` work on both `window.URL` and
+  // `globalThis.URL` (supporting both native `Blob` and `happy-dom` `Blob`, plus `file-saver`).
+  const urlTargets = [win.URL, globalThis.URL, NATIVE_URL_CTOR].filter(Boolean);
+  const patchedUrlMarker = Symbol.for('ngrs:bun-url-patched');
+  for (const UrlTarget of urlTargets) {
+    if (UrlTarget[patchedUrlMarker]) continue;
+    try {
+      UrlTarget[patchedUrlMarker] = true;
+      const origCreate =
+        typeof UrlTarget.createObjectURL === 'function'
+          ? UrlTarget.createObjectURL.bind(UrlTarget)
+          : typeof NATIVE_URL_CTOR?.createObjectURL === 'function'
+            ? NATIVE_URL_CTOR.createObjectURL.bind(NATIVE_URL_CTOR)
+            : null;
+      const origRevoke =
+        typeof UrlTarget.revokeObjectURL === 'function'
+          ? UrlTarget.revokeObjectURL.bind(UrlTarget)
+          : typeof NATIVE_URL_CTOR?.revokeObjectURL === 'function'
+            ? NATIVE_URL_CTOR.revokeObjectURL.bind(NATIVE_URL_CTOR)
+            : null;
+
+      Object.defineProperty(UrlTarget, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value(obj) {
+          if (origCreate) {
+            try {
+              return origCreate(obj);
+            } catch {}
+          }
+          const url = `blob:ngrs-bun/${++ngrsBunBlobCounter}`;
+          NGRS_BUN_BLOB_REGISTRY.set(url, obj);
+          return url;
+        },
+      });
+      Object.defineProperty(UrlTarget, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value(url) {
+          NGRS_BUN_BLOB_REGISTRY.delete(url);
+          if (origRevoke) {
+            try {
+              origRevoke(url);
+            } catch {}
+          }
+        },
+      });
+    } catch {}
+  }
+
+  // 2. Ensure `window.print()`, `iframe.contentWindow.print()`, `srcdoc`, and `afterprint` work.
+  if (typeof win.print !== 'function') {
+    const printFn = () => {
+      try {
+        const EvCtor = win.Event || globalThis.Event;
+        if (EvCtor) win.dispatchEvent(new EvCtor('afterprint'));
+      } catch {}
+    };
+    try {
+      Object.defineProperty(win, 'print', {
+        configurable: true,
+        writable: true,
+        value: printFn,
+      });
+    } catch {
+      win.print = printFn;
+    }
+  }
+  setDomGlobalOnCurrentContext('print', win.print.bind(win));
+
+  const IframeProto = win.HTMLIFrameElement?.prototype;
+  const iframeMarker = Symbol.for('ngrs:bun-iframe-patched');
+  if (IframeProto && !IframeProto[iframeMarker]) {
+    try {
+      IframeProto[iframeMarker] = true;
+      const cwDesc = Object.getOwnPropertyDescriptor(IframeProto, 'contentWindow');
+      if (cwDesc?.get) {
+        Object.defineProperty(IframeProto, 'contentWindow', {
+          configurable: true,
+          enumerable: cwDesc.enumerable ?? true,
+          get() {
+            const cw = cwDesc.get.call(this);
+            if (cw && typeof cw.print !== 'function') {
+              try {
+                cw.print = () => {
+                  try {
+                    const EvCtor = cw.Event || win.Event || globalThis.Event;
+                    if (EvCtor) {
+                      cw.dispatchEvent?.(new EvCtor('afterprint'));
+                      win.dispatchEvent?.(new EvCtor('afterprint'));
+                    }
+                  } catch {}
+                };
+              } catch {}
+            }
+            return cw;
+          },
+        });
+      }
+      const srcdocDesc = Object.getOwnPropertyDescriptor(IframeProto, 'srcdoc');
+      if (srcdocDesc?.set) {
+        Object.defineProperty(IframeProto, 'srcdoc', {
+          configurable: true,
+          enumerable: srcdocDesc.enumerable ?? true,
+          get: srcdocDesc.get,
+          set(val) {
+            srcdocDesc.set.call(this, val);
+            try {
+              const doc = this.contentDocument;
+              if (doc && typeof val === 'string' && (!doc.body || !doc.body.innerHTML)) {
+                doc.open?.();
+                doc.write?.(val);
+                doc.close?.();
+              }
+            } catch {}
+          },
+        });
+      }
+    } catch {}
+  }
+
+  // 3. Sanitize `GET`/`HEAD` `Request` init with empty `body: null | ''` (happy-dom strictness vs jsdom).
+  const OrigRequest = win.Request || globalThis.Request;
+  const reqMarker = Symbol.for('ngrs:bun-request-patched');
+  if (typeof OrigRequest === 'function' && !OrigRequest[reqMarker]) {
+    try {
+      const WrappedRequest = function Request(input, init) {
+        if (init && typeof init === 'object' && 'body' in init) {
+          const method = String(init.method || (input && typeof input === 'object' ? input.method : '') || 'GET').toUpperCase();
+          if ((method === 'GET' || method === 'HEAD') && (init.body === null || init.body === '' || init.body === undefined)) {
+            const cloned = { ...init };
+            delete cloned.body;
+            return new OrigRequest(input, cloned);
+          }
+        }
+        return new OrigRequest(input, init);
+      };
+      WrappedRequest.prototype = OrigRequest.prototype;
+      Object.setPrototypeOf(WrappedRequest, OrigRequest);
+      WrappedRequest[reqMarker] = true;
+      win.Request = WrappedRequest;
+      setDomGlobalOnCurrentContext('Request', WrappedRequest);
+    } catch {}
   }
 }
 

@@ -1,0 +1,9 @@
+/
+/docs
+/docs/getting-started
+/docs/architecture
+/docs/cli-and-builders
+/docs/vite-and-bun
+/docs/nx-and-federation
+/docs/benchmarks
+/docs/deploy-cloudflare

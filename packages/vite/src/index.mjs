@@ -197,6 +197,74 @@ function getQueryString(id) {
   return qIdx === -1 ? '' : id.slice(qIdx + 1);
 }
 
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const NON_RUNTIME_ANGULAR_TOOL_RE = /^(?:@angular\/(?:compiler-cli|build|cli|devkit)|@angular-devkit\/|@ngrs\/)/;
+
+function discoverPartialIvySsrNoExternal(searchRoots) {
+  const patterns = [/^@angular\//];
+  const seenPkg = new Set();
+
+  const inspectPkg = (pkgDir, fallbackName) => {
+    const pkgJsonPath = path.join(pkgDir, 'package.json');
+    if (!fs.existsSync(pkgJsonPath)) return;
+    let pkg;
+    try {
+      pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    } catch {
+      return;
+    }
+    const pkgName = typeof pkg?.name === 'string' ? pkg.name : fallbackName;
+    if (!pkgName || pkgName.startsWith('@angular/') || seenPkg.has(pkgName)) return;
+    if (NON_RUNTIME_ANGULAR_TOOL_RE.test(pkgName)) return;
+
+    const hasAngularCorePeerOrDep = Boolean(
+      pkg?.peerDependencies?.['@angular/core'] || pkg?.dependencies?.['@angular/core'],
+    );
+    const hasFesm =
+      fs.existsSync(path.join(pkgDir, 'fesm2022')) ||
+      fs.existsSync(path.join(pkgDir, 'fesm2020')) ||
+      (typeof pkg?.module === 'string' && pkg.module.includes('fesm20'));
+    if (!hasAngularCorePeerOrDep && !hasFesm) return;
+
+    seenPkg.add(pkgName);
+    patterns.push(new RegExp(`^${escapeRegExp(pkgName)}(?:/|$)`));
+  };
+
+  for (const root of searchRoots) {
+    if (!root) continue;
+    const nmDir = path.join(path.resolve(root), 'node_modules');
+    if (!fs.existsSync(nmDir)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(nmDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(nmDir, entry.name);
+      if (entry.name.startsWith('@')) {
+        let scopedEntries;
+        try {
+          scopedEntries = fs.readdirSync(fullPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const sub of scopedEntries) {
+          if (sub.name.startsWith('.')) continue;
+          inspectPkg(path.join(fullPath, sub.name), `${entry.name}/${sub.name}`);
+        }
+      } else {
+        inspectPkg(fullPath, entry.name);
+      }
+    }
+  }
+  return patterns;
+}
+
 function toPosixPath(p) {
   return p.replace(/\\/g, '/');
 }
@@ -1992,6 +2060,18 @@ export function angularCompilerPlugin(options = {}) {
               }
             : {}),
         };
+        if (userConfig?.ssr?.noExternal !== true) {
+          const discovered = discoverPartialIvySsrNoExternal([rootDir, process.cwd()]);
+          const existingNoExt = userConfig?.ssr?.noExternal;
+          const merged = Array.isArray(existingNoExt)
+            ? [...existingNoExt, ...discovered]
+            : existingNoExt
+              ? [existingNoExt, ...discovered]
+              : discovered;
+          patch.ssr = {
+            noExternal: merged,
+          };
+        }
       }
 
       return patch;
@@ -2457,7 +2537,7 @@ export function angularCompilerPlugin(options = {}) {
                 exclude: [/[\\/]node_modules[\\/]/, DTS_FILE_RE],
               },
             },
-            async handler(_code, id) {
+            async handler(_code, id, transformOpts) {
               if ((!compiler && !compilerReadyPromise) || id.startsWith('\0')) {
                 return null;
               }
@@ -2515,6 +2595,15 @@ export function angularCompilerPlugin(options = {}) {
                 }
               }
 
+              if (transformOpts?.ssr && typeof viteNamespace.transformWithOxc === 'function') {
+                const stripped = await viteNamespace.transformWithOxc(modOut.code, cleanId, {
+                  lang: 'ts',
+                  sourcemap: Boolean(modOut.map),
+                });
+                return activeIsRolldown
+                  ? { code: stripped.code, map: stripped.map ?? null, moduleType: 'js' }
+                  : { code: stripped.code, map: stripped.map ?? null };
+              }
               return activeIsRolldown ? { ...modOut, moduleType: 'js' } : modOut;
             },
           },
@@ -3257,6 +3346,23 @@ export function angularLinkerPlugin(options = {}) {
           };
         })();
       },
+    },
+
+    resolveId(source, _importer, resolveOpts) {
+      if (
+        (resolveOpts?.ssr || this.environment?.name === 'ssr') &&
+        source.includes('@ng/component')
+      ) {
+        return '\0@ng/component-ssr-noop';
+      }
+      return null;
+    },
+
+    load(id) {
+      if (id === '\0@ng/component-ssr-noop') {
+        return 'export default function() {}';
+      }
+      return null;
     },
 
     async closeBundle() {

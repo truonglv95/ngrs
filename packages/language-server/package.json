@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/language-server",
-  "version": "0.3.29",
+  "version": "0.3.30",
   "description": "100% Rust Angular Language Server (1:1 parity with @angular/language-service) distributed via N-API for VS Code, Cursor, Zed, Neovim & WebStorm",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,7 @@
     "node": ">=18.19.0"
   },
   "dependencies": {
-    "@ngrs/compiler": "0.3.29"
+    "@ngrs/compiler": "0.3.30"
   },
   "keywords": [
     "angular",

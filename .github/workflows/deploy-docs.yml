@@ -1,0 +1,65 @@
+name: Deploy Docs to Cloudflare Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - '.github/workflows/deploy-docs.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-docs-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Build SSG Docs & Deploy to Cloudflare Pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace JS dependencies
+        run: npm ci
+
+      - name: Cache Angular runtime dependencies for docs
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/node_modules
+          key: bench-ng-${{ runner.os }}-${{ hashFiles('benchmarks/package.json') }}
+
+      - name: Install Angular runtime dependencies
+        working-directory: benchmarks
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+
+      - name: Build host N-API binary
+        run: node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
+
+      - name: Build & Prerender docs SSG site
+        run: npm run docs:build
+
+      - name: Deploy docs/dist/docs/browser to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy docs/dist/docs/browser --project-name=ngrs-docs --branch=main

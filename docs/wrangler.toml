@@ -1,0 +1,5 @@
+# Cloudflare Pages configuration for ngrs documentation
+# Deploy locally: npx wrangler pages deploy docs/dist/docs/browser --project-name=ngrs-docs
+name = "ngrs-docs"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "dist/docs/browser"

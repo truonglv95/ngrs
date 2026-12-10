@@ -618,6 +618,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
       ...process.env,
       NGRS_BUN_BUILDER_MANAGED_SETUP: '1',
       NGRS_BUN_TEST_WORKSPACE_ROOT: workspaceRoot,
+      NGRS_BUN_TEST_PROJECT_ROOT: projectRoot,
       ...(resolvedBunTsconfig ? { NGRS_BUN_TEST_TSCONFIG: resolvedBunTsconfig } : {}),
       ...(!options.watch && resolvedBunTsconfig
         ? {

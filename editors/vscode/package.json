@@ -2,7 +2,7 @@
   "name": "ngrs-angular-vscode",
   "displayName": "ngrs — Rust Angular Language Service",
   "description": "100% Rust Angular Language Server (1:1 parity with @angular/language-service) powered by ngrs_ngtsc: TCB type-checking, completions, auto-imports, hover, typeDefinition, signature help, symbol-exact rename, all 5 CodeFixes, Signal refactorings, typed inlay hints, CodeLens & Typecheck Block viewer.",
-  "version": "0.3.29",
+  "version": "0.3.30",
   "publisher": "ngrs",
   "license": "MIT",
   "type": "module",
