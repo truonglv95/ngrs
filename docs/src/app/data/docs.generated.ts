@@ -16,7 +16,7 @@ export interface DocPage {
   plainText: string;
 }
 
-export const NGRS_VERSION = "0.3.30";
+export const NGRS_VERSION = "0.3.31";
 
 export const DOC_PAGES: DocPage[] = [
   {

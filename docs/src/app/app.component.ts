@@ -17,18 +17,38 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
         </a>
 
         <button type="button" class="search-trigger" (click)="openSearch()">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <span>Search docs...</span>
           <kbd>⌘K</kbd>
         </button>
 
         <nav class="top-nav">
-          <a routerLink="/docs/getting-started" routerLinkActive="active">Docs</a>
-          <a routerLink="/playground" routerLinkActive="active">Playground</a>
-          <a routerLink="/docs/benchmarks" routerLinkActive="active">Benchmarks</a>
-          <a routerLink="/docs/deploy-cloudflare" routerLinkActive="active">Cloudflare</a>
-          <a href="https://github.com/truonglv95/ngrs" target="_blank" rel="noopener">GitHub</a>
+          <a routerLink="/docs/getting-started" routerLinkActive="active">
+            <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+            Docs
+          </a>
+          <a routerLink="/playground" routerLinkActive="active">
+            <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            Playground
+          </a>
+          <a routerLink="/docs/benchmarks" routerLinkActive="active">
+            <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            Benchmarks
+          </a>
+          <a routerLink="/docs/deploy-cloudflare" routerLinkActive="active">
+            <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            Cloudflare
+          </a>
+          <a href="https://github.com/truonglv95/ngrs" target="_blank" rel="noopener">
+            <svg class="nav-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+            GitHub
+          </a>
           <button type="button" class="theme-btn" (click)="toggleTheme()" [attr.aria-label]="'Toggle theme'">
-            {{ theme() === 'dark' ? '☀' : '☾' }}
+            @if (theme() === 'dark') {
+              <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            } @else {
+              <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            }
           </button>
         </nav>
       </div>
@@ -137,7 +157,9 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
       gap: 18px;
       font-size: 0.92rem;
     }
-    .top-nav a { color: var(--text-muted); }
+    .top-nav a { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); }
+    .nav-ico { width: 14px; height: 14px; flex-shrink: 0; }
+    .theme-btn { display: inline-flex; align-items: center; justify-content: center; }
     .top-nav a:hover,
     .top-nav a.active { color: var(--accent); }
     .theme-btn {
@@ -224,6 +246,15 @@ export class AppComponent {
 
   readonly version = NGRS_VERSION;
   readonly theme = signal<'dark' | 'light'>('dark');
+
+  constructor() {
+    if (isPlatformBrowser(this.platformId)) {
+      const cur = document.documentElement.getAttribute('data-theme');
+      if (cur === 'light' || cur === 'dark') {
+        this.theme.set(cur);
+      }
+    }
+  }
   readonly searchOpen = signal(false);
   readonly query = signal('');
 
@@ -267,6 +298,9 @@ export class AppComponent {
     this.theme.set(next);
     if (isPlatformBrowser(this.platformId)) {
       document.documentElement.setAttribute('data-theme', next);
+      try {
+        localStorage.setItem('ngrs_docs_theme', next);
+      } catch {}
     }
   }
 }

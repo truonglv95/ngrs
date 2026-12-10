@@ -34,7 +34,7 @@ interface WorkspaceCompileResult {
 }
 
 interface ConsoleEntry {
-  level: 'log' | 'info' | 'warn' | 'error';
+  level: 'cmd' | 'ok' | 'log' | 'info' | 'warn' | 'error';
   text: string;
   time: string;
 }
@@ -53,7 +53,37 @@ interface WorkspacePreset {
   files: Record<string, string>;
 }
 
-const STORAGE_KEY = 'ngrs_playground_vfs_v2';
+const STORAGE_KEY = 'ngrs_playground_vfs_v5';
+
+const DEFAULT_INDEX_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ngrs Playground</title>
+  <!-- Add Google Fonts or external <link> tags here, e.g.: -->
+  <!-- <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" /> -->
+</head>
+<body>
+  <app-root>Bootstrapping Angular 21 workspace...</app-root>
+</body>
+</html>
+`;
+
+const DEFAULT_ANGULAR_JSON = `{
+  "projects": {
+    "app": {
+      "architect": {
+        "build": {
+          "options": {
+            "styles": ["src/styles.scss"],
+            "assets": ["src/assets", "public"]
+          }
+        }
+      }
+    }
+  }
+}
+`;
 
 const PRESETS: WorkspacePreset[] = [
   {
@@ -61,6 +91,8 @@ const PRESETS: WorkspacePreset[] = [
     label: 'Multi-Component + Service',
     entry: '/src/main.ts',
     files: {
+      '/angular.json': DEFAULT_ANGULAR_JSON,
+      '/src/index.html': DEFAULT_INDEX_HTML,
       '/package.json': `{
   "dependencies": {
     "@angular/core": "21.2.26",
@@ -96,14 +128,11 @@ bootstrapApplication(AppComponent, {
   providers: [provideZonelessChangeDetection()],
 }).catch((err) => console.error(err));
 `,
-      '/src/styles.scss': `$bg: #0c0e14;
-$text: #f3f4f8;
-
-body {
+      '/src/styles.scss': `body {
   margin: 0;
   padding: 16px;
-  background: $bg;
-  color: $text;
+  background: var(--pg-body-bg, #0c0e14);
+  color: var(--pg-body-text, #f3f4f8);
   font-family: Inter, system-ui, -apple-system, sans-serif;
 }
 `,
@@ -204,8 +233,8 @@ export class AppComponent {
 .card {
   padding: 20px;
   border-radius: 14px;
-  border: 1px solid #2e3447;
-  background: #141824;
+  border: 1px solid var(--pg-card-border, #2e3447);
+  background: var(--pg-card-bg, #141824);
   max-width: 460px;
 
   .header {
@@ -224,7 +253,7 @@ export class AppComponent {
   }
 
   p {
-    color: #c7cde0;
+    color: var(--pg-card-text, #c7cde0);
     margin: 0 0 14px;
     line-height: 1.5;
   }
@@ -245,8 +274,8 @@ export class AppComponent {
 
     &.ghost {
       background: transparent;
-      color: #f3f4f8;
-      border: 1px solid #2e3447;
+      color: var(--pg-body-text, #f3f4f8);
+      border: 1px solid var(--pg-card-border, #2e3447);
     }
   }
 }
@@ -258,6 +287,8 @@ export class AppComponent {
     label: 'Signal Todo + Custom Pipe',
     entry: '/src/main.ts',
     files: {
+      '/angular.json': DEFAULT_ANGULAR_JSON,
+      '/src/index.html': DEFAULT_INDEX_HTML,
       '/package.json': `{
   "dependencies": {
     "@angular/core": "21.2.26",
@@ -291,8 +322,8 @@ bootstrapApplication(AppComponent, {
       '/src/styles.scss': `body {
   margin: 0;
   padding: 16px;
-  background: #0c0e14;
-  color: #f3f4f8;
+  background: var(--pg-body-bg, #0c0e14);
+  color: var(--pg-body-text, #f3f4f8);
   font-family: Inter, system-ui, sans-serif;
 }
 `,
@@ -366,8 +397,8 @@ export class AppComponent {
       '/src/app/app.component.scss': `.todo-box {
   padding: 18px;
   border-radius: 14px;
-  border: 1px solid #2e3447;
-  background: #141824;
+  border: 1px solid var(--pg-card-border, #2e3447);
+  background: var(--pg-card-bg, #141824);
   max-width: 460px;
 
   .top {
@@ -381,9 +412,9 @@ export class AppComponent {
   .pill {
     padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid #2e3447;
-    background: #1a2030;
-    color: #c7cde0;
+    border: 1px solid var(--pg-card-border, #2e3447);
+    background: var(--pg-input-bg, #1a2030);
+    color: var(--pg-card-text, #c7cde0);
     cursor: pointer;
   }
 
@@ -396,9 +427,9 @@ export class AppComponent {
       flex: 1;
       padding: 8px 10px;
       border-radius: 8px;
-      border: 1px solid #2e3447;
-      background: #0c0e14;
-      color: #fff;
+      border: 1px solid var(--pg-card-border, #2e3447);
+      background: var(--pg-body-bg, #0c0e14);
+      color: var(--pg-body-text, #fff);
     }
 
     button {
@@ -435,6 +466,8 @@ export class AppComponent {
     label: 'Mini Router (2 Pages)',
     entry: '/src/main.ts',
     files: {
+      '/angular.json': DEFAULT_ANGULAR_JSON,
+      '/src/index.html': DEFAULT_INDEX_HTML,
       '/package.json': `{
   "dependencies": {
     "@angular/core": "21.2.26",
@@ -470,8 +503,8 @@ bootstrapApplication(AppComponent, {
       '/src/styles.scss': `body {
   margin: 0;
   padding: 16px;
-  background: #0c0e14;
-  color: #f3f4f8;
+  background: var(--pg-body-bg, #0c0e14);
+  color: var(--pg-body-text, #f3f4f8);
   font-family: Inter, system-ui, sans-serif;
 }
 `,
@@ -595,24 +628,34 @@ export class AppComponent {}
           </select>
           @if (isHtmlFile()) {
             <button type="button" class="btn-ghost" (click)="formatActiveHtml()" [disabled]="!wasmReady()">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h10M4 17h14"/></svg>
               Format HTML
             </button>
           }
           <button type="button" class="btn-ghost" (click)="saveToCloud()" [disabled]="savingCloud()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
             {{ savingCloud() ? 'Saving...' : (cloudId() && canEditCloud() ? 'Update R2' : 'Save R2') }}
           </button>
           @if (cloudId()) {
             <button type="button" class="btn-ghost" (click)="forkInCloud()" [disabled]="savingCloud()">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/></svg>
               Fork
             </button>
           }
           <button type="button" class="btn-ghost" (click)="shareWorkspace()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             {{ copiedShare() ? 'Copied URL!' : 'Share' }}
           </button>
+          <button type="button" class="btn-ghost" (click)="downloadZip()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+            Download ZIP
+          </button>
           <button type="button" class="btn-ghost" (click)="resetWorkspace()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
             Reset
           </button>
           <button type="button" class="btn-run" (click)="compileNow()" [disabled]="!wasmReady()">
+            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
             Compile &amp; Run
           </button>
         </div>
@@ -625,11 +668,44 @@ export class AppComponent {}
             <span>EXPLORER</span>
             <div class="explorer-head-btns">
               <button type="button" class="icon-btn" title="Collapse/Expand all folders" (click)="toggleCollapseAll()">
-                {{ collapsedDirs().size > 0 ? '⊞' : '⊟' }}
+                @if (collapsedDirs().size > 0) {
+                  <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8M12 8v8"/></svg>
+                } @else {
+                  <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8"/></svg>
+                }
               </button>
-              <button type="button" class="icon-btn" title="New file" (click)="toggleNewFile()">+</button>
+              <button type="button" class="icon-btn" title="New folder" (click)="toggleNewFolder()">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+              </button>
+              <button type="button" class="icon-btn" title="Upload files (fonts, images...)" (click)="triggerUpload('/src/assets', $event)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+              </button>
+              <button type="button" class="icon-btn" title="New file" (click)="toggleNewFile()">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6M9 15h6"/></svg>
+              </button>
             </div>
           </div>
+          <input
+            #fileUpload
+            type="file"
+            multiple
+            style="display:none"
+            (change)="onFilesUploaded($event)"
+          />
+
+          @if (creatingFolder()) {
+            <div class="new-file-box">
+              <input
+                type="text"
+                [value]="newFolderPath()"
+                (input)="newFolderPath.set($any($event.target).value)"
+                (keyup.enter)="confirmNewFolder()"
+                (keyup.escape)="creatingFolder.set(false)"
+                placeholder="/src/assets/fonts"
+              />
+              <button type="button" (click)="confirmNewFolder()">Dir</button>
+            </div>
+          }
 
           @if (creatingFile()) {
             <div class="new-file-box">
@@ -658,6 +734,22 @@ export class AppComponent {}
                   <button
                     type="button"
                     class="dir-add"
+                    title="New subfolder"
+                    (click)="startNewFolderInDir(node.path, $event)"
+                  >
+                    📁
+                  </button>
+                  <button
+                    type="button"
+                    class="dir-add"
+                    title="Upload into folder"
+                    (click)="triggerUpload(node.path, $event)"
+                  >
+                    ⬆
+                  </button>
+                  <button
+                    type="button"
+                    class="dir-add"
                     title="New file in folder"
                     (click)="startNewFileInDir(node.path, $event)"
                   >
@@ -683,12 +775,12 @@ export class AppComponent {}
                   (click)="openFile(node.path)"
                   (dblclick)="startRename(node.path, $event)"
                 >
-                  <span class="file-dot" [attr.data-ext]="fileExt(node.path)"></span>
+                  <span class="file-badge" [attr.data-ext]="fileExt(node.path)">{{ fileBadge(node.path) }}</span>
                   <span class="file-name">{{ node.name }}</span>
                   @if (diagCountForFile(node.path) > 0) {
                     <span class="err-pill">{{ diagCountForFile(node.path) }}</span>
                   }
-                  @if (node.path !== '/src/main.ts' && node.path !== '/tsconfig.json' && node.path !== '/package.json') {
+                  @if (node.path !== '/src/main.ts' && node.path !== '/src/index.html' && node.path !== '/tsconfig.json' && node.path !== '/package.json' && node.path !== '/angular.json') {
                     <button
                       type="button"
                       class="file-act"
@@ -748,6 +840,7 @@ export class AppComponent {}
                 [class.active]="activePath() === tab"
                 (click)="openFile(tab)"
               >
+                <span class="file-badge" [attr.data-ext]="fileExt(tab)">{{ fileBadge(tab) }}</span>
                 <span>{{ baseName(tab) }}</span>
                 @if (openTabs().length > 1) {
                   <button type="button" class="tab-close" (click)="closeTab(tab, $event)">×</button>
@@ -774,15 +867,15 @@ export class AppComponent {}
         <section class="output-pane">
           <div class="tab-bar">
             <button type="button" class="out-tab" [class.active]="activeOut() === 'preview'" (click)="activeOut.set('preview')">
+              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="14" x="3" y="4" rx="2"/><path d="M8 20h8M12 18v2"/></svg>
               Preview
             </button>
-            <button type="button" class="out-tab" [class.active]="activeOut() === 'console'" (click)="activeOut.set('console')">
-              Console ({{ consoleLogs().length }})
-            </button>
             <button type="button" class="out-tab" [class.active]="activeOut() === 'js'" (click)="activeOut.set('js')">
+              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
               Emitted JS
             </button>
             <button type="button" class="out-tab" [class.active]="activeOut() === 'diag'" (click)="activeOut.set('diag')">
+              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
               Diagnostics ({{ diagnostics().length }})
             </button>
           </div>
@@ -799,27 +892,9 @@ export class AppComponent {}
             } @else if (activeOut() === 'preview') {
               <div class="empty-msg">Waiting for compilation...</div>
             }
-            @if (activeOut() === 'console') {
-              <div class="console-pane">
-                <div class="console-bar">
-                  <span>Iframe Console</span>
-                  <button type="button" class="btn-mini" (click)="consoleLogs.set([])">Clear</button>
-                </div>
-                @if (consoleLogs().length === 0) {
-                  <div class="empty-msg">No console output yet.</div>
-                } @else {
-                  @for (c of consoleLogs(); track $index) {
-                    <div class="console-line" [attr.data-level]="c.level">
-                      <span class="c-time">{{ c.time }}</span>
-                      <span class="c-lvl">[{{ c.level }}]</span>
-                      <span class="c-text">{{ c.text }}</span>
-                    </div>
-                  }
-                }
-              </div>
-            } @else if (activeOut() === 'js') {
+            @if (activeOut() === 'js') {
               <pre class="code-out">{{ activeEmittedJs() }}</pre>
-            } @else {
+            } @else if (activeOut() === 'diag') {
               <div class="diag-list">
                 @if (diagnostics().length === 0) {
                   <div class="diag-ok">0 diagnostics — all files compiled cleanly.</div>
@@ -839,9 +914,67 @@ export class AppComponent {}
           </div>
         </section>
       </div>
+
+      <!-- Bottom Terminal / Build & Console Output -->
+      <section class="terminal-drawer" [class.collapsed]="!terminalOpen()">
+        <div class="terminal-head" (click)="terminalOpen.update(v => !v)">
+          <div class="terminal-title">
+            <span>{{ terminalOpen() ? '▾' : '▸' }}</span>
+            <strong>TERMINAL</strong>
+            <span class="term-sub">ngrs serve --playground ({{ consoleLogs().length }})</span>
+          </div>
+          <div class="terminal-actions" (click)="$event.stopPropagation()">
+            <button type="button" class="btn-mini" (click)="consoleLogs.set([])">Clear</button>
+          </div>
+        </div>
+        @if (terminalOpen()) {
+          <div #terminalBody class="terminal-body">
+            @if (consoleLogs().length === 0) {
+              <div class="term-empty">Waiting for ngrs serve output...</div>
+            } @else {
+              @for (c of consoleLogs(); track $index) {
+                <div class="console-line" [attr.data-level]="c.level">
+                  <span class="c-time">{{ c.time }}</span>
+                  <span class="c-text">{{ c.text }}</span>
+                </div>
+              }
+            }
+          </div>
+        }
+      </section>
     </div>
   `,
   styles: `
+    :host {
+      --pg-panel: var(--bg-card);
+      --pg-soft: var(--bg-soft);
+      --pg-subbar: #0f121b;
+      --pg-code-bg: #0c0e14;
+      --pg-code-text: #d7deef;
+      --pg-text: #d4daf0;
+      --pg-muted: var(--text-muted);
+      --pg-hover: rgba(255, 255, 255, 0.05);
+      --pg-active-bg: rgba(255, 122, 24, 0.16);
+      --pg-active-text: #ffffff;
+      --pg-ok: #4ade80;
+      --pg-err-text: #fca5a5;
+      --pg-err-loc: #93c5fd;
+    }
+    :host-context([data-theme='light']) {
+      --pg-panel: #f8fafc;
+      --pg-soft: #eef2f7;
+      --pg-subbar: #e8edf4;
+      --pg-code-bg: #ffffff;
+      --pg-code-text: #1e293b;
+      --pg-text: #1e293b;
+      --pg-muted: #475569;
+      --pg-hover: rgba(15, 23, 42, 0.06);
+      --pg-active-bg: rgba(234, 88, 12, 0.13);
+      --pg-active-text: #9a3412;
+      --pg-ok: #15803d;
+      --pg-err-text: #b91c1c;
+      --pg-err-loc: #1d4ed8;
+    }
     .ide-shell {
       display: flex;
       flex-direction: column;
@@ -894,6 +1027,9 @@ export class AppComponent {}
       align-items: center;
     }
     select, .btn-ghost, .btn-run {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       padding: 6px 11px;
       border-radius: 8px;
       font-size: 0.82rem;
@@ -902,6 +1038,8 @@ export class AppComponent {}
       color: var(--text);
       cursor: pointer;
     }
+    .ico { width: 14px; height: 14px; flex-shrink: 0; }
+    .ico-sm { width: 13px; height: 13px; flex-shrink: 0; }
     .btn-run {
       background: linear-gradient(135deg, var(--accent), var(--accent-2));
       color: #111;
@@ -932,7 +1070,7 @@ export class AppComponent {}
       min-height: 0;
       border: 1px solid var(--border);
       border-radius: 12px;
-      background: var(--bg-card);
+      background: var(--pg-panel);
       overflow: hidden;
     }
 
@@ -944,21 +1082,24 @@ export class AppComponent {}
       font-size: 0.72rem;
       font-weight: 700;
       letter-spacing: 0.06em;
-      color: var(--text-muted);
+      color: var(--pg-muted);
       border-bottom: 1px solid var(--border);
-      background: var(--bg-soft);
+      background: var(--pg-soft);
     }
     .explorer-head-btns {
       display: flex;
       gap: 4px;
     }
     .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       width: 22px;
       height: 22px;
       border-radius: 6px;
       border: 1px solid var(--border);
       background: transparent;
-      color: var(--text);
+      color: var(--pg-text);
       cursor: pointer;
       line-height: 1;
     }
@@ -967,7 +1108,7 @@ export class AppComponent {}
       gap: 4px;
       padding: 6px 8px;
       border-bottom: 1px solid var(--border);
-      background: #0c0e14;
+      background: var(--pg-subbar);
     }
     .new-file-box input {
       flex: 1;
@@ -975,8 +1116,8 @@ export class AppComponent {}
       padding: 4px 6px;
       border-radius: 4px;
       border: 1px solid var(--border);
-      background: var(--bg-soft);
-      color: var(--text);
+      background: var(--pg-code-bg);
+      color: var(--pg-text);
       font-size: 0.76rem;
     }
     .new-file-box button {
@@ -998,6 +1139,7 @@ export class AppComponent {}
     }
     .deps-panel {
       border-top: 1px solid var(--border);
+      background: var(--pg-panel);
       display: flex;
       flex-direction: column;
       max-height: 180px;
@@ -1012,7 +1154,7 @@ export class AppComponent {}
       align-items: center;
       gap: 6px;
       padding: 3px 2px;
-      color: #c7cde0;
+      color: var(--pg-text);
     }
     .dep-row:hover .file-del { opacity: 1; }
     .dep-name {
@@ -1022,7 +1164,7 @@ export class AppComponent {}
       white-space: nowrap;
     }
     .dep-ver {
-      color: var(--text-muted);
+      color: var(--pg-muted);
       font-size: 0.7rem;
       font-family: ui-monospace, monospace;
     }
@@ -1033,15 +1175,15 @@ export class AppComponent {}
       padding-top: 5px;
       padding-bottom: 5px;
       padding-right: 8px;
-      color: var(--text-muted);
+      color: var(--pg-muted);
       font-weight: 600;
       font-size: 0.76rem;
       user-select: none;
       cursor: pointer;
     }
     .tree-dir:hover {
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--text);
+      background: var(--pg-hover);
+      color: var(--pg-text);
     }
     .dir-chevron {
       width: 10px;
@@ -1072,27 +1214,40 @@ export class AppComponent {}
       padding-bottom: 5px;
       padding-right: 8px;
       cursor: pointer;
-      color: #c7cde0;
+      color: var(--pg-text);
     }
     .tree-file:hover {
-      background: rgba(255, 255, 255, 0.04);
+      background: var(--pg-hover);
     }
     .tree-file.active {
-      background: rgba(255, 122, 24, 0.14);
-      color: #fff;
+      background: var(--pg-active-bg);
+      color: var(--pg-active-text);
       font-weight: 600;
     }
-    .file-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
+    .file-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 15px;
+      padding: 0 3px;
+      border-radius: 4px;
+      font-size: 0.62rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
       flex-shrink: 0;
-      background: #94a3b8;
+      background: rgba(148, 163, 184, 0.18);
+      color: #94a3b8;
+      font-family: ui-monospace, monospace;
     }
-    .file-dot[data-ext='ts'] { background: #3b82f6; }
-    .file-dot[data-ext='html'] { background: #f97316; }
-    .file-dot[data-ext='scss'], .file-dot[data-ext='css'] { background: #ec4899; }
-    .file-dot[data-ext='json'] { background: #eab308; }
+    .file-badge[data-ext='ts'], .file-badge[data-ext='mts'] { background: rgba(59, 130, 246, 0.18); color: #3b82f6; }
+    .file-badge[data-ext='html'] { background: rgba(249, 115, 22, 0.18); color: #f97316; }
+    .file-badge[data-ext='scss'], .file-badge[data-ext='sass'], .file-badge[data-ext='css'] { background: rgba(236, 72, 153, 0.18); color: #ec4899; }
+    .file-badge[data-ext='json'] { background: rgba(234, 179, 8, 0.18); color: #eab308; }
+    .file-badge[data-ext='woff2'], .file-badge[data-ext='woff'], .file-badge[data-ext='ttf'], .file-badge[data-ext='png'], .file-badge[data-ext='jpg'], .file-badge[data-ext='svg'] {
+      background: rgba(168, 85, 247, 0.18);
+      color: #a855f7;
+    }
     .file-name {
       flex: 1;
       overflow: hidden;
@@ -1121,7 +1276,7 @@ export class AppComponent {}
     .tab-bar {
       display: flex;
       overflow-x: auto;
-      background: var(--bg-soft);
+      background: var(--pg-soft);
       border-bottom: 1px solid var(--border);
     }
     .tab, .out-tab {
@@ -1133,13 +1288,13 @@ export class AppComponent {}
       border: none;
       border-right: 1px solid var(--border);
       background: transparent;
-      color: var(--text-muted);
+      color: var(--pg-muted);
       cursor: pointer;
       white-space: nowrap;
     }
     .tab.active, .out-tab.active {
-      color: var(--text);
-      background: var(--bg-card);
+      color: var(--pg-text);
+      background: var(--pg-panel);
       box-shadow: inset 0 -2px 0 var(--accent);
     }
     .tab-close {
@@ -1154,9 +1309,9 @@ export class AppComponent {}
     .breadcrumb {
       padding: 4px 12px;
       font-size: 0.72rem;
-      color: var(--text-muted);
+      color: var(--pg-muted);
       border-bottom: 1px solid var(--border);
-      background: #0f121b;
+      background: var(--pg-subbar);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     .editor-host {
@@ -1182,8 +1337,8 @@ export class AppComponent {}
       outline: none;
       resize: none;
       padding: 12px;
-      background: #0c0e14;
-      color: #e6e9f2;
+      background: var(--pg-code-bg);
+      color: var(--pg-code-text);
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 13px;
       line-height: 1.5;
@@ -1202,7 +1357,7 @@ export class AppComponent {}
       width: 100%;
       height: 100%;
       border: none;
-      background: #0c0e14;
+      background: var(--pg-code-bg);
     }
     .preview-frame.hidden { display: none; }
     .console-pane {
@@ -1235,18 +1390,70 @@ export class AppComponent {}
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .console-line[data-level='error'] { color: #f87171; background: rgba(248, 113, 113, 0.06); }
+    .console-line[data-level='cmd'] { color: var(--pg-text); font-weight: 600; }
+    .console-line[data-level='ok'] { color: var(--pg-ok); }
+    .console-line[data-level='error'] { color: var(--pg-err-text); background: rgba(248, 113, 113, 0.06); }
     .console-line[data-level='warn'] { color: #fbbf24; }
     .console-line[data-level='info'] { color: #60a5fa; }
-    .c-time { color: var(--text-muted); margin-right: 6px; }
-    .c-lvl { font-weight: 700; margin-right: 6px; }
+    .c-time { color: var(--pg-muted); margin-right: 8px; }
+    .c-text { white-space: pre-wrap; }
+
+    .terminal-drawer {
+      display: flex;
+      flex-direction: column;
+      height: 175px;
+      min-height: 175px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--pg-code-bg);
+      overflow: hidden;
+    }
+    .terminal-drawer.collapsed {
+      height: 34px;
+      min-height: 34px;
+    }
+    .terminal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 12px;
+      background: var(--pg-soft);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.74rem;
+      color: var(--pg-text);
+      cursor: pointer;
+      user-select: none;
+    }
+    .terminal-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .term-sub {
+      color: var(--pg-muted);
+      font-family: ui-monospace, monospace;
+      font-size: 0.72rem;
+    }
+    .terminal-body {
+      flex: 1;
+      overflow: auto;
+      padding: 4px 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+      line-height: 1.45;
+      color: var(--pg-code-text);
+    }
+    .term-empty {
+      padding: 10px 12px;
+      color: var(--pg-muted);
+    }
 
     .code-out {
       flex: 1;
       margin: 0;
       padding: 12px;
-      background: #0c0e14;
-      color: #d7deef;
+      background: var(--pg-code-bg);
+      color: var(--pg-code-text);
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12.5px;
       line-height: 1.5;
@@ -1255,25 +1462,27 @@ export class AppComponent {}
       word-break: break-word;
     }
     .diag-list { padding: 12px; font-size: 0.84rem; }
-    .diag-ok { color: #4ade80; }
+    .diag-ok { color: var(--pg-ok); }
     .diag-item {
       padding: 8px 10px;
       border-radius: 8px;
       border: 1px solid rgba(248, 113, 113, 0.35);
       background: rgba(248, 113, 113, 0.08);
-      color: #fca5a5;
+      color: var(--pg-err-text);
       margin-bottom: 8px;
       font-family: ui-monospace, SFMono-Regular, monospace;
       cursor: pointer;
     }
     .diag-code { font-weight: 700; margin-right: 8px; }
-    .diag-loc { color: #93c5fd; margin-right: 8px; }
+    .diag-loc { color: var(--pg-err-loc); margin-right: 8px; }
     .empty-msg { padding: 14px; color: var(--text-muted); font-size: 0.84rem; }
   `,
 })
 export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('monacoHost') monacoHostRef?: ElementRef<HTMLDivElement>;
   @ViewChild('previewFrame') previewFrameRef?: ElementRef<HTMLIFrameElement>;
+  @ViewChild('fileUpload') fileUploadRef?: ElementRef<HTMLInputElement>;
+  @ViewChild('terminalBody') terminalBodyRef?: ElementRef<HTMLDivElement>;
 
   private readonly platformId = inject(PLATFORM_ID);
   private readonly sanitizer = inject(DomSanitizer);
@@ -1283,7 +1492,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly files = signal<Record<string, string>>({ ...PRESETS[0].files });
   readonly openTabs = signal<string[]>(['/src/app/app.component.ts', '/src/app/app.component.html', '/src/app/badge.component.ts']);
   readonly activePath = signal('/src/app/app.component.ts');
-  readonly activeOut = signal<'preview' | 'console' | 'js' | 'diag'>('preview');
+  readonly activeOut = signal<'preview' | 'js' | 'diag'>('preview');
+  readonly terminalOpen = signal(true);
 
   readonly wasmReady = signal(false);
   readonly wasmStatus = signal('Loading WASM...');
@@ -1298,6 +1508,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
   readonly creatingFile = signal(false);
   readonly newFilePath = signal('/src/app/widget.component.ts');
+  readonly creatingFolder = signal(false);
+  readonly newFolderPath = signal('/src/assets/fonts');
+  readonly folders = signal<string[]>(['/src/assets', '/src/styles']);
   readonly renamingPath = signal<string | null>(null);
   readonly renameDraft = signal('');
   readonly collapsedDirs = signal<Set<string>>(new Set());
@@ -1311,6 +1524,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private readonly linkedPkgCache = new Map<string, string>();
   private readonly vendorJsCache = new Map<string, string>();
+  private readonly externalCssCache = new Map<string, string>();
 
   private wasmMod: any = null;
   private blobUrls: string[] = [];
@@ -1319,6 +1533,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   private prevNonHmrJs = new Map<string, string>();
   private prevHmrUpdates = new Map<string, string>();
   private prevGlobalCss = '';
+  private prevIndexHtml = '';
   private hasBootedIframe = false;
   private hmrSeq = 0;
 
@@ -1327,6 +1542,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   private monacoEditor: any = null;
   private monacoModels = new Map<string, any>();
   private isApplyingDocToMonaco = false;
+  private monacoDtsLoaded = false;
+  private themeObserver: MutationObserver | null = null;
+  private uploadTargetDir = '/src/assets';
 
   readonly activeFileContent = computed(() => this.files()[this.activePath()] ?? '');
   readonly isHtmlFile = computed(() => this.activePath().endsWith('.html'));
@@ -1425,9 +1643,19 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
   readonly treeNodes = computed<TreeNode[]>(() => {
     const collapsed = this.collapsedDirs();
-    const allPaths = Object.keys(this.files()).sort((a, b) => {
-      const aParts = a.split('/').filter(Boolean);
-      const bParts = b.split('/').filter(Boolean);
+    const fileKeys = Object.keys(this.files());
+    const explicitFolders = this.folders();
+
+    // Represent folders via a synthetic sentinel when sorting alongside files so empty folders appear too
+    type Entry = { path: string; isFolderOnly: boolean };
+    const entries: Entry[] = [
+      ...fileKeys.map((p) => ({ path: p, isFolderOnly: false })),
+      ...explicitFolders.map((d) => ({ path: `${d}/.keep`, isFolderOnly: true })),
+    ];
+
+    entries.sort((a, b) => {
+      const aParts = a.path.split('/').filter(Boolean);
+      const bParts = b.path.split('/').filter(Boolean);
       const minLen = Math.min(aParts.length, bParts.length);
       for (let i = 0; i < minLen; i++) {
         if (aParts[i] !== bParts[i]) {
@@ -1452,8 +1680,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const seenDirs = new Set<string>();
     const nodes: TreeNode[] = [];
-    for (const fullPath of allPaths) {
-      const parts = fullPath.split('/').filter(Boolean);
+    for (const entry of entries) {
+      const parts = entry.path.split('/').filter(Boolean);
       for (let i = 0; i < parts.length - 1; i++) {
         const dirPath = '/' + parts.slice(0, i + 1).join('/');
         if (!seenDirs.has(dirPath)) {
@@ -1463,10 +1691,10 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
           }
         }
       }
-      if (!isHiddenByAncestor(fullPath)) {
+      if (!entry.isFolderOnly && !isHiddenByAncestor(entry.path)) {
         nodes.push({
-          path: fullPath,
-          name: parts[parts.length - 1] || fullPath,
+          path: entry.path,
+          name: parts[parts.length - 1] || entry.path,
           depth: Math.max(0, parts.length - 1),
           isDir: false,
         });
@@ -1474,6 +1702,32 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     return nodes;
   });
+
+  toggleNewFolder() {
+    this.creatingFile.set(false);
+    this.creatingFolder.update((v) => !v);
+  }
+
+  startNewFolderInDir(dirPath: string, ev: Event) {
+    ev.stopPropagation();
+    this.collapsedDirs.update((prev) => {
+      const next = new Set(prev);
+      next.delete(dirPath);
+      return next;
+    });
+    this.creatingFile.set(false);
+    this.newFolderPath.set(`${dirPath}/fonts`);
+    this.creatingFolder.set(true);
+  }
+
+  confirmNewFolder() {
+    let raw = this.newFolderPath().trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!raw) return;
+    if (!raw.startsWith('/')) raw = '/' + raw;
+    this.folders.update((prev) => (prev.includes(raw) ? prev : [...prev, raw]));
+    this.creatingFolder.set(false);
+    this.persistWorkspace();
+  }
 
   isDirCollapsed(dirPath: string): boolean {
     return this.collapsedDirs().has(dirPath);
@@ -1563,11 +1817,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.messageListener = (ev: MessageEvent) => {
       if (ev.data && ev.data.source === 'ngrs-pg-console') {
-        const time = new Date().toLocaleTimeString('en-US', { hour12: false });
-        this.consoleLogs.update((prev) => [
-          ...prev.slice(-199),
-          { level: ev.data.level || 'log', text: String(ev.data.text ?? ''), time },
-        ]);
+        this.appendTermLog(ev.data.level || 'log', String(ev.data.text ?? ''));
       }
     };
     window.addEventListener('message', this.messageListener);
@@ -1579,6 +1829,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       this.wasmMod = mod;
       this.wasmReady.set(true);
       this.wasmStatus.set('Rust WASM Ready');
+      this.syncMonacoBuiltinDts();
       this.compileNow();
     } catch (err: any) {
       this.wasmStatus.set('WASM Load Error');
@@ -1593,6 +1844,12 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.initMonaco().catch((err) => {
       console.warn('[ngrs playground] Monaco load failed, using fallback editor:', err);
     });
+  }
+
+  ngAfterViewChecked() {
+    if (isPlatformBrowser(this.platformId)) {
+      this.ensureMonacoAttached();
+    }
   }
 
   private async initMonaco() {
@@ -1654,10 +1911,56 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       },
     });
 
+    monaco.editor.defineTheme('ngrs-light', {
+      base: 'vs',
+      inherit: true,
+      rules: [
+        { token: 'keyword', foreground: 'C2410C' },
+        { token: 'type.identifier', foreground: '1D4ED8' },
+        { token: 'string', foreground: '15803D' },
+        { token: 'comment', foreground: '64748B', fontStyle: 'italic' },
+      ],
+      colors: {
+        'editor.background': '#ffffff',
+        'editor.lineHighlightBackground': '#f1f5f9',
+        'editorCursor.foreground': '#ea580c',
+        'editorLineNumber.foreground': '#94a3b8',
+        'editorLineNumber.activeForeground': '#0f172a',
+        'editor.selectionBackground': '#ea580c24',
+      },
+    });
+
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const liveHostEl = this.monacoHostRef?.nativeElement ?? hostEl;
+    this.mountMonacoEditor(liveHostEl, isLight ? 'ngrs-light' : 'ngrs-dark');
+
+    this.monacoReady.set(true);
+    this.monacoEditor?.layout();
+    this.syncMonacoBuiltinDts();
+    this.syncEditorDiagnostics();
+
+    this.themeObserver = new MutationObserver(() => {
+      const nextTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      this.monacoApi?.editor?.setTheme(nextTheme === 'light' ? 'ngrs-light' : 'ngrs-dark');
+      this.previewFrameRef?.nativeElement?.contentWindow?.postMessage(
+        { source: 'ngrs-pg-theme', theme: nextTheme },
+        '*',
+      );
+    });
+    this.themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+  }
+
+  private mountMonacoEditor(hostEl: HTMLDivElement, themeName?: string) {
+    if (!this.monacoApi || !hostEl || !hostEl.isConnected) return;
+    this.monacoEditor?.dispose?.();
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const initialModel = this.getOrCreateModel(this.activePath());
-    this.monacoEditor = monaco.editor.create(hostEl, {
+    this.monacoEditor = this.monacoApi.editor.create(hostEl, {
       model: initialModel,
-      theme: 'ngrs-dark',
+      theme: themeName ?? (isLight ? 'ngrs-light' : 'ngrs-dark'),
       automaticLayout: true,
       fontSize: 13,
       lineHeight: 20,
@@ -1676,10 +1979,38 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       const val = model?.getValue() ?? '';
       this.updateFileContent(this.activePath(), val);
     });
+  }
 
-    this.monacoReady.set(true);
-    this.monacoEditor.layout();
-    this.syncEditorDiagnostics();
+  private ensureMonacoAttached() {
+    if (!this.monacoApi || !this.monacoEditor) return;
+    const hostEl = this.monacoHostRef?.nativeElement;
+    const domNode = this.monacoEditor.getDomNode?.();
+    if (hostEl && hostEl.isConnected && (!domNode || !domNode.isConnected || domNode.parentElement !== hostEl)) {
+      this.mountMonacoEditor(hostEl);
+      this.monacoEditor?.layout();
+      this.syncEditorDiagnostics();
+    }
+  }
+
+  private syncMonacoBuiltinDts() {
+    if (this.monacoDtsLoaded || !this.monacoApi || !this.wasmMod?.get_builtin_angular_dts) {
+      return;
+    }
+    try {
+      const map: Record<string, string> = JSON.parse(this.wasmMod.get_builtin_angular_dts());
+      const tsDefaults = this.monacoApi.languages.typescript.typescriptDefaults;
+      tsDefaults.setCompilerOptions({
+        target: this.monacoApi.languages.typescript.ScriptTarget.ES2022,
+        module: this.monacoApi.languages.typescript.ModuleKind.ESNext,
+        moduleResolution: this.monacoApi.languages.typescript.ModuleResolutionKind.NodeJs,
+        experimentalDecorators: true,
+        allowNonTsExtensions: true,
+      });
+      for (const [dtsPath, content] of Object.entries(map)) {
+        tsDefaults.addExtraLib(content, `file://${dtsPath}`);
+      }
+      this.monacoDtsLoaded = true;
+    } catch {}
   }
 
   private languageForPath(path: string): string {
@@ -1717,6 +2048,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private syncEditorDocument(path: string) {
+    this.ensureMonacoAttached();
     if (!this.monacoEditor || !this.monacoApi) return;
     const model = this.getOrCreateModel(path);
     if (model && this.monacoEditor.getModel() !== model) {
@@ -1876,7 +2208,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.compileNow();
   }
 
-  compileNow() {
+  async compileNow() {
     if (!this.wasmMod) return;
     const t0 = performance.now();
     const raw = this.wasmMod.compile_workspace(
@@ -1893,7 +2225,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const entryJs = parsed.emittedFiles?.['/src/main.js'];
     if (entryJs) {
-      this.applyCompileResult(
+      await this.applyCompileResult(
         parsed.emittedFiles,
         parsed.hmrUpdates || {},
         parsed.styles || {},
@@ -1901,7 +2233,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  private applyCompileResult(
+  private async applyCompileResult(
     emitted: Record<string, string>,
     hmrUpdates: Record<string, string>,
     styles: Record<string, string>,
@@ -1920,10 +2252,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       }
     }
 
-    const globalCss = Object.entries(styles)
-      .filter(([p]) => p === '/src/styles.scss' || p === '/src/styles.css')
-      .map(([, css]) => css)
-      .join('\n');
+    const ngOpts = this.readAngularJsonOptions();
+    const globalCss = await this.resolveGlobalStylesCss(styles, ngOpts.styles);
 
     const rewrittenHmr: Record<string, string> = {};
     for (const [id, code] of Object.entries(hmrUpdates)) {
@@ -1931,9 +2261,11 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       rewrittenHmr[id] = this.rewriteForIframe(jsPath, code, availableJs);
     }
 
+    const indexHtml = this.files()['/src/index.html'] || DEFAULT_INDEX_HTML;
     const canHmr =
       this.hasBootedIframe &&
       Boolean(this.previewFrameRef?.nativeElement?.contentWindow) &&
+      indexHtml === this.prevIndexHtml &&
       nextNonHmr.size === this.prevNonHmrJs.size &&
       [...nextNonHmr.entries()].every(([k, v]) => this.prevNonHmrJs.get(k) === v);
 
@@ -1964,6 +2296,15 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       if (didHmr) {
         this.hmrSeq += 1;
         this.updateMode.set(`HMR #${this.hmrSeq}`);
+        const ms = this.compileMs() ?? 0;
+        const targets = changedIds.map((c) => decodeURIComponent(c).split('@')[0].split('/').pop()).join(', ') || 'styles';
+        this.appendTermLog('info', `[hmr] Component/style update -> ${targets} (${ms} ms)`);
+        this.appendTermLog('ok', `✔ ɵɵreplaceMetadata applied (Signal state preserved)`);
+      }
+      if (this.diagnostics().length > 0) {
+        for (const d of this.diagnostics()) {
+          this.appendTermLog('error', `✖ ${d.file || 'workspace'}:${d.line || 1}:${d.col || 1} [TS/NG${d.code}] ${d.message}`);
+        }
       }
       return;
     }
@@ -1971,9 +2312,215 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.prevNonHmrJs = nextNonHmr;
     this.prevHmrUpdates = new Map(Object.entries(rewrittenHmr));
     this.prevGlobalCss = globalCss;
+    this.prevIndexHtml = indexHtml;
     this.hasBootedIframe = true;
     this.updateMode.set('Pure AOT Boot');
-    void this.renderWorkspacePreview(emitted, rewrittenHmr, globalCss, availableJs);
+    await this.renderWorkspacePreview(emitted, rewrittenHmr, globalCss, availableJs, ngOpts.assets);
+    this.logServeBuild(emitted, globalCss);
+  }
+
+  private appendTermLog(level: ConsoleEntry['level'], text: string) {
+    const time = new Date().toLocaleTimeString('en-US', { hour12: false });
+    this.consoleLogs.update((prev) => [...prev.slice(-199), { level, text, time }]);
+    queueMicrotask(() => {
+      const el = this.terminalBodyRef?.nativeElement;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+
+  private logServeBuild(emitted: Record<string, string>, globalCss: string) {
+    const ms = this.compileMs() ?? 0;
+    this.appendTermLog('cmd', `$ ngrs serve --playground (Pure AOT WASM)`);
+    this.appendTermLog('ok', `✔ Application bundle generation complete. [${ms} ms]`);
+    const lines = Object.entries(emitted).map(([p, code]) => {
+      const kb = (code.length / 1024).toFixed(2);
+      return `  ${p.padEnd(32)} ${kb.padStart(6)} kB`;
+    });
+    if (globalCss.length > 0) {
+      lines.push(`  ${'/styles.css'.padEnd(32)} ${(globalCss.length / 1024).toFixed(2).padStart(6)} kB`);
+    }
+    this.appendTermLog('log', `Initial virtual chunks | Files | Raw size\n${lines.join('\n')}`);
+    for (const d of this.diagnostics()) {
+      this.appendTermLog('error', `✖ ${d.file || 'workspace'}:${d.line || 1}:${d.col || 1} [${d.code}] ${d.message}`);
+    }
+    this.appendTermLog('info', `  ➜  Preview: about:srcdoc (Zero-JIT Pure AOT + HMR enabled)`);
+  }
+
+  private readAngularJsonOptions(): {
+    styles: string[];
+    assets: Array<{ input: string; output: string }>;
+  } {
+    const fallback = {
+      styles: ['src/styles.scss', 'src/styles.css'],
+      assets: [
+        { input: '/src/assets', output: '/assets' },
+        { input: '/public', output: '' },
+      ],
+    };
+    const raw = this.files()['/angular.json'];
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw);
+      const projects = parsed?.projects && typeof parsed.projects === 'object'
+        ? Object.values(parsed.projects) as any[]
+        : [];
+      const opts = projects[0]?.architect?.build?.options;
+      if (!opts || typeof opts !== 'object') return fallback;
+
+      const stylesList: string[] = Array.isArray(opts.styles)
+        ? opts.styles
+            .map((s: any) => (typeof s === 'string' ? s : s?.input))
+            .filter((s: any) => typeof s === 'string' && s.trim().length > 0)
+        : fallback.styles;
+
+      const assetsList: Array<{ input: string; output: string }> = Array.isArray(opts.assets)
+        ? opts.assets
+            .map((a: any) => {
+              if (typeof a === 'string') {
+                const norm = '/' + a.trim().replace(/^\.?\/?/, '');
+                const out = norm === '/public' ? '' : norm === '/src/assets' ? '/assets' : norm;
+                return { input: norm, output: out };
+              }
+              if (a && typeof a.input === 'string') {
+                const inp = '/' + a.input.trim().replace(/^\.?\/?/, '');
+                const out = typeof a.output === 'string'
+                  ? (a.output === '/' || a.output === '.' ? '' : '/' + a.output.replace(/^\.?\/?/, '').replace(/\/$/, ''))
+                  : '';
+                return { input: inp, output: out };
+              }
+              return null;
+            })
+            .filter(Boolean)
+        : fallback.assets;
+
+      return { styles: stylesList, assets: assetsList };
+    } catch {
+      return fallback;
+    }
+  }
+
+  private async resolveGlobalStylesCss(
+    compiledStyles: Record<string, string>,
+    styleEntries: string[],
+  ): Promise<string> {
+    const deps = this.getPkgDependencies();
+    const chunks: string[] = [];
+    for (const entry of styleEntries) {
+      const norm = '/' + entry.trim().replace(/^\.?\/?/, '');
+      if (norm in compiledStyles) {
+        chunks.push(compiledStyles[norm]);
+        continue;
+      }
+      if (entry.startsWith('http://') || entry.startsWith('https://')) {
+        let css = this.externalCssCache.get(entry);
+        if (css === undefined) {
+          try {
+            const r = await fetch(entry);
+            css = r.ok ? await r.text() : '';
+            this.externalCssCache.set(entry, css);
+          } catch {
+            css = '';
+          }
+        }
+        if (css) chunks.push(css);
+        continue;
+      }
+      // Package CSS e.g. "@angular/material/prebuilt-themes/azure-blue.css"
+      const parts = entry.split('/');
+      const rootPkg = entry.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+      const ver = deps[rootPkg];
+      const sub = entry.slice(rootPkg.length);
+      const cdnUrl = ver && ver !== 'latest'
+        ? `https://esm.sh/${rootPkg}@${ver}${sub}`
+        : `https://esm.sh/${entry}`;
+      let css = this.externalCssCache.get(cdnUrl);
+      if (css === undefined) {
+        try {
+          const r = await fetch(cdnUrl);
+          css = r.ok ? await r.text() : '';
+          this.externalCssCache.set(cdnUrl, css);
+        } catch {
+          css = '';
+        }
+      }
+      if (css) chunks.push(css);
+    }
+    return chunks.join('\n');
+  }
+
+  triggerUpload(dirPath: string, ev: Event) {
+    ev.stopPropagation();
+    this.uploadTargetDir = dirPath;
+    const el = this.fileUploadRef?.nativeElement;
+    if (el) {
+      el.value = '';
+      el.click();
+    }
+  }
+
+  async onFilesUploaded(ev: Event) {
+    const input = ev.target as HTMLInputElement | null;
+    const list = input?.files;
+    if (!list || list.length === 0) return;
+    const dir = this.uploadTargetDir.replace(/\/+$/, '');
+    const textExts = new Set(['ts', 'js', 'mjs', 'html', 'css', 'scss', 'sass', 'json', 'svg', 'txt', 'md']);
+    const updates: Record<string, string> = {};
+    for (const file of Array.from(list)) {
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      const dest = `${dir}/${file.name}`;
+      if (textExts.has(ext)) {
+        updates[dest] = await file.text();
+      } else {
+        updates[dest] = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.readAsDataURL(file);
+        });
+      }
+    }
+    this.folders.update((prev) => (prev.includes(dir) ? prev : [...prev, dir]));
+    this.files.update((prev) => ({ ...prev, ...updates }));
+    this.persistWorkspace();
+    this.hasBootedIframe = false;
+    void this.compileNow();
+  }
+
+  private collectVfsAssets(
+    assetRules: Array<{ input: string; output: string }>,
+  ): Record<string, { mime: string; content: string; isBase64?: boolean }> {
+    const out: Record<string, { mime: string; content: string; isBase64?: boolean }> = {};
+    const mimeFor = (p: string) => {
+      if (p.endsWith('.svg')) return 'image/svg+xml';
+      if (p.endsWith('.json')) return 'application/json';
+      if (p.endsWith('.css')) return 'text/css';
+      if (p.endsWith('.html')) return 'text/html';
+      if (p.endsWith('.woff2')) return 'font/woff2';
+      if (p.endsWith('.woff')) return 'font/woff';
+      if (p.endsWith('.ttf')) return 'font/ttf';
+      if (p.endsWith('.png')) return 'image/png';
+      if (p.endsWith('.jpg') || p.endsWith('.jpeg')) return 'image/jpeg';
+      if (p.endsWith('.webp')) return 'image/webp';
+      return 'application/octet-stream';
+    };
+    const allFiles = this.files();
+    for (const rule of assetRules) {
+      const prefix = rule.input.endsWith('/') ? rule.input : rule.input + '/';
+      for (const [filePath, content] of Object.entries(allFiles)) {
+        if (filePath === rule.input || filePath.startsWith(prefix)) {
+          const rel = filePath === rule.input
+            ? '/' + (filePath.split('/').pop() || '')
+            : filePath.slice(rule.input.length);
+          const urlPath = (rule.output + rel).replace(/\/+/g, '/');
+          const b64Match = content.match(/^data:([^;]+);base64,(.+)$/);
+          if (b64Match) {
+            out[urlPath] = { mime: b64Match[1] || mimeFor(filePath), content: b64Match[2], isBase64: true };
+          } else {
+            out[urlPath] = { mime: mimeFor(filePath), content, isBase64: false };
+          }
+        }
+      }
+    }
+    return out;
   }
 
   private getPkgDependencies(): Record<string, string> {
@@ -2077,9 +2624,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     rewrittenHmr: Record<string, string>,
     globalCss: string,
     availableJs: Set<string>,
+    assetRules: Array<{ input: string; output: string }> = [],
   ) {
     this.revokeBlobUrls();
-    this.consoleLogs.set([]);
 
     const origin = globalThis.location?.origin ?? '';
     const vendorFiles: Record<string, string> = {
@@ -2121,16 +2668,47 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       ...rewrittenVfs,
     };
 
+    const vfsAssets = this.collectVfsAssets(assetRules);
     const escapeScript = (s: string) => s.replace(/<\/script>/gi, '<\\/script>');
     const safeExternalImports = escapeScript(JSON.stringify(importMapEntries));
     const safeVfsJsMap = escapeScript(JSON.stringify(vfsJsMap));
+    const safeVfsAssets = escapeScript(JSON.stringify(vfsAssets));
     const safeHmrMap = escapeScript(JSON.stringify(rewrittenHmr));
     const safeCss = escapeScript(JSON.stringify(globalCss));
 
+    const userIndexHtml = this.files()['/src/index.html'] || DEFAULT_INDEX_HTML;
+    const userHeadMatch = userIndexHtml.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+    const userBodyMatch = userIndexHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    const userHeadHtml = userHeadMatch ? userHeadMatch[1] : '<meta charset="utf-8" />';
+    const userBodyHtml = userBodyMatch ? userBodyMatch[1] : '<app-root>Bootstrapping Angular 21 workspace...</app-root>';
+
+    const curTheme =
+      (isPlatformBrowser(this.platformId) && document.documentElement.getAttribute('data-theme') === 'light')
+        ? 'light'
+        : 'dark';
+
     const htmlDoc = `<!doctype html>
-<html>
+<html data-theme="${curTheme}">
 <head>
-  <meta charset="utf-8" />
+  ${userHeadHtml}
+  <style>
+    :root {
+      --pg-body-bg: #0c0e14;
+      --pg-body-text: #f3f4f8;
+      --pg-card-bg: #141824;
+      --pg-card-border: #2e3447;
+      --pg-card-text: #c7cde0;
+      --pg-input-bg: #1a2030;
+    }
+    :root[data-theme='light'] {
+      --pg-body-bg: #ffffff;
+      --pg-body-text: #0f172a;
+      --pg-card-bg: #f8fafc;
+      --pg-card-border: #cbd5e1;
+      --pg-card-text: #475569;
+      --pg-input-bg: #e2e8f0;
+    }
+  </style>
   <script>
     (function () {
       var imports = ${safeExternalImports};
@@ -2144,6 +2722,48 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       im.type = 'importmap';
       im.textContent = JSON.stringify({ imports: imports });
       document.head.appendChild(im);
+
+      var rawAssets = ${safeVfsAssets};
+      var assetBlobs = {};
+      for (var ap in rawAssets) {
+        if (Object.prototype.hasOwnProperty.call(rawAssets, ap)) {
+          var item = rawAssets[ap];
+          var blobData = item.content;
+          if (item.isBase64) {
+            var bin = atob(item.content);
+            var bytes = new Uint8Array(bin.length);
+            for (var bi = 0; bi < bin.length; bi++) bytes[bi] = bin.charCodeAt(bi);
+            blobData = bytes;
+          }
+          assetBlobs[ap] = URL.createObjectURL(new Blob([blobData], { type: item.mime }));
+        }
+      }
+      globalThis.__ngrsRewriteCssUrls = function (cssText) {
+        return String(cssText || '').replace(/url\\(\\s*(['"]?)(\\/[^'")\\s]+)\\1\\s*\\)/g, function (m, q, p) {
+          return assetBlobs[p] ? 'url(' + q + assetBlobs[p] + q + ')' : m;
+        });
+      };
+      var origFetch = globalThis.fetch.bind(globalThis);
+      globalThis.fetch = function (input, init) {
+        try {
+          var rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+          var pathOnly = rawUrl.replace(/^https?:\\/\\/[^/]+/, '').split('?')[0];
+          if (assetBlobs[pathOnly]) return origFetch(assetBlobs[pathOnly], init);
+          if (assetBlobs['/' + pathOnly]) return origFetch(assetBlobs['/' + pathOnly], init);
+        } catch (e) {}
+        return origFetch(input, init);
+      };
+      var rewriteAssetEls = function () {
+        var imgs = document.querySelectorAll('img[src]');
+        for (var i = 0; i < imgs.length; i++) {
+          var s = imgs[i].getAttribute('src') || '';
+          var p = s.startsWith('/') ? s : '/' + s;
+          if (assetBlobs[p] && imgs[i].src !== assetBlobs[p]) imgs[i].src = assetBlobs[p];
+        }
+      };
+      if (typeof MutationObserver !== 'undefined') {
+        new MutationObserver(rewriteAssetEls).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+      }
 
       var hmrBlobs = {};
       var setHmrMap = function (map) {
@@ -2174,7 +2794,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       window.addEventListener('message', function (ev) {
         var d = ev.data;
         if (!d || typeof d !== 'object') return;
-        if (d.source === 'ngrs-hmr-css') {
+        if (d.source === 'ngrs-pg-theme') {
+          document.documentElement.setAttribute('data-theme', d.theme === 'light' ? 'light' : 'dark');
+        } else if (d.source === 'ngrs-hmr-css') {
           var el = document.getElementById('ngrs-global-style');
           if (el) el.textContent = d.css || '';
         } else if (d.source === 'ngrs-hmr-update') {
@@ -2201,7 +2823,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   </script>
 </head>
 <body>
-  <app-root>Bootstrapping Angular 21 workspace...</app-root>
+  ${userBodyHtml}
   <script type="module">
     const sendConsole = (level, args) => {
       try {
@@ -2218,7 +2840,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const styleEl = document.createElement('style');
     styleEl.id = 'ngrs-global-style';
-    styleEl.textContent = ${safeCss};
+    styleEl.textContent = globalThis.__ngrsRewriteCssUrls ? globalThis.__ngrsRewriteCssUrls(${safeCss}) : ${safeCss};
     document.head.appendChild(styleEl);
 
     (async () => {
@@ -2336,6 +2958,94 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   fileExt(path: string): string {
     const idx = path.lastIndexOf('.');
     return idx >= 0 ? path.slice(idx + 1) : '';
+  }
+
+  fileBadge(path: string): string {
+    const ext = this.fileExt(path).toLowerCase();
+    if (ext === 'ts' || ext === 'mts') return 'TS';
+    if (ext === 'html') return '<>';
+    if (ext === 'scss' || ext === 'sass' || ext === 'css') return '#';
+    if (ext === 'json') return '{}';
+    if (ext === 'woff2' || ext === 'woff' || ext === 'ttf') return 'Aa';
+    if (ext === 'svg' || ext === 'png' || ext === 'jpg' || ext === 'webp') return 'IMG';
+    return '•';
+  }
+
+  downloadZip() {
+    if (!isPlatformBrowser(this.platformId)) return;
+    const enc = new TextEncoder();
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[i] = c >>> 0;
+    }
+    const crc32 = (bytes: Uint8Array) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+
+    const localParts: Uint8Array[] = [];
+    const centralParts: Uint8Array[] = [];
+    let offset = 0;
+
+    for (const [rawPath, content] of Object.entries(this.files())) {
+      const name = rawPath.replace(/^\/+/, '');
+      const nameBytes = enc.encode(name);
+      let dataBytes: Uint8Array;
+      const b64 = content.match(/^data:[^;]+;base64,(.+)$/);
+      if (b64) {
+        const bin = atob(b64[1]);
+        dataBytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) dataBytes[i] = bin.charCodeAt(i);
+      } else {
+        dataBytes = enc.encode(content);
+      }
+      const crc = crc32(dataBytes);
+      const localHdr = new DataView(new ArrayBuffer(30));
+      localHdr.setUint32(0, 0x04034b50, true);
+      localHdr.setUint16(4, 20, true);
+      localHdr.setUint32(14, crc, true);
+      localHdr.setUint32(18, dataBytes.length, true);
+      localHdr.setUint32(22, dataBytes.length, true);
+      localHdr.setUint16(26, nameBytes.length, true);
+
+      localParts.push(new Uint8Array(localHdr.buffer), nameBytes, dataBytes);
+
+      const cenHdr = new DataView(new ArrayBuffer(46));
+      cenHdr.setUint32(0, 0x02014b50, true);
+      cenHdr.setUint16(4, 20, true);
+      cenHdr.setUint16(6, 20, true);
+      cenHdr.setUint32(16, crc, true);
+      cenHdr.setUint32(20, dataBytes.length, true);
+      cenHdr.setUint32(24, dataBytes.length, true);
+      cenHdr.setUint16(28, nameBytes.length, true);
+      cenHdr.setUint32(42, offset, true);
+      centralParts.push(new Uint8Array(cenHdr.buffer), nameBytes);
+
+      offset += 30 + nameBytes.length + dataBytes.length;
+    }
+
+    let centralSize = 0;
+    for (const p of centralParts) centralSize += p.length;
+    const eocd = new DataView(new ArrayBuffer(22));
+    eocd.setUint32(0, 0x06054b50, true);
+    const count = Object.keys(this.files()).length;
+    eocd.setUint16(8, count, true);
+    eocd.setUint16(10, count, true);
+    eocd.setUint32(12, centralSize, true);
+    eocd.setUint32(16, offset, true);
+
+    const blobParts = [...localParts, ...centralParts, new Uint8Array(eocd.buffer)].map(
+      (u) => new Uint8Array(u),
+    );
+    const url = URL.createObjectURL(new Blob(blobParts, { type: 'application/zip' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ngrs-${this.presetId()}.zip`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
   shareWorkspace() {
@@ -2525,6 +3235,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     const merged = { ...saved.files };
     if (!merged['/tsconfig.json']) merged['/tsconfig.json'] = PRESETS[0].files['/tsconfig.json'];
     if (!merged['/package.json']) merged['/package.json'] = PRESETS[0].files['/package.json'];
+    if (!merged['/angular.json']) merged['/angular.json'] = DEFAULT_ANGULAR_JSON;
+    if (!merged['/src/index.html']) merged['/src/index.html'] = DEFAULT_INDEX_HTML;
     if (saved.presetId) this.presetId.set(saved.presetId);
     this.files.set(merged);
     const first = merged['/src/app/app.component.ts']
@@ -2601,6 +3313,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.messageListener && isPlatformBrowser(this.platformId)) {
       window.removeEventListener('message', this.messageListener);
     }
+    this.themeObserver?.disconnect();
     for (const m of this.monacoModels.values()) {
       m?.dispose?.();
     }

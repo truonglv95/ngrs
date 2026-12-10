@@ -1,6 +1,8 @@
 //! WebAssembly bindings (`wasm32-unknown-unknown`) for running `ngrs` directly in the browser.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ngrs_ngtsc::core::{
@@ -149,6 +151,162 @@ pub fn compile_playground(input_json: &str) -> String {
         diagnostics,
     })
     .unwrap_or_default()
+}
+
+const BUILTIN_COMMON_DTS: &str = r#"
+export declare class CommonModule {}
+export declare class NgIf<T = unknown> { ngIf: T; }
+export declare class NgFor<T = unknown> { ngForOf: Iterable<T> | null | undefined; }
+export declare class NgClass { ngClass: string | string[] | Set<string> | Record<string, any> | null | undefined; }
+export declare class NgStyle { ngStyle: Record<string, any> | null | undefined; }
+export declare class AsyncPipe { transform<T>(obj: Promise<T> | { subscribe(fn: (v: T) => void): any } | null | undefined): T | null; }
+export declare class JsonPipe { transform(value: unknown): string; }
+export declare class DatePipe { transform(value: Date | string | number | null | undefined, format?: string): string | null; }
+export declare class UpperCasePipe { transform(value: string | null | undefined): string | null; }
+export declare class LowerCasePipe { transform(value: string | null | undefined): string | null; }
+export declare class DecimalPipe { transform(value: number | string | null | undefined, digitsInfo?: string): string | null; }
+export declare class CurrencyPipe { transform(value: number | string | null | undefined, currencyCode?: string): string | null; }
+export declare class PercentPipe { transform(value: number | string | null | undefined, digitsInfo?: string): string | null; }
+export declare const DOCUMENT: unknown;
+export declare function isPlatformBrowser(platformId: Object): boolean;
+export declare function isPlatformServer(platformId: Object): boolean;
+"#;
+
+const BUILTIN_COMMON_HTTP_DTS: &str = r#"
+export declare class HttpClient {
+  get<T = unknown>(url: string, options?: Record<string, unknown>): { subscribe(next: (v: T) => void): unknown };
+  post<T = unknown>(url: string, body: unknown, options?: Record<string, unknown>): { subscribe(next: (v: T) => void): unknown };
+}
+export declare function provideHttpClient(...features: unknown[]): unknown;
+"#;
+
+const BUILTIN_ROUTER_DTS: &str = r#"
+export interface Route { path?: string; component?: unknown; redirectTo?: string; pathMatch?: 'full' | 'prefix'; children?: Route[]; }
+export type Routes = Route[];
+export declare class RouterOutlet {}
+export declare class RouterLink { routerLink: string | readonly any[] | null | undefined; }
+export declare class RouterLinkActive { routerLinkActive: string | string[]; routerLinkActiveOptions: { exact: boolean }; }
+export declare class Router { navigate(commands: readonly any[], extras?: unknown): Promise<boolean>; readonly url: string; }
+export declare class ActivatedRoute { readonly snapshot: Record<string, unknown>; }
+export declare function provideRouter(routes: Routes, ...features: unknown[]): unknown;
+export declare function withHashLocation(): unknown;
+"#;
+
+const BUILTIN_FORMS_DTS: &str = r#"
+export declare class FormsModule {}
+export declare class ReactiveFormsModule {}
+export declare class FormControl<T = any> {
+  constructor(value?: T, validatorOrOpts?: unknown);
+  readonly value: T;
+  setValue(value: T): void;
+  reset(value?: T): void;
+}
+export declare class FormGroup<T = Record<string, any>> {
+  constructor(controls: T);
+  readonly value: Record<string, unknown>;
+  readonly valid: boolean;
+}
+export declare class Validators {
+  static required(control: unknown): Record<string, unknown> | null;
+  static minLength(minLength: number): (control: unknown) => Record<string, unknown> | null;
+}
+export declare class NgModel { ngModel: unknown; }
+"#;
+
+const BUILTIN_PLATFORM_BROWSER_DTS: &str = r#"
+export declare function bootstrapApplication(rootComponent: unknown, options?: { providers?: unknown[] }): Promise<unknown>;
+export interface SafeHtml {}
+export interface SafeResourceUrl {}
+export declare class DomSanitizer {
+  bypassSecurityTrustHtml(value: string): SafeHtml;
+  bypassSecurityTrustResourceUrl(value: string): SafeResourceUrl;
+}
+"#;
+
+/// Returns a JSON map of built-in `@angular/*` `.d.ts` files for Monaco Editor IntelliSense.
+#[wasm_bindgen]
+pub fn get_builtin_angular_dts() -> String {
+    let mut map: BTreeMap<&str, &str> = BTreeMap::new();
+    map.insert("/node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS);
+    map.insert("/node_modules/@angular/common/index.d.ts", BUILTIN_COMMON_DTS);
+    map.insert("/node_modules/@angular/common/http/index.d.ts", BUILTIN_COMMON_HTTP_DTS);
+    map.insert("/node_modules/@angular/router/index.d.ts", BUILTIN_ROUTER_DTS);
+    map.insert("/node_modules/@angular/forms/index.d.ts", BUILTIN_FORMS_DTS);
+    map.insert("/node_modules/@angular/platform-browser/index.d.ts", BUILTIN_PLATFORM_BROWSER_DTS);
+    serde_json::to_string(&map).unwrap_or_default()
+}
+
+#[derive(Debug)]
+struct VfsGrassFs<'a> {
+    files: &'a BTreeMap<String, String>,
+}
+
+impl VfsGrassFs<'_> {
+    fn norm(path: &Path) -> String {
+        let mut stack: Vec<&str> = Vec::new();
+        let raw = path.to_string_lossy().replace('\\', "/");
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                s => stack.push(s),
+            }
+        }
+        format!("/{}", stack.join("/"))
+    }
+}
+
+impl grass_compiler::Fs for VfsGrassFs<'_> {
+    fn is_dir(&self, path: &Path) -> bool {
+        let n = Self::norm(path);
+        if n == "/" {
+            return true;
+        }
+        let prefix = format!("{n}/");
+        self.files.keys().any(|k| k.starts_with(&prefix))
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        let n = Self::norm(path);
+        self.files.contains_key(&n)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let n = Self::norm(path);
+        self.files
+            .get(&n)
+            .map(|s| s.as_bytes().to_vec())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Not found in VFS: {n}")))
+    }
+}
+
+fn read_angular_json_include_paths(raw_sources: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(raw) = raw_sources.get("/angular.json") else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return out;
+    };
+    let Some(projects) = val.get("projects").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for proj in projects.values() {
+        let Some(arr) = proj
+            .pointer("/architect/build/options/stylePreprocessorOptions/includePaths")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(PathBuf::from(normalize_vfs_path(s)));
+            }
+        }
+    }
+    out
 }
 
 /// Formats an Angular HTML template string using `ngrs_ngtsc::fmt`.
@@ -449,10 +607,27 @@ pub fn compile_workspace(input_json: &str) -> String {
     let mock_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystemPosix::new(true));
     set_file_system(Arc::clone(&mock_fs));
 
-    let core_dir = mock_fs.resolve(&["/node_modules/@angular/core"]);
-    let _ = mock_fs.ensure_dir(&core_dir);
-    let core_dts = mock_fs.resolve(&["/node_modules/@angular/core/index.d.ts"]);
-    let _ = mock_fs.write_file(&core_dts, DEFAULT_ANGULAR_CORE_DTS.as_bytes(), false);
+    let builtin_dts: [(&str, &str); 6] = [
+        ("/node_modules/@angular/core/index.d.ts", DEFAULT_ANGULAR_CORE_DTS),
+        ("/node_modules/@angular/common/index.d.ts", BUILTIN_COMMON_DTS),
+        ("/node_modules/@angular/common/http/index.d.ts", BUILTIN_COMMON_HTTP_DTS),
+        ("/node_modules/@angular/router/index.d.ts", BUILTIN_ROUTER_DTS),
+        ("/node_modules/@angular/forms/index.d.ts", BUILTIN_FORMS_DTS),
+        ("/node_modules/@angular/platform-browser/index.d.ts", BUILTIN_PLATFORM_BROWSER_DTS),
+    ];
+    for (dts_path, dts_content) in builtin_dts {
+        let abs_dts = mock_fs.resolve(&[dts_path]);
+        ensure_parent_dirs(&mock_fs, &abs_dts);
+        let _ = mock_fs.write_file(&abs_dts, dts_content.as_bytes(), false);
+    }
+
+    let mut raw_sources: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_path, content) in input.files {
+        raw_sources.insert(normalize_vfs_path(&raw_path), content);
+    }
+
+    let include_paths = read_angular_json_include_paths(&raw_sources);
+    let grass_vfs = VfsGrassFs { files: &raw_sources };
 
     let mut normalized_sources: BTreeMap<String, String> = BTreeMap::new();
     let mut styles: BTreeMap<String, String> = BTreeMap::new();
@@ -460,16 +635,20 @@ pub fn compile_workspace(input_json: &str) -> String {
     let mut root_files: Vec<String> = Vec::new();
     let mut expected_js: Vec<(String, String)> = Vec::new();
 
-    for (raw_path, content) in input.files {
-        let norm = normalize_vfs_path(&raw_path);
-        let abs = mock_fs.resolve(&[&norm]);
+    for (norm, content) in &raw_sources {
+        let abs = mock_fs.resolve(&[norm]);
         ensure_parent_dirs(&mock_fs, &abs);
 
-        if has_ext(&norm, "scss") || has_ext(&norm, "sass") {
-            let compiled = if content.trim().is_empty() {
+        if has_ext(norm, "scss") || has_ext(norm, "sass") {
+            let file_name = norm.rsplit('/').next().unwrap_or(norm);
+            let is_partial = file_name.starts_with('_');
+            let compiled = if content.trim().is_empty() || is_partial {
                 String::new()
             } else {
-                match grass_compiler::from_string(content.clone(), &grass_compiler::Options::default()) {
+                let grass_opts = grass_compiler::Options::default()
+                    .fs(&grass_vfs)
+                    .load_paths(&include_paths);
+                match grass_compiler::from_path(norm, &grass_opts) {
                     Ok(css) => css,
                     Err(err) => {
                         let msg = err.to_string();
@@ -492,21 +671,21 @@ pub fn compile_workspace(input_json: &str) -> String {
             };
             let _ = mock_fs.write_file(&abs, compiled.as_bytes(), false);
             styles.insert(norm.clone(), compiled);
-            normalized_sources.insert(norm, content);
+            normalized_sources.insert(norm.clone(), content.clone());
             continue;
         }
 
-        if has_ext(&norm, "css") {
+        if has_ext(norm, "css") {
             let _ = mock_fs.write_file(&abs, content.as_bytes(), false);
             styles.insert(norm.clone(), content.clone());
-            normalized_sources.insert(norm, content);
+            normalized_sources.insert(norm.clone(), content.clone());
             continue;
         }
 
         let _ = mock_fs.write_file(&abs, content.as_bytes(), false);
-        normalized_sources.insert(norm.clone(), content);
+        normalized_sources.insert(norm.clone(), content.clone());
 
-        let is_ts = (has_ext(&norm, "ts") || has_ext(&norm, "mts")) && !norm.ends_with(".d.ts");
+        let is_ts = (has_ext(norm, "ts") || has_ext(norm, "mts")) && !norm.ends_with(".d.ts");
         if is_ts {
             let js_path = if let Some(stem) = norm.strip_suffix(".mts") {
                 format!("{stem}.mjs")
@@ -516,7 +695,7 @@ pub fn compile_workspace(input_json: &str) -> String {
                 norm.clone()
             };
             root_files.push(abs.as_str().to_owned());
-            expected_js.push((norm, js_path));
+            expected_js.push((norm.clone(), js_path));
         }
     }
 
@@ -713,5 +892,22 @@ export class DemoSvc {
         let code = parsed["code"].as_str().unwrap();
         assert!(code.contains("ɵɵdefineInjectable"), "got: {code}");
         assert!(!code.contains("ɵɵngDeclareInjectable"), "got: {code}");
+    }
+
+    #[test]
+    fn compiles_vfs_scss_use_partials_and_include_paths() {
+        let input = serde_json::json!({
+            "files": {
+                "/angular.json": "{\"projects\":{\"app\":{\"architect\":{\"build\":{\"options\":{\"stylePreprocessorOptions\":{\"includePaths\":[\"src/styles\"]}}}}}}}",
+                "/src/styles/_tokens.scss": "$brand: #ff7a18;\n",
+                "/src/app/app.component.scss": "@use 'tokens';\nh1 { color: tokens.$brand; }\n",
+                "/src/app/app.component.ts": "import { Component } from '@angular/core';\n@Component({ selector: 'app-root', standalone: true, template: '<h1>Hi</h1>', styleUrl: './app.component.scss' })\nexport class AppComponent {}\n"
+            }
+        });
+        let raw = compile_workspace(&input.to_string());
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["diagnostics"].as_array().unwrap().len(), 0, "diags: {parsed:#?}");
+        let css = parsed["styles"]["/src/app/app.component.scss"].as_str().unwrap();
+        assert!(css.contains("#ff7a18"), "expected compiled token color in: {css}");
     }
 }

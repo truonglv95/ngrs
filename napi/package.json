@@ -1,6 +1,6 @@
 {
   "name": "@ngrs/compiler",
-  "version": "0.3.30",
+  "version": "0.3.31",
   "description": "Native Rust Angular compiler, template type-checker, Sass preprocessor & Ivy linker N-API bindings",
   "main": "index.js",
   "types": "index.d.ts",
@@ -40,14 +40,14 @@
     ]
   },
   "optionalDependencies": {
-    "@ngrs/darwin-arm64": "0.3.30",
-    "@ngrs/darwin-x64": "0.3.30",
-    "@ngrs/linux-arm64-gnu": "0.3.30",
-    "@ngrs/linux-arm64-musl": "0.3.30",
-    "@ngrs/linux-x64-gnu": "0.3.30",
-    "@ngrs/linux-x64-musl": "0.3.30",
-    "@ngrs/win32-arm64": "0.3.30",
-    "@ngrs/win32-x64": "0.3.30"
+    "@ngrs/darwin-arm64": "0.3.31",
+    "@ngrs/darwin-x64": "0.3.31",
+    "@ngrs/linux-arm64-gnu": "0.3.31",
+    "@ngrs/linux-arm64-musl": "0.3.31",
+    "@ngrs/linux-x64-gnu": "0.3.31",
+    "@ngrs/linux-x64-musl": "0.3.31",
+    "@ngrs/win32-arm64": "0.3.31",
+    "@ngrs/win32-x64": "0.3.31"
   },
   "scripts": {
     "build": "node ../scripts/build-napi.mjs --release",

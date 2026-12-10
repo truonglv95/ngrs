@@ -1,6 +1,6 @@
 {
   "name": "ngrs-workspace",
-  "version": "0.3.30",
+  "version": "0.3.31",
   "private": true,
   "description": "Rust-native Angular compiler, Vite plugin (@ngrs/vite), and Angular CLI compatible build system (@ngrs/build)",
   "workspaces": [
