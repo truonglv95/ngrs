@@ -615,6 +615,11 @@ export class AppComponent {}
           @if (cloudId()) {
             <span class="cm-badge">R2: {{ cloudId() }}</span>
           }
+          @if (publishedUrl()) {
+            <a class="cm-badge preview-link" [href]="publishedUrl()" target="_blank" rel="noopener" title="Open published standalone preview">
+              p-{{ publishedId() || cloudId() }}.ngrs.dev ↗
+            </a>
+          }
           @if (cloudStatus()) {
             <span class="timing">{{ cloudStatus() }}</span>
           }
@@ -642,6 +647,10 @@ export class AppComponent {}
               Fork
             </button>
           }
+          <button type="button" class="btn-ghost" (click)="publishToPreview()" [disabled]="publishingPreview() || !wasmReady()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v13"/><polyline points="17 7 12 2 7 7"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+            {{ publishingPreview() ? 'Publishing...' : 'Publish' }}
+          </button>
           <button type="button" class="btn-ghost" (click)="shareWorkspace()">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             {{ copiedShare() ? 'Copied URL!' : 'Share' }}
@@ -1014,6 +1023,15 @@ export class AppComponent {}
     .cm-badge {
       border-color: rgba(96, 165, 250, 0.35);
       color: #93c5fd;
+    }
+    a.preview-link {
+      text-decoration: none;
+      background: color-mix(in srgb, #22c55e 16%, transparent);
+      color: #22c55e;
+      border-color: color-mix(in srgb, #22c55e 38%, transparent);
+    }
+    a.preview-link:hover {
+      text-decoration: underline;
     }
     .timing {
       font-size: 0.78rem;
@@ -1521,6 +1539,18 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly cloudStatus = signal('');
   readonly savingCloud = signal(false);
   readonly canEditCloud = signal(false);
+  readonly publishingPreview = signal(false);
+  readonly publishedId = signal<string | null>(null);
+  readonly publishedUrl = signal<string | null>(null);
+  private lastPreviewSnapshot: {
+    importMapEntries: Record<string, string>;
+    vendorFiles: Record<string, string>;
+    linkedInline: Record<string, string>;
+    rewrittenVfs: Record<string, string>;
+    rewrittenHmr: Record<string, string>;
+    vfsAssets: Record<string, { content: string; isBase64?: boolean; mime: string }>;
+    globalCss: string;
+  } | null = null;
 
   private readonly linkedPkgCache = new Map<string, string>();
   private readonly vendorJsCache = new Map<string, string>();
@@ -2669,12 +2699,39 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     };
 
     const vfsAssets = this.collectVfsAssets(assetRules);
+    this.lastPreviewSnapshot = {
+      importMapEntries,
+      vendorFiles,
+      linkedInline,
+      rewrittenVfs,
+      rewrittenHmr,
+      vfsAssets,
+      globalCss,
+    };
+
+    const htmlDoc = this.buildPreviewHtmlDoc({
+      importMapEntries,
+      vfsJsMap,
+      rewrittenHmr,
+      vfsAssets,
+      globalCss,
+    });
+    this.previewHtml.set(this.sanitizer.bypassSecurityTrustHtml(htmlDoc));
+  }
+
+  private buildPreviewHtmlDoc(opts: {
+    importMapEntries: Record<string, string>;
+    vfsJsMap: Record<string, string>;
+    rewrittenHmr: Record<string, string>;
+    vfsAssets: Record<string, { content: string; isBase64?: boolean; mime: string }>;
+    globalCss: string;
+  }): string {
     const escapeScript = (s: string) => s.replace(/<\/script>/gi, '<\\/script>');
-    const safeExternalImports = escapeScript(JSON.stringify(importMapEntries));
-    const safeVfsJsMap = escapeScript(JSON.stringify(vfsJsMap));
-    const safeVfsAssets = escapeScript(JSON.stringify(vfsAssets));
-    const safeHmrMap = escapeScript(JSON.stringify(rewrittenHmr));
-    const safeCss = escapeScript(JSON.stringify(globalCss));
+    const safeExternalImports = escapeScript(JSON.stringify(opts.importMapEntries));
+    const safeVfsJsMap = escapeScript(JSON.stringify(opts.vfsJsMap));
+    const safeVfsAssets = escapeScript(JSON.stringify(opts.vfsAssets));
+    const safeHmrMap = escapeScript(JSON.stringify(opts.rewrittenHmr));
+    const safeCss = escapeScript(JSON.stringify(opts.globalCss));
 
     const userIndexHtml = this.files()['/src/index.html'] || DEFAULT_INDEX_HTML;
     const userHeadMatch = userIndexHtml.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
@@ -2687,7 +2744,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         ? 'light'
         : 'dark';
 
-    const htmlDoc = `<!doctype html>
+    return `<!doctype html>
 <html data-theme="${curTheme}">
 <head>
   ${userHeadHtml}
@@ -2852,8 +2909,6 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   </script>
 </body>
 </html>`;
-
-    this.previewHtml.set(this.sanitizer.bypassSecurityTrustHtml(htmlDoc));
   }
 
   private rewriteForIframe(
@@ -3158,6 +3213,79 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       }
     } finally {
       this.savingCloud.set(false);
+    }
+  }
+
+  async publishToPreview() {
+    if (!isPlatformBrowser(this.platformId) || this.publishingPreview()) return;
+    if (!this.lastPreviewSnapshot) {
+      this.compileNow();
+      if (!this.lastPreviewSnapshot) {
+        this.setTransientCloudStatus('Compile cleanly before publishing');
+        return;
+      }
+    }
+    this.publishingPreview.set(true);
+    this.cloudStatus.set('');
+    try {
+      const snap = this.lastPreviewSnapshot;
+      const origin = globalThis.location?.origin ?? '';
+      const isLocal = origin.includes('localhost') || origin.includes('127.0.0.1');
+      const cdnBase = isLocal ? origin : 'https://ngrs.dev';
+      const externalVendor: Record<string, string> = {};
+      for (const [spec, url] of Object.entries(snap.vendorFiles)) {
+        externalVendor[spec] = url.startsWith('http') ? url.replace(/^https?:\/\/[^/]+/, cdnBase) : `${cdnBase}${url}`;
+      }
+      const publishedHtml = this.buildPreviewHtmlDoc({
+        importMapEntries: { ...externalVendor, ...snap.importMapEntries },
+        vfsJsMap: { ...snap.linkedInline, ...snap.rewrittenVfs },
+        rewrittenHmr: {},
+        vfsAssets: snap.vfsAssets,
+        globalCss: snap.globalCss,
+      });
+
+      const tokens = (await this.idbGet<Record<string, string>>('tokens')) || {};
+      const existingId = this.publishedId() || this.cloudId();
+      const token = existingId ? tokens[existingId] : undefined;
+
+      const endpoint = existingId && token ? `/api/publish/${existingId}` : '/api/publish';
+      const method = existingId && token ? 'PUT' : 'POST';
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token && method === 'PUT') headers['x-edit-token'] = token;
+
+      const resp = await fetch(endpoint, {
+        method,
+        headers,
+        body: JSON.stringify({
+          title: 'ngrs Playground Preview',
+          html: publishedHtml,
+        }),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        if (resp.status === 404 || resp.status === 501 || err?.code === 'R2_NOT_CONFIGURED') {
+          this.setTransientCloudStatus('Publish requires Cloudflare R2 deployment');
+          return;
+        }
+        this.setTransientCloudStatus(err?.error || 'Publish failed');
+        return;
+      }
+
+      const data = await resp.json();
+      if (data?.id && data?.previewUrl) {
+        if (data.editToken) {
+          tokens[data.id] = data.editToken;
+          await this.idbSet('tokens', tokens);
+        }
+        this.publishedId.set(data.id);
+        this.publishedUrl.set(data.previewUrl);
+        navigator.clipboard?.writeText(data.previewUrl).catch(() => {});
+        this.setTransientCloudStatus(`Published p-${data.id}.ngrs.dev — URL copied`);
+      }
+    } catch {
+      this.setTransientCloudStatus('Publish failed (offline or R2 unavailable)');
+    } finally {
+      this.publishingPreview.set(false);
     }
   }
 

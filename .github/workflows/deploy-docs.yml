@@ -72,3 +72,12 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: docs
           command: pages deploy dist/docs/browser --project-name=ngrs-docs --branch=main
+
+      - name: Deploy p-<id>.ngrs.dev Preview Worker
+        continue-on-error: true
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: docs/preview-worker
+          command: deploy

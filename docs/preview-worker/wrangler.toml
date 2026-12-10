@@ -1,0 +1,14 @@
+# Cloudflare Worker serving pre-compiled Playground previews at https://p-<id>.ngrs.dev
+# Deploy once (or via CI): (cd docs/preview-worker && npx wrangler deploy)
+name = "ngrs-preview"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+routes = [
+  { pattern = "p-*.ngrs.dev/*", zone_name = "ngrs.dev" }
+]
+
+[[r2_buckets]]
+binding = "NGRS_PLAYGROUND_R2"
+bucket_name = "ngrs-playground"
+preview_bucket_name = "ngrs-playground-preview"
