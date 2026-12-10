@@ -595,23 +595,12 @@ export class AppComponent {}
   selector: 'app-playground',
   standalone: true,
   template: `
-    <div class="ide-shell">
+    <div class="ide-shell" [class.resizing]="resizingPane() !== null">
       <header class="ide-toolbar">
         <div class="ide-title">
-          <strong>ngrs WASM IDE</strong>
           <span class="status-badge" [class.ready]="wasmReady()">
             {{ wasmStatus() }}
           </span>
-          <span class="cm-badge">Pure AOT (No JIT)</span>
-          @if (monacoReady()) {
-            <span class="cm-badge">Monaco Editor</span>
-          }
-          @if (compileMs() !== null) {
-            <span class="timing">{{ compileMs() }} ms</span>
-          }
-          @if (updateMode()) {
-            <span class="cm-badge">{{ updateMode() }}</span>
-          }
           @if (cloudId()) {
             <span class="cm-badge">R2: {{ cloudId() }}</span>
           }
@@ -670,7 +659,7 @@ export class AppComponent {}
         </div>
       </header>
 
-      <div class="ide-body">
+      <div #ideBody class="ide-body" [style.grid-template-columns]="ideGridColumns()">
         <!-- Left Sidebar: File Explorer -->
         <aside class="explorer">
           <div class="explorer-head">
@@ -840,6 +829,8 @@ export class AppComponent {}
           </div>
         </aside>
 
+        <div class="col-splitter" (pointerdown)="startResize('explorer', $event)" title="Drag to resize Explorer"></div>
+
         <!-- Center Pane: Multi-tab Editor -->
         <section class="editor-pane">
           <div class="tab-bar">
@@ -871,6 +862,8 @@ export class AppComponent {}
             }
           </div>
         </section>
+
+        <div class="col-splitter" (pointerdown)="startResize('editor', $event)" title="Drag to resize Editor &amp; Preview"></div>
 
         <!-- Right Pane: Preview / Console / Emitted JS / Diagnostics -->
         <section class="output-pane">
@@ -925,7 +918,15 @@ export class AppComponent {}
       </div>
 
       <!-- Bottom Terminal / Build & Console Output -->
-      <section class="terminal-drawer" [class.collapsed]="!terminalOpen()">
+      <section
+        class="terminal-drawer"
+        [class.collapsed]="!terminalOpen()"
+        [style.height.px]="terminalOpen() ? terminalHeight() : 34"
+        [style.min-height.px]="terminalOpen() ? terminalHeight() : 34"
+      >
+        @if (terminalOpen()) {
+          <div class="row-splitter" (pointerdown)="startResize('terminal', $event)" title="Drag to resize Terminal"></div>
+        }
         <div class="terminal-head" (click)="terminalOpen.update(v => !v)">
           <div class="terminal-title">
             <span>{{ terminalOpen() ? '▾' : '▸' }}</span>
@@ -1164,16 +1165,66 @@ export class AppComponent {}
       cursor: not-allowed;
     }
 
+    .ide-shell.resizing {
+      user-select: none;
+    }
+    .ide-shell.resizing iframe {
+      pointer-events: none;
+    }
     .ide-body {
       flex: 1;
       min-height: 0;
       display: grid;
-      grid-template-columns: 230px minmax(0, 1.15fr) minmax(0, 1fr);
-      gap: 10px;
+      grid-template-columns: 230px 6px minmax(260px, 1fr) 6px minmax(260px, 1fr);
+      gap: 4px;
+    }
+    .col-splitter {
+      width: 6px;
+      cursor: col-resize;
+      border-radius: 4px;
+      position: relative;
+      transition: background 0.15s ease;
+    }
+    .col-splitter::after {
+      content: '';
+      position: absolute;
+      inset: 20% 2px;
+      border-radius: 2px;
+      background: var(--border);
+      opacity: 0.45;
+      transition: opacity 0.15s ease, background 0.15s ease;
+    }
+    .col-splitter:hover::after,
+    .ide-shell.resizing .col-splitter:hover::after {
+      opacity: 1;
+      background: var(--accent);
+    }
+    .row-splitter {
+      height: 6px;
+      cursor: row-resize;
+      flex-shrink: 0;
+      background: transparent;
+      position: relative;
+    }
+    .row-splitter::after {
+      content: '';
+      position: absolute;
+      left: 42%;
+      right: 42%;
+      top: 2px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--border);
+      opacity: 0.65;
+    }
+    .row-splitter:hover::after {
+      opacity: 1;
+      background: var(--accent);
     }
     @media (max-width: 1060px) {
       .ide-shell { height: auto; }
-      .ide-body { grid-template-columns: 1fr; }
+      .ide-body { grid-template-columns: 1fr !important; gap: 10px; }
+      .col-splitter, .row-splitter { display: none; }
       .editor-pane, .output-pane { min-height: 460px; }
     }
 
@@ -1592,6 +1643,7 @@ export class AppComponent {}
   `,
 })
 export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
+  @ViewChild('ideBody') ideBodyRef?: ElementRef<HTMLDivElement>;
   @ViewChild('monacoHost') monacoHostRef?: ElementRef<HTMLDivElement>;
   @ViewChild('previewFrame') previewFrameRef?: ElementRef<HTMLIFrameElement>;
   @ViewChild('fileUpload') fileUploadRef?: ElementRef<HTMLInputElement>;
@@ -1639,6 +1691,14 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly publishedUrl = signal<string | null>(null);
   readonly publishModalOpen = signal(false);
   readonly copiedPublishUrl = signal(false);
+  readonly explorerWidth = signal(230);
+  readonly editorRatio = signal(52);
+  readonly terminalHeight = signal(175);
+  readonly resizingPane = signal<'explorer' | 'editor' | 'terminal' | null>(null);
+  readonly ideGridColumns = computed(
+    () =>
+      `${this.explorerWidth()}px 6px minmax(260px, ${this.editorRatio()}fr) 6px minmax(260px, ${100 - this.editorRatio()}fr)`,
+  );
   private lastPreviewSnapshot: {
     importMapEntries: Record<string, string>;
     vendorFiles: Record<string, string>;
@@ -1937,6 +1997,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   async ngOnInit() {
     if (!isPlatformBrowser(this.platformId)) return;
 
+    this.restoreLayoutFromStorage();
     await this.restoreFromUrlOrStorage();
     if (this.monacoEditor) {
       this.syncEditorDocument(this.activePath());
@@ -3422,6 +3483,76 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {}
+  }
+
+  private restoreLayoutFromStorage() {
+    try {
+      const raw = localStorage.getItem('ngrs_pg_layout_v1');
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.explorerWidth === 'number') {
+        this.explorerWidth.set(Math.min(420, Math.max(160, parsed.explorerWidth)));
+      }
+      if (typeof parsed?.editorRatio === 'number') {
+        this.editorRatio.set(Math.min(75, Math.max(25, parsed.editorRatio)));
+      }
+      if (typeof parsed?.terminalHeight === 'number') {
+        this.terminalHeight.set(Math.min(460, Math.max(90, parsed.terminalHeight)));
+      }
+    } catch {}
+  }
+
+  private saveLayoutToStorage() {
+    try {
+      localStorage.setItem(
+        'ngrs_pg_layout_v1',
+        JSON.stringify({
+          explorerWidth: this.explorerWidth(),
+          editorRatio: this.editorRatio(),
+          terminalHeight: this.terminalHeight(),
+        }),
+      );
+    } catch {}
+  }
+
+  startResize(target: 'explorer' | 'editor' | 'terminal', ev: PointerEvent) {
+    if (!isPlatformBrowser(this.platformId)) return;
+    ev.preventDefault();
+    this.resizingPane.set(target);
+
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const startExplorer = this.explorerWidth();
+    const startRatio = this.editorRatio();
+    const startTermHeight = this.terminalHeight();
+    const bodyRect = this.ideBodyRef?.nativeElement?.getBoundingClientRect();
+    const splitTrackWidth = bodyRect ? Math.max(300, bodyRect.width - startExplorer - 28) : 900;
+
+    const onMove = (moveEv: PointerEvent) => {
+      if (target === 'explorer') {
+        const next = Math.round(Math.min(420, Math.max(160, startExplorer + (moveEv.clientX - startX))));
+        this.explorerWidth.set(next);
+      } else if (target === 'editor') {
+        const deltaPct = ((moveEv.clientX - startX) / splitTrackWidth) * 100;
+        const next = Math.round(Math.min(75, Math.max(25, startRatio + deltaPct)) * 10) / 10;
+        this.editorRatio.set(next);
+      } else if (target === 'terminal') {
+        const next = Math.round(Math.min(460, Math.max(90, startTermHeight - (moveEv.clientY - startY))));
+        this.terminalHeight.set(next);
+      }
+      this.monacoEditor?.layout();
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      this.resizingPane.set(null);
+      this.saveLayoutToStorage();
+      this.monacoEditor?.layout();
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
   }
 
   private async restoreFromUrlOrStorage() {
