@@ -3061,7 +3061,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       const json = JSON.stringify({ presetId: this.presetId(), files: this.files() });
       const b64 = btoa(unescape(encodeURIComponent(json)));
       const url = `${window.location.origin}${window.location.pathname}#vfs=${b64}`;
-      window.history.replaceState(null, '', '#vfs=' + b64);
+      window.history.replaceState(null, '', `${window.location.pathname}#vfs=${b64}`);
       navigator.clipboard?.writeText(url).catch(() => {});
       this.copiedShare.set(true);
       setTimeout(() => this.copiedShare.set(false), 1800);
@@ -3115,7 +3115,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         this.cloudId.set(data.id);
         this.canEditCloud.set(true);
         const shareUrl = `${window.location.origin}${window.location.pathname}?id=${data.id}`;
-        window.history.replaceState(null, '', `?id=${data.id}`);
+        window.history.replaceState(null, '', `${window.location.pathname}?id=${data.id}`);
         navigator.clipboard?.writeText(shareUrl).catch(() => {});
         this.setTransientCloudStatus(`Saved R2 (${data.id}) — URL copied`);
       }
@@ -3152,7 +3152,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         this.cloudId.set(data.id);
         this.canEditCloud.set(true);
         const shareUrl = `${window.location.origin}${window.location.pathname}?id=${data.id}`;
-        window.history.replaceState(null, '', `?id=${data.id}`);
+        window.history.replaceState(null, '', `${window.location.pathname}?id=${data.id}`);
         navigator.clipboard?.writeText(shareUrl).catch(() => {});
         this.setTransientCloudStatus(`Forked -> ${data.id}`);
       }
