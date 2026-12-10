@@ -5,7 +5,7 @@ main = "src/index.ts"
 compatibility_date = "2026-12-01"
 
 routes = [
-  { pattern = "p-*.ngrs.dev/*", zone_name = "ngrs.dev" }
+  { pattern = "*.ngrs.dev/*", zone_name = "ngrs.dev" }
 ]
 
 [[r2_buckets]]

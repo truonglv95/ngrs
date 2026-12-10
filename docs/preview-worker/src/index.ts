@@ -47,10 +47,8 @@ export default {
     const url = new URL(request.url);
     const id = extractPreviewId(url.hostname);
     if (!id) {
-      return new Response(NOT_FOUND_HTML, {
-        status: 404,
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
-      });
+      // Pass through any non-preview subdomain (e.g. www.ngrs.dev) to origin
+      return fetch(request);
     }
 
     const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
