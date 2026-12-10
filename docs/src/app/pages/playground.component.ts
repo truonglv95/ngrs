@@ -951,6 +951,37 @@ export class AppComponent {}
           </div>
         }
       </section>
+
+      @if (publishModalOpen() && publishedUrl()) {
+        <div class="pub-modal-backdrop" (click)="publishModalOpen.set(false)">
+          <div class="pub-modal" (click)="$event.stopPropagation()">
+            <div class="pub-modal-head">
+              <div class="pub-modal-title">
+                <span class="pub-dot"></span>
+                <strong>Published Standalone Preview</strong>
+              </div>
+              <button type="button" class="icon-btn" title="Close" (click)="publishModalOpen.set(false)">×</button>
+            </div>
+            <p class="pub-modal-desc">
+              Pre-compiled Angular app deployed to R2. Runs directly on an isolated subdomain without loading WASM or Monaco Editor.
+            </p>
+            <div class="pub-url-bar">
+              <input
+                type="text"
+                readonly
+                [value]="publishedUrl()"
+                (click)="$any($event.target).select()"
+              />
+              <button type="button" class="btn-ghost" (click)="copyPublishedUrl()">
+                {{ copiedPublishUrl() ? 'Copied!' : 'Copy' }}
+              </button>
+              <a class="btn-run pub-open-btn" [href]="publishedUrl()" target="_blank" rel="noopener">
+                Open ↗
+              </a>
+            </div>
+          </div>
+        </div>
+      }
     </div>
   `,
   styles: `
@@ -1032,6 +1063,70 @@ export class AppComponent {}
     }
     a.preview-link:hover {
       text-decoration: underline;
+    }
+    .pub-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      background: rgba(0, 0, 0, 0.56);
+      display: grid;
+      place-items: center;
+      padding: 16px;
+    }
+    .pub-modal {
+      width: min(560px, 94vw);
+      padding: 18px 20px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--pg-panel);
+      color: var(--pg-text);
+      box-shadow: var(--shadow, 0 20px 50px rgba(0, 0, 0, 0.4));
+    }
+    .pub-modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+    .pub-modal-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 1rem;
+    }
+    .pub-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: #22c55e;
+      box-shadow: 0 0 0 3px color-mix(in srgb, #22c55e 22%, transparent);
+    }
+    .pub-modal-desc {
+      margin: 0 0 14px;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      color: var(--pg-muted);
+    }
+    .pub-url-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pub-url-bar input {
+      flex: 1;
+      min-width: 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--pg-code-bg);
+      color: var(--pg-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.84rem;
+    }
+    .pub-open-btn {
+      text-decoration: none;
+      white-space: nowrap;
     }
     .timing {
       font-size: 0.78rem;
@@ -1542,6 +1637,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly publishingPreview = signal(false);
   readonly publishedId = signal<string | null>(null);
   readonly publishedUrl = signal<string | null>(null);
+  readonly publishModalOpen = signal(false);
+  readonly copiedPublishUrl = signal(false);
   private lastPreviewSnapshot: {
     importMapEntries: Record<string, string>;
     vendorFiles: Record<string, string>;
@@ -3279,14 +3376,23 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         }
         this.publishedId.set(data.id);
         this.publishedUrl.set(data.previewUrl);
-        navigator.clipboard?.writeText(data.previewUrl).catch(() => {});
-        this.setTransientCloudStatus(`Published p-${data.id}.ngrs.dev — URL copied`);
+        this.publishModalOpen.set(true);
+        this.copyPublishedUrl();
+        this.setTransientCloudStatus(`Published p-${data.id}.ngrs.dev`);
       }
     } catch {
       this.setTransientCloudStatus('Publish failed (offline or R2 unavailable)');
     } finally {
       this.publishingPreview.set(false);
     }
+  }
+
+  copyPublishedUrl() {
+    const url = this.publishedUrl();
+    if (!url || !isPlatformBrowser(this.platformId)) return;
+    navigator.clipboard?.writeText(url).catch(() => {});
+    this.copiedPublishUrl.set(true);
+    setTimeout(() => this.copiedPublishUrl.set(false), 1800);
   }
 
   private setTransientCloudStatus(msg: string) {
