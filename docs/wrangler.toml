@@ -8,3 +8,13 @@ pages_build_output_dir = "dist/docs/browser"
 binding = "NGRS_PLAYGROUND_R2"
 bucket_name = "ngrs-playground"
 preview_bucket_name = "ngrs-playground-preview"
+
+[vars]
+# Editable in Cloudflare Dashboard -> Pages -> Settings -> Environment variables
+PLAYGROUND_MAX_BYTES = "262144"
+PLAYGROUND_MAX_FILES = "40"
+PLAYGROUND_IP_WRITE_LIMIT = "10"
+PLAYGROUND_IP_WINDOW_SEC = "600"
+PLAYGROUND_DAILY_WRITE_LIMIT = "1000"
+PLAYGROUND_GET_CACHE_TTL = "3600"
+PLAYGROUND_WRITES_DISABLED = "false"
