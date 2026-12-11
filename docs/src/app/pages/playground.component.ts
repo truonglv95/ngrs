@@ -1944,6 +1944,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       this.syncEditorDocument('/package.json');
     }
     this.persistWorkspace();
+    this.syncMonacoWorkspaceLibs();
     this.hasBootedIframe = false;
     this.compileNow();
   }
@@ -2352,6 +2353,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.monacoReady.set(true);
     this.monacoEditor?.layout();
+    this.registerMonacoCompletionProviders();
     this.syncMonacoBuiltinDts();
     this.syncEditorDiagnostics();
 
@@ -2387,6 +2389,12 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       scrollBeyondLastLine: false,
       bracketPairColorization: { enabled: true },
       padding: { top: 10, bottom: 10 },
+      quickSuggestions: { other: true, comments: false, strings: true },
+      suggestOnTriggerCharacters: true,
+      acceptSuggestionOnEnter: 'on',
+      tabCompletion: 'on',
+      parameterHints: { enabled: true },
+      snippetSuggestions: 'inline',
     });
 
     this.monacoEditor.onDidChangeModelContent(() => {
@@ -2453,25 +2461,226 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private builtinDtsCache: Record<string, string> | null = null;
+  private monacoDisposables: Array<{ dispose?: () => void }> = [];
+
   private syncMonacoBuiltinDts() {
-    if (this.monacoDtsLoaded || !this.monacoApi || !this.wasmMod?.get_builtin_angular_dts) {
-      return;
+    if (!this.monacoApi) return;
+    if (!this.builtinDtsCache && this.wasmMod?.get_builtin_angular_dts) {
+      try {
+        this.builtinDtsCache = JSON.parse(this.wasmMod.get_builtin_angular_dts());
+        this.monacoDtsLoaded = true;
+      } catch {}
     }
+    this.syncMonacoWorkspaceLibs();
+  }
+
+  private syncMonacoWorkspaceLibs() {
+    const tsDefaults = this.monacoApi?.languages?.typescript?.typescriptDefaults;
+    if (!tsDefaults) return;
     try {
-      const map: Record<string, string> = JSON.parse(this.wasmMod.get_builtin_angular_dts());
-      const tsDefaults = this.monacoApi.languages.typescript.typescriptDefaults;
+      tsDefaults.setEagerModelSync(true);
+
+      let baseUrl = 'file:///';
+      let paths: Record<string, string[]> = {};
+      const tsconfigRaw = this.files()['/tsconfig.json'];
+      if (tsconfigRaw) {
+        try {
+          const parsed = JSON.parse(tsconfigRaw);
+          const co = parsed?.compilerOptions;
+          if (typeof co?.baseUrl === 'string') {
+            const cleaned = co.baseUrl.trim().replace(/^\.?\/?/, '').replace(/\/+$/, '');
+            baseUrl = cleaned ? `file:///${cleaned}/` : 'file:///';
+          }
+          if (co?.paths && typeof co.paths === 'object') {
+            paths = co.paths;
+          }
+        } catch {}
+      }
+
       tsDefaults.setCompilerOptions({
         target: this.monacoApi.languages.typescript.ScriptTarget.ES2022,
         module: this.monacoApi.languages.typescript.ModuleKind.ESNext,
         moduleResolution: this.monacoApi.languages.typescript.ModuleResolutionKind.NodeJs,
         experimentalDecorators: true,
         allowNonTsExtensions: true,
+        baseUrl,
+        paths,
       });
-      for (const [dtsPath, content] of Object.entries(map)) {
-        tsDefaults.addExtraLib(content, `file://${dtsPath}`);
+
+      const libs: Array<{ content: string; filePath: string }> = [];
+      if (this.builtinDtsCache) {
+        for (const [dtsPath, content] of Object.entries(this.builtinDtsCache)) {
+          libs.push({ content, filePath: `file://${dtsPath}` });
+        }
       }
-      this.monacoDtsLoaded = true;
+      for (const [path, content] of Object.entries(this.files())) {
+        if (path.endsWith('.ts') || path.endsWith('.mts') || path.endsWith('.d.ts')) {
+          libs.push({ content, filePath: `file://${path}` });
+        }
+      }
+      for (const [path, content] of this.unpackedNodeModules.entries()) {
+        if (path.endsWith('.d.ts') || path.endsWith('/package.json')) {
+          libs.push({ content, filePath: `file://${path}` });
+        }
+      }
+      tsDefaults.setExtraLibs(libs);
     } catch {}
+  }
+
+  private registerMonacoCompletionProviders() {
+    if (!this.monacoApi || this.monacoDisposables.length > 0) return;
+    const m = this.monacoApi;
+    const Kind = m.languages.CompletionItemKind;
+    const Rule = m.languages.CompletionItemInsertTextRule;
+
+    const htmlSub = m.languages.registerCompletionItemProvider('html', {
+      triggerCharacters: ['@', '<', '(', '[', '*', '#'],
+      provideCompletionItems: (model: any, position: any) => {
+        const word = model.getWordUntilPosition(position);
+        const linePrefix = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
+        const range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: word.startColumn,
+          endColumn: word.endColumn,
+        };
+        const atRange = linePrefix.endsWith('@')
+          ? { ...range, startColumn: position.column - 1 }
+          : range;
+
+        const suggestions: any[] = [
+          {
+            label: '@if',
+            kind: Kind.Snippet,
+            insertText: '@if (${1:condition}) {\n  $0\n}',
+            insertTextRules: Rule.InsertAsSnippet,
+            documentation: 'Angular @if control flow block',
+            range: atRange,
+          },
+          {
+            label: '@else',
+            kind: Kind.Snippet,
+            insertText: '@else {\n  $0\n}',
+            insertTextRules: Rule.InsertAsSnippet,
+            documentation: 'Angular @else branch',
+            range: atRange,
+          },
+          {
+            label: '@for',
+            kind: Kind.Snippet,
+            insertText: '@for (${1:item} of ${2:items}; track ${3:$index}) {\n  $0\n}',
+            insertTextRules: Rule.InsertAsSnippet,
+            documentation: 'Angular @for loop with track expression',
+            range: atRange,
+          },
+          {
+            label: '@switch',
+            kind: Kind.Snippet,
+            insertText: '@switch (${1:value}) {\n  @case (${2:match}) {\n    $0\n  }\n  @default {\n  }\n}',
+            insertTextRules: Rule.InsertAsSnippet,
+            documentation: 'Angular @switch control flow block',
+            range: atRange,
+          },
+          {
+            label: '@defer',
+            kind: Kind.Snippet,
+            insertText: '@defer {\n  $0\n} @placeholder {\n  <span>Loading...</span>\n}',
+            insertTextRules: Rule.InsertAsSnippet,
+            documentation: 'Angular @defer lazy block',
+            range: atRange,
+          },
+          {
+            label: '(click)',
+            kind: Kind.Event,
+            insertText: '(click)="${1:handler()}"',
+            insertTextRules: Rule.InsertAsSnippet,
+            range,
+          },
+          {
+            label: '(input)',
+            kind: Kind.Event,
+            insertText: '(input)="${1:onInput($any($event.target).value)}"',
+            insertTextRules: Rule.InsertAsSnippet,
+            range,
+          },
+          {
+            label: '[ngClass]',
+            kind: Kind.Property,
+            insertText: '[ngClass]="{ ${1:active}: ${2:cond} }"',
+            insertTextRules: Rule.InsertAsSnippet,
+            range,
+          },
+          {
+            label: '[(ngModel)]',
+            kind: Kind.Property,
+            insertText: '[(ngModel)]="${1:value}"',
+            insertTextRules: Rule.InsertAsSnippet,
+            range,
+          },
+        ];
+
+        for (const [p, content] of Object.entries(this.files())) {
+          if (!p.endsWith('.ts') && !p.endsWith('.mts')) continue;
+          const matches = content.matchAll(/selector\s*:\s*['"`]([a-z][a-z0-9-]*)['"`]/g);
+          for (const match of matches) {
+            const sel = match[1];
+            if (sel === 'app-root') continue;
+            suggestions.push({
+              label: `<${sel}>`,
+              kind: Kind.Class,
+              insertText: `<${sel}$1></${sel}>`,
+              insertTextRules: Rule.InsertAsSnippet,
+              documentation: `Component selector from ${p}`,
+              range: linePrefix.endsWith('<') ? { ...range, startColumn: position.column - 1 } : range,
+            });
+          }
+        }
+        return { suggestions };
+      },
+    });
+
+    const cssVars = [
+      '--pg-body-bg',
+      '--pg-body-text',
+      '--pg-card-bg',
+      '--pg-card-border',
+      '--pg-card-text',
+      '--pg-input-bg',
+    ];
+    for (const lang of ['scss', 'css']) {
+      const sub = m.languages.registerCompletionItemProvider(lang, {
+        triggerCharacters: ['@', '-'],
+        provideCompletionItems: (model: any, position: any) => {
+          const word = model.getWordUntilPosition(position);
+          const range = {
+            startLineNumber: position.lineNumber,
+            endLineNumber: position.lineNumber,
+            startColumn: word.startColumn,
+            endColumn: word.endColumn,
+          };
+          const suggestions: any[] = cssVars.map((v) => ({
+            label: v,
+            kind: Kind.Variable,
+            insertText: `var(${v})`,
+            documentation: 'Playground theme CSS variable',
+            range,
+          }));
+          if (lang === 'scss') {
+            suggestions.push({
+              label: '@use',
+              kind: Kind.Snippet,
+              insertText: "@use '${1:tokens}';",
+              insertTextRules: Rule.InsertAsSnippet,
+              range,
+            });
+          }
+          return { suggestions };
+        },
+      });
+      this.monacoDisposables.push(sub);
+    }
+    this.monacoDisposables.push(htmlSub);
   }
 
   private languageForPath(path: string): string {
@@ -3957,6 +4166,10 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       window.removeEventListener('message', this.messageListener);
     }
     this.themeObserver?.disconnect();
+    for (const d of this.monacoDisposables) {
+      d?.dispose?.();
+    }
+    this.monacoDisposables = [];
     for (const m of this.monacoModels.values()) {
       m?.dispose?.();
     }
