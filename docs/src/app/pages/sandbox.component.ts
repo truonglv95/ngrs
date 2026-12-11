@@ -20,85 +20,160 @@ interface DockrsTree {
 }
 
 interface SandboxTermEntry {
-  time: string;
   level: 'cmd' | 'ok' | 'info' | 'log' | 'warn' | 'error';
   text: string;
 }
 
-const DEFAULT_SANDBOX_FILES: Record<string, string> = {
+const DEFAULT_ANGULAR_SANDBOX_FILES: Record<string, string> = {
   '/package.json':
     JSON.stringify(
       {
-        name: 'ngrs-dockrs-sandbox',
+        name: 'ngrs-angular-container',
         version: '1.0.0',
         scripts: {
-          start: 'node server.js',
+          start: 'ngrs serve',
+          build: 'ngrs build',
         },
-        dependencies: {},
+        dependencies: {
+          '@angular/core': '^21.2.0',
+          '@angular/common': '^21.2.0',
+          '@angular/platform-browser': '^21.2.0',
+        },
       },
       null,
       2,
     ) + '\n',
+  '/tsconfig.json':
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          experimentalDecorators: true,
+        },
+      },
+      null,
+      2,
+    ) + '\n',
+  '/src/index.html': `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Angular 21 in Dockrs + ngrs</title>
+</head>
+<body>
+  <app-root>Bootstrapping Angular 21...</app-root>
+</body>
+</html>
+`,
+  '/src/styles.scss': `$accent: #ff7a18;
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: #0c0e14;
+  color: #e2e8f0;
+  padding: 24px;
+}
+.card {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 22px;
+  border-radius: 14px;
+  border: 1px solid #262c3d;
+  background: #141824;
+}
+h1 { margin: 0 0 8px; color: $accent; font-size: 1.35rem; }
+`,
+  '/src/main.ts': `import { provideZonelessChangeDetection } from '@angular/core';
+import { bootstrapApplication } from '@angular/platform-browser';
+import { AppComponent } from './app/app.component';
+
+bootstrapApplication(AppComponent, {
+  providers: [provideZonelessChangeDetection()],
+}).catch((err) => console.error(err));
+`,
+  '/src/app/app.component.ts': `import { Component, signal } from '@angular/core';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  templateUrl: './app.component.html',
+})
+export class AppComponent {
+  readonly count = signal(1);
+  readonly apiInfo = signal('');
+
+  inc() {
+    this.count.update((n) => n + 1);
+  }
+
+  async pingNode() {
+    const res = await fetch('/api/health');
+    this.apiInfo.set(await res.text());
+  }
+}
+`,
+  '/src/app/app.component.html': `<main class="card">
+  <h1>Angular 21 + Dockrs + ngrs</h1>
+  <p>Compiled by <code>ngrs_wasm</code>, served by <code>node:http</code> in Dockrs Container.</p>
+  <div style="display:flex;gap:10px;margin:14px 0">
+    <button (click)="inc()" style="padding:8px 14px;border-radius:8px;border:none;background:#ff7a18;color:#111;font-weight:700;cursor:pointer">
+      Count: {{ count() }}
+    </button>
+    <button (click)="pingNode()" style="padding:8px 14px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;cursor:pointer">
+      Ping Node /api/health
+    </button>
+  </div>
+  @if (apiInfo()) {
+    <pre style="padding:10px;border-radius:8px;background:#0c0e14;border:1px solid #22283a;font-size:0.82rem;overflow:auto">{{ apiInfo() }}</pre>
+  }
+</main>
+`,
   '/server.js': `const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+};
+
+const distDir = path.join(__dirname, 'dist');
+
 const server = http.createServer((req, res) => {
-  if (req.url === '/api/info') {
+  const urlPath = (req.url || '/').split('?')[0];
+  if (urlPath === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify(
-        {
-          runtime: 'Dockrs Rust/WASM Micro-Kernel',
-          node: process.version,
-          pid: process.pid,
-          uptimeMs: Math.round(performance.now()),
-        },
-        null,
-        2,
-      ),
-    );
+    res.end(JSON.stringify({ ok: true, runtime: 'Dockrs + ngrs', node: process.version, pid: process.pid }, null, 2));
     return;
   }
 
-  const html = fs.readFileSync(path.join(__dirname, 'public/index.html'), 'utf8');
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(html);
+  const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\\/+/, '');
+  const target = path.join(distDir, rel);
+  if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+    const ext = path.extname(target);
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    res.end(fs.readFileSync(target));
+    return;
+  }
+
+  const fallback = path.join(distDir, 'index.html');
+  if (fs.existsSync(fallback)) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(fs.readFileSync(fallback));
+    return;
+  }
+  res.writeHead(404);
+  res.end('Run "ngrs build" first');
 });
 
 server.listen(3000, () => {
-  console.log('Dockrs HTTP server listening on virtual port 3000');
+  console.log('Dockrs HTTP server serving /dist on port 3000');
 });
-`,
-  '/public/index.html': `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>Dockrs + ngrs Sandbox</title>
-  <style>
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0c0e14; color: #e2e8f0; padding: 24px; }
-    .card { max-width: 560px; margin: 0 auto; padding: 22px; border-radius: 14px; border: 1px solid #262c3d; background: #141824; }
-    h1 { margin: 0 0 8px; font-size: 1.35rem; color: #ff7a18; }
-    p { margin: 0 0 14px; color: #94a3b8; }
-    button { padding: 8px 14px; border-radius: 8px; border: none; background: #ff7a18; color: #111; font-weight: 700; cursor: pointer; }
-    pre { margin-top: 14px; padding: 12px; border-radius: 8px; background: #0c0e14; border: 1px solid #22283a; overflow: auto; font-size: 0.85rem; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Hello from Dockrs WebContainer!</h1>
-    <p>Served by <code>node:http</code> inside Rust/WASM + Service Worker.</p>
-    <button onclick="loadInfo()">Fetch /api/info</button>
-    <pre id="out">Click button to call Node API inside browser...</pre>
-  </div>
-  <script>
-    async function loadInfo() {
-      const r = await fetch('/api/info');
-      document.getElementById('out').textContent = await r.text();
-    }
-  </script>
-</body>
-</html>
 `,
 };
 
@@ -139,17 +214,17 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
         </div>
 
         <div class="ide-actions">
-          <button type="button" class="btn-ghost" (click)="runQuickCmd('npm install')" [disabled]="!bootReady()">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-            npm install
+          <button type="button" class="btn-ghost" (click)="runQuickCmd('ngrs build')" [disabled]="!bootReady() || !wasmReady()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 16 4-4-4-4M6 8l-4 4 4 4M14.5 4l-5 16"/></svg>
+            ngrs build
           </button>
           <button type="button" class="btn-ghost" (click)="saveActiveFile()" [disabled]="!bootReady()">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
             Sync VFS
           </button>
-          <button type="button" class="btn-run" (click)="startServer()" [disabled]="!bootReady()">
+          <button type="button" class="btn-run" (click)="runQuickCmd('ngrs serve')" [disabled]="!bootReady() || !wasmReady()">
             <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            Run node server.js
+            ngrs serve
           </button>
         </div>
       </header>
@@ -159,9 +234,8 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
           <strong>Cross-Origin Isolation (COOP/COEP) required for SharedArrayBuffer.</strong>
           <span>
             This route requires <code>Cross-Origin-Opener-Policy: same-origin</code> and
-            <code>Cross-Origin-Embedder-Policy: credentialless</code> (enabled automatically on
-            <code>https://ngrs.dev/sandbox</code>). Use <a href="/playground">/playground</a> for
-            zero-COOP Rust WASM Angular builds.
+            <code>Cross-Origin-Embedder-Policy: credentialless</code> (active automatically on
+            <code>https://ngrs.dev/sandbox</code>).
           </span>
         </div>
       }
@@ -188,7 +262,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
                 (input)="newFileDraft.set($any($event.target).value)"
                 (keyup.enter)="confirmNewFile()"
                 (keyup.escape)="creatingFile.set(false)"
-                placeholder="/routes/api.js"
+                placeholder="/src/app/widget.ts"
               />
               <button type="button" (click)="confirmNewFile()">Add</button>
             </div>
@@ -252,7 +326,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
               <iframe #previewFrame class="preview-frame" [src]="safePreviewUrl()"></iframe>
             } @else {
               <div class="sb-empty">
-                Click <strong>Run node server.js</strong> or run a server command in the Terminal to preview virtual localhost via Service Worker.
+                Click <strong>ngrs serve</strong> (or run <code>ngrs serve</code> in Terminal) to build with <code>ngrs_wasm</code> and serve via Dockrs <code>node:http</code>.
               </div>
             }
           </div>
@@ -270,16 +344,16 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
         }
         <div class="terminal-head" (click)="terminalOpen.update(v => !v)">
           <div class="terminal-title">
-            <span>{{ terminalOpen() ? '▾' : '▸' }}</span>
+            <span class="term-dots"><i></i><i></i><i></i></span>
             <strong>TERMINAL</strong>
-            <span class="term-sub">dockrs-sh · Rust/WASM Kernel ({{ termLogs().length }})</span>
+            <span class="term-sub">zsh · dockrs + ngrs</span>
           </div>
           <div class="terminal-actions" (click)="$event.stopPropagation()">
             <button type="button" class="btn-mini term-filter" [class.active]="termFilter() === 'all'" (click)="termFilter.set('all')">
-              All ({{ termLogs().length }})
+              All
             </button>
             <button type="button" class="btn-mini term-filter err" [class.active]="termFilter() === 'error'" (click)="termFilter.set('error')">
-              Error ({{ termErrCount() }})
+              Errors ({{ termErrCount() }})
             </button>
             <button type="button" class="btn-mini" (click)="termLogs.set([])">Clear</button>
           </div>
@@ -287,18 +361,16 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
         @if (terminalOpen()) {
           <div #terminalBody class="terminal-body" (click)="focusTerminalInput()">
             @if (filteredLogs().length === 0) {
-              <div class="term-empty">Waiting for dockrs-sh output...</div>
+              <div class="term-empty">Type <code>ngrs build</code>, <code>ngrs serve</code>, <code>ls</code>, or <code>node server.js</code>...</div>
             } @else {
               @for (c of filteredLogs(); track $index) {
-                <div class="console-line" [attr.data-level]="c.level">
-                  <span class="c-time">{{ c.time }}</span>
-                  <span class="c-text">{{ c.text }}</span>
-                </div>
+                <div class="console-line" [attr.data-level]="c.level">{{ c.text }}</div>
               }
             }
           </div>
           <div class="terminal-prompt">
-            <span class="term-cwd">~/ngrs-sandbox $</span>
+            <span class="term-arrow">➜</span>
+            <span class="term-cwd">ngrs-angular</span>
             <input
               #termInput
               type="text"
@@ -308,7 +380,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
               [value]="cmdInput()"
               (input)="cmdInput.set($any($event.target).value)"
               (keydown)="onTermKeydown($event)"
-              placeholder="ls, cat package.json, npm install dayjs, node server.js..."
+              placeholder="ngrs build, ngrs serve, npm install dayjs, ls -la..."
             />
           </div>
         }
@@ -320,7 +392,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       --pg-panel: var(--bg-card);
       --pg-soft: var(--bg-soft);
       --pg-subbar: #0f121b;
-      --pg-code-bg: #0c0e14;
+      --pg-code-bg: #090b10;
       --pg-code-text: #d7deef;
       --pg-text: #d4daf0;
       --pg-muted: var(--text-muted);
@@ -339,92 +411,49 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
     }
 
     .ide-shell {
-      display: flex;
-      flex-direction: column;
-      height: calc(100vh - 64px);
-      min-height: 620px;
-      padding: 10px 14px;
-      gap: 10px;
+      display: flex; flex-direction: column;
+      height: calc(100vh - 64px); min-height: 620px; padding: 10px 14px; gap: 10px;
     }
     .ide-shell.resizing { user-select: none; }
     .ide-shell.resizing iframe { pointer-events: none; }
 
     .ide-toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 14px;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      background: var(--pg-panel);
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; padding: 10px 14px; border: 1px solid var(--border);
+      border-radius: 12px; background: var(--pg-panel);
     }
-    .ide-title, .ide-actions {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
+    .ide-title, .ide-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .status-badge, .cm-badge {
-      font-size: 0.74rem;
-      padding: 3px 9px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--pg-soft);
-      color: var(--pg-muted);
+      font-size: 0.74rem; padding: 3px 9px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--pg-soft); color: var(--pg-muted);
     }
-    .status-badge.ready {
-      border-color: rgba(34, 197, 94, 0.4);
-      color: #22c55e;
-      background: rgba(34, 197, 94, 0.12);
-    }
-    .cm-badge {
-      border-color: rgba(96, 165, 250, 0.35);
-      color: #60a5fa;
-    }
+    .status-badge.ready { border-color: rgba(34, 197, 94, 0.4); color: #22c55e; background: rgba(34, 197, 94, 0.12); }
+    .cm-badge { border-color: rgba(96, 165, 250, 0.35); color: #60a5fa; }
     .timing { font-size: 0.78rem; font-weight: 600; color: var(--accent); }
 
     .btn-ghost, .btn-run, .btn-mini {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--pg-soft);
-      color: var(--pg-text);
-      padding: 6px 12px;
-      font-size: 0.82rem;
-      cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--pg-soft); color: var(--pg-text);
+      padding: 6px 12px; font-size: 0.82rem; cursor: pointer;
     }
     .btn-mini { padding: 3px 8px; font-size: 0.74rem; }
     .btn-run {
       background: linear-gradient(135deg, var(--accent), var(--accent-2));
-      color: #111;
-      font-weight: 700;
-      border: none;
+      color: #111; font-weight: 700; border: none;
     }
     .btn-ghost:disabled, .btn-run:disabled { opacity: 0.5; cursor: not-allowed; }
     .ico { width: 14px; height: 14px; flex-shrink: 0; }
     .ico-sm { width: 13px; height: 13px; flex-shrink: 0; }
 
     .sb-warn {
-      padding: 10px 14px;
-      border-radius: 10px;
-      border: 1px solid rgba(245, 158, 11, 0.45);
-      background: rgba(245, 158, 11, 0.12);
-      font-size: 0.84rem;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
+      padding: 10px 14px; border-radius: 10px;
+      border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12);
+      font-size: 0.84rem; display: flex; flex-direction: column; gap: 4px;
     }
 
     .ide-body {
-      flex: 1;
-      min-height: 0;
-      display: grid;
-      grid-template-columns: 230px 6px minmax(260px, 1fr) 6px minmax(260px, 1fr);
-      gap: 4px;
+      flex: 1; min-height: 0; display: grid;
+      grid-template-columns: 230px 6px minmax(260px, 1fr) 6px minmax(260px, 1fr); gap: 4px;
     }
     .col-splitter { width: 6px; cursor: col-resize; border-radius: 4px; position: relative; }
     .col-splitter::after {
@@ -440,25 +469,14 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
     .row-splitter:hover::after { opacity: 1; background: var(--accent); }
 
     .explorer, .editor-pane, .output-pane {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      background: var(--pg-panel);
-      overflow: hidden;
+      display: flex; flex-direction: column; min-height: 0;
+      border: 1px solid var(--border); border-radius: 12px;
+      background: var(--pg-panel); overflow: hidden;
     }
     .explorer-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 8px 10px;
-      font-size: 0.72rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      color: var(--pg-muted);
-      background: var(--pg-soft);
-      border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; padding: 8px 10px;
+      font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em;
+      color: var(--pg-muted); background: var(--pg-soft); border-bottom: 1px solid var(--border);
     }
     .icon-btn {
       width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
@@ -535,6 +553,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       display: flex; flex-direction: column;
       border: 1px solid var(--border); border-radius: 12px;
       background: var(--pg-code-bg); overflow: hidden;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
     }
     .terminal-drawer.collapsed { height: 34px !important; min-height: 34px !important; }
     .terminal-head {
@@ -542,31 +561,35 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       padding: 6px 12px; background: var(--pg-soft); border-bottom: 1px solid var(--border);
       font-size: 0.74rem; color: var(--pg-text); cursor: pointer; user-select: none;
     }
-    .terminal-title { display: flex; align-items: center; gap: 8px; }
+    .terminal-title { display: flex; align-items: center; gap: 9px; }
+    .term-dots { display: inline-flex; align-items: center; gap: 5px; }
+    .term-dots i { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
+    .term-dots i:nth-child(1) { background: #ef4444; }
+    .term-dots i:nth-child(2) { background: #f59e0b; }
+    .term-dots i:nth-child(3) { background: #22c55e; }
     .term-sub { color: var(--pg-muted); font-family: ui-monospace, monospace; font-size: 0.72rem; }
     .terminal-actions { display: flex; align-items: center; gap: 6px; }
     .term-filter.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
     .term-filter.err.active { border-color: #ef4444; color: #ef4444; background: color-mix(in srgb, #ef4444 14%, transparent); }
     .terminal-body {
-      flex: 1; overflow: auto; padding: 4px 0;
+      flex: 1; overflow: auto; padding: 8px 0;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.76rem; line-height: 1.45; color: var(--pg-code-text);
+      font-size: 0.78rem; line-height: 1.5; color: var(--pg-code-text);
     }
-    .term-empty { padding: 10px 12px; color: var(--pg-muted); }
-    .console-line { padding: 3px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.08); }
-    .console-line[data-level='cmd'] { color: var(--accent); font-weight: 700; }
+    .term-empty { padding: 8px 14px; color: var(--pg-muted); }
+    .console-line { padding: 1px 14px; white-space: pre-wrap; }
+    .console-line[data-level='cmd'] { color: var(--pg-text); font-weight: 700; margin-top: 4px; }
     .console-line[data-level='ok'] { color: #22c55e; font-weight: 600; }
     .console-line[data-level='warn'] { color: #f59e0b; }
     .console-line[data-level='error'] { color: #f87171; }
     .console-line[data-level='info'] { color: #60a5fa; }
-    .c-time { color: var(--pg-muted); margin-right: 8px; }
-    .c-text { white-space: pre-wrap; }
     .terminal-prompt {
-      display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+      display: flex; align-items: center; gap: 7px; padding: 7px 14px;
       border-top: 1px solid var(--border); background: var(--pg-subbar);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem;
     }
-    .term-cwd { color: var(--accent); font-weight: 700; white-space: nowrap; }
+    .term-arrow { color: #22c55e; font-weight: 800; }
+    .term-cwd { color: #38bdf8; font-weight: 700; white-space: nowrap; }
     .term-input {
       flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
       color: var(--pg-code-text); font-family: inherit; font-size: inherit;
@@ -605,17 +628,18 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   readonly crossOriginOk = signal(true);
   readonly bootReady = signal(false);
+  readonly wasmReady = signal(false);
   readonly monacoReady = signal(false);
   readonly statusText = signal('Booting Dockrs...');
   readonly syncNotice = signal('');
-  readonly files = signal<Record<string, string>>({ ...DEFAULT_SANDBOX_FILES });
+  readonly files = signal<Record<string, string>>({ ...DEFAULT_ANGULAR_SANDBOX_FILES });
   readonly filePaths = computed(() => Object.keys(this.files()).sort());
-  readonly openTabs = signal<string[]>(['/server.js', '/public/index.html', '/package.json']);
-  readonly activePath = signal('/server.js');
+  readonly openTabs = signal<string[]>(['/src/app/app.component.ts', '/src/app/app.component.html', '/server.js']);
+  readonly activePath = signal('/src/app/app.component.ts');
   readonly activeContent = computed(() => this.files()[this.activePath()] ?? '');
 
   readonly creatingFile = signal(false);
-  readonly newFileDraft = signal('/routes/api.js');
+  readonly newFileDraft = signal('/src/app/widget.component.ts');
   readonly termLogs = signal<SandboxTermEntry[]>([]);
   readonly termFilter = signal<'all' | 'error'>('all');
   readonly termErrCount = computed(() => this.termLogs().filter((l) => l.level === 'error').length);
@@ -636,7 +660,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   readonly explorerWidth = signal(225);
   readonly editorRatio = signal(52);
-  readonly terminalHeight = signal(180);
+  readonly terminalHeight = signal(190);
   readonly resizingPane = signal<'explorer' | 'editor' | 'terminal' | null>(null);
   readonly ideGridColumns = computed(
     () =>
@@ -644,6 +668,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   );
 
   private container: any = null;
+  private wasmMod: any = null;
   private activeServerProc: any = null;
   private monacoApi: any = null;
   private monacoEditor: any = null;
@@ -663,6 +688,18 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   async ngOnInit() {
     if (!isPlatformBrowser(this.platformId)) return;
+
+    // Load ngrs_wasm for `ngrs build` / `ngrs serve` inside the container
+    try {
+      const modUrl = (globalThis.location?.origin ?? '') + '/wasm/ngrs_wasm.js';
+      const mod = await import(/* @vite-ignore */ modUrl);
+      await mod.default('/wasm/ngrs_wasm_bg.wasm');
+      this.wasmMod = mod;
+      this.wasmReady.set(true);
+    } catch (err: any) {
+      this.appendLog('warn', `ngrs_wasm load warning: ${err?.message || String(err)}`);
+    }
+
     const isolated =
       Boolean((globalThis as any).crossOriginIsolated) && typeof SharedArrayBuffer !== 'undefined';
     this.crossOriginOk.set(isolated);
@@ -674,11 +711,12 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       );
       return;
     }
+
     try {
       const sdkUrl = (globalThis.location?.origin ?? '') + '/vendor/dockrs/sdk.js';
       const mod = await import(/* @vite-ignore */ sdkUrl);
       const container = await mod.DockrsContainer.boot({
-        workdirName: 'ngrs-sandbox',
+        workdirName: 'ngrs-angular',
         serviceWorkerUrl: '/dockrs-sw.js',
       });
       this.container = container;
@@ -689,8 +727,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         this.appendLog('ok', `➜  Virtual Localhost ready: ${url} (port ${port})`);
       });
       this.bootReady.set(true);
-      this.statusText.set('Dockrs Ready');
-      this.appendLog('info', 'Dockrs Rust/WASM Micro-Kernel + Service Worker booted.');
+      this.statusText.set('Dockrs + ngrs Ready');
+      this.appendLog('info', 'Booted Dockrs Rust/WASM Micro-Kernel + ngrs_wasm compiler.');
     } catch (err: any) {
       this.statusText.set('Boot Error');
       this.appendLog('error', `Boot failed: ${err?.message || String(err)}`);
@@ -742,7 +780,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       base: 'vs-dark',
       inherit: true,
       rules: [],
-      colors: { 'editor.background': '#0c0e14', 'editorCursor.foreground': '#ff7a18' },
+      colors: { 'editor.background': '#090b10', 'editorCursor.foreground': '#ff7a18' },
     });
     monaco.editor.defineTheme('ngrs-light', {
       base: 'vs',
@@ -883,15 +921,78 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     setTimeout(() => this.syncNotice.set(''), 1800);
   }
 
-  async startServer() {
-    if (!this.container) return;
-    await this.saveActiveFile();
-    if (this.activeServerProc) {
-      try {
-        this.activeServerProc.kill();
-      } catch {}
+  private async runNgrsBuildIntoDist(): Promise<boolean> {
+    if (!this.wasmMod || !this.container) {
+      this.appendLog('error', 'ngrs_wasm or Dockrs container is not ready yet.');
+      return false;
     }
-    await this.runQuickCmd('node server.js', true);
+    const t0 = performance.now();
+    await this.container.mount(toDockrsTree(this.files()));
+    const raw = this.wasmMod.compile_workspace(
+      JSON.stringify({ hmr: false, files: this.files() }),
+    );
+    const parsed = JSON.parse(raw);
+    const diags: Array<{ category: string; message: string; file?: string; line?: number }> =
+      parsed.diagnostics ?? [];
+    for (const d of diags) {
+      this.appendLog(
+        d.category === 'warning' ? 'warn' : 'error',
+        `${d.file || ''}${d.line ? ':' + d.line : ''} ${d.message}`,
+      );
+    }
+    if (diags.some((d) => d.category !== 'warning')) return false;
+
+    const emitted: Record<string, string> = parsed.emittedFiles ?? {};
+    const styles: Record<string, string> = parsed.styles ?? {};
+    const distFiles: Record<string, string> = {};
+    for (const [jsPath, code] of Object.entries(emitted)) {
+      const fixed = code.replace(
+        /(from\s+|import\s*\(\s*)(['"])(\.[^'"]+)\2/g,
+        (_m, pfx, q, rel) => `${pfx}${q}${rel.endsWith('.js') ? rel : rel + '.js'}${q}`,
+      );
+      distFiles[`/dist${jsPath}`] = fixed;
+    }
+    const cssText = Object.values(styles).join('\n');
+    distFiles['/dist/styles.css'] = cssText;
+
+    const origin = globalThis.location?.origin ?? '';
+    const importMap = {
+      imports: {
+        '@angular/core': `${origin}/vendor/angular/core.mjs`,
+        '@angular/common': `${origin}/vendor/angular/common.mjs`,
+        '@angular/common/http': `${origin}/vendor/angular/common-http.mjs`,
+        '@angular/router': `${origin}/vendor/angular/router.mjs`,
+        '@angular/forms': `${origin}/vendor/angular/forms.mjs`,
+        '@angular/platform-browser': `${origin}/vendor/angular/platform-browser.mjs`,
+        rxjs: `${origin}/vendor/angular/rxjs.mjs`,
+        'rxjs/operators': `${origin}/vendor/angular/rxjs-operators.mjs`,
+        tslib: `${origin}/vendor/angular/tslib.mjs`,
+      },
+    };
+    const userHtml = this.files()['/src/index.html'] || '<app-root></app-root>';
+    const bodyMatch = userHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    const bodyHtml = bodyMatch ? bodyMatch[1] : '<app-root></app-root>';
+    distFiles['/dist/index.html'] = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ngrs + Dockrs App</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">${JSON.stringify(importMap)}</script>
+</head>
+<body>
+  ${bodyHtml}
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>`;
+
+    await this.container.mount(toDockrsTree(distFiles));
+    const ms = Math.round((performance.now() - t0) * 10) / 10;
+    this.appendLog(
+      'ok',
+      `✔ ngrs build complete in ${ms} ms (${Object.keys(emitted).length} JS chunks -> /dist)`,
+    );
+    return true;
   }
 
   reloadIframe() {
@@ -933,9 +1034,33 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   async runQuickCmd(raw: string, keepBackground = false) {
     if (!this.container) return;
-    this.appendLog('cmd', `$ ${raw}`);
+    this.appendLog('cmd', `➜ ngrs-angular ${raw}`);
+    if (raw === 'clear') {
+      this.termLogs.set([]);
+      return;
+    }
+    if (raw === 'ngrs build') {
+      await this.runNgrsBuildIntoDist();
+      return;
+    }
+    if (raw === 'ngrs serve' || raw === 'npm start') {
+      const ok = await this.runNgrsBuildIntoDist();
+      if (!ok) return;
+      if (this.activeServerProc) {
+        try {
+          this.activeServerProc.kill();
+        } catch {}
+      }
+      await this.spawnContainerProc('node', ['server.js'], true);
+      this.reloadIframe();
+      return;
+    }
     const parts = raw.split(/\s+/).filter(Boolean);
-    const proc = await this.container.spawn(parts[0], parts.slice(1));
+    await this.spawnContainerProc(parts[0], parts.slice(1), keepBackground);
+  }
+
+  private async spawnContainerProc(cmd: string, args: string[], keepBackground = false) {
+    const proc = await this.container.spawn(cmd, args);
     if (keepBackground) this.activeServerProc = proc;
     const reader = proc.output.getReader();
     const pump = (async () => {
@@ -981,8 +1106,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   private appendLog(level: SandboxTermEntry['level'], text: string) {
-    const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
-    this.termLogs.update((prev) => [...prev.slice(-200), { time, level, text }]);
+    this.termLogs.update((prev) => [...prev.slice(-200), { level, text }]);
     setTimeout(() => {
       const el = this.terminalBodyRef?.nativeElement;
       if (el) el.scrollTop = el.scrollHeight;
