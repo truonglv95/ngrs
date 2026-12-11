@@ -134,11 +134,23 @@ const DEFAULT_ANGULAR_SANDBOX_FILES: Record<string, string> = {
 </html>
 `,
   '/src/styles.scss': `$accent: #ff7a18;
+:root {
+  --app-bg: #0c0e14;
+  --app-card: #141824;
+  --app-border: #262c3d;
+  --app-text: #e2e8f0;
+}
+:root[data-theme='light'] {
+  --app-bg: #f8fafc;
+  --app-card: #ffffff;
+  --app-border: #cbd5e1;
+  --app-text: #0f172a;
+}
 body {
   margin: 0;
   font-family: system-ui, -apple-system, sans-serif;
-  background: #0c0e14;
-  color: #e2e8f0;
+  background: var(--app-bg);
+  color: var(--app-text);
   padding: 24px;
 }
 .card {
@@ -146,8 +158,8 @@ body {
   margin: 0 auto;
   padding: 22px;
   border-radius: 14px;
-  border: 1px solid #262c3d;
-  background: #141824;
+  border: 1px solid var(--app-border);
+  background: var(--app-card);
 }
 h1 { margin: 0 0 8px; color: $accent; font-size: 1.35rem; }
 `,
@@ -301,18 +313,6 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             {{ copiedShare() ? 'Copied URL!' : 'Share' }}
           </button>
-          <button type="button" class="btn-ghost" (click)="runQuickCmd('ngrs build')" [disabled]="!bootReady() || !wasmReady()">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 16 4-4-4-4M6 8l-4 4 4 4M14.5 4l-5 16"/></svg>
-            ngrs build
-          </button>
-          <button type="button" class="btn-ghost" (click)="saveActiveFile()" [disabled]="!bootReady()">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-            Sync VFS
-          </button>
-          <button type="button" class="btn-run" (click)="runQuickCmd('ngrs serve')" [disabled]="!bootReady() || !wasmReady()">
-            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            ngrs serve
-          </button>
         </div>
       </header>
 
@@ -432,6 +432,15 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
                 >
                   <span class="file-ico" [attr.data-ext]="fileExt(node.path)">
                     @switch (fileExt(node.path)) {
+                      @case ('spec') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 8a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-8V3"/><path d="M7.5 14h9"/></svg>
+                      }
+                      @case ('ts') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                      }
+                      @case ('mts') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                      }
                       @case ('html') {
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
                       }
@@ -475,6 +484,15 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
               <div class="tab" [class.active]="activePath() === tab" (click)="openFile(tab)">
                 <span class="file-ico" [attr.data-ext]="fileExt(tab)">
                   @switch (fileExt(tab)) {
+                    @case ('spec') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 8a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-8V3"/><path d="M7.5 14h9"/></svg>
+                    }
+                    @case ('ts') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                    }
+                    @case ('mts') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                    }
                     @case ('html') {
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
                     }
@@ -646,6 +664,79 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
         </div>
       }
     </div>
+
+    <section class="sb-docs" aria-label="Sandbox guide and architecture">
+      <div class="sb-docs-head">
+        <div>
+          <span class="sb-eyebrow">Browser-Native Angular 21 + Rust/WASM</span>
+          <h2>Dockrs Micro-Kernel &amp; ngrs AOT Sandbox</h2>
+          <p>
+            Full Angular 21 workspace running directly inside your browser via <strong>Dockrs</strong>
+            (Rust/WASM kernel + SharedArrayBuffer + Service Worker virtual localhost) and
+            <strong>ngrs_wasm</strong> (in-browser TypeScript, Ivy AOT, SCSS &amp; HMR compiler).
+          </p>
+        </div>
+        <a class="btn-run sb-bench-link" href="/sandbox?id=rwb55uq5">
+          Load 36-File Benchmark ↗
+        </a>
+      </div>
+
+      <div class="sb-cards">
+        <article class="sb-card">
+          <h3>1. Pure-Rust Ivy AOT &amp; HMR</h3>
+          <p>
+            Compiles <code>.ts</code>, <code>.html</code>, and <code>.scss</code> files in milliseconds via
+            <code>ngrs_wasm</code>. Pressing <code>Cmd/Ctrl + S</code> patches components live with
+            <code>ɵɵreplaceMetadata</code> while preserving Signal state.
+          </p>
+        </article>
+        <article class="sb-card">
+          <h3>2. Real npm Packages (.tgz)</h3>
+          <p>
+            Run <code>npm install &lt;pkg&gt;</code> or <code>ng add @angular/material</code> in the terminal.
+            Original npm tarballs are unpacked in Rust (<code>flate2 + tar</code>) into <code>/node_modules</code>
+            with full <code>.d.ts</code> IntelliSense and Go to Definition.
+          </p>
+        </article>
+        <article class="sb-card">
+          <h3>3. Virtual Port &amp; Service Worker</h3>
+          <p>
+            <code>npm run start</code> / <code>ngrs serve</code> boots a virtual HTTP server on port
+            <code>3000</code> served at <code>/__dockrs_preview__/3000/</code> with zero remote backend containers.
+          </p>
+        </article>
+        <article class="sb-card">
+          <h3>4. R2 Save &amp; Subdomain Publish</h3>
+          <p>
+            Save workspaces to Cloudflare R2 (<code>/sandbox?id=...</code>), fork any project, or click
+            <strong>Publish</strong> to deploy a self-contained pre-compiled app to <code>p-&lt;id&gt;.ngrs.dev</code>.
+          </p>
+        </article>
+      </div>
+
+      <div class="sb-ref-grid">
+        <div class="sb-ref-box">
+          <h3>Terminal CLI Commands</h3>
+          <ul>
+            <li><code>npm run start</code> / <code>ngrs serve</code> — Build &amp; start live preview on port 3000</li>
+            <li><code>ngrs build</code> — Compile workspace into <code>/dist</code> and print chunk sizes</li>
+            <li><code>npm install &lt;pkg&gt;</code> — Unpack original npm package + <code>.d.ts</code> into <code>/node_modules</code></li>
+            <li><code>ng add @angular/material</code> — Install Angular Material, CDK &amp; prebuilt theme</li>
+            <li><code>Ctrl + C</code> / <code>Ctrl + L</code> — Stop dev server / clear terminal</li>
+          </ul>
+        </div>
+        <div class="sb-ref-box">
+          <h3>IDE &amp; Editor Shortcuts</h3>
+          <ul>
+            <li><code>Cmd/Ctrl + S</code> — Sync active file to Dockrs VFS &amp; trigger instant HMR</li>
+            <li><code>Cmd/Ctrl + Click</code> or <code>F12</code> — Go to Definition into real <code>node_modules/*.d.ts</code></li>
+            <li><code>Double-click</code> file — Rename file in virtual workspace</li>
+            <li>Drag splitters — Resize Explorer, Editor, Preview, and Terminal panes</li>
+            <li>Theme toggle (top bar) — Switches Docs, Monaco Editor, Terminal &amp; Preview together</li>
+          </ul>
+        </div>
+      </div>
+    </section>
   `,
   styles: `
     :host {
@@ -669,6 +760,19 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       --pg-muted: #475569;
       --pg-hover: rgba(15, 23, 42, 0.06);
     }
+    :host-context(:root[data-theme='light']) .status-badge.ready { color: #15803d; border-color: rgba(21, 128, 61, 0.35); background: rgba(34, 197, 94, 0.14); }
+    :host-context(:root[data-theme='light']) .cm-badge { color: #1d4ed8; border-color: rgba(29, 78, 216, 0.3); }
+    :host-context(:root[data-theme='light']) .cm-badge.preview-link { color: #15803d; border-color: rgba(21, 128, 61, 0.35); background: rgba(34, 197, 94, 0.12); }
+    :host-context(:root[data-theme='light']) .console-line[data-level='ok'] { color: #15803d; }
+    :host-context(:root[data-theme='light']) .console-line[data-level='info'] { color: #2563eb; }
+    :host-context(:root[data-theme='light']) .console-line[data-level='warn'] { color: #b45309; }
+    :host-context(:root[data-theme='light']) .console-line[data-level='error'] { color: #dc2626; }
+    :host-context(:root[data-theme='light']) .term-arrow { color: #15803d; }
+    :host-context(:root[data-theme='light']) .term-cwd { color: #0369a1; }
+    :host-context(:root[data-theme='light']) .file-ico[data-ext='ts'],
+    :host-context(:root[data-theme='light']) .file-ico[data-ext='mts'] { color: #0284c7; }
+    :host-context(:root[data-theme='light']) .file-ico[data-ext='spec'] { color: #0d9488; }
+    :host-context(:root[data-theme='light']) .file-ico[data-ext='json'] { color: #65a30d; }
 
     .ide-shell {
       display: flex; flex-direction: column;
@@ -787,6 +891,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
     }
     .file-ico svg { width: 14px; height: 14px; display: block; }
     .file-ico[data-ext='ts'], .file-ico[data-ext='mts'] { color: #38bdf8; }
+    .file-ico[data-ext='spec'] { color: #2dd4bf; }
     .file-ico[data-ext='js'], .file-ico[data-ext='mjs'] { color: #eab308; }
     .file-ico[data-ext='html'] { color: #fb923c; }
     .file-ico[data-ext='scss'], .file-ico[data-ext='css'] { color: #f472b6; }
@@ -943,6 +1048,37 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem;
     }
     .pub-open-btn { text-decoration: none; white-space: nowrap; }
+
+    .sb-docs {
+      max-width: 1380px; margin: 16px auto 40px; padding: 24px 18px 0;
+      color: var(--pg-text);
+    }
+    .sb-docs-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px;
+      margin-bottom: 18px; padding: 20px 22px; border-radius: 14px;
+      border: 1px solid var(--border); background: var(--pg-panel);
+    }
+    .sb-eyebrow {
+      display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--accent); margin-bottom: 6px;
+    }
+    .sb-docs-head h2 { margin: 0 0 8px; font-size: 1.35rem; }
+    .sb-docs-head p { margin: 0; max-width: 760px; color: var(--pg-muted); font-size: 0.92rem; line-height: 1.55; }
+    .sb-bench-link { text-decoration: none; white-space: nowrap; }
+    .sb-cards {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; margin-bottom: 14px;
+    }
+    .sb-card, .sb-ref-box {
+      padding: 16px 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--pg-panel);
+    }
+    .sb-card h3, .sb-ref-box h3 { margin: 0 0 8px; font-size: 0.98rem; color: var(--pg-text); }
+    .sb-card p { margin: 0; color: var(--pg-muted); font-size: 0.86rem; line-height: 1.5; }
+    .sb-ref-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+    .sb-ref-box ul { margin: 0; padding-left: 18px; color: var(--pg-muted); font-size: 0.85rem; line-height: 1.65; }
+    .sb-docs code {
+      padding: 1px 5px; border-radius: 5px; background: var(--pg-soft);
+      border: 1px solid var(--border); color: var(--pg-text); font-size: 0.8em;
+    }
   `,
 })
 export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked, OnDestroy {
@@ -1064,6 +1200,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   private cmdHistory: string[] = [];
   private histIdx = -1;
   private vendorCache = new Map<string, string>();
+  private linkedPkgCache = new Map<string, string>();
   private prevIndexHtml = '';
   private prevNonHmrJs = new Map<string, string>();
   private prevHmrUpdates = new Map<string, string>();
@@ -1121,11 +1258,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       container.on('server-ready', (port: number, url: string) => {
         this.serverPort.set(port);
         this.serverUrl.set(url);
-        this.appendLog('ok', `➜  Virtual Localhost ready: ${url} (port ${port})`);
       });
       this.bootReady.set(true);
       this.statusText.set('Dockrs + ngrs Ready');
-      this.appendLog('info', 'Booted Dockrs Rust/WASM Micro-Kernel + ngrs_wasm compiler.');
     } catch (err: any) {
       this.statusText.set('Boot Error');
       this.appendLog('error', `Boot failed: ${err?.message || String(err)}`);
@@ -1191,12 +1326,17 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       colors: { 'editor.background': '#ffffff', 'editorCursor.foreground': '#ea580c' },
     });
     this.mountMonaco(this.monacoHostRef?.nativeElement ?? hostEl);
+    this.registerAngularHtmlLanguageService();
     this.monacoReady.set(true);
     this.syncMonacoLibs();
     this.monacoEditor?.layout();
     this.themeObserver = new MutationObserver(() => {
-      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'ngrs-light' : 'ngrs-dark';
-      this.monacoApi?.editor?.setTheme(next);
+      const isLightNow = document.documentElement.getAttribute('data-theme') === 'light';
+      this.monacoApi?.editor?.setTheme(isLightNow ? 'ngrs-light' : 'ngrs-dark');
+      this.previewFrameRef?.nativeElement?.contentWindow?.postMessage(
+        { source: 'ngrs-pg-theme', theme: isLightNow ? 'light' : 'dark' },
+        '*',
+      );
     });
     this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   }
@@ -1420,10 +1560,6 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       if (this.container) {
         await this.container.mount(toDockrsTree(allMounted)).catch(() => {});
       }
-      this.appendLog(
-        'info',
-        `Hydrated ${updatedCount} original npm packages into /node_modules (full .d.ts + types).`,
-      );
     }
   }
 
@@ -1609,12 +1745,257 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     } catch {}
   }
 
+  private htmlLangServiceRegistered = false;
+
+  private registerAngularHtmlLanguageService() {
+    if (this.htmlLangServiceRegistered || !this.monacoApi?.languages) return;
+    this.htmlLangServiceRegistered = true;
+    const monaco = this.monacoApi;
+
+    monaco.languages.registerDefinitionProvider('html', {
+      provideDefinition: (model: any, position: any) => {
+        const htmlPath = String(model.uri?.path || this.activePath());
+        const target = this.resolveHtmlTargetAtPosition(htmlPath, model, position);
+        if (!target) return null;
+        return {
+          uri: monaco.Uri.parse(`file://${target.path}`),
+          range: new monaco.Range(target.line, target.col, target.line, target.col + 1),
+        };
+      },
+    });
+
+    monaco.languages.registerHoverProvider('html', {
+      provideHover: (model: any, position: any) => {
+        const htmlPath = String(model.uri?.path || this.activePath());
+        const target = this.resolveHtmlTargetAtPosition(htmlPath, model, position);
+        if (!target) return null;
+        const tsContent = this.files()[target.path] ?? '';
+        const lineText = tsContent.split('\n')[target.line - 1]?.trim() || '';
+        return {
+          contents: [
+            { value: `**${target.path}:${target.line}**` },
+            { value: `\`\`\`ts\n${lineText}\n\`\`\`` },
+          ],
+        };
+      },
+    });
+
+    monaco.languages.registerCompletionItemProvider('html', {
+      triggerCharacters: ['.', '<', '@', '[', '('],
+      provideCompletionItems: (model: any, position: any) => {
+        const htmlPath = String(model.uri?.path || this.activePath());
+        const compTs = this.findComponentTsForHtml(htmlPath);
+        const suggestions: any[] = [];
+        const word = model.getWordUntilPosition(position);
+        const range = new monaco.Range(
+          position.lineNumber,
+          word.startColumn,
+          position.lineNumber,
+          word.endColumn,
+        );
+
+        if (compTs) {
+          const members = this.extractTsClassMembers(this.files()[compTs] || '');
+          for (const m of members) {
+            suggestions.push({
+              label: m.name,
+              kind: m.isMethod
+                ? monaco.languages.CompletionItemKind.Method
+                : monaco.languages.CompletionItemKind.Property,
+              detail: `${this.baseName(compTs)} · ${m.detail}`,
+              insertText: m.isMethod ? `${m.name}()` : m.name,
+              range,
+            });
+          }
+        }
+
+        for (const sel of this.extractWorkspaceSelectors()) {
+          suggestions.push({
+            label: sel.selector,
+            kind: monaco.languages.CompletionItemKind.Class,
+            detail: `${this.baseName(sel.path)} (${sel.className})`,
+            insertText: sel.selector,
+            range,
+          });
+        }
+
+        for (const kw of ['@if', '@else', '@for', '@switch', '@case', '@defer']) {
+          suggestions.push({
+            label: kw,
+            kind: monaco.languages.CompletionItemKind.Keyword,
+            detail: 'Angular control flow',
+            insertText: kw,
+            range,
+          });
+        }
+        return { suggestions };
+      },
+    });
+  }
+
+  private findComponentTsForHtml(htmlPath: string): string | null {
+    const all = this.files();
+    for (const [p, content] of Object.entries(all)) {
+      if (!p.endsWith('.ts')) continue;
+      const m = content.match(/templateUrl\s*:\s*['"]([^'"]+)['"]/);
+      if (m) {
+        const dir = p.slice(0, Math.max(0, p.lastIndexOf('/')));
+        const rel = m[1].replace(/^\.\//, '');
+        const resolved = rel.startsWith('/') ? rel : `${dir}/${rel}`;
+        if (resolved === htmlPath) return p;
+      }
+    }
+    const guess = htmlPath.replace(/\.html$/, '.ts');
+    return guess in all ? guess : null;
+  }
+
+  private extractWorkspaceSelectors(): Array<{ selector: string; path: string; className: string }> {
+    const out: Array<{ selector: string; path: string; className: string }> = [];
+    for (const [p, content] of Object.entries(this.files())) {
+      if (!p.endsWith('.ts')) continue;
+      const selM = content.match(/selector\s*:\s*['"]([^'"]+)['"]/);
+      const clsM = content.match(/export\s+class\s+([A-Za-z0-9_]+)/);
+      if (selM && clsM) {
+        for (const part of selM[1].split(',')) {
+          const clean = part.trim().replace(/^\[|\]$/g, '');
+          if (clean) out.push({ selector: clean, path: p, className: clsM[1] });
+        }
+      }
+    }
+    return out;
+  }
+
+  private extractTsClassMembers(tsCode: string): Array<{ name: string; line: number; col: number; isMethod: boolean; detail: string }> {
+    const lines = tsCode.split('\n');
+    const out: Array<{ name: string; line: number; col: number; isMethod: boolean; detail: string }> = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const propM = line.match(/^\s*(?:public\s+|private\s+|protected\s+)?(?:readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:)/);
+      if (propM && !['const', 'let', 'var', 'return', 'import', 'export', 'selector', 'templateUrl', 'styleUrl', 'template', 'styles', 'imports', 'standalone'].includes(propM[1])) {
+        const name = propM[1];
+        if (!seen.has(name)) {
+          seen.add(name);
+          out.push({ name, line: i + 1, col: line.indexOf(name) + 1, isMethod: false, detail: line.trim() });
+        }
+        continue;
+      }
+      const methM = line.match(/^\s*(?:public\s+|private\s+|protected\s+)?(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*[:{]/);
+      if (methM && !['constructor', 'if', 'for', 'while', 'switch', 'catch'].includes(methM[1])) {
+        const name = methM[1];
+        if (!seen.has(name)) {
+          seen.add(name);
+          out.push({ name, line: i + 1, col: line.indexOf(name) + 1, isMethod: true, detail: line.trim() });
+        }
+      }
+    }
+    return out;
+  }
+
+  private findMemberLineInTs(tsPath: string, memberName: string): { path: string; line: number; col: number } | null {
+    const code = this.files()[tsPath];
+    if (!code) return null;
+    const members = this.extractTsClassMembers(code);
+    const found = members.find((m) => m.name === memberName);
+    if (found) return { path: tsPath, line: found.line, col: found.col };
+    const lines = code.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const idx = lines[i].indexOf(memberName);
+      if (idx >= 0) return { path: tsPath, line: i + 1, col: idx + 1 };
+    }
+    return null;
+  }
+
+  private resolveHtmlTargetAtPosition(
+    htmlPath: string,
+    model: any,
+    pos: { lineNumber: number; column: number },
+  ): { path: string; line: number; col: number } | null {
+    const wordInfo = model.getWordAtPosition(pos);
+    if (!wordInfo?.word) return null;
+    const word = wordInfo.word;
+    const lineContent: string = model.getLineContent(pos.lineNumber) || '';
+    const before = lineContent.slice(0, Math.max(0, wordInfo.startColumn - 1));
+
+    // 1. Check component/directive selector tag (e.g. <ui-stat-card> or </ui-stat-card>)
+    const tagMatch = lineContent.slice(0, wordInfo.endColumn - 1).match(/<\/?([A-Za-z0-9-]+)$/);
+    if (tagMatch) {
+      const tagName = tagMatch[1];
+      const sel = this.extractWorkspaceSelectors().find((s) => s.selector === tagName);
+      if (sel) {
+        const lines = (this.files()[sel.path] || '').split('\n');
+        const clsIdx = lines.findIndex((l) => l.includes(`class ${sel.className}`));
+        return { path: sel.path, line: clsIdx >= 0 ? clsIdx + 1 : 1, col: 1 };
+      }
+    }
+
+    // 2. Check component/directive attribute selector (e.g. appHighlight)
+    const attrSel = this.extractWorkspaceSelectors().find((s) => s.selector === word);
+    if (attrSel && !before.endsWith('.')) {
+      const lines = (this.files()[attrSel.path] || '').split('\n');
+      const clsIdx = lines.findIndex((l) => l.includes(`class ${attrSel.className}`));
+      return { path: attrSel.path, line: clsIdx >= 0 ? clsIdx + 1 : 1, col: 1 };
+    }
+
+    // 3. Expression / property / method in component .ts (including injected service chains like store.orders)
+    const compTs = this.findComponentTsForHtml(htmlPath);
+    if (!compTs) return null;
+
+    const chainMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/);
+    if (chainMatch) {
+      const holder = chainMatch[1];
+      const compCode = this.files()[compTs] || '';
+      const injectRe = new RegExp(`${holder}\\s*=\\s*inject\\(\\s*([A-Za-z0-9_]+)`);
+      const ctorRe = new RegExp(`${holder}\\s*:\\s*([A-Za-z0-9_]+)`);
+      const typeName = compCode.match(injectRe)?.[1] || compCode.match(ctorRe)?.[1];
+      if (typeName) {
+        for (const [p, code] of Object.entries(this.files())) {
+          if (p.endsWith('.ts') && code.includes(`class ${typeName}`)) {
+            const hit = this.findMemberLineInTs(p, word);
+            if (hit) return hit;
+          }
+        }
+      }
+    }
+
+    const directHit = this.findMemberLineInTs(compTs, word);
+    if (directHit) return directHit;
+
+    const compLines = (this.files()[compTs] || '').split('\n');
+    const clsLine = compLines.findIndex((l) => /export\s+class\s+/.test(l));
+    return { path: compTs, line: clsLine >= 0 ? clsLine + 1 : 1, col: 1 };
+  }
+
   async goToDefinitionAtCursor() {
     if (!this.monacoApi || !this.monacoEditor) return;
     const model = this.monacoEditor.getModel();
     const pos = this.monacoEditor.getPosition();
     if (!model || !pos) return;
     try {
+      if (model.getLanguageId?.() === 'html' || this.activePath().endsWith('.html')) {
+        const hit = this.resolveHtmlTargetAtPosition(this.activePath(), model, pos);
+        if (!hit) return;
+        this.openFile(hit.path);
+        setTimeout(() => {
+          this.monacoEditor?.revealLineInCenter?.(hit.line);
+          this.monacoEditor?.setPosition?.({ lineNumber: hit.line, column: hit.col });
+          this.monacoEditor?.focus?.();
+        }, 0);
+        return;
+      }
+
+      // Also allow jumping from templateUrl/styleUrl string in .ts -> .html/.scss
+      const lineStr: string = model.getLineContent(pos.lineNumber) || '';
+      const urlM = lineStr.match(/(?:templateUrl|styleUrl)\s*:\s*['"]([^'"]+)['"]/);
+      if (urlM) {
+        const curDir = this.activePath().slice(0, Math.max(0, this.activePath().lastIndexOf('/')));
+        const rel = urlM[1].replace(/^\.\//, '');
+        const resolved = rel.startsWith('/') ? rel : `${curDir}/${rel}`;
+        if (resolved in this.files()) {
+          this.openFile(resolved);
+          return;
+        }
+      }
       const getWorker = await this.monacoApi.languages?.typescript?.getTypeScriptWorker?.();
       if (!getWorker) return;
       const client = await getWorker(model.uri);
@@ -1810,6 +2191,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   fileExt(p: string): string {
+    if (/\.(spec|test)\.(ts|mts|js|mjs)$/i.test(p)) return 'spec';
     return (p.split('.').pop() || '').toLowerCase();
   }
 
@@ -1859,7 +2241,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   private resolveVirtualModulePath(fromJsPath: string, rel: string): string {
-    const withExt = rel.endsWith('.js') ? rel : rel + '.js';
+    const withExt = /\.(mjs|js|cjs)$/.test(rel) ? rel : rel + '.js';
     const baseDir = fromJsPath.slice(0, Math.max(0, fromJsPath.lastIndexOf('/')));
     const stack = baseDir.split('/').filter(Boolean);
     for (const seg of withExt.split('/')) {
@@ -2030,18 +2412,28 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         if (code === undefined) {
           const resp = await fetch(`/vendor/angular/${fileName}`);
           code = resp.ok ? await resp.text() : '';
+          if (code && spec === '@angular/core') {
+            if (!code.includes(' as Service')) {
+              code = code.replace(/([A-Za-z0-9_$]+) as Injectable\b/, '$1 as Injectable,$1 as Service');
+            }
+            if (!code.includes(' as ɵɵdefineService')) {
+              code = code.replace(
+                /([A-Za-z0-9_$]+) as ɵɵdefineInjectable\b/,
+                '$1 as ɵɵdefineInjectable,$1 as ɵɵdefineService',
+              );
+            }
+          }
           if (code) this.vendorCache.set(fileName, code);
         }
         if (code) vendorJson[spec] = code;
       }),
     );
-    const safeVendorJson = JSON.stringify(vendorJson).replace(/<\/script>/gi, '<\\/script>');
     const externalUrls: Record<string, string> = {};
     try {
       const pkg = JSON.parse(this.files()['/package.json'] || '{}');
       const deps: Record<string, string> = { ...(pkg.dependencies ?? {}) };
       const externals =
-        'external=@angular/core,@angular/common,@angular/common/http,@angular/forms,@angular/router,@angular/platform-browser,rxjs,tslib';
+        'external=@angular/core,@angular/common,@angular/common/http,@angular/forms,@angular/router,@angular/platform-browser,@angular/cdk,@angular/material,rxjs,tslib';
       const toEsmUrl = (spec: string) => {
         const m = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
         if (!m) return null;
@@ -2050,10 +2442,13 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         const ver = (deps[root] || '').replace(/^[\^~>=<\s]+/, '');
         return `https://esm.sh/${root}${ver ? '@' + ver : ''}${sub}?${externals}`;
       };
+
+      const queue: string[] = [];
+      const visited = new Set<string>();
       for (const pkgName of Object.keys(deps)) {
-        if (!(pkgName in vendorMap)) {
-          const u = toEsmUrl(pkgName);
-          if (u) externalUrls[pkgName] = u;
+        if (!(pkgName in vendorMap) && !visited.has(pkgName)) {
+          visited.add(pkgName);
+          queue.push(pkgName);
         }
       }
       for (const [p, content] of Object.entries(this.files())) {
@@ -2062,20 +2457,141 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         let match: RegExpExecArray | null;
         while ((match = re.exec(content)) !== null) {
           const spec = match[1];
-          if (!(spec in vendorMap) && !(spec in externalUrls)) {
-            const u = toEsmUrl(spec);
-            if (u) externalUrls[spec] = u;
+          if (!(spec in vendorMap) && !visited.has(spec)) {
+            visited.add(spec);
+            queue.push(spec);
           }
         }
       }
+
+      const nm = this.nodeModulesFiles();
+      const resolveNmVfsJs = (spec: string): string | null => {
+        if (spec.startsWith('__ngrs_nm__/')) {
+          const p = '/' + spec.slice('__ngrs_nm__/'.length);
+          return p in nm ? p : null;
+        }
+        const m = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
+        if (!m) return null;
+        const root = m[1];
+        const sub = m[2] ? `./${m[2]}` : '.';
+        const pkgRaw = nm[`/node_modules/${root}/package.json`];
+        if (!pkgRaw) return null;
+        try {
+          const pj = JSON.parse(pkgRaw);
+          let rel: string | undefined;
+          const exp = pj?.exports?.[sub];
+          if (typeof exp === 'string') rel = exp;
+          else if (exp && typeof exp === 'object') {
+            rel = exp.default || exp.import || exp.module || exp.esm2022;
+            if (rel && typeof rel === 'object') rel = (rel as any).default || (rel as any).import;
+          }
+          if (!rel && sub === '.') {
+            rel = pj?.fesm2022 || pj?.module || pj?.esm2022 || (pj?.type === 'module' ? pj?.main : undefined);
+          }
+          if (typeof rel === 'string') {
+            const full = `/node_modules/${root}/${rel.replace(/^\.\//, '')}`;
+            if (full in nm) return full;
+          }
+        } catch {}
+        return null;
+      };
+
+      const enqueueCodeDeps = (code: string) => {
+        const depRe = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"./][^'"]*)['"]/g;
+        let dm: RegExpExecArray | null;
+        while ((dm = depRe.exec(code)) !== null) {
+          const dep = dm[1];
+          if (dep.includes('$') || dep.includes(' ') || dep.includes('*')) continue;
+          if (!(dep in vendorMap) && !visited.has(dep)) {
+            visited.add(dep);
+            queue.push(dep);
+          }
+        }
+      };
+
+      const resolveAndLinkSpec = async (spec: string) => {
+        const localVfs = resolveNmVfsJs(spec);
+        if (localVfs) {
+          let code = nm[localVfs];
+          if (code && !/\brequire\s*\(|\bmodule\.exports\b/.test(code)) {
+            if (this.wasmMod?.link_angular_js) {
+              const linkRes = JSON.parse(this.wasmMod.link_angular_js(localVfs, code));
+              if (linkRes?.linked && typeof linkRes.code === 'string') code = linkRes.code;
+            }
+            const fixed = code.replace(
+              /(from\s+|import\s*\(\s*|import\s+)(['"])(\.[^'"]+)\2/g,
+              (_m, pfx, q, rel) => {
+                const targetVfs = this.resolveVirtualModulePath(localVfs, rel);
+                const subSpec = `__ngrs_nm__${targetVfs}`;
+                if (!visited.has(subSpec)) {
+                  visited.add(subSpec);
+                  queue.push(subSpec);
+                }
+                return `${pfx}${q}${subSpec}${q}`;
+              },
+            );
+            vendorJson[spec] = fixed;
+            enqueueCodeDeps(fixed);
+            return;
+          }
+        }
+
+        const esmUrl = toEsmUrl(spec);
+        if (!esmUrl) return;
+        const cached = this.linkedPkgCache.get(esmUrl);
+        if (cached !== undefined) {
+          if (cached.startsWith('http')) externalUrls[spec] = cached;
+          else {
+            vendorJson[spec] = cached;
+            enqueueCodeDeps(cached);
+          }
+          return;
+        }
+        try {
+          const resp = await fetch(esmUrl);
+          if (!resp.ok) {
+            externalUrls[spec] = esmUrl;
+            return;
+          }
+          const finalUrl = resp.url || esmUrl;
+          let code = await resp.text();
+          const wrapperMatch = code.match(/export\s+\*\s+from\s+["'](\/[^"']+)["']/);
+          if (wrapperMatch && code.length < 400) {
+            const innerResp = await fetch(new URL(wrapperMatch[1], finalUrl).href);
+            if (innerResp.ok) code = await innerResp.text();
+          }
+          if (this.wasmMod?.link_angular_js) {
+            const linkRes = JSON.parse(this.wasmMod.link_angular_js(`${spec}.mjs`, code));
+            if (linkRes?.linked && typeof linkRes.code === 'string') {
+              const esmOrigin = new URL(finalUrl).origin;
+              const fixedCode = linkRes.code.replace(/(from\s+['"])(\/[^'"]+['"])/g, `$1${esmOrigin}$2`);
+              this.linkedPkgCache.set(esmUrl, fixedCode);
+              vendorJson[spec] = fixedCode;
+              enqueueCodeDeps(fixedCode);
+              return;
+            }
+          }
+          this.linkedPkgCache.set(esmUrl, finalUrl);
+          externalUrls[spec] = finalUrl;
+        } catch {
+          externalUrls[spec] = esmUrl;
+        }
+      };
+
+      while (queue.length > 0) {
+        const batch = queue.splice(0, 6);
+        await Promise.all(batch.map((s) => resolveAndLinkSpec(s)));
+      }
     } catch {}
+    const safeVendorJson = JSON.stringify(vendorJson).replace(/<\/script>/gi, '<\\/script>');
     const safeExternalJson = JSON.stringify(externalUrls).replace(/<\/script>/gi, '<\\/script>');
     const safeHmrJson = JSON.stringify(rewrittenHmr).replace(/<\/script>/gi, '<\\/script>');
     const userHtml = this.files()['/src/index.html'] || '<app-root></app-root>';
     const bodyMatch = userHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
     const bodyHtml = bodyMatch ? bodyMatch[1] : '<app-root></app-root>';
+    const initialTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
     distFiles['/dist/index.html'] = `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="${initialTheme}">
 <head>
   <meta charset="utf-8" />
   <title>ngrs + Dockrs App</title>
@@ -2123,7 +2639,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       window.addEventListener('message', function (ev) {
         var d = ev.data;
         if (!d || typeof d !== 'object') return;
-        if (d.source === 'ngrs-hmr-css') {
+        if (d.source === 'ngrs-pg-theme') {
+          document.documentElement.setAttribute('data-theme', d.theme === 'light' ? 'light' : 'dark');
+        } else if (d.source === 'ngrs-hmr-css') {
           var el = document.getElementById('ngrs-global-style');
           if (el) el.textContent = d.css || '';
         } else if (d.source === 'ngrs-hmr-update') {
@@ -2265,7 +2783,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       }
       this.serverRunning.set(true);
       await this.spawnContainerProc('node', ['./.ngrs/serve.cjs'], true);
-      this.appendLog('ok', '  ➜  Local:   http://localhost:3000/ (Dockrs Virtual Port)');
+      this.appendLog('ok', '  ➜  Local:   http://localhost:3000/');
       this.appendLog('info', '  ➜  Press Ctrl+C to stop');
       return;
     }
