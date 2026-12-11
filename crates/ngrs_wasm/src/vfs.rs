@@ -176,15 +176,17 @@ impl VfsBackend for MemoryVfs {
         let mut entries = Vec::new();
 
         for d in &self.dirs {
-            if let Some(rest) = d.strip_prefix(&prefix) {
-                if !rest.is_empty() && !rest.contains('/') && seen_dirs.insert(rest.to_string()) {
-                    entries.push(VfsEntry {
-                        name: rest.to_string(),
-                        path: format!("{prefix}{rest}"),
-                        is_dir: true,
-                        size: 0,
-                    });
-                }
+            if let Some(rest) = d.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+                && seen_dirs.insert(rest.to_string())
+            {
+                entries.push(VfsEntry {
+                    name: rest.to_string(),
+                    path: format!("{prefix}{rest}"),
+                    is_dir: true,
+                    size: 0,
+                });
             }
         }
 

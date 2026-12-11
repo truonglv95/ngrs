@@ -18,14 +18,20 @@ pub struct UnpackedPackage {
     pub files: BTreeMap<String, String>,
 }
 
+fn has_ext_ci(path: &str, expected: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
 fn is_kept_package_file(rel: &str) -> bool {
     rel == "package.json"
-        || rel.ends_with(".mjs")
-        || rel.ends_with(".js")
-        || rel.ends_with(".cjs")
+        || has_ext_ci(rel, "mjs")
+        || has_ext_ci(rel, "js")
+        || has_ext_ci(rel, "cjs")
         || rel.ends_with(".d.ts")
-        || rel.ends_with(".css")
-        || rel.ends_with(".json")
+        || has_ext_ci(rel, "css")
+        || has_ext_ci(rel, "json")
 }
 
 fn resolve_package_entry(pkg_json: &serde_json::Value) -> Option<String> {
@@ -104,7 +110,7 @@ pub fn unpack_npm_tgz(pkg_name: &str, tgz_bytes: &[u8]) -> Result<UnpackedPackag
                 }
                 main_entry = resolve_package_entry(&parsed);
             }
-        } else if (rel.ends_with(".mjs") || rel.ends_with(".js")) && text.contains("ɵɵngDeclare") {
+        } else if (has_ext_ci(&rel, "mjs") || has_ext_ci(&rel, "js")) && text.contains("ɵɵngDeclare") {
             is_partial_ivy = true;
         }
 
