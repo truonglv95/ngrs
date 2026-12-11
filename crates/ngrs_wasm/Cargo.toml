@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_wasm"
-version = "0.3.30"
+version = "0.3.31"
 description = "WebAssembly browser bindings for ngrs Angular compiler, SCSS pipeline, and template formatter"
 authors.workspace = true
 repository.workspace = true
@@ -20,6 +20,8 @@ grass_compiler = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 wasm-bindgen = "0.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

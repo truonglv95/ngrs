@@ -956,9 +956,9 @@ export class AppComponent {}
           </div>
         </div>
         @if (terminalOpen()) {
-          <div #terminalBody class="terminal-body">
+          <div #terminalBody class="terminal-body" (click)="focusTerminalInput()">
             @if (filteredConsoleLogs().length === 0) {
-              <div class="term-empty">{{ consoleLogs().length === 0 ? 'Waiting for ngrs serve output...' : 'No logs matching current filter.' }}</div>
+              <div class="term-empty">{{ consoleLogs().length === 0 ? 'Type "help", "ls", "npm install dayjs", or "ngrs build"...' : 'No logs matching current filter.' }}</div>
             } @else {
               @for (c of filteredConsoleLogs(); track $index) {
                 <div class="console-line" [attr.data-level]="c.level">
@@ -967,6 +967,20 @@ export class AppComponent {}
                 </div>
               }
             }
+          </div>
+          <div class="terminal-prompt">
+            <span class="term-cwd">~/ngrs{{ terminalCwd() === '/' ? '' : terminalCwd() }} $</span>
+            <input
+              #termInput
+              type="text"
+              class="term-input"
+              spellcheck="false"
+              autocomplete="off"
+              [value]="terminalCmd()"
+              (input)="terminalCmd.set($any($event.target).value)"
+              (keydown)="onTerminalKeydown($event)"
+              placeholder="help, ls, cat /package.json, npm install dayjs, ngrs build..."
+            />
           </div>
         }
       </section>
@@ -1656,6 +1670,31 @@ export class AppComponent {}
       padding: 10px 12px;
       color: var(--pg-muted);
     }
+    .terminal-prompt {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--pg-subbar);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+    }
+    .term-cwd {
+      color: var(--accent);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .term-input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: var(--pg-code-text);
+      font-family: inherit;
+      font-size: inherit;
+    }
 
     .code-out {
       flex: 1;
@@ -1693,6 +1732,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('previewFrame') previewFrameRef?: ElementRef<HTMLIFrameElement>;
   @ViewChild('fileUpload') fileUploadRef?: ElementRef<HTMLInputElement>;
   @ViewChild('terminalBody') terminalBodyRef?: ElementRef<HTMLDivElement>;
+  @ViewChild('termInput') termInputRef?: ElementRef<HTMLInputElement>;
 
   private readonly platformId = inject(PLATFORM_ID);
   private readonly sanitizer = inject(DomSanitizer);
@@ -1705,6 +1745,11 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly activeOut = signal<'preview' | 'js' | 'diag'>('preview');
   readonly terminalOpen = signal(true);
   readonly terminalFilter = signal<'all' | 'log' | 'warn' | 'error'>('all');
+  readonly terminalCwd = signal('/');
+  readonly terminalCmd = signal('');
+  private terminalHistory: string[] = [];
+  private terminalHistIdx = -1;
+  private readonly unpackedNodeModules = new Map<string, string>();
   readonly savedBaselineFiles = signal<Record<string, string>>({ ...PRESETS[0].files });
 
   readonly wasmReady = signal(false);
@@ -1837,41 +1882,161 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!raw || this.addingPkg()) return;
     this.addingPkg.set(true);
     try {
-      let name = raw;
-      let version = '';
-      const atIdx = raw.lastIndexOf('@');
-      if (atIdx > 0) {
-        name = raw.slice(0, atIdx);
-        version = raw.slice(atIdx + 1);
-      }
-      if (!version) {
-        try {
-          const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/latest`);
-          if (res.ok) {
-            const data = await res.json();
-            version = data?.version || 'latest';
-          } else {
-            version = 'latest';
-          }
-        } catch {
-          version = 'latest';
-        }
-      }
-      const pkgRaw = this.files()['/package.json'] || '{"dependencies":{}}';
-      const pkg = JSON.parse(pkgRaw);
-      pkg.dependencies = pkg.dependencies || {};
-      pkg.dependencies[name] = version;
-      const nextJson = JSON.stringify(pkg, null, 2) + '\n';
-      this.files.update((m) => ({ ...m, '/package.json': nextJson }));
-      if (this.activePath() === '/package.json') {
-        this.syncEditorDocument('/package.json');
-      }
+      await this.installPackageSpec(raw);
       this.pkgInput.set('');
-      this.persistWorkspace();
-      this.hasBootedIframe = false;
-      this.compileNow();
     } finally {
       this.addingPkg.set(false);
+    }
+  }
+
+  private async installPackageSpec(raw: string) {
+    let name = raw;
+    let version = '';
+    const atIdx = raw.lastIndexOf('@');
+    if (atIdx > 0) {
+      name = raw.slice(0, atIdx);
+      version = raw.slice(atIdx + 1);
+    }
+    let tarballUrl = '';
+    try {
+      const targetVer = version || 'latest';
+      const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(targetVer)}`);
+      if (res.ok) {
+        const data = await res.json();
+        version = data?.version || version || 'latest';
+        tarballUrl = data?.dist?.tarball || '';
+      } else {
+        version = version || 'latest';
+      }
+    } catch {
+      version = version || 'latest';
+    }
+
+    if (tarballUrl && this.wasmMod?.unpack_npm_tgz) {
+      try {
+        const tgzResp = await fetch(tarballUrl);
+        if (tgzResp.ok) {
+          const bytes = new Uint8Array(await tgzResp.arrayBuffer());
+          const unpackedRaw = this.wasmMod.unpack_npm_tgz(name, bytes);
+          const unpacked = JSON.parse(unpackedRaw);
+          if (unpacked && !unpacked.error && unpacked.files) {
+            for (const [vfsPath, content] of Object.entries<string>(unpacked.files)) {
+              this.unpackedNodeModules.set(vfsPath, content);
+            }
+            this.appendTermLog(
+              'info',
+              `+ ${name}@${unpacked.version || version} unpacked ${unpacked.filesCount ?? 0} files via Rust flate2+tar (Partial-Ivy: ${unpacked.isPartialIvy ? 'yes' : 'no'})`,
+            );
+          }
+        }
+      } catch {
+        this.appendTermLog('warn', `Tarball fetch skipped for ${name}; using esm.sh CDN fallback`);
+      }
+    }
+
+    const pkgRaw = this.files()['/package.json'] || '{"dependencies":{}}';
+    const pkg = JSON.parse(pkgRaw);
+    pkg.dependencies = pkg.dependencies || {};
+    pkg.dependencies[name] = version;
+    const nextJson = JSON.stringify(pkg, null, 2) + '\n';
+    this.files.update((m) => ({ ...m, '/package.json': nextJson }));
+    if (this.activePath() === '/package.json') {
+      this.syncEditorDocument('/package.json');
+    }
+    this.persistWorkspace();
+    this.hasBootedIframe = false;
+    this.compileNow();
+  }
+
+  focusTerminalInput() {
+    this.termInputRef?.nativeElement?.focus();
+  }
+
+  onTerminalKeydown(ev: KeyboardEvent) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void this.runTerminalCommand();
+    } else if (ev.key === 'l' && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault();
+      this.consoleLogs.set([]);
+    } else if (ev.key === 'ArrowUp') {
+      if (this.terminalHistory.length === 0) return;
+      ev.preventDefault();
+      this.terminalHistIdx =
+        this.terminalHistIdx <= 0 ? this.terminalHistory.length - 1 : this.terminalHistIdx - 1;
+      this.terminalCmd.set(this.terminalHistory[this.terminalHistIdx] ?? '');
+    } else if (ev.key === 'ArrowDown') {
+      if (this.terminalHistory.length === 0) return;
+      ev.preventDefault();
+      if (this.terminalHistIdx >= this.terminalHistory.length - 1) {
+        this.terminalHistIdx = -1;
+        this.terminalCmd.set('');
+      } else {
+        this.terminalHistIdx += 1;
+        this.terminalCmd.set(this.terminalHistory[this.terminalHistIdx] ?? '');
+      }
+    }
+  }
+
+  async runTerminalCommand() {
+    const cmd = this.terminalCmd().trim();
+    this.terminalCmd.set('');
+    if (!cmd) return;
+
+    this.terminalHistory.push(cmd);
+    if (this.terminalHistory.length > 50) this.terminalHistory.shift();
+    this.terminalHistIdx = -1;
+
+    this.appendTermLog('info', `${this.terminalCwd()} $ ${cmd}`);
+
+    if (!this.wasmMod?.exec_shell) {
+      this.appendTermLog('error', 'WASM shell not ready yet.');
+      return;
+    }
+
+    const raw = this.wasmMod.exec_shell(
+      JSON.stringify(this.files()),
+      JSON.stringify(this.folders()),
+      this.terminalCwd(),
+      cmd,
+    );
+    const res = JSON.parse(raw);
+    if (typeof res.cwd === 'string') this.terminalCwd.set(res.cwd);
+    if (res.stdout) {
+      for (const line of String(res.stdout).split('\n')) {
+        if (line !== '') this.appendTermLog('log', line);
+      }
+    }
+    if (res.stderr) {
+      for (const line of String(res.stderr).split('\n')) {
+        if (line !== '') this.appendTermLog('error', line);
+      }
+    }
+    if (res.fsChanged && res.files) {
+      this.files.set(res.files);
+      if (Array.isArray(res.folders)) this.folders.set(res.folders);
+      const validTabs = this.openTabs().filter((t) => t in res.files);
+      const allKeys = Object.keys(res.files);
+      const nextTabs = validTabs.length > 0 ? validTabs : allKeys.slice(0, 1);
+      this.openTabs.set(nextTabs);
+      if (!(this.activePath() in res.files) && nextTabs[0]) {
+        this.activePath.set(nextTabs[0]);
+      }
+      this.syncEditorDocument(this.activePath());
+      this.persistWorkspace();
+      this.compileNow();
+    }
+
+    if (res.action === 'clear') {
+      this.consoleLogs.set([]);
+    } else if (res.action === 'ngrs_build' || res.action === 'ngrs_serve') {
+      this.hasBootedIframe = false;
+      this.compileNow();
+    } else if (res.action === 'npm_install' && res.actionArg) {
+      await this.installPackageSpec(res.actionArg);
+    } else if (res.action === 'npm_uninstall' && res.actionArg) {
+      this.removePackage(res.actionArg);
+      this.appendTermLog('log', `- removed ${res.actionArg}`);
     }
   }
 

@@ -5,6 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod pkg;
+pub mod shell;
+pub mod vfs;
+
 use ngrs_ngtsc::core::{
     DEFAULT_ANGULAR_CORE_DTS, NgCompiler, NgCompilerHost, NgCompilerOptions,
 };
@@ -790,6 +794,48 @@ pub fn compile_workspace(input_json: &str) -> String {
     .unwrap_or_default()
 }
 
+/// Unpack a raw `.tgz` npm tarball into an in-memory map (`/node_modules/<pkg>/...`).
+#[wasm_bindgen]
+pub fn unpack_npm_tgz(pkg_name: &str, tgz_bytes: &[u8]) -> String {
+    match pkg::unpack_npm_tgz(pkg_name, tgz_bytes) {
+        Ok(res) => serde_json::to_string(&res).unwrap_or_default(),
+        Err(err) => serde_json::json!({ "error": err }).to_string(),
+    }
+}
+
+/// Execute a sandbox shell command against the workspace VFS (`files` + `folders`).
+#[wasm_bindgen]
+pub fn exec_shell(files_json: &str, folders_json: &str, cwd: &str, command: &str) -> String {
+    let files_map: BTreeMap<String, String> =
+        serde_json::from_str(files_json).unwrap_or_default();
+    let folders: Vec<String> = serde_json::from_str(folders_json).unwrap_or_default();
+    let mut mem_vfs = vfs::MemoryVfs::from_map(files_map);
+    for dir in folders {
+        use vfs::VfsBackend;
+        mem_vfs.mkdir_p(&dir);
+    }
+
+    let exec = shell::exec_shell_command(&mut mem_vfs, cwd, command);
+    let out_dirs: Vec<String> = mem_vfs
+        .dirs
+        .into_iter()
+        .filter(|d| d != "/")
+        .collect();
+
+    serde_json::json!({
+        "stdout": exec.stdout,
+        "stderr": exec.stderr,
+        "exitCode": exec.exit_code,
+        "cwd": exec.cwd,
+        "fsChanged": exec.fs_changed,
+        "action": exec.action,
+        "actionArg": exec.action_arg,
+        "files": if exec.fs_changed { Some(mem_vfs.files) } else { None },
+        "folders": if exec.fs_changed { Some(out_dirs) } else { None },
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::compile_workspace;
@@ -909,5 +955,80 @@ export class DemoSvc {
         assert_eq!(parsed["diagnostics"].as_array().unwrap().len(), 0, "diags: {parsed:#?}");
         let css = parsed["styles"]["/src/app/app.component.scss"].as_str().unwrap();
         assert!(css.contains("#ff7a18"), "expected compiled token color in: {css}");
+    }
+
+    #[test]
+    fn unpacks_npm_tgz_tarball_in_rust() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        use tar::{Builder, Header};
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut ar = Builder::new(&mut gz);
+            let pkg_json = br#"{"name":"demo-pkg","version":"1.2.3","module":"./esm/index.mjs"}"#;
+            let mut hdr1 = Header::new_gnu();
+            hdr1.set_size(pkg_json.len() as u64);
+            hdr1.set_mode(0o644);
+            hdr1.set_cksum();
+            ar.append_data(&mut hdr1, "package/package.json", &pkg_json[..]).unwrap();
+
+            let index_mjs = b"export const answer = 42;\n";
+            let mut hdr2 = Header::new_gnu();
+            hdr2.set_size(index_mjs.len() as u64);
+            hdr2.set_mode(0o644);
+            hdr2.set_cksum();
+            ar.append_data(&mut hdr2, "package/esm/index.mjs", &index_mjs[..]).unwrap();
+            ar.finish().unwrap();
+        }
+        gz.flush().unwrap();
+        let tgz_bytes = gz.finish().unwrap();
+
+        let raw = super::unpack_npm_tgz("demo-pkg", &tgz_bytes);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["name"], "demo-pkg");
+        assert_eq!(parsed["version"], "1.2.3");
+        assert_eq!(parsed["mainEntry"], "/node_modules/demo-pkg/esm/index.mjs");
+        assert_eq!(parsed["files"]["/node_modules/demo-pkg/esm/index.mjs"], "export const answer = 42;\n");
+    }
+
+    #[test]
+    fn executes_sandbox_shell_commands() {
+        let files = serde_json::json!({
+            "/package.json": "{\"dependencies\":{\"@angular/core\":\"21.2.26\"}}",
+            "/src/main.ts": "console.log('hi');"
+        });
+        let folders = serde_json::json!(["/src"]);
+
+        let mk = serde_json::from_str::<serde_json::Value>(&super::exec_shell(
+            &files.to_string(),
+            &folders.to_string(),
+            "/",
+            "mkdir /src/utils",
+        ))
+        .unwrap();
+        assert_eq!(mk["exitCode"], 0);
+        assert_eq!(mk["fsChanged"], true);
+        assert!(mk["folders"].as_array().unwrap().iter().any(|d| d == "/src/utils"));
+
+        let ls = serde_json::from_str::<serde_json::Value>(&super::exec_shell(
+            &files.to_string(),
+            &folders.to_string(),
+            "/src",
+            "ls",
+        ))
+        .unwrap();
+        assert!(ls["stdout"].as_str().unwrap().contains("main.ts"));
+
+        let npm_i = serde_json::from_str::<serde_json::Value>(&super::exec_shell(
+            &files.to_string(),
+            &folders.to_string(),
+            "/",
+            "npm install dayjs",
+        ))
+        .unwrap();
+        assert_eq!(npm_i["action"], "npm_install");
+        assert_eq!(npm_i["actionArg"], "dayjs");
     }
 }
