@@ -4062,7 +4062,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       const publishedHtml = this.buildPreviewHtmlDoc({
         importMapEntries: { ...externalVendor, ...snap.importMapEntries },
         vfsJsMap: { ...snap.linkedInline, ...snap.rewrittenVfs },
-        rewrittenHmr: {},
+        rewrittenHmr: snap.rewrittenHmr,
         vfsAssets: snap.vfsAssets,
         globalCss: snap.globalCss,
       });
