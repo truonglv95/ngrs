@@ -186,24 +186,33 @@ export async function onRequest(context: PagesContext<Env>): Promise<Response> {
     '';
   if (!token) return json({ error: 'Missing edit token.' }, 401);
 
-  const existingObj = await bucket.get(`workspaces/${id}.json`);
-  if (!existingObj) return json({ error: 'Workspace not found.' }, 404);
-  const existing = await existingObj.json<WorkspaceRecord>();
+  const [existingObj, previewMetaObj] = await Promise.all([
+    bucket.get(`workspaces/${id}.json`),
+    bucket.get(`previews/${id}.meta.json`),
+  ]);
+  const existing = existingObj ? await existingObj.json<WorkspaceRecord>() : null;
+  const previewMeta = !existing && previewMetaObj ? await previewMetaObj.json<{ editHash?: string; createdAt?: string }>() : null;
+  const ownerHash = existing?.editHash || previewMeta?.editHash;
+  if (!ownerHash) return json({ error: 'Workspace not found.' }, 404);
+
   const providedHash = await sha256Hex(token);
-  if (providedHash !== existing.editHash) {
+  if (providedHash !== ownerHash) {
     return json({ error: 'Invalid edit token for this workspace. Fork to save your own copy.' }, 403);
   }
 
-  if (existing.contentHash && existing.contentHash === contentHash) {
+  if (existing?.contentHash && existing.contentHash === contentHash) {
     return json({ id, updatedAt: existing.updatedAt, unchanged: true }, 200);
   }
 
   const updated: WorkspaceRecord = {
-    ...existing,
-    title: typeof body.title === 'string' ? body.title.slice(0, 80) : existing.title,
-    presetId: typeof body.presetId === 'string' ? body.presetId : existing.presetId,
+    id,
+    title: typeof body.title === 'string' ? body.title.slice(0, 80) : existing?.title || 'ngrs Playground',
+    presetId: typeof body.presetId === 'string' ? body.presetId : existing?.presetId || 'sandbox-angular',
+    forkedFrom: existing?.forkedFrom ?? (typeof body.forkedFrom === 'string' ? body.forkedFrom : null),
     files: validated.files,
     contentHash,
+    editHash: ownerHash,
+    createdAt: existing?.createdAt || previewMeta?.createdAt || now,
     updatedAt: now,
   };
   await bucket.put(`workspaces/${id}.json`, JSON.stringify(updated), {

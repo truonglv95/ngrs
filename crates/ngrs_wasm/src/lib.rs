@@ -342,6 +342,7 @@ pub fn link_angular_js(file_name: &str, code: &str) -> String {
     }
     let opts = LinkerPluginOptions {
         source_mapping: Some(false),
+        linker_jit_mode: Some(true),
         ..LinkerPluginOptions::default()
     };
     match link_file(file_name, code, &opts) {

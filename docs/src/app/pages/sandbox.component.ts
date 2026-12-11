@@ -1931,161 +1931,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         if (code) vendorJson[spec] = code;
       }),
     );
-    const externalUrls: Record<string, string> = {};
-    try {
-      const pkg = JSON.parse(this.files()['/package.json'] || '{}');
-      const deps: Record<string, string> = { ...(pkg.dependencies ?? {}) };
-      const externals =
-        'external=@angular/core,@angular/common,@angular/common/http,@angular/forms,@angular/router,@angular/platform-browser,@angular/cdk,@angular/material,rxjs,tslib';
-      const toEsmUrl = (spec: string) => {
-        const m = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
-        if (!m) return null;
-        const root = m[1];
-        const sub = m[2] ? `/${m[2]}` : '';
-        const ver = (deps[root] || '').replace(/^[\^~>=<\s]+/, '');
-        return `https://esm.sh/${root}${ver ? '@' + ver : ''}${sub}?${externals}`;
-      };
-
-      const queue: string[] = [];
-      const visited = new Set<string>();
-      for (const pkgName of Object.keys(deps)) {
-        if (!(pkgName in vendorMap) && !visited.has(pkgName)) {
-          visited.add(pkgName);
-          queue.push(pkgName);
-        }
-      }
-      for (const [p, content] of Object.entries(this.files())) {
-        if (!p.endsWith('.ts') && !p.endsWith('.mts') && !p.endsWith('.js')) continue;
-        const re = /(?:from\s+|import\s*\(\s*)['"]([^'"./][^'"]*)['"]/g;
-        let match: RegExpExecArray | null;
-        while ((match = re.exec(content)) !== null) {
-          const spec = match[1];
-          if (!(spec in vendorMap) && !visited.has(spec)) {
-            visited.add(spec);
-            queue.push(spec);
-          }
-        }
-      }
-
-      const nm = this.nodeModulesFiles();
-      const resolveNmVfsJs = (spec: string): string | null => {
-        if (spec.startsWith('__ngrs_nm__/')) {
-          const p = '/' + spec.slice('__ngrs_nm__/'.length);
-          return p in nm ? p : null;
-        }
-        const m = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
-        if (!m) return null;
-        const root = m[1];
-        const sub = m[2] ? `./${m[2]}` : '.';
-        const pkgRaw = nm[`/node_modules/${root}/package.json`];
-        if (!pkgRaw) return null;
-        try {
-          const pj = JSON.parse(pkgRaw);
-          let rel: string | undefined;
-          const exp = pj?.exports?.[sub];
-          if (typeof exp === 'string') rel = exp;
-          else if (exp && typeof exp === 'object') {
-            rel = exp.default || exp.import || exp.module || exp.esm2022;
-            if (rel && typeof rel === 'object') rel = (rel as any).default || (rel as any).import;
-          }
-          if (!rel && sub === '.') {
-            rel = pj?.fesm2022 || pj?.module || pj?.esm2022 || (pj?.type === 'module' ? pj?.main : undefined);
-          }
-          if (typeof rel === 'string') {
-            const full = `/node_modules/${root}/${rel.replace(/^\.\//, '')}`;
-            if (full in nm) return full;
-          }
-        } catch {}
-        return null;
-      };
-
-      const enqueueCodeDeps = (code: string) => {
-        const depRe = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"./][^'"]*)['"]/g;
-        let dm: RegExpExecArray | null;
-        while ((dm = depRe.exec(code)) !== null) {
-          const dep = dm[1];
-          if (dep.includes('$') || dep.includes(' ') || dep.includes('*')) continue;
-          if (!(dep in vendorMap) && !visited.has(dep)) {
-            visited.add(dep);
-            queue.push(dep);
-          }
-        }
-      };
-
-      const resolveAndLinkSpec = async (spec: string) => {
-        const localVfs = resolveNmVfsJs(spec);
-        if (localVfs) {
-          let code = nm[localVfs];
-          if (code && !/\brequire\s*\(|\bmodule\.exports\b/.test(code)) {
-            if (this.wasmMod?.link_angular_js) {
-              const linkRes = JSON.parse(this.wasmMod.link_angular_js(localVfs, code));
-              if (linkRes?.linked && typeof linkRes.code === 'string') code = linkRes.code;
-            }
-            const fixed = code.replace(
-              /(from\s+|import\s*\(\s*|import\s+)(['"])(\.[^'"]+)\2/g,
-              (_m, pfx, q, rel) => {
-                const targetVfs = this.resolveVirtualModulePath(localVfs, rel);
-                const subSpec = `__ngrs_nm__${targetVfs}`;
-                if (!visited.has(subSpec)) {
-                  visited.add(subSpec);
-                  queue.push(subSpec);
-                }
-                return `${pfx}${q}${subSpec}${q}`;
-              },
-            );
-            vendorJson[spec] = fixed;
-            enqueueCodeDeps(fixed);
-            return;
-          }
-        }
-
-        const esmUrl = toEsmUrl(spec);
-        if (!esmUrl) return;
-        const cached = this.linkedPkgCache.get(esmUrl);
-        if (cached !== undefined) {
-          if (cached.startsWith('http')) externalUrls[spec] = cached;
-          else {
-            vendorJson[spec] = cached;
-            enqueueCodeDeps(cached);
-          }
-          return;
-        }
-        try {
-          const resp = await fetch(esmUrl);
-          if (!resp.ok) {
-            externalUrls[spec] = esmUrl;
-            return;
-          }
-          const finalUrl = resp.url || esmUrl;
-          let code = await resp.text();
-          const wrapperMatch = code.match(/export\s+\*\s+from\s+["'](\/[^"']+)["']/);
-          if (wrapperMatch && code.length < 400) {
-            const innerResp = await fetch(new URL(wrapperMatch[1], finalUrl).href);
-            if (innerResp.ok) code = await innerResp.text();
-          }
-          if (this.wasmMod?.link_angular_js) {
-            const linkRes = JSON.parse(this.wasmMod.link_angular_js(`${spec}.mjs`, code));
-            if (linkRes?.linked && typeof linkRes.code === 'string') {
-              const esmOrigin = new URL(finalUrl).origin;
-              const fixedCode = linkRes.code.replace(/(from\s+['"])(\/[^'"]+['"])/g, `$1${esmOrigin}$2`);
-              this.linkedPkgCache.set(esmUrl, fixedCode);
-              vendorJson[spec] = fixedCode;
-              enqueueCodeDeps(fixedCode);
-              return;
-            }
-          }
-          this.linkedPkgCache.set(esmUrl, finalUrl);
-          externalUrls[spec] = finalUrl;
-        } catch {
-          externalUrls[spec] = esmUrl;
-        }
-      };
-
-      while (queue.length > 0) {
-        const batch = queue.splice(0, 6);
-        await Promise.all(batch.map((s) => resolveAndLinkSpec(s)));
-      }
-    } catch {}
+    const { linkedInline, externalUrls } = await this.collectLinkedExternalModules(vendorMap);
+    Object.assign(vendorJson, linkedInline);
     const safeVendorJson = JSON.stringify(vendorJson).replace(/<\/script>/gi, '<\\/script>');
     const safeExternalJson = JSON.stringify(externalUrls).replace(/<\/script>/gi, '<\\/script>');
     const safeHmrJson = JSON.stringify(rewrittenHmr).replace(/<\/script>/gi, '<\\/script>');
@@ -2421,6 +2268,168 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     }, 0);
   }
 
+  private async collectLinkedExternalModules(
+    knownVendorMap: Record<string, string>,
+  ): Promise<{ linkedInline: Record<string, string>; externalUrls: Record<string, string> }> {
+    const linkedInline: Record<string, string> = {};
+    const externalUrls: Record<string, string> = {};
+    try {
+      const pkg = JSON.parse(this.files()['/package.json'] || '{}');
+      const deps: Record<string, string> = { ...(pkg.dependencies ?? {}) };
+      const externals =
+        'external=@angular/core,@angular/common,@angular/common/http,@angular/forms,@angular/router,@angular/platform-browser,@angular/cdk,@angular/material,rxjs,tslib';
+      const toEsmUrl = (spec: string) => {
+        const m = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
+        if (!m) return null;
+        const root = m[1];
+        const sub = m[2] ? `/${m[2]}` : '';
+        const ver = (deps[root] || '').replace(/^[\^~>=<\s]+/, '');
+        return `https://esm.sh/${root}${ver ? '@' + ver : ''}${sub}?${externals}`;
+      };
+
+      const queue: string[] = [];
+      const visited = new Set<string>();
+      for (const pkgName of Object.keys(deps)) {
+        if (!(pkgName in knownVendorMap) && !visited.has(pkgName)) {
+          visited.add(pkgName);
+          queue.push(pkgName);
+        }
+      }
+      for (const [p, content] of Object.entries(this.files())) {
+        if (!p.endsWith('.ts') && !p.endsWith('.mts') && !p.endsWith('.js')) continue;
+        const re = /(?:from\s+|import\s*\(\s*)['"]([^'"./][^'"]*)['"]/g;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(content)) !== null) {
+          const spec = match[1];
+          if (!(spec in knownVendorMap) && !visited.has(spec)) {
+            visited.add(spec);
+            queue.push(spec);
+          }
+        }
+      }
+
+      const nm = this.nodeModulesFiles();
+      const resolveNmVfsJs = (spec: string): string | null => {
+        if (spec.startsWith('__ngrs_nm__/')) {
+          const p = '/' + spec.slice('__ngrs_nm__/'.length);
+          return p in nm ? p : null;
+        }
+        const m = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
+        if (!m) return null;
+        const root = m[1];
+        const sub = m[2] ? `./${m[2]}` : '.';
+        const pkgRaw = nm[`/node_modules/${root}/package.json`];
+        if (!pkgRaw) return null;
+        try {
+          const pj = JSON.parse(pkgRaw);
+          let rel: string | undefined;
+          const exp = pj?.exports?.[sub];
+          if (typeof exp === 'string') rel = exp;
+          else if (exp && typeof exp === 'object') {
+            rel = exp.default || exp.import || exp.module || exp.esm2022;
+            if (rel && typeof rel === 'object') rel = (rel as any).default || (rel as any).import;
+          }
+          if (!rel && sub === '.') {
+            rel = pj?.fesm2022 || pj?.module || pj?.esm2022 || (pj?.type === 'module' ? pj?.main : undefined);
+          }
+          if (typeof rel === 'string') {
+            const full = `/node_modules/${root}/${rel.replace(/^\.\//, '')}`;
+            if (full in nm) return full;
+          }
+        } catch {}
+        return null;
+      };
+
+      const enqueueCodeDeps = (code: string) => {
+        const depRe = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"./][^'"]*)['"]/g;
+        let dm: RegExpExecArray | null;
+        while ((dm = depRe.exec(code)) !== null) {
+          const dep = dm[1];
+          if (dep.includes('$') || dep.includes(' ') || dep.includes('*')) continue;
+          if (!(dep in knownVendorMap) && !visited.has(dep)) {
+            visited.add(dep);
+            queue.push(dep);
+          }
+        }
+      };
+
+      const resolveAndLinkSpec = async (spec: string) => {
+        const localVfs = resolveNmVfsJs(spec);
+        if (localVfs) {
+          let code = nm[localVfs];
+          if (code && !/\brequire\s*\(|\bmodule\.exports\b/.test(code)) {
+            if (this.wasmMod?.link_angular_js) {
+              const linkRes = JSON.parse(this.wasmMod.link_angular_js(localVfs, code));
+              if (linkRes?.linked && typeof linkRes.code === 'string') code = linkRes.code;
+            }
+            const fixed = code.replace(
+              /(from\s+|import\s*\(\s*|import\s+)(['"])(\.[^'"]+)\2/g,
+              (_m, pfx, q, rel) => {
+                const targetVfs = this.resolveVirtualModulePath(localVfs, rel);
+                const subSpec = `__ngrs_nm__${targetVfs}`;
+                if (!visited.has(subSpec)) {
+                  visited.add(subSpec);
+                  queue.push(subSpec);
+                }
+                return `${pfx}${q}${subSpec}${q}`;
+              },
+            );
+            linkedInline[spec] = fixed;
+            enqueueCodeDeps(fixed);
+            return;
+          }
+        }
+
+        const esmUrl = toEsmUrl(spec);
+        if (!esmUrl) return;
+        const cached = this.linkedPkgCache.get(esmUrl);
+        if (cached !== undefined) {
+          if (cached.startsWith('http')) externalUrls[spec] = cached;
+          else {
+            linkedInline[spec] = cached;
+            enqueueCodeDeps(cached);
+          }
+          return;
+        }
+        try {
+          const resp = await fetch(esmUrl);
+          if (!resp.ok) {
+            externalUrls[spec] = esmUrl;
+            return;
+          }
+          const finalUrl = resp.url || esmUrl;
+          let code = await resp.text();
+          const wrapperMatch = code.match(/export\s+\*\s+from\s+["'](\/[^"']+)["']/);
+          if (wrapperMatch && code.length < 400) {
+            const innerResp = await fetch(new URL(wrapperMatch[1], finalUrl).href);
+            if (innerResp.ok) code = await innerResp.text();
+          }
+          if (this.wasmMod?.link_angular_js) {
+            const linkRes = JSON.parse(this.wasmMod.link_angular_js(`${spec}.mjs`, code));
+            if (linkRes?.linked && typeof linkRes.code === 'string') {
+              const esmOrigin = new URL(finalUrl).origin;
+              const fixedCode = linkRes.code.replace(/(from\s+['"])(\/[^'"]+['"])/g, `$1${esmOrigin}$2`);
+              this.linkedPkgCache.set(esmUrl, fixedCode);
+              linkedInline[spec] = fixedCode;
+              enqueueCodeDeps(fixedCode);
+              return;
+            }
+          }
+          this.linkedPkgCache.set(esmUrl, finalUrl);
+          externalUrls[spec] = finalUrl;
+        } catch {
+          externalUrls[spec] = esmUrl;
+        }
+      };
+
+      while (queue.length > 0) {
+        const batch = queue.splice(0, 6);
+        await Promise.all(batch.map((s) => resolveAndLinkSpec(s)));
+      }
+    } catch {}
+    return { linkedInline, externalUrls };
+  }
+
   private async runNgAdd(pkgs: string[]) {
     if (pkgs.length === 0) {
       this.appendLog('warn', 'Usage: ng add <package> (e.g. ng add @angular/material)');
@@ -2439,15 +2448,29 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       const { name } = this.npmSvc.parsePackageSpec(spec);
       if (name === '@angular/material') {
         const htmlPath = '/src/index.html';
-        const html = this.files()[htmlPath] || '';
+        let html = this.files()[htmlPath] || '';
+        const iconTag =
+          '<link rel="stylesheet" href="https://fonts.googleapis.com/icon?family=Material+Icons" />';
         const themeTag =
           '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@angular/material/prebuilt-themes/azure-blue.css" />';
+        let changed = false;
+        if (html && !html.includes('Material+Icons')) {
+          html = html.includes('</head>') ? html.replace('</head>', `  ${iconTag}\n</head>`) : `${iconTag}\n${html}`;
+          changed = true;
+        }
         if (html && !html.includes('prebuilt-themes')) {
-          const updated = html.includes('</head>')
-            ? html.replace('</head>', `  ${themeTag}\n</head>`)
-            : `${themeTag}\n${html}`;
-          this.files.update((m) => ({ ...m, [htmlPath]: updated }));
-          this.appendLog('ok', `✔ Added @angular/material azure-blue theme to ${htmlPath}`);
+          html = html.includes('</head>') ? html.replace('</head>', `  ${themeTag}\n</head>`) : `${themeTag}\n${html}`;
+          changed = true;
+        }
+        if (changed) {
+          this.files.update((m) => ({ ...m, [htmlPath]: html }));
+          const htmlModel = this.monacoModels.get(htmlPath);
+          if (htmlModel && htmlModel.getValue() !== html) {
+            this.isApplyingDoc = true;
+            htmlModel.setValue(html);
+            this.isApplyingDoc = false;
+          }
+          this.appendLog('ok', `✔ Added Material Icons & azure-blue theme to ${htmlPath}`);
         }
       }
     }
@@ -2502,14 +2525,21 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.savingCloud.set(true);
     this.cloudStatus.set('');
     try {
-      const res = await this.cloudSvc.saveToCloud(this.files(), this.cloudId());
+      const targetId = this.cloudId() || this.publishedId();
+      const hadCloudId = Boolean(this.cloudId());
+      const res = await this.cloudSvc.saveToCloud(this.files(), targetId);
       if (res.fallbackShare) {
         this.shareWorkspace();
       } else if (res.id) {
+        if (this.publishedId() && this.publishedId() !== res.id) {
+          this.publishedId.set(null);
+          this.publishedUrl.set(null);
+        }
         this.cloudId.set(res.id);
         this.canEditCloud.set(true);
         this.dirtyFiles.set(new Set());
-        if (!res.updated) {
+        await this.persistDraft();
+        if (!res.updated || !hadCloudId) {
           const shareUrl = `${window.location.origin}${window.location.pathname}?id=${res.id}`;
           window.history.replaceState(null, '', `${window.location.pathname}?id=${res.id}`);
           navigator.clipboard?.writeText(shareUrl).catch(() => {});
@@ -2531,8 +2561,11 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       const res = await this.cloudSvc.forkInCloud(this.files(), this.cloudId());
       if (res.id) {
         this.cloudId.set(res.id);
+        this.publishedId.set(null);
+        this.publishedUrl.set(null);
         this.canEditCloud.set(true);
         this.dirtyFiles.set(new Set());
+        await this.persistDraft();
         const shareUrl = `${window.location.origin}${window.location.pathname}?id=${res.id}`;
         window.history.replaceState(null, '', `${window.location.pathname}?id=${res.id}`);
         navigator.clipboard?.writeText(shareUrl).catch(() => {});
@@ -2548,6 +2581,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.publishingPreview.set(true);
     this.cloudStatus.set('');
     try {
+      if (this.hydratePromise) await this.hydratePromise.catch(() => {});
       const raw = this.wasmMod.compile_workspace(JSON.stringify({ hmr: false, files: this.files() }));
       const parsed = JSON.parse(raw);
       const diags: Array<{ category: string; message: string }> = parsed.diagnostics ?? [];
@@ -2581,38 +2615,24 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         'rxjs/operators': `${cdnBase}/vendor/angular/rxjs-operators.mjs`,
         tslib: `${cdnBase}/vendor/angular/tslib.mjs`,
       };
-      try {
-        const pkg = JSON.parse(this.files()['/package.json'] || '{}');
-        const deps: Record<string, string> = { ...(pkg.dependencies ?? {}) };
-        const externals =
-          'external=@angular/core,@angular/common,@angular/common/http,@angular/forms,@angular/router,@angular/platform-browser,rxjs,tslib';
-        for (const [p, content] of Object.entries(this.files())) {
-          if (!p.endsWith('.ts') && !p.endsWith('.mts') && !p.endsWith('.js')) continue;
-          const re = /(?:from\s+|import\s*\(\s*)['"]([^'"./][^'"]*)['"]/g;
-          let m: RegExpExecArray | null;
-          while ((m = re.exec(content)) !== null) {
-            const spec = m[1];
-            if (!(spec in baseImports)) {
-              const sm = spec.match(/^(@[^/]+\/[^/]+|[^/]+)(?:\/(.*))?$/);
-              if (sm) {
-                const ver = (deps[sm[1]] || '').replace(/^[\^~>=<\s]+/, '');
-                baseImports[spec] = `https://esm.sh/${sm[1]}${ver ? '@' + ver : ''}${sm[2] ? '/' + sm[2] : ''}?${externals}`;
-              }
-            }
-          }
-        }
-      } catch {}
+      const { linkedInline, externalUrls } = await this.collectLinkedExternalModules(baseImports);
+      Object.assign(vfsModules, linkedInline);
+      Object.assign(baseImports, externalUrls);
 
       const userHtml = this.files()['/src/index.html'] || '<app-root></app-root>';
+      const headMatch = userHtml.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+      const headTags = (headMatch?.[1] || '').match(/<(?:link|style|meta)\b[^>]*>(?:[\s\S]*?<\/style>)?/gi)?.join('\n  ') || '';
       const bodyMatch = userHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
       const bodyHtml = bodyMatch ? bodyMatch[1] : '<app-root></app-root>';
+      const initialTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
       const safeModules = JSON.stringify(vfsModules).replace(/<\/script>/gi, '<\\/script>');
       const safeImports = JSON.stringify(baseImports).replace(/<\/script>/gi, '<\\/script>');
       const publishedHtml = `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="${initialTheme}">
 <head>
   <meta charset="utf-8" />
   <title>ngrs Published App</title>
+  ${headTags}
   <style>${cssText}</style>
   <script>
     (function () {
@@ -2636,7 +2656,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 </body>
 </html>`;
 
-      const res = await this.cloudSvc.publishHtml(publishedHtml, this.publishedId() || this.cloudId());
+      const res = await this.cloudSvc.publishHtml(publishedHtml, this.cloudId() || this.publishedId());
       if (res.id && res.previewUrl) {
         this.publishedId.set(res.id);
         this.publishedUrl.set(res.previewUrl);
