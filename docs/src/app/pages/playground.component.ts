@@ -2428,6 +2428,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.cloudId() && this.canEditCloud()) {
       void this.saveToCloud();
     } else {
+      this.savedBaselineFiles.set({ ...this.files() });
       this.setTransientCloudStatus('Saved locally');
     }
   }
