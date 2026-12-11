@@ -32,7 +32,11 @@
 /dockrs-sw.js
   Cache-Control: no-store
   Service-Worker-Allowed: /
+  Cross-Origin-Embedder-Policy: credentialless
+  Cross-Origin-Resource-Policy: same-origin
 
 /vendor/dockrs/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
   Cross-Origin-Resource-Policy: same-origin
   Cache-Control: public, max-age=300, must-revalidate

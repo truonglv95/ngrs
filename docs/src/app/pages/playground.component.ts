@@ -740,7 +740,20 @@ export class AppComponent {}
                   [style.padding-left.px]="10 + node.depth * 12"
                   (click)="toggleDir(node.path)"
                 >
-                  <span class="dir-chevron">{{ isDirCollapsed(node.path) ? '▸' : '▾' }}</span>
+                  <svg class="dir-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    @if (isDirCollapsed(node.path)) {
+                      <polyline points="9 18 15 12 9 6"/>
+                    } @else {
+                      <polyline points="6 9 12 15 18 9"/>
+                    }
+                  </svg>
+                  <svg class="dir-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    @if (isDirCollapsed(node.path)) {
+                      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+                    } @else {
+                      <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>
+                    }
+                  </svg>
                   <span class="dir-name">{{ node.name }}</span>
                   <button
                     type="button"
@@ -748,7 +761,7 @@ export class AppComponent {}
                     title="New subfolder"
                     (click)="startNewFolderInDir(node.path, $event)"
                   >
-                    📁
+                    <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
                   </button>
                   <button
                     type="button"
@@ -756,7 +769,7 @@ export class AppComponent {}
                     title="Upload into folder"
                     (click)="triggerUpload(node.path, $event)"
                   >
-                    ⬆
+                    <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
                   </button>
                   <button
                     type="button"
@@ -764,7 +777,7 @@ export class AppComponent {}
                     title="New file in folder"
                     (click)="startNewFileInDir(node.path, $event)"
                   >
-                    +
+                    <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
                   </button>
                 </div>
               } @else if (renamingPath() === node.path) {
@@ -786,7 +799,25 @@ export class AppComponent {}
                   (click)="openFile(node.path)"
                   (dblclick)="startRename(node.path, $event)"
                 >
-                  <span class="file-badge" [attr.data-ext]="fileExt(node.path)">{{ fileBadge(node.path) }}</span>
+                  <span class="file-ico" [attr.data-ext]="fileExt(node.path)">
+                    @switch (fileExt(node.path)) {
+                      @case ('html') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                      }
+                      @case ('scss') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                      }
+                      @case ('css') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                      }
+                      @case ('json') {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg>
+                      }
+                      @default {
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      }
+                    }
+                  </span>
                   <span class="file-name">{{ node.name }}</span>
                   @if (isFileDirty(node.path)) {
                     <span class="dirty-dot" title="Modified (not saved to R2)"></span>
@@ -801,7 +832,7 @@ export class AppComponent {}
                       title="Rename file"
                       (click)="startRename(node.path, $event)"
                     >
-                      ✎
+                      <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
                     </button>
                     <button
                       type="button"
@@ -809,7 +840,7 @@ export class AppComponent {}
                       title="Delete file"
                       (click)="deleteFile(node.path, $event)"
                     >
-                      ×
+                      <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
                     </button>
                   }
                 </div>
@@ -856,7 +887,25 @@ export class AppComponent {}
                 [class.active]="activePath() === tab"
                 (click)="openFile(tab)"
               >
-                <span class="file-badge" [attr.data-ext]="fileExt(tab)">{{ fileBadge(tab) }}</span>
+                <span class="file-ico" [attr.data-ext]="fileExt(tab)">
+                  @switch (fileExt(tab)) {
+                    @case ('html') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                    }
+                    @case ('scss') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                    }
+                    @case ('css') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                    }
+                    @case ('json') {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg>
+                    }
+                    @default {
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                    }
+                  }
+                </span>
                 <span>{{ baseName(tab) }}</span>
                 @if (isReadOnlyTab(tab)) {
                   <span class="ro-pill" title="Read-only module definition">RO</span>
@@ -994,7 +1043,9 @@ export class AppComponent {}
               }
             }
             <div class="terminal-prompt">
-              <span class="term-cwd">~/ngrs{{ terminalCwd() === '/' ? '' : terminalCwd() }} $</span>
+              <span class="term-arrow">➜</span>
+              <span class="term-cwd">~/ngrs{{ terminalCwd() === '/' ? '' : terminalCwd() }}</span>
+              <span class="term-caret">&gt;</span>
               <input
                 #termInput
                 type="text"
@@ -1488,9 +1539,21 @@ export class AppComponent {}
       color: var(--pg-text);
     }
     .dir-chevron {
-      width: 10px;
-      font-size: 0.7rem;
-      display: inline-block;
+      width: 12px;
+      height: 12px;
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+    .dir-ico {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      color: #eab308;
+    }
+    .ico-xs {
+      width: 12px;
+      height: 12px;
+      display: block;
     }
     .dir-name {
       flex: 1;
@@ -1526,28 +1589,22 @@ export class AppComponent {}
       color: var(--pg-active-text);
       font-weight: 600;
     }
-    .file-badge {
+    .file-ico {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 18px;
-      height: 15px;
-      padding: 0 3px;
-      border-radius: 4px;
-      font-size: 0.62rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
+      width: 14px;
+      height: 14px;
       flex-shrink: 0;
-      background: rgba(148, 163, 184, 0.18);
       color: #94a3b8;
-      font-family: ui-monospace, monospace;
     }
-    .file-badge[data-ext='ts'], .file-badge[data-ext='mts'] { background: rgba(59, 130, 246, 0.18); color: #3b82f6; }
-    .file-badge[data-ext='html'] { background: rgba(249, 115, 22, 0.18); color: #f97316; }
-    .file-badge[data-ext='scss'], .file-badge[data-ext='sass'], .file-badge[data-ext='css'] { background: rgba(236, 72, 153, 0.18); color: #ec4899; }
-    .file-badge[data-ext='json'] { background: rgba(234, 179, 8, 0.18); color: #eab308; }
-    .file-badge[data-ext='woff2'], .file-badge[data-ext='woff'], .file-badge[data-ext='ttf'], .file-badge[data-ext='png'], .file-badge[data-ext='jpg'], .file-badge[data-ext='svg'] {
-      background: rgba(168, 85, 247, 0.18);
+    .file-ico svg { width: 14px; height: 14px; display: block; }
+    .file-ico[data-ext='ts'], .file-ico[data-ext='mts'] { color: #38bdf8; }
+    .file-ico[data-ext='js'], .file-ico[data-ext='mjs'] { color: #eab308; }
+    .file-ico[data-ext='html'] { color: #fb923c; }
+    .file-ico[data-ext='scss'], .file-ico[data-ext='sass'], .file-ico[data-ext='css'] { color: #f472b6; }
+    .file-ico[data-ext='json'] { color: #a3e635; }
+    .file-ico[data-ext='woff2'], .file-ico[data-ext='woff'], .file-ico[data-ext='ttf'], .file-ico[data-ext='png'], .file-ico[data-ext='jpg'], .file-ico[data-ext='svg'] {
       color: #a855f7;
     }
     .file-name {
@@ -1795,10 +1852,18 @@ export class AppComponent {}
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 0.78rem;
     }
+    .term-arrow {
+      color: #22c55e;
+      font-weight: 800;
+    }
     .term-cwd {
-      color: var(--accent);
+      color: #38bdf8;
       font-weight: 700;
       white-space: nowrap;
+    }
+    .term-caret {
+      color: var(--accent);
+      font-weight: 800;
     }
     .term-input {
       flex: 1;

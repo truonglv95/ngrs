@@ -1,4 +1,5 @@
 
+// dockrs-sw v2
 const PREVIEW_PREFIX = '/__dockrs_preview__/';
 const clientPortMap = new Map();
 let hostClientId = null;
@@ -74,7 +75,8 @@ const WS_SHIM_SCRIPT = `<script>
 (function() {
   if (window.__dockrs_ws_installed) return;
   window.__dockrs_ws_installed = true;
-  const PREVIEW_PREFIX = '/__dockrs_preview__/';
+  // dockrs-sw v2
+const PREVIEW_PREFIX = '/__dockrs_preview__/';
   const NativeWS = window.WebSocket;
   const sockets = new Map();
   let seq = 1;
@@ -188,16 +190,15 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith((async () => {
-    let hostClient = hostClientId ? await self.clients.get(hostClientId) : null;
-    if (!hostClient) {
+    // Check availability of hostClient/windows before queueing pendingRequests
+    if (!hostClientId) {
       const allWindows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      hostClient = allWindows.find((c) => !c.url.includes(PREVIEW_PREFIX)) || allWindows[0] || null;
-    }
-    if (!hostClient) {
-      return new Response('Dockrs Virtual Network initializing... Please refresh preview.', {
-        status: 503,
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-      });
+      if (allWindows.length === 0) {
+        return new Response('Dockrs Virtual Network initializing... Please refresh preview.', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
     }
 
     const requestId = 'sw-' + (reqSeq++);
@@ -230,7 +231,8 @@ self.addEventListener('fetch', (event) => {
       }, 15000);
     });
 
-    hostClient.postMessage({
+    let hostClient = hostClientId ? await self.clients.get(hostClientId) : null;
+    const swReqPayload = {
       type: 'sw-http-req',
       request: {
         requestId,
@@ -240,7 +242,27 @@ self.addEventListener('fetch', (event) => {
         headers,
         body,
       },
-    });
+    };
+    if (hostClient) {
+      hostClient.postMessage(swReqPayload);
+    } else {
+      const allWindows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const sandboxClients = allWindows.filter((c) => c.url.includes('/sandbox'));
+      const targets =
+        sandboxClients.length > 0
+          ? sandboxClients
+          : allWindows.filter((c) => !c.url.includes(PREVIEW_PREFIX));
+      if (targets.length === 0) {
+        pendingRequests.delete(requestId);
+        return new Response('Dockrs Virtual Network initializing... Please refresh preview.', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
+      for (const target of targets) {
+        target.postMessage(swReqPayload);
+      }
+    }
 
     const vres = await vresPromise;
     const resHeaders = new Headers();
