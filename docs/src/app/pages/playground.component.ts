@@ -858,6 +858,9 @@ export class AppComponent {}
               >
                 <span class="file-badge" [attr.data-ext]="fileExt(tab)">{{ fileBadge(tab) }}</span>
                 <span>{{ baseName(tab) }}</span>
+                @if (isReadOnlyTab(tab)) {
+                  <span class="ro-pill" title="Read-only module definition">RO</span>
+                }
                 @if (isFileDirty(tab)) {
                   <span class="dirty-dot" title="Modified (not saved to R2)"></span>
                 }
@@ -867,7 +870,12 @@ export class AppComponent {}
               </div>
             }
           </div>
-          <div class="breadcrumb">{{ activePath() }}</div>
+          <div class="breadcrumb">
+            {{ activePath() }}
+            @if (isReadOnlyTab(activePath())) {
+              <span class="ro-pill">read-only</span>
+            }
+          </div>
 
           <div class="editor-host">
             <div #monacoHost class="cm-container"></div>
@@ -1747,6 +1755,15 @@ export class AppComponent {}
       background: var(--accent);
       flex-shrink: 0;
     }
+    .ro-pill {
+      font-size: 0.62rem;
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      color: var(--pg-muted);
+      text-transform: uppercase;
+    }
     .terminal-title {
       display: flex;
       align-items: center;
@@ -2514,7 +2531,53 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         this.monacoApi.KeyMod.Shift | this.monacoApi.KeyMod.Alt | this.monacoApi.KeyCode.KeyF,
         () => this.formatActiveFile(),
       );
+      this.monacoEditor.addAction({
+        id: 'ngrs.goToDefinition',
+        label: 'Go to Definition (Open Module)',
+        keybindings: [this.monacoApi.KeyCode.F12],
+        contextMenuGroupId: 'navigation',
+        contextMenuOrder: 1,
+        run: () => void this.goToDefinitionAtCursor(),
+      });
     }
+
+    this.monacoEditor.onMouseDown((ev: any) => {
+      if ((ev?.event?.metaKey || ev?.event?.ctrlKey) && ev?.target?.position) {
+        this.monacoEditor.setPosition(ev.target.position);
+        void this.goToDefinitionAtCursor();
+      }
+    });
+  }
+
+  async goToDefinitionAtCursor() {
+    if (!this.monacoApi || !this.monacoEditor) return;
+    const model = this.monacoEditor.getModel();
+    const pos = this.monacoEditor.getPosition();
+    if (!model || !pos) return;
+    try {
+      const getWorker = await this.monacoApi.languages?.typescript?.getTypeScriptWorker?.();
+      if (!getWorker) return;
+      const client = await getWorker(model.uri);
+      const offset = model.getOffsetAt(pos);
+      const defs = await client.getDefinitionAtPosition(model.uri.toString(), offset);
+      const def = Array.isArray(defs) ? defs[0] : null;
+      if (!def?.fileName) return;
+
+      const raw = String(def.fileName).replace(/^file:\/\//, '');
+      const targetPath = raw.startsWith('/') ? raw : `/${raw}`;
+      if (!(targetPath in this.files()) && this.getVirtualReadOnlyContent(targetPath) === undefined) {
+        return;
+      }
+
+      this.openFile(targetPath);
+      const targetModel = this.getOrCreateModel(targetPath);
+      const targetPos = targetModel?.getPositionAt?.(def.textSpan?.start ?? 0) ?? { lineNumber: 1, column: 1 };
+      setTimeout(() => {
+        this.monacoEditor?.revealLineInCenter?.(targetPos.lineNumber);
+        this.monacoEditor?.setPosition?.(targetPos);
+        this.monacoEditor?.focus?.();
+      }, 0);
+    } catch {}
   }
 
   isFileDirty(path: string): boolean {
@@ -2791,6 +2854,44 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       this.monacoDisposables.push(sub);
     }
     this.monacoDisposables.push(htmlSub);
+
+    if (typeof m.editor?.registerEditorOpener === 'function') {
+      const openerSub = m.editor.registerEditorOpener({
+        openCodeEditor: (_source: any, resource: any, selectionOrPosition: any) => {
+          const rawPath = resource?.path || '';
+          const normPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+          if (!(normPath in this.files()) && this.getVirtualReadOnlyContent(normPath) === undefined) {
+            return false;
+          }
+          this.openFile(normPath);
+          if (this.monacoEditor && selectionOrPosition) {
+            const line = selectionOrPosition.startLineNumber ?? selectionOrPosition.lineNumber ?? 1;
+            const col = selectionOrPosition.startColumn ?? selectionOrPosition.column ?? 1;
+            setTimeout(() => {
+              this.monacoEditor?.revealLineInCenter?.(line);
+              this.monacoEditor?.setPosition?.({ lineNumber: line, column: col });
+              this.monacoEditor?.focus?.();
+            }, 0);
+          }
+          return true;
+        },
+      });
+      this.monacoDisposables.push(openerSub);
+    }
+  }
+
+  private getVirtualReadOnlyContent(path: string): string | undefined {
+    const noSlash = path.replace(/^\/+/, '');
+    return (
+      this.builtinDtsCache?.[path] ??
+      this.builtinDtsCache?.[noSlash] ??
+      this.unpackedNodeModules.get(path) ??
+      this.unpackedNodeModules.get(`/${noSlash}`)
+    );
+  }
+
+  isReadOnlyTab(path: string): boolean {
+    return !(path in this.files()) && this.getVirtualReadOnlyContent(path) !== undefined;
   }
 
   private languageForPath(path: string): string {
@@ -2805,7 +2906,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   private getOrCreateModel(path: string) {
     if (!this.monacoApi) return null;
     const existing = this.monacoModels.get(path);
-    const content = this.files()[path] ?? '';
+    const content = this.files()[path] ?? this.getVirtualReadOnlyContent(path) ?? '';
     const lang = this.languageForPath(path);
     if (existing) {
       if (existing.getValue() !== content) {
@@ -2834,6 +2935,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     if (model && this.monacoEditor.getModel() !== model) {
       this.monacoEditor.setModel(model);
     }
+    this.monacoEditor.updateOptions({ readOnly: this.isReadOnlyTab(path) });
     this.syncEditorDiagnostics();
   }
 
@@ -2938,7 +3040,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   openFile(path: string) {
-    if (!(path in this.files())) return;
+    if (!(path in this.files()) && this.getVirtualReadOnlyContent(path) === undefined) return;
     if (!this.openTabs().includes(path)) {
       this.openTabs.update((tabs) => [...tabs, path]);
     }
