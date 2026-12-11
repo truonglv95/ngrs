@@ -4102,6 +4102,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         }
         this.publishedId.set(data.id);
         this.publishedUrl.set(data.previewUrl);
+        this.persistWorkspace();
         this.publishModalOpen.set(true);
         this.copyPublishedUrl();
         this.setTransientCloudStatus(`Published p-${data.id}.ngrs.dev`);
@@ -4134,6 +4135,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       void this.idbDel('draft');
       this.cloudId.set(null);
       this.canEditCloud.set(false);
+      this.publishedId.set(null);
+      this.publishedUrl.set(null);
       if (window.location.hash.startsWith('#vfs=') || window.location.search.includes('id=')) {
         window.history.replaceState(null, '', window.location.pathname);
       }
@@ -4143,7 +4146,12 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private persistWorkspace() {
     if (!isPlatformBrowser(this.platformId)) return;
-    const payload = { presetId: this.presetId(), files: this.files() };
+    const payload = {
+      presetId: this.presetId(),
+      files: this.files(),
+      publishedId: this.publishedId(),
+      publishedUrl: this.publishedUrl(),
+    };
     void this.idbSet('draft', payload);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -4259,7 +4267,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     } catch {}
   }
 
-  private applyRestoredWorkspace(saved: { presetId?: string; files?: Record<string, string> } | null) {
+  private applyRestoredWorkspace(
+    saved: { presetId?: string; files?: Record<string, string>; publishedId?: string | null; publishedUrl?: string | null } | null,
+  ) {
     if (!saved?.files || typeof saved.files !== 'object' || Object.keys(saved.files).length === 0) {
       return;
     }
@@ -4269,6 +4279,8 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!merged['/angular.json']) merged['/angular.json'] = DEFAULT_ANGULAR_JSON;
     if (!merged['/src/index.html']) merged['/src/index.html'] = DEFAULT_INDEX_HTML;
     if (saved.presetId) this.presetId.set(saved.presetId);
+    if (saved.publishedId) this.publishedId.set(saved.publishedId);
+    if (saved.publishedUrl) this.publishedUrl.set(saved.publishedUrl);
     this.files.set(merged);
     const first = merged['/src/app/app.component.ts']
       ? '/src/app/app.component.ts'
