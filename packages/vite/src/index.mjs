@@ -1744,14 +1744,6 @@ export function angularCompilerPlugin(options = {}) {
       }
       const normStylePath = toPosixPath(absStylePath);
 
-      // Clear previous partial reverse-edges for this component stylesheet
-      const prevPartials = componentStyleToPartials.get(normStylePath);
-      if (prevPartials) {
-        for (const p of prevPartials) {
-          partialToComponentStyles.get(p)?.delete(normStylePath);
-        }
-      }
-
       const { css, loadedFiles, warnings: styleWarnings } = await compileSassResource(
         absStylePath,
         includePaths,
@@ -1762,6 +1754,15 @@ export function angularCompilerPlugin(options = {}) {
         jsFallbackSassWarnings.set(normStylePath, styleWarnings);
       } else {
         jsFallbackSassWarnings.delete(normStylePath);
+      }
+
+      // Clear previous partial reverse-edges only after compilation succeeds so a transient
+      // syntax/truncate error in a partial never severs the dependency link.
+      const prevPartials = componentStyleToPartials.get(normStylePath);
+      if (prevPartials) {
+        for (const p of prevPartials) {
+          partialToComponentStyles.get(p)?.delete(normStylePath);
+        }
       }
 
       const nextPartials = new Set();
@@ -2810,6 +2811,12 @@ export function angularCompilerPlugin(options = {}) {
           const resourceRebuildStart = performance.now();
           if (affectedStylePaths.size > 0) {
             try {
+              // Guard against Linux inotify firing mid-write right after O_TRUNC (0-byte file)
+              try {
+                if (fs.statSync(cleanFile).size === 0) {
+                  await new Promise((r) => setTimeout(r, 25));
+                }
+              } catch {}
               const overrides = await preprocessComponentStyles([...affectedStylePaths]);
               if (overrides.length > 0) {
                 compiler.setResourceOverrides(overrides);
