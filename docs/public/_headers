@@ -30,13 +30,15 @@
   Cross-Origin-Embedder-Policy: credentialless
 
 /dockrs-sw.js
+  ! Cache-Control
   Cache-Control: no-store
   Service-Worker-Allowed: /
   Cross-Origin-Embedder-Policy: credentialless
   Cross-Origin-Resource-Policy: same-origin
 
 /vendor/dockrs/*
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: credentialless
   Cross-Origin-Resource-Policy: same-origin
-  Cache-Control: public, max-age=300, must-revalidate

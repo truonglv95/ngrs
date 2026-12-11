@@ -983,12 +983,14 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   readonly creatingFolder = signal(false);
   readonly newFolderDraft = signal('/src/shared');
   readonly folders = signal<string[]>(['/src/app']);
-  readonly collapsedDirs = signal<Set<string>>(new Set(['/node_modules']));
+  readonly collapsedDirs = signal<Set<string>>(new Set());
+  readonly expandedNmDirs = signal<Set<string>>(new Set());
   readonly nodeModulesFiles = signal<Record<string, string>>({});
   readonly renamingPath = signal<string | null>(null);
   readonly renameDraft = signal('');
   readonly treeNodes = computed<Array<{ path: string; name: string; depth: number; isDir: boolean }>>(() => {
     const collapsed = this.collapsedDirs();
+    const expandedNm = this.expandedNmDirs();
     const allSources = { ...this.nodeModulesFiles(), ...this.files() };
     const dirSet = new Set<string>(this.folders());
     for (const p of Object.keys(allSources)) {
@@ -1009,7 +1011,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       );
       for (const d of childDirs) {
         out.push({ path: d, name: d.slice(prefix.length), depth, isDir: true });
-        if (!collapsed.has(d)) visit(d, depth + 1);
+        const isNm = d === '/node_modules' || d.startsWith('/node_modules/');
+        const isOpen = isNm ? expandedNm.has(d) : !collapsed.has(d);
+        if (isOpen) visit(d, depth + 1);
       }
       const childFiles = allFiles.filter(
         (f) => f.startsWith(prefix) && !f.slice(prefix.length).includes('/'),
@@ -1106,7 +1110,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
     try {
       await navigator.serviceWorker?.getRegistration?.('/')?.then((r) => r?.update()).catch(() => {});
-      const sdkUrl = (globalThis.location?.origin ?? '') + '/vendor/dockrs/sdk.js';
+      const sdkUrl = (globalThis.location?.origin ?? '') + '/vendor/dockrs/sdk.js?v=2';
       const mod = await import(/* @vite-ignore */ sdkUrl);
       const container = await mod.DockrsContainer.boot({
         workdirName: 'ngrs-angular',
@@ -1706,10 +1710,22 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   isDirCollapsed(dir: string): boolean {
+    if (dir === '/node_modules' || dir.startsWith('/node_modules/')) {
+      return !this.expandedNmDirs().has(dir);
+    }
     return this.collapsedDirs().has(dir);
   }
 
   toggleDir(dir: string) {
+    if (dir === '/node_modules' || dir.startsWith('/node_modules/')) {
+      this.expandedNmDirs.update((prev) => {
+        const next = new Set(prev);
+        if (next.has(dir)) next.delete(dir);
+        else next.add(dir);
+        return next;
+      });
+      return;
+    }
     this.collapsedDirs.update((prev) => {
       const next = new Set(prev);
       if (next.has(dir)) next.delete(dir);
