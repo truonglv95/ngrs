@@ -20,3 +20,19 @@
 /vendor/*
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=300, must-revalidate
+
+/sandbox
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+
+/sandbox/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+
+/dockrs-sw.js
+  Cache-Control: no-store
+  Service-Worker-Allowed: /
+
+/vendor/dockrs/*
+  Cross-Origin-Resource-Policy: same-origin
+  Cache-Control: public, max-age=300, must-revalidate
