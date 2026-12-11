@@ -2,6 +2,7 @@ import {
   AfterViewInit,
   Component,
   ElementRef,
+  HostListener,
   OnDestroy,
   OnInit,
   PLATFORM_ID,
@@ -2422,6 +2423,14 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     return cur !== undefined && cur !== base;
   }
 
+  @HostListener('window:keydown', ['$event'])
+  onWindowKeydown(ev: KeyboardEvent) {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      this.handleSaveShortcut();
+    }
+  }
+
   private handleSaveShortcut() {
     this.persistWorkspace();
     this.compileNow();
@@ -2868,7 +2877,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.files.update((map) => ({ ...map, [path]: val }));
     this.persistWorkspace();
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
-    this.debounceTimer = setTimeout(() => this.compileNow(), 320);
+    this.debounceTimer = setTimeout(() => this.syncMonacoWorkspaceLibs(), 400);
   }
 
   formatActiveHtml() {
