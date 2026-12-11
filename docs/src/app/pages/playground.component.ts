@@ -2169,7 +2169,13 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       if (this.activePath() === '/package.json') {
         this.syncEditorDocument('/package.json');
       }
+      for (const k of [...this.unpackedNodeModules.keys()]) {
+        if (k.startsWith(`/node_modules/${name}/`)) {
+          this.unpackedNodeModules.delete(k);
+        }
+      }
       this.persistWorkspace();
+      this.syncMonacoWorkspaceLibs();
       this.hasBootedIframe = false;
       this.compileNow();
     } catch {}
@@ -2423,8 +2429,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.monacoApi = monaco;
 
     monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions({
-      noSemanticValidation: true,
-      noSyntaxValidation: true,
+      noSemanticValidation: false,
+      noSyntaxValidation: false,
+      diagnosticCodesToIgnore: [2300, 2687, 2717, 2403],
     });
 
     monaco.editor.defineTheme('ngrs-dark', {
@@ -2636,12 +2643,26 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private builtinDtsCache: Record<string, string> | null = null;
   private monacoDisposables: Array<{ dispose?: () => void }> = [];
+  private installedImportSpecifiers: string[] = [];
 
   private syncMonacoBuiltinDts() {
     if (!this.monacoApi) return;
     if (!this.builtinDtsCache && this.wasmMod?.get_builtin_angular_dts) {
       try {
         this.builtinDtsCache = JSON.parse(this.wasmMod.get_builtin_angular_dts());
+        const coreDts = this.builtinDtsCache?.['/node_modules/@angular/core/index.d.ts'];
+        if (coreDts && !coreDts.includes('function inject(')) {
+          this.builtinDtsCache!['/node_modules/@angular/core/index.d.ts'] =
+            coreDts +
+            '\nexport interface Signal<T> { (): T; }\n' +
+            'export interface WritableSignal<T> extends Signal<T> { set(v: T): void; update(fn: (v: T) => T): void; }\n' +
+            'export declare function inject<T = any>(token: any, options?: any): T;\n' +
+            'export declare function signal<T>(initialValue: T): WritableSignal<T>;\n' +
+            'export declare function computed<T>(computation: () => T): Signal<T>;\n' +
+            'export declare function effect(effectFn: () => void): any;\n' +
+            'export declare function input<T = any>(initialValue?: T): any;\n' +
+            'export declare function output<T = any>(): any;\n';
+        }
         this.monacoDtsLoaded = true;
       } catch {}
     }
@@ -2671,14 +2692,64 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
         } catch {}
       }
 
+      const resolvedPaths: Record<string, string[]> = { ...paths };
+      const specSet = new Set<string>(Object.keys(this.getPkgDependencies()));
+      if (this.builtinDtsCache) {
+        for (const dtsPath of Object.keys(this.builtinDtsCache)) {
+          const m = dtsPath.match(/^\/node_modules\/(@[^/]+\/[^/]+|[^/]+)(?:\/(.+?))?\/index\.d\.ts$/);
+          if (m) specSet.add(m[2] ? `${m[1]}/${m[2]}` : m[1]);
+        }
+      }
+
+      // Map package.json "exports" for unpacked packages (e.g. @angular/material/button -> types)
+      for (const [vfsPath, content] of this.unpackedNodeModules.entries()) {
+        if (!vfsPath.endsWith('/package.json')) continue;
+        const pkgMatch = vfsPath.match(/^\/node_modules\/(@[^/]+\/[^/]+|[^/]+)\/package\.json$/);
+        if (!pkgMatch) continue;
+        const pkgName = pkgMatch[1];
+        try {
+          const pkgJson = JSON.parse(content);
+          const exps = pkgJson?.exports;
+          if (exps && typeof exps === 'object') {
+            for (const [subKey, val] of Object.entries<any>(exps)) {
+              if (subKey.includes('*') || subKey.endsWith('.json') || subKey.endsWith('.css')) continue;
+              const importSpec = subKey === '.' ? pkgName : `${pkgName}/${subKey.replace(/^\.\//, '')}`;
+              specSet.add(importSpec);
+              const typesTarget =
+                typeof val === 'object' && val
+                  ? val.types || val.typings || val.default?.types
+                  : undefined;
+              if (typeof typesTarget === 'string') {
+                const relDts = typesTarget.replace(/^\.\//, '');
+                const fullDts = `/node_modules/${pkgName}/${relDts}`;
+                if (this.unpackedNodeModules.has(fullDts)) {
+                  resolvedPaths[importSpec] = [fullDts.replace(/^\/+/, '')];
+                }
+              } else {
+                const subClean = subKey.replace(/^\.\//, '');
+                const candidateDts =
+                  subKey === '.'
+                    ? `/node_modules/${pkgName}/index.d.ts`
+                    : `/node_modules/${pkgName}/${subClean}/index.d.ts`;
+                if (this.unpackedNodeModules.has(candidateDts)) {
+                  resolvedPaths[importSpec] = [candidateDts.replace(/^\/+/, '')];
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+      this.installedImportSpecifiers = [...specSet].sort();
+
       tsDefaults.setCompilerOptions({
         target: this.monacoApi.languages.typescript.ScriptTarget.ES2022,
         module: this.monacoApi.languages.typescript.ModuleKind.ESNext,
         moduleResolution: this.monacoApi.languages.typescript.ModuleResolutionKind.NodeJs,
         experimentalDecorators: true,
         allowNonTsExtensions: true,
+        skipLibCheck: true,
         baseUrl,
-        paths,
+        paths: resolvedPaths,
       });
 
       const libs: Array<{ content: string; filePath: string }> = [];
@@ -2854,6 +2925,72 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
       this.monacoDisposables.push(sub);
     }
     this.monacoDisposables.push(htmlSub);
+
+    const tsImportSub = m.languages.registerCompletionItemProvider('typescript', {
+      triggerCharacters: ["'", '"', '/'],
+      provideCompletionItems: (model: any, position: any) => {
+        const linePrefix = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
+        const mImport = linePrefix.match(/(?:from\s+|import\s*\(\s*|import\s+)(['"])([^'"]*)$/);
+        if (!mImport) return { suggestions: [] };
+
+        const typed = mImport[2];
+        const startCol = position.column - typed.length;
+        const range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: startCol,
+          endColumn: position.column,
+        };
+
+        const lastSlash = typed.lastIndexOf('/');
+        const filterPrefixLen = lastSlash >= 0 ? lastSlash + 1 : 0;
+        const makeImportItem = (spec: string, kind: any, detail: string) => {
+          if (typed && !spec.toLowerCase().includes(typed.toLowerCase())) return null;
+          const filterText =
+            lastSlash >= 0 && spec.startsWith(typed.slice(0, filterPrefixLen))
+              ? spec.slice(filterPrefixLen)
+              : spec;
+          return {
+            label: spec,
+            kind,
+            insertText: spec,
+            filterText,
+            detail,
+            range,
+          };
+        };
+
+        const suggestions: any[] = [];
+        for (const spec of this.installedImportSpecifiers) {
+          const item = makeImportItem(spec, Kind.Module, 'Installed package');
+          if (item) suggestions.push(item);
+        }
+
+        const aliases = this.parseTsconfigPathAliases();
+        const curDir = this.activePath().replace(/\/[^/]+$/, '');
+        for (const fPath of Object.keys(this.files())) {
+          if ((!fPath.endsWith('.ts') && !fPath.endsWith('.mts')) || fPath === this.activePath() || fPath.endsWith('.d.ts')) {
+            continue;
+          }
+          const noExt = fPath.replace(/\.(mts|ts)$/, '');
+          const rel = fPath.startsWith(`${curDir}/`)
+            ? './' + noExt.slice(curDir.length + 1)
+            : './' + noExt.replace(/^\/+/, '');
+          const relItem = makeImportItem(rel, Kind.File, fPath);
+          if (relItem) suggestions.push(relItem);
+          for (const a of aliases) {
+            if (noExt.startsWith(a.targetPrefix) && noExt.endsWith(a.targetSuffix)) {
+              const mid = noExt.slice(a.targetPrefix.length, noExt.length - a.targetSuffix.length);
+              const aliased = `${a.prefix}${mid}${a.suffix}`;
+              const aliasItem = makeImportItem(aliased, Kind.Module, fPath);
+              if (aliasItem) suggestions.push(aliasItem);
+            }
+          }
+        }
+        return { suggestions };
+      },
+    });
+    this.monacoDisposables.push(tsImportSub);
 
     if (typeof m.editor?.registerEditorOpener === 'function') {
       const openerSub = m.editor.registerEditorOpener({

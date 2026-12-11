@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use tar::Archive;
 
-const MAX_UNPACKED_TOTAL_BYTES: usize = 6 * 1024 * 1024; // 6 MiB safety cap per tarball
-const MAX_SINGLE_FILE_BYTES: usize = 1024 * 1024; // 1 MiB per text file
+const MAX_UNPACKED_TOTAL_BYTES: usize = 24 * 1024 * 1024; // 24 MiB safety cap per tarball
+const MAX_SINGLE_FILE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB per text file
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,8 +90,9 @@ pub fn unpack_npm_tgz(pkg_name: &str, tgz_bytes: &[u8]) -> Result<UnpackedPackag
         if rel.is_empty() || !is_kept_package_file(&rel) {
             continue;
         }
-        if total_bytes + size > MAX_UNPACKED_TOTAL_BYTES {
-            break;
+        let is_meta_or_dts = rel == "package.json" || rel.ends_with(".d.ts");
+        if !is_meta_or_dts && total_bytes + size > MAX_UNPACKED_TOTAL_BYTES {
+            continue;
         }
 
         let mut buf = Vec::with_capacity(size);
