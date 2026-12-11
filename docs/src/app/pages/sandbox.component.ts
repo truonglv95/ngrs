@@ -249,11 +249,36 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       <div #ideBody class="ide-body" [style.grid-template-columns]="ideGridColumns()">
         <aside class="explorer" [class.mobile-active]="mobilePane() === 'files'">
           <div class="explorer-head">
-            <span>CONTAINER VFS</span>
-            <button type="button" class="icon-btn" title="New file" (click)="creatingFile.update(v => !v)">
-              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6M9 15h6"/></svg>
-            </button>
+            <span>EXPLORER</span>
+            <div class="explorer-head-btns">
+              <button type="button" class="icon-btn" title="Collapse/Expand all folders" (click)="toggleCollapseAll()">
+                @if (collapsedDirs().size > 0) {
+                  <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8M12 8v8"/></svg>
+                } @else {
+                  <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8"/></svg>
+                }
+              </button>
+              <button type="button" class="icon-btn" title="New folder" (click)="creatingFolder.update(v => !v)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+              </button>
+              <button type="button" class="icon-btn" title="New file" (click)="creatingFile.update(v => !v)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6M9 15h6"/></svg>
+              </button>
+            </div>
           </div>
+          @if (creatingFolder()) {
+            <div class="new-file-box">
+              <input
+                type="text"
+                [value]="newFolderDraft()"
+                (input)="newFolderDraft.set($any($event.target).value)"
+                (keyup.enter)="confirmNewFolder()"
+                (keyup.escape)="creatingFolder.set(false)"
+                placeholder="/src/shared"
+              />
+              <button type="button" (click)="confirmNewFolder()">Dir</button>
+            </div>
+          }
           @if (creatingFile()) {
             <div class="new-file-box">
               <input
@@ -268,15 +293,49 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
             </div>
           }
           <div class="tree-list">
-            @for (p of filePaths(); track p) {
-              <div
-                class="tree-file"
-                [class.active]="activePath() === p"
-                (click)="openFile(p)"
-              >
-                <span class="file-badge" [attr.data-ext]="fileExt(p)">{{ fileBadge(p) }}</span>
-                <span class="file-name">{{ p.slice(1) }}</span>
-              </div>
+            @for (node of treeNodes(); track node.path + ':' + node.isDir) {
+              @if (node.isDir) {
+                <div
+                  class="tree-dir"
+                  [style.padding-left.px]="10 + node.depth * 12"
+                  (click)="toggleDir(node.path)"
+                >
+                  <span class="dir-chevron">{{ isDirCollapsed(node.path) ? '▸' : '▾' }}</span>
+                  <span class="dir-name">{{ node.name }}</span>
+                  <button
+                    type="button"
+                    class="dir-add"
+                    title="New file in folder"
+                    (click)="startNewFileInDir(node.path, $event)"
+                  >+</button>
+                </div>
+              } @else if (renamingPath() === node.path) {
+                <div class="new-file-box" [style.padding-left.px]="10 + node.depth * 12">
+                  <input
+                    type="text"
+                    [value]="renameDraft()"
+                    (input)="renameDraft.set($any($event.target).value)"
+                    (keyup.enter)="confirmRename()"
+                    (keyup.escape)="renamingPath.set(null)"
+                  />
+                  <button type="button" (click)="confirmRename()">OK</button>
+                </div>
+              } @else {
+                <div
+                  class="tree-file"
+                  [class.active]="activePath() === node.path"
+                  [style.padding-left.px]="12 + node.depth * 12"
+                  (click)="openFile(node.path)"
+                  (dblclick)="startRename(node.path, $event)"
+                >
+                  <span class="file-badge" [attr.data-ext]="fileExt(node.path)">{{ fileBadge(node.path) }}</span>
+                  <span class="file-name">{{ node.name }}</span>
+                  @if (node.path !== '/src/main.ts' && node.path !== '/package.json') {
+                    <button type="button" class="file-act" title="Rename" (click)="startRename(node.path, $event)">✎</button>
+                    <button type="button" class="file-del" title="Delete" (click)="deleteFile(node.path, $event)">×</button>
+                  }
+                </div>
+              }
             }
           </div>
         </aside>
@@ -367,21 +426,21 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
                 <div class="console-line" [attr.data-level]="c.level">{{ c.text }}</div>
               }
             }
-          </div>
-          <div class="terminal-prompt">
-            <span class="term-arrow">➜</span>
-            <span class="term-cwd">ngrs-angular</span>
-            <input
-              #termInput
-              type="text"
-              class="term-input"
-              spellcheck="false"
-              autocomplete="off"
-              [value]="cmdInput()"
-              (input)="cmdInput.set($any($event.target).value)"
-              (keydown)="onTermKeydown($event)"
-              placeholder="ngrs build, ngrs serve, npm install dayjs, ls -la..."
-            />
+            <div class="terminal-prompt">
+              <span class="term-arrow">➜</span>
+              <span class="term-cwd">ngrs-angular</span>
+              <input
+                #termInput
+                type="text"
+                class="term-input"
+                spellcheck="false"
+                autocomplete="off"
+                [value]="cmdInput()"
+                (input)="cmdInput.set($any($event.target).value)"
+                (keydown)="onTermKeydown($event)"
+                placeholder="ngrs build, ngrs serve, npm install dayjs, ls -la..."
+              />
+            </div>
           </div>
         }
       </section>
@@ -478,11 +537,13 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em;
       color: var(--pg-muted); background: var(--pg-soft); border-bottom: 1px solid var(--border);
     }
+    .explorer-head-btns { display: inline-flex; align-items: center; gap: 4px; }
     .icon-btn {
       width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
       border-radius: 6px; border: 1px solid var(--border); background: transparent;
       color: var(--pg-text); cursor: pointer;
     }
+    .icon-btn:hover { background: var(--pg-hover); color: var(--accent); }
     .new-file-box {
       display: flex; gap: 4px; padding: 6px 8px;
       border-bottom: 1px solid var(--border); background: var(--pg-subbar);
@@ -496,8 +557,22 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
       background: var(--accent); color: #111; font-size: 0.74rem; font-weight: 700; cursor: pointer;
     }
     .tree-list { flex: 1; overflow-y: auto; padding: 6px 0; }
+    .tree-dir {
+      display: flex; align-items: center; gap: 5px; padding: 4px 10px;
+      font-size: 0.8rem; color: var(--pg-muted); cursor: pointer; user-select: none;
+    }
+    .tree-dir:hover { background: var(--pg-hover); color: var(--pg-text); }
+    .dir-chevron { font-size: 0.7rem; width: 10px; text-align: center; }
+    .dir-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .dir-add, .file-act, .file-del {
+      border: none; background: transparent; color: var(--pg-muted);
+      cursor: pointer; font-size: 0.9rem; line-height: 1; padding: 0 3px; opacity: 0;
+    }
+    .tree-dir:hover .dir-add, .tree-file:hover .file-act, .tree-file:hover .file-del { opacity: 1; }
+    .dir-add:hover, .file-act:hover { color: var(--accent); }
+    .file-del:hover { color: #f87171; }
     .tree-file {
-      display: flex; align-items: center; gap: 7px; padding: 6px 12px;
+      display: flex; align-items: center; gap: 7px; padding: 5px 10px;
       font-size: 0.81rem; color: var(--pg-text); cursor: pointer; user-select: none;
     }
     .tree-file:hover { background: var(--pg-hover); }
@@ -584,8 +659,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
     .console-line[data-level='error'] { color: #f87171; }
     .console-line[data-level='info'] { color: #60a5fa; }
     .terminal-prompt {
-      display: flex; align-items: center; gap: 7px; padding: 7px 14px;
-      border-top: 1px solid var(--border); background: var(--pg-subbar);
+      display: flex; align-items: center; gap: 7px; padding: 4px 14px 8px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem;
     }
     .term-arrow { color: #22c55e; font-weight: 800; }
@@ -640,6 +714,45 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   readonly creatingFile = signal(false);
   readonly newFileDraft = signal('/src/app/widget.component.ts');
+  readonly creatingFolder = signal(false);
+  readonly newFolderDraft = signal('/src/shared');
+  readonly folders = signal<string[]>(['/src/app', '/public']);
+  readonly collapsedDirs = signal<Set<string>>(new Set());
+  readonly renamingPath = signal<string | null>(null);
+  readonly renameDraft = signal('');
+  readonly treeNodes = computed<Array<{ path: string; name: string; depth: number; isDir: boolean }>>(() => {
+    const collapsed = this.collapsedDirs();
+    const dirSet = new Set<string>(this.folders());
+    for (const p of Object.keys(this.files())) {
+      const segs = p.split('/').filter(Boolean);
+      let acc = '';
+      for (let i = 0; i < segs.length - 1; i++) {
+        acc += '/' + segs[i];
+        dirSet.add(acc);
+      }
+    }
+    const allDirs = [...dirSet].sort();
+    const allFiles = Object.keys(this.files()).sort();
+    const out: Array<{ path: string; name: string; depth: number; isDir: boolean }> = [];
+    const visit = (parentDir: string, depth: number) => {
+      const prefix = parentDir === '' ? '/' : `${parentDir}/`;
+      const childDirs = allDirs.filter(
+        (d) => d.startsWith(prefix) && !d.slice(prefix.length).includes('/'),
+      );
+      for (const d of childDirs) {
+        out.push({ path: d, name: d.slice(prefix.length), depth, isDir: true });
+        if (!collapsed.has(d)) visit(d, depth + 1);
+      }
+      const childFiles = allFiles.filter(
+        (f) => f.startsWith(prefix) && !f.slice(prefix.length).includes('/'),
+      );
+      for (const f of childFiles) {
+        out.push({ path: f, name: f.slice(prefix.length), depth, isDir: false });
+      }
+    };
+    visit('', 0);
+    return out;
+  });
   readonly termLogs = signal<SandboxTermEntry[]>([]);
   readonly termFilter = signal<'all' | 'error'>('all');
   readonly termErrCount = computed(() => this.termLogs().filter((l) => l.level === 'error').length);
@@ -883,6 +996,99 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.files.update((m) => ({ ...m, [raw]: '' }));
     this.creatingFile.set(false);
     this.openFile(raw);
+  }
+
+  confirmNewFolder() {
+    let raw = this.newFolderDraft().trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!raw) return;
+    if (!raw.startsWith('/')) raw = '/' + raw;
+    if (!this.folders().includes(raw)) {
+      this.folders.update((f) => [...f, raw]);
+    }
+    this.creatingFolder.set(false);
+  }
+
+  isDirCollapsed(dir: string): boolean {
+    return this.collapsedDirs().has(dir);
+  }
+
+  toggleDir(dir: string) {
+    this.collapsedDirs.update((prev) => {
+      const next = new Set(prev);
+      if (next.has(dir)) next.delete(dir);
+      else next.add(dir);
+      return next;
+    });
+  }
+
+  toggleCollapseAll() {
+    if (this.collapsedDirs().size > 0) {
+      this.collapsedDirs.set(new Set());
+      return;
+    }
+    const dirs = new Set<string>(this.folders());
+    for (const p of Object.keys(this.files())) {
+      const segs = p.split('/').filter(Boolean);
+      let acc = '';
+      for (let i = 0; i < segs.length - 1; i++) {
+        acc += '/' + segs[i];
+        dirs.add(acc);
+      }
+    }
+    this.collapsedDirs.set(dirs);
+  }
+
+  startNewFileInDir(dir: string, ev: Event) {
+    ev.stopPropagation();
+    this.collapsedDirs.update((prev) => {
+      const next = new Set(prev);
+      next.delete(dir);
+      return next;
+    });
+    this.newFileDraft.set(`${dir}/new-file.ts`);
+    this.creatingFile.set(true);
+  }
+
+  startRename(path: string, ev: Event) {
+    ev.stopPropagation();
+    this.renamingPath.set(path);
+    this.renameDraft.set(path);
+  }
+
+  confirmRename() {
+    const oldPath = this.renamingPath();
+    let nextPath = this.renameDraft().trim().replace(/\\/g, '/');
+    if (!oldPath || !nextPath) {
+      this.renamingPath.set(null);
+      return;
+    }
+    if (!nextPath.startsWith('/')) nextPath = '/' + nextPath;
+    if (nextPath !== oldPath && !(nextPath in this.files())) {
+      const content = this.files()[oldPath] ?? '';
+      this.files.update((m) => {
+        const copy = { ...m };
+        delete copy[oldPath];
+        copy[nextPath] = content;
+        return copy;
+      });
+      this.openTabs.update((tabs) => tabs.map((t) => (t === oldPath ? nextPath : t)));
+      if (this.activePath() === oldPath) this.openFile(nextPath);
+    }
+    this.renamingPath.set(null);
+  }
+
+  deleteFile(path: string, ev: Event) {
+    ev.stopPropagation();
+    this.files.update((m) => {
+      const copy = { ...m };
+      delete copy[path];
+      return copy;
+    });
+    this.openTabs.update((tabs) => tabs.filter((t) => t !== path));
+    if (this.activePath() === path) {
+      const next = this.openTabs()[0] || Object.keys(this.files())[0];
+      if (next) this.openFile(next);
+    }
   }
 
   setMobileCodePane() {

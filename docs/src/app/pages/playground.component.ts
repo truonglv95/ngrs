@@ -993,20 +993,20 @@ export class AppComponent {}
                 </div>
               }
             }
-          </div>
-          <div class="terminal-prompt">
-            <span class="term-cwd">~/ngrs{{ terminalCwd() === '/' ? '' : terminalCwd() }} $</span>
-            <input
-              #termInput
-              type="text"
-              class="term-input"
-              spellcheck="false"
-              autocomplete="off"
-              [value]="terminalCmd()"
-              (input)="terminalCmd.set($any($event.target).value)"
-              (keydown)="onTerminalKeydown($event)"
-              placeholder="help, ls, cat /package.json, npm install dayjs, ngrs build..."
-            />
+            <div class="terminal-prompt">
+              <span class="term-cwd">~/ngrs{{ terminalCwd() === '/' ? '' : terminalCwd() }} $</span>
+              <input
+                #termInput
+                type="text"
+                class="term-input"
+                spellcheck="false"
+                autocomplete="off"
+                [value]="terminalCmd()"
+                (input)="terminalCmd.set($any($event.target).value)"
+                (keydown)="onTerminalKeydown($event)"
+                placeholder="help, ls, cat /package.json, npm install dayjs, ngrs build..."
+              />
+            </div>
           </div>
         }
       </section>
@@ -1791,9 +1791,7 @@ export class AppComponent {}
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 12px;
-      border-top: 1px solid var(--border);
-      background: var(--pg-subbar);
+      padding: 4px 12px 8px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 0.78rem;
     }
