@@ -1004,12 +1004,12 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     }
 
     try {
-      await navigator.serviceWorker?.getRegistration?.('/')?.then((r) => r?.update()).catch(() => {});
-      const sdkUrl = (globalThis.location?.origin ?? '') + '/vendor/dockrs/sdk.js?v=2';
+      await this.ensureServiceWorkerBridge();
+      const sdkUrl = (globalThis.location?.origin ?? '') + '/vendor/dockrs/sdk.js?v=3';
       const mod = await import(/* @vite-ignore */ sdkUrl);
       const container = await mod.DockrsContainer.boot({
         workdirName: 'ngrs-angular',
-        serviceWorkerUrl: '/dockrs-sw.js?v=2',
+        serviceWorkerUrl: '/dockrs-sw.js?v=3',
       });
       this.container = container;
       await container.mount(toDockrsTree(this.files()));
@@ -1201,7 +1201,19 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       return;
     }
     const t0 = performance.now();
-    let targets = specs.map((s) => this.npmSvc.parsePackageSpec(s)).filter((p) => p.name);
+    let angularCoreVer = '';
+    try {
+      const pkg = JSON.parse(this.files()['/package.json'] || '{}');
+      angularCoreVer = String(pkg?.dependencies?.['@angular/core'] || '');
+    } catch {}
+    let targets = specs
+      .map((s) => this.npmSvc.parsePackageSpec(s))
+      .filter((p) => p.name)
+      .map((p) =>
+        !p.version && p.name.startsWith('@angular/') && angularCoreVer
+          ? { name: p.name, version: angularCoreVer }
+          : p,
+      );
     const updatePkgJson = targets.length > 0;
 
     if (targets.length === 0) {
@@ -1909,11 +1921,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
             if (!code.includes(' as Service')) {
               code = code.replace(/([A-Za-z0-9_$]+) as Injectable\b/, '$1 as Injectable,$1 as Service');
             }
-            if (!code.includes(' as ɵɵdefineService')) {
-              code = code.replace(
-                /([A-Za-z0-9_$]+) as ɵɵdefineInjectable\b/,
-                '$1 as ɵɵdefineInjectable,$1 as ɵɵdefineService',
-              );
+            if (!code.includes('ɵɵdefineService')) {
+              code +=
+                '\nexport function ɵɵdefineService(e){return{token:e.token,providedIn:e.autoProvided===!1?null:e.providedIn||"root",factory:e.factory,value:void 0};}\n';
             }
           }
           if (code) this.vendorCache.set(fileName, code);
@@ -2183,6 +2193,47 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     return true;
   }
 
+  private async ensureServiceWorkerBridge() {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const swUrl = '/dockrs-sw.js?v=3';
+    try {
+      let reg = await navigator.serviceWorker.getRegistration('/');
+      if (reg) {
+        const activeUrl = reg.active?.scriptURL || '';
+        if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        if (!activeUrl.endsWith(swUrl)) {
+          await reg.unregister();
+          reg = undefined;
+        }
+      }
+      if (!reg) {
+        reg = await navigator.serviceWorker.register(swUrl, { scope: '/' });
+      } else {
+        await reg.update().catch(() => {});
+      }
+      reg.active?.postMessage({ type: 'dockrs-sw-init' });
+      if (!navigator.serviceWorker.controller) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 450);
+          navigator.serviceWorker.addEventListener(
+            'controllerchange',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
+      // If still uncontrolled (e.g. Shift+Reload locked controller), re-register once automatically
+      if (!navigator.serviceWorker.controller && reg) {
+        await reg.unregister().catch(() => {});
+        const fresh = await navigator.serviceWorker.register(swUrl, { scope: '/' });
+        fresh.active?.postMessage({ type: 'dockrs-sw-init' });
+      }
+    } catch {}
+  }
+
   private claimServiceWorkerBridge() {
     navigator.serviceWorker?.controller?.postMessage({ type: 'dockrs-sw-init' });
     void navigator.serviceWorker?.ready?.then((reg) => {
@@ -2274,6 +2325,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       return;
     }
     if (raw === 'ngrs serve' || raw === 'npm start' || raw === 'npm run start') {
+      await this.ensureServiceWorkerBridge();
       this.claimServiceWorkerBridge();
       if (raw === 'npm start' || raw === 'npm run start') {
         this.appendLog('log', '> ngrs-angular-container@0.0.0 start\n> ngrs serve\n');

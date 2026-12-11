@@ -1,5 +1,5 @@
 
-// dockrs-sw v2
+// dockrs-sw v3
 const PREVIEW_PREFIX = '/__dockrs_preview__/';
 const clientPortMap = new Map();
 let hostClientId = null;
@@ -17,9 +17,23 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   const msg = event.data;
   if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
   if (msg.type === 'dockrs-sw-init') {
     if (event.source && event.source.id) {
       hostClientId = event.source.id;
+    }
+    if (self.clients && typeof self.clients.claim === 'function') {
+      event.waitUntil(
+        self.clients.claim().then(() => {
+          if (event.source && event.source.postMessage) {
+            event.source.postMessage({ type: 'dockrs-sw-ready' });
+          }
+        }),
+      );
+      return;
     }
     if (event.source && event.source.postMessage) {
       event.source.postMessage({ type: 'dockrs-sw-ready' });
