@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod lang_service;
 pub mod pkg;
 pub mod shell;
 pub mod vfs;
@@ -801,6 +802,44 @@ pub fn unpack_npm_tgz(pkg_name: &str, tgz_bytes: &[u8]) -> String {
         Ok(res) => serde_json::to_string(&res).unwrap_or_default(),
         Err(err) => serde_json::json!({ "error": err }).to_string(),
     }
+}
+
+/// Resolve an Angular HTML template cursor target (tag selector, directive, or component/service member) -> `.ts` file location.
+#[wasm_bindgen]
+pub fn resolve_angular_template_target(
+    files_json: &str,
+    html_path: &str,
+    line: usize,
+    col: usize,
+) -> String {
+    let files_map: BTreeMap<String, String> = serde_json::from_str(files_json).unwrap_or_default();
+    match lang_service::resolve_angular_template_target(&files_map, html_path, line, col) {
+        Some(target) => serde_json::to_string(&target).unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    }
+}
+
+/// Return Angular template completions (component members + workspace selectors) for a given HTML file.
+#[wasm_bindgen]
+pub fn get_angular_template_completions(files_json: &str, html_path: &str) -> String {
+    let files_map: BTreeMap<String, String> = serde_json::from_str(files_json).unwrap_or_default();
+    let res = lang_service::get_angular_template_completions(&files_map, html_path);
+    serde_json::to_string(&res).unwrap_or_default()
+}
+
+/// Merge global CSS from `angular.json` `styles` (including `/node_modules/...`) with compiled workspace styles.
+#[wasm_bindgen]
+pub fn resolve_global_styles(
+    files_json: &str,
+    node_modules_json: &str,
+    compiled_styles_json: &str,
+) -> String {
+    let files_map: BTreeMap<String, String> = serde_json::from_str(files_json).unwrap_or_default();
+    let nm_map: BTreeMap<String, String> =
+        serde_json::from_str(node_modules_json).unwrap_or_default();
+    let compiled_map: BTreeMap<String, String> =
+        serde_json::from_str(compiled_styles_json).unwrap_or_default();
+    lang_service::resolve_global_styles(&files_map, &nm_map, &compiled_map)
 }
 
 /// Execute a sandbox shell command against the workspace VFS (`files` + `folders`).

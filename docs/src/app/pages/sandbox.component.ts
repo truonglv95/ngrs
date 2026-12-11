@@ -14,259 +14,14 @@ import {
 } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
-
-interface DockrsTree {
-  [name: string]: { file: { contents: string } } | { directory: DockrsTree };
-}
-
-interface SandboxTermEntry {
-  level: 'cmd' | 'ok' | 'info' | 'log' | 'warn' | 'error';
-  text: string;
-}
-
-const DEFAULT_ANGULAR_SANDBOX_FILES: Record<string, string> = {
-  '/package.json':
-    JSON.stringify(
-      {
-        name: 'ngrs-angular-container',
-        version: '0.0.0',
-        scripts: {
-          ng: 'ngrs',
-          start: 'ngrs serve',
-          build: 'ngrs build',
-        },
-        private: true,
-        dependencies: {
-          '@angular/common': '^21.2.0',
-          '@angular/compiler': '^21.2.0',
-          '@angular/core': '^21.2.0',
-          '@angular/forms': '^21.2.0',
-          '@angular/platform-browser': '^21.2.0',
-          '@angular/router': '^21.2.0',
-          rxjs: '~7.8.1',
-          tslib: '^2.8.0',
-        },
-        devDependencies: {
-          '@ngrs/build': '^0.3.31',
-          typescript: '~5.8.0',
-        },
-      },
-      null,
-      2,
-    ) + '\n',
-  '/tsconfig.json':
-    JSON.stringify(
-      {
-        compileOnSave: false,
-        compilerOptions: {
-          outDir: './dist/out-tsc',
-          strict: true,
-          noImplicitOverride: true,
-          noPropertyAccessFromIndexSignature: true,
-          noImplicitReturns: true,
-          noFallthroughCasesInSwitch: true,
-          skipLibCheck: true,
-          isolatedModules: true,
-          experimentalDecorators: true,
-          importHelpers: true,
-          target: 'ES2022',
-          module: 'ES2022',
-          moduleResolution: 'bundler',
-        },
-        angularCompilerOptions: {
-          enableI18nLegacyMessageIdFormat: false,
-          strictInjectionParameters: true,
-          strictInputAccessModifiers: true,
-          strictTemplates: true,
-        },
-      },
-      null,
-      2,
-    ) + '\n',
-  '/angular.json':
-    JSON.stringify(
-      {
-        $schema: './node_modules/@angular/cli/lib/config/schema.json',
-        version: 1,
-        newProjectRoot: 'projects',
-        projects: {
-          app: {
-            projectType: 'application',
-            root: '',
-            sourceRoot: 'src',
-            prefix: 'app',
-            architect: {
-              build: {
-                builder: '@ngrs/build:application',
-                options: {
-                  outputPath: 'dist/app',
-                  index: 'src/index.html',
-                  browser: 'src/main.ts',
-                  tsConfig: 'tsconfig.json',
-                  inlineStyleLanguage: 'scss',
-                  assets: [{ glob: '**/*', input: 'public' }],
-                  styles: ['src/styles.scss'],
-                },
-              },
-              serve: {
-                builder: '@ngrs/build:dev-server',
-                defaultConfiguration: 'development',
-                options: {
-                  buildTarget: 'app:build',
-                },
-              },
-            },
-          },
-        },
-      },
-      null,
-      2,
-    ) + '\n',
-  '/src/index.html': `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>Angular 21 in Dockrs + ngrs</title>
-</head>
-<body>
-  <app-root>Bootstrapping Angular 21...</app-root>
-</body>
-</html>
-`,
-  '/src/styles.scss': `$accent: #ff7a18;
-:root {
-  --app-bg: #0c0e14;
-  --app-card: #141824;
-  --app-border: #262c3d;
-  --app-text: #e2e8f0;
-}
-:root[data-theme='light'] {
-  --app-bg: #f8fafc;
-  --app-card: #ffffff;
-  --app-border: #cbd5e1;
-  --app-text: #0f172a;
-}
-body {
-  margin: 0;
-  font-family: system-ui, -apple-system, sans-serif;
-  background: var(--app-bg);
-  color: var(--app-text);
-  padding: 24px;
-}
-.card {
-  max-width: 560px;
-  margin: 0 auto;
-  padding: 22px;
-  border-radius: 14px;
-  border: 1px solid var(--app-border);
-  background: var(--app-card);
-}
-h1 { margin: 0 0 8px; color: $accent; font-size: 1.35rem; }
-`,
-  '/src/main.ts': `import { provideZonelessChangeDetection } from '@angular/core';
-import { bootstrapApplication } from '@angular/platform-browser';
-import { AppComponent } from './app/app.component';
-
-bootstrapApplication(AppComponent, {
-  providers: [provideZonelessChangeDetection()],
-}).catch((err) => console.error(err));
-`,
-  '/src/app/app.component.ts': `import { Component, signal } from '@angular/core';
-
-@Component({
-  selector: 'app-root',
-  standalone: true,
-  templateUrl: './app.component.html',
-})
-export class AppComponent {
-  readonly count = signal(1);
-
-  inc() {
-    this.count.update((n) => n + 1);
-  }
-
-  reset() {
-    this.count.set(0);
-  }
-}
-`,
-  '/src/app/app.component.html': `<main class="card">
-  <h1>Angular 21 + ngrs</h1>
-  <p>Compiled by <code>ngrs_wasm</code> inside Dockrs Container.</p>
-  <div style="display:flex;gap:10px;margin:14px 0">
-    <button (click)="inc()" style="padding:8px 14px;border-radius:8px;border:none;background:#ff7a18;color:#111;font-weight:700;cursor:pointer">
-      Count: {{ count() }}
-    </button>
-    <button (click)="reset()" style="padding:8px 14px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;cursor:pointer">
-      Reset
-    </button>
-  </div>
-  @if (count() > 5) {
-    <p style="color:#22c55e;font-weight:600">Great! Signals &amp; &#64;if control flow are live.</p>
-  }
-</main>
-`,
-};
-
-const INTERNAL_STATIC_SERVER_JS = `const http = require('node:http');
-const fs = require('node:fs');
-const path = require('node:path');
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-};
-
-const distDir = path.join(process.cwd(), 'dist');
-
-const server = http.createServer((req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
-  const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\\/+/, '');
-  const target = path.join(distDir, rel);
-  if (fs.existsSync(target) && fs.statSync(target).isFile()) {
-    const ext = path.extname(target);
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-    res.end(fs.readFileSync(target));
-    return;
-  }
-
-  const fallback = path.join(distDir, 'index.html');
-  if (fs.existsSync(fallback)) {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(fs.readFileSync(fallback));
-    return;
-  }
-  res.writeHead(404);
-  res.end('Run "ngrs build" first');
-});
-
-server.listen(3000, () => {
-  console.log('ngrs dev server listening on port 3000');
-});
-`;
-
-function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
-  const root: DockrsTree = {};
-  for (const [rawPath, contents] of Object.entries(flatFiles)) {
-    const parts = rawPath.replace(/^\/+/, '').split('/').filter(Boolean);
-    let cur = root;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      if (i === parts.length - 1) {
-        cur[part] = { file: { contents } };
-      } else {
-        if (!cur[part] || !('directory' in cur[part])) {
-          cur[part] = { directory: {} };
-        }
-        cur = (cur[part] as { directory: DockrsTree }).directory;
-      }
-    }
-  }
-  return root;
-}
+import {
+  DEFAULT_ANGULAR_SANDBOX_FILES,
+  INTERNAL_STATIC_SERVER_JS,
+  SandboxTermEntry,
+  toDockrsTree,
+} from './sandbox/sandbox.defaults';
+import { SandboxNpmService } from './sandbox/sandbox-npm.service';
+import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
 
 @Component({
   selector: 'app-sandbox',
@@ -556,7 +311,7 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
           </div>
           <div class="out-body">
             @if (safePreviewUrl()) {
-              <iframe #previewFrame class="preview-frame" [src]="safePreviewUrl()"></iframe>
+              <iframe #previewFrame class="preview-frame" [src]="safePreviewUrl()" (load)="onPreviewLoad()"></iframe>
             } @else {
               <div class="sb-empty">
                 Click <strong>ngrs serve</strong> (or run <code>ngrs serve</code> in Terminal) to build with <code>ngrs_wasm</code> and serve via Dockrs <code>node:http</code>.
@@ -1084,6 +839,8 @@ function toDockrsTree(flatFiles: Record<string, string>): DockrsTree {
 export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked, OnDestroy {
   private readonly platformId = inject(PLATFORM_ID);
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly npmSvc = inject(SandboxNpmService);
+  private readonly cloudSvc = inject(SandboxCloudService);
 
   @ViewChild('ideBody') ideBodyRef?: ElementRef<HTMLDivElement>;
   @ViewChild('monacoHost') monacoHostRef?: ElementRef<HTMLDivElement>;
@@ -1201,6 +958,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   private histIdx = -1;
   private vendorCache = new Map<string, string>();
   private linkedPkgCache = new Map<string, string>();
+  private hydratePromise: Promise<void> | null = null;
   private prevIndexHtml = '';
   private prevNonHmrJs = new Map<string, string>();
   private prevHmrUpdates = new Map<string, string>();
@@ -1228,7 +986,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       this.wasmReady.set(true);
       this.loadBuiltinAngularDts();
       this.syncMonacoLibs();
-      void this.hydrateNodeModulesFromPackageJson();
+      this.hydratePromise = this.hydrateNodeModulesFromPackageJson();
     } catch (err: any) {
       this.appendLog('warn', `ngrs_wasm load warning: ${err?.message || String(err)}`);
     }
@@ -1393,124 +1151,6 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     } catch {}
   }
 
-  private openNpmCacheDb(): Promise<IDBDatabase | null> {
-    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-    return new Promise((resolve) => {
-      try {
-        const req = indexedDB.open('ngrs-npm-cache-v1', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('packages')) {
-            db.createObjectStore('packages');
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
-  }
-
-  private async readNpmCache(key: string): Promise<{ version: string; files: Record<string, string> } | null> {
-    const db = await this.openNpmCacheDb();
-    if (!db) return null;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction('packages', 'readonly');
-        const req = tx.objectStore('packages').get(key);
-        req.onsuccess = () => resolve(req.result ?? null);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
-  }
-
-  private async writeNpmCache(key: string, val: { version: string; files: Record<string, string> }) {
-    const db = await this.openNpmCacheDb();
-    if (!db) return;
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction('packages', 'readwrite');
-        tx.objectStore('packages').put(val, key);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
-
-  private parsePackageSpec(raw: string): { name: string; version: string } {
-    const clean = raw.trim();
-    const atIdx = clean.lastIndexOf('@');
-    if (atIdx > 0) {
-      return { name: clean.slice(0, atIdx), version: clean.slice(atIdx + 1) };
-    }
-    return { name: clean, version: '' };
-  }
-
-  private async fetchAndUnpackNpmPackage(
-    name: string,
-    versionRange: string,
-  ): Promise<{ version: string; files: Record<string, string>; dependencies: Record<string, string>; fromCache: boolean } | null> {
-    if (!this.wasmMod?.unpack_npm_tgz) return null;
-    const cleanRange = (versionRange || 'latest').replace(/^[\^~>=<\s]+/, '') || 'latest';
-    const cacheKey = `${name}@${cleanRange}`;
-    const cached = await this.readNpmCache(cacheKey);
-    if (cached?.files && Object.keys(cached.files).length > 0) {
-      let deps: Record<string, string> = {};
-      try {
-        const pj = JSON.parse(cached.files[`/node_modules/${name}/package.json`] || '{}');
-        if (pj?.dependencies && typeof pj.dependencies === 'object') deps = pj.dependencies;
-      } catch {}
-      return { version: cached.version, files: cached.files, dependencies: deps, fromCache: true };
-    }
-
-    const encodedName = name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
-    const metaRes = await fetch(`https://registry.npmjs.org/${encodedName}/${encodeURIComponent(cleanRange)}`);
-    if (!metaRes.ok) {
-      // Fallback to full packument when range isn't exact (e.g. `21.2.0` vs `latest`)
-      const allRes = await fetch(`https://registry.npmjs.org/${encodedName}`);
-      if (!allRes.ok) return null;
-      const allData = await allRes.json();
-      const latestTag = allData?.['dist-tags']?.latest;
-      const verObj = allData?.versions?.[cleanRange] ?? (latestTag ? allData?.versions?.[latestTag] : null);
-      if (!verObj?.dist?.tarball) return null;
-      const tgzResp = await fetch(verObj.dist.tarball);
-      if (!tgzResp.ok) return null;
-      const bytes = new Uint8Array(await tgzResp.arrayBuffer());
-      const unpacked = JSON.parse(this.wasmMod.unpack_npm_tgz(name, bytes));
-      if (!unpacked || unpacked.error || !unpacked.files) return null;
-      const ver = unpacked.version || verObj.version || cleanRange;
-      await this.writeNpmCache(cacheKey, { version: ver, files: unpacked.files });
-      return {
-        version: ver,
-        files: unpacked.files,
-        dependencies: verObj.dependencies ?? {},
-        fromCache: false,
-      };
-    }
-
-    const meta = await metaRes.json();
-    const tarballUrl: string = meta?.dist?.tarball || '';
-    if (!tarballUrl) return null;
-    const tgzResp = await fetch(tarballUrl);
-    if (!tgzResp.ok) return null;
-    const bytes = new Uint8Array(await tgzResp.arrayBuffer());
-    const unpacked = JSON.parse(this.wasmMod.unpack_npm_tgz(name, bytes));
-    if (!unpacked || unpacked.error || !unpacked.files) return null;
-    const ver = unpacked.version || meta?.version || cleanRange;
-    await this.writeNpmCache(cacheKey, { version: ver, files: unpacked.files });
-    return {
-      version: ver,
-      files: unpacked.files,
-      dependencies: meta?.dependencies ?? {},
-      fromCache: false,
-    };
-  }
-
   private applyUnpackedPackageFiles(pkgName: string, pkgFiles: Record<string, string>) {
     const prefix = `/node_modules/${pkgName}/`;
     this.nodeModulesFiles.update((prev) => {
@@ -1522,6 +1162,25 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     });
   }
 
+  private async runDependencyTree(
+    roots: Array<{ name: string; version: string }>,
+    opts: { verbose: boolean; forceRoots?: boolean },
+  ) {
+    const res = await this.npmSvc.installDependencyTree(this.wasmMod, roots, {
+      forceRoots: opts.forceRoots,
+      hasPackage: (pkgName) => `/node_modules/${pkgName}/package.json` in this.nodeModulesFiles(),
+      onPackageFiles: (pkgName, files) => this.applyUnpackedPackageFiles(pkgName, files),
+      onLog: opts.verbose ? (lvl, msg) => this.appendLog(lvl, msg) : undefined,
+    });
+    if (res.totalFiles > 0) {
+      this.syncMonacoLibs();
+      if (this.container) {
+        await this.container.mount(toDockrsTree(res.mountedBatch)).catch(() => {});
+      }
+    }
+    return res;
+  }
+
   private async hydrateNodeModulesFromPackageJson() {
     if (!this.wasmMod?.unpack_npm_tgz) return;
     let deps: Record<string, string> = {};
@@ -1531,36 +1190,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     } catch {
       return;
     }
-    const entries = Object.entries(deps);
-    if (entries.length === 0) return;
-
-    const allMounted: Record<string, string> = {};
-    let updatedCount = 0;
-
-    // Fetch original npm tarballs (cached in IndexedDB after first load)
-    const batchSize = 4;
-    for (let i = 0; i < entries.length; i += batchSize) {
-      const batch = entries.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(async ([name, ver]) => {
-          try {
-            const res = await this.fetchAndUnpackNpmPackage(name, String(ver));
-            if (res?.files) {
-              this.applyUnpackedPackageFiles(name, res.files);
-              Object.assign(allMounted, res.files);
-              updatedCount++;
-            }
-          } catch {}
-        }),
-      );
-    }
-
-    if (updatedCount > 0) {
-      this.syncMonacoLibs();
-      if (this.container) {
-        await this.container.mount(toDockrsTree(allMounted)).catch(() => {});
-      }
-    }
+    const roots = Object.entries(deps).map(([name, ver]) => ({ name, version: String(ver) }));
+    if (roots.length === 0) return;
+    await this.runDependencyTree(roots, { verbose: false, forceRoots: true });
   }
 
   private async installNpmPackages(specs: string[], saveDev = false) {
@@ -1569,8 +1201,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       return;
     }
     const t0 = performance.now();
-    let targets = specs.map((s) => this.parsePackageSpec(s)).filter((p) => p.name);
-    let updatePkgJson = targets.length > 0;
+    let targets = specs.map((s) => this.npmSvc.parsePackageSpec(s)).filter((p) => p.name);
+    const updatePkgJson = targets.length > 0;
 
     if (targets.length === 0) {
       try {
@@ -1588,50 +1220,16 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       return;
     }
 
-    const installed = new Set<string>();
-    const queue = [...targets];
-    const mountedBatch: Record<string, string> = {};
-    let totalFiles = 0;
-    const addedDeps: Record<string, string> = {};
+    const { installedCount, totalFiles, rootVersions } = await this.runDependencyTree(targets, {
+      verbose: true,
+      forceRoots: true,
+    });
 
-    while (queue.length > 0) {
-      const item = queue.shift()!;
-      if (installed.has(item.name)) continue;
-      installed.add(item.name);
-      try {
-        const res = await this.fetchAndUnpackNpmPackage(item.name, item.version);
-        if (!res) {
-          this.appendLog('error', `npm ERR! 404 Not Found: ${item.name}${item.version ? '@' + item.version : ''}`);
-          continue;
-        }
-        this.applyUnpackedPackageFiles(item.name, res.files);
-        Object.assign(mountedBatch, res.files);
-        const fileCount = Object.keys(res.files).length;
-        totalFiles += fileCount;
-        if (targets.some((t) => t.name === item.name)) {
-          addedDeps[item.name] = `^${res.version}`;
-        }
-        this.appendLog(
-          'ok',
-          `+ ${item.name}@${res.version} (${fileCount} files${res.fromCache ? ', cached' : ''})`,
-        );
-
-        // Install direct dependencies not yet present in node_modules (1-level transitive)
-        for (const [depName, depVer] of Object.entries(res.dependencies ?? {})) {
-          if (!installed.has(depName) && !(`/node_modules/${depName}/package.json` in this.nodeModulesFiles())) {
-            queue.push({ name: depName, version: String(depVer) });
-          }
-        }
-      } catch (err: any) {
-        this.appendLog('error', `Failed to install ${item.name}: ${err?.message || String(err)}`);
-      }
-    }
-
-    if (updatePkgJson && Object.keys(addedDeps).length > 0) {
+    if (updatePkgJson && Object.keys(rootVersions).length > 0) {
       try {
         const pkg = JSON.parse(this.files()['/package.json'] || '{"dependencies":{}}');
         const section = saveDev ? 'devDependencies' : 'dependencies';
-        pkg[section] = { ...(pkg[section] ?? {}), ...addedDeps };
+        pkg[section] = { ...(pkg[section] ?? {}), ...rootVersions };
         const nextJson = JSON.stringify(pkg, null, 2) + '\n';
         this.files.update((m) => ({ ...m, '/package.json': nextJson }));
         const pkgModel = this.monacoModels.get('/package.json');
@@ -1644,12 +1242,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     }
 
     if (totalFiles > 0) {
-      this.syncMonacoLibs();
-      if (this.container) {
-        await this.container.mount(toDockrsTree(mountedBatch)).catch(() => {});
-      }
       const ms = Math.round(performance.now() - t0);
-      this.appendLog('info', `added ${installed.size} package(s) (${totalFiles} files) in ${ms}ms`);
+      this.appendLog('info', `added ${installedCount} package(s) (${totalFiles} files) in ${ms}ms`);
     }
   }
 
@@ -1755,7 +1349,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     monaco.languages.registerDefinitionProvider('html', {
       provideDefinition: (model: any, position: any) => {
         const htmlPath = String(model.uri?.path || this.activePath());
-        const target = this.resolveHtmlTargetAtPosition(htmlPath, model, position);
+        const target = this.resolveHtmlTargetViaWasm(htmlPath, position.lineNumber, position.column);
         if (!target) return null;
         return {
           uri: monaco.Uri.parse(`file://${target.path}`),
@@ -1767,14 +1361,12 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     monaco.languages.registerHoverProvider('html', {
       provideHover: (model: any, position: any) => {
         const htmlPath = String(model.uri?.path || this.activePath());
-        const target = this.resolveHtmlTargetAtPosition(htmlPath, model, position);
+        const target = this.resolveHtmlTargetViaWasm(htmlPath, position.lineNumber, position.column);
         if (!target) return null;
-        const tsContent = this.files()[target.path] ?? '';
-        const lineText = tsContent.split('\n')[target.line - 1]?.trim() || '';
         return {
           contents: [
             { value: `**${target.path}:${target.line}**` },
-            { value: `\`\`\`ts\n${lineText}\n\`\`\`` },
+            { value: `\`\`\`ts\n${target.lineText}\n\`\`\`` },
           ],
         };
       },
@@ -1784,7 +1376,6 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       triggerCharacters: ['.', '<', '@', '[', '('],
       provideCompletionItems: (model: any, position: any) => {
         const htmlPath = String(model.uri?.path || this.activePath());
-        const compTs = this.findComponentTsForHtml(htmlPath);
         const suggestions: any[] = [];
         const word = model.getWordUntilPosition(position);
         const range = new monaco.Range(
@@ -1793,32 +1384,33 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
           position.lineNumber,
           word.endColumn,
         );
-
-        if (compTs) {
-          const members = this.extractTsClassMembers(this.files()[compTs] || '');
-          for (const m of members) {
-            suggestions.push({
-              label: m.name,
-              kind: m.isMethod
-                ? monaco.languages.CompletionItemKind.Method
-                : monaco.languages.CompletionItemKind.Property,
-              detail: `${this.baseName(compTs)} · ${m.detail}`,
-              insertText: m.isMethod ? `${m.name}()` : m.name,
-              range,
-            });
-          }
+        if (this.wasmMod?.get_angular_template_completions) {
+          try {
+            const parsed = JSON.parse(
+              this.wasmMod.get_angular_template_completions(JSON.stringify(this.files()), htmlPath),
+            );
+            for (const m of parsed?.members ?? []) {
+              suggestions.push({
+                label: m.name,
+                kind: m.isMethod
+                  ? monaco.languages.CompletionItemKind.Method
+                  : monaco.languages.CompletionItemKind.Property,
+                detail: m.detail,
+                insertText: m.isMethod ? `${m.name}()` : m.name,
+                range,
+              });
+            }
+            for (const sel of parsed?.selectors ?? []) {
+              suggestions.push({
+                label: sel.selector,
+                kind: monaco.languages.CompletionItemKind.Class,
+                detail: `${this.baseName(sel.path)} (${sel.className})`,
+                insertText: sel.selector,
+                range,
+              });
+            }
+          } catch {}
         }
-
-        for (const sel of this.extractWorkspaceSelectors()) {
-          suggestions.push({
-            label: sel.selector,
-            kind: monaco.languages.CompletionItemKind.Class,
-            detail: `${this.baseName(sel.path)} (${sel.className})`,
-            insertText: sel.selector,
-            range,
-          });
-        }
-
         for (const kw of ['@if', '@else', '@for', '@switch', '@case', '@defer']) {
           suggestions.push({
             label: kw,
@@ -1833,137 +1425,24 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     });
   }
 
-  private findComponentTsForHtml(htmlPath: string): string | null {
-    const all = this.files();
-    for (const [p, content] of Object.entries(all)) {
-      if (!p.endsWith('.ts')) continue;
-      const m = content.match(/templateUrl\s*:\s*['"]([^'"]+)['"]/);
-      if (m) {
-        const dir = p.slice(0, Math.max(0, p.lastIndexOf('/')));
-        const rel = m[1].replace(/^\.\//, '');
-        const resolved = rel.startsWith('/') ? rel : `${dir}/${rel}`;
-        if (resolved === htmlPath) return p;
-      }
-    }
-    const guess = htmlPath.replace(/\.html$/, '.ts');
-    return guess in all ? guess : null;
-  }
-
-  private extractWorkspaceSelectors(): Array<{ selector: string; path: string; className: string }> {
-    const out: Array<{ selector: string; path: string; className: string }> = [];
-    for (const [p, content] of Object.entries(this.files())) {
-      if (!p.endsWith('.ts')) continue;
-      const selM = content.match(/selector\s*:\s*['"]([^'"]+)['"]/);
-      const clsM = content.match(/export\s+class\s+([A-Za-z0-9_]+)/);
-      if (selM && clsM) {
-        for (const part of selM[1].split(',')) {
-          const clean = part.trim().replace(/^\[|\]$/g, '');
-          if (clean) out.push({ selector: clean, path: p, className: clsM[1] });
-        }
-      }
-    }
-    return out;
-  }
-
-  private extractTsClassMembers(tsCode: string): Array<{ name: string; line: number; col: number; isMethod: boolean; detail: string }> {
-    const lines = tsCode.split('\n');
-    const out: Array<{ name: string; line: number; col: number; isMethod: boolean; detail: string }> = [];
-    const seen = new Set<string>();
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const propM = line.match(/^\s*(?:public\s+|private\s+|protected\s+)?(?:readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:)/);
-      if (propM && !['const', 'let', 'var', 'return', 'import', 'export', 'selector', 'templateUrl', 'styleUrl', 'template', 'styles', 'imports', 'standalone'].includes(propM[1])) {
-        const name = propM[1];
-        if (!seen.has(name)) {
-          seen.add(name);
-          out.push({ name, line: i + 1, col: line.indexOf(name) + 1, isMethod: false, detail: line.trim() });
-        }
-        continue;
-      }
-      const methM = line.match(/^\s*(?:public\s+|private\s+|protected\s+)?(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*[:{]/);
-      if (methM && !['constructor', 'if', 'for', 'while', 'switch', 'catch'].includes(methM[1])) {
-        const name = methM[1];
-        if (!seen.has(name)) {
-          seen.add(name);
-          out.push({ name, line: i + 1, col: line.indexOf(name) + 1, isMethod: true, detail: line.trim() });
-        }
-      }
-    }
-    return out;
-  }
-
-  private findMemberLineInTs(tsPath: string, memberName: string): { path: string; line: number; col: number } | null {
-    const code = this.files()[tsPath];
-    if (!code) return null;
-    const members = this.extractTsClassMembers(code);
-    const found = members.find((m) => m.name === memberName);
-    if (found) return { path: tsPath, line: found.line, col: found.col };
-    const lines = code.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const idx = lines[i].indexOf(memberName);
-      if (idx >= 0) return { path: tsPath, line: i + 1, col: idx + 1 };
-    }
-    return null;
-  }
-
-  private resolveHtmlTargetAtPosition(
+  private resolveHtmlTargetViaWasm(
     htmlPath: string,
-    model: any,
-    pos: { lineNumber: number; column: number },
-  ): { path: string; line: number; col: number } | null {
-    const wordInfo = model.getWordAtPosition(pos);
-    if (!wordInfo?.word) return null;
-    const word = wordInfo.word;
-    const lineContent: string = model.getLineContent(pos.lineNumber) || '';
-    const before = lineContent.slice(0, Math.max(0, wordInfo.startColumn - 1));
-
-    // 1. Check component/directive selector tag (e.g. <ui-stat-card> or </ui-stat-card>)
-    const tagMatch = lineContent.slice(0, wordInfo.endColumn - 1).match(/<\/?([A-Za-z0-9-]+)$/);
-    if (tagMatch) {
-      const tagName = tagMatch[1];
-      const sel = this.extractWorkspaceSelectors().find((s) => s.selector === tagName);
-      if (sel) {
-        const lines = (this.files()[sel.path] || '').split('\n');
-        const clsIdx = lines.findIndex((l) => l.includes(`class ${sel.className}`));
-        return { path: sel.path, line: clsIdx >= 0 ? clsIdx + 1 : 1, col: 1 };
-      }
+    line: number,
+    col: number,
+  ): { path: string; line: number; col: number; lineText: string } | null {
+    if (!this.wasmMod?.resolve_angular_template_target) return null;
+    try {
+      const raw = this.wasmMod.resolve_angular_template_target(
+        JSON.stringify(this.files()),
+        htmlPath,
+        line,
+        col,
+      );
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.path ? parsed : null;
+    } catch {
+      return null;
     }
-
-    // 2. Check component/directive attribute selector (e.g. appHighlight)
-    const attrSel = this.extractWorkspaceSelectors().find((s) => s.selector === word);
-    if (attrSel && !before.endsWith('.')) {
-      const lines = (this.files()[attrSel.path] || '').split('\n');
-      const clsIdx = lines.findIndex((l) => l.includes(`class ${attrSel.className}`));
-      return { path: attrSel.path, line: clsIdx >= 0 ? clsIdx + 1 : 1, col: 1 };
-    }
-
-    // 3. Expression / property / method in component .ts (including injected service chains like store.orders)
-    const compTs = this.findComponentTsForHtml(htmlPath);
-    if (!compTs) return null;
-
-    const chainMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/);
-    if (chainMatch) {
-      const holder = chainMatch[1];
-      const compCode = this.files()[compTs] || '';
-      const injectRe = new RegExp(`${holder}\\s*=\\s*inject\\(\\s*([A-Za-z0-9_]+)`);
-      const ctorRe = new RegExp(`${holder}\\s*:\\s*([A-Za-z0-9_]+)`);
-      const typeName = compCode.match(injectRe)?.[1] || compCode.match(ctorRe)?.[1];
-      if (typeName) {
-        for (const [p, code] of Object.entries(this.files())) {
-          if (p.endsWith('.ts') && code.includes(`class ${typeName}`)) {
-            const hit = this.findMemberLineInTs(p, word);
-            if (hit) return hit;
-          }
-        }
-      }
-    }
-
-    const directHit = this.findMemberLineInTs(compTs, word);
-    if (directHit) return directHit;
-
-    const compLines = (this.files()[compTs] || '').split('\n');
-    const clsLine = compLines.findIndex((l) => /export\s+class\s+/.test(l));
-    return { path: compTs, line: clsLine >= 0 ? clsLine + 1 : 1, col: 1 };
   }
 
   async goToDefinitionAtCursor() {
@@ -1973,7 +1452,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     if (!model || !pos) return;
     try {
       if (model.getLanguageId?.() === 'html' || this.activePath().endsWith('.html')) {
-        const hit = this.resolveHtmlTargetAtPosition(this.activePath(), model, pos);
+        const hit = this.resolveHtmlTargetViaWasm(this.activePath(), pos.lineNumber, pos.column);
         if (!hit) return;
         this.openFile(hit.path);
         setTimeout(() => {
@@ -2289,7 +1768,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     const emitted: Record<string, string> = parsed.emittedFiles ?? {};
     const hmrUpdates: Record<string, string> = parsed.hmrUpdates ?? {};
     const styles: Record<string, string> = parsed.styles ?? {};
-    const cssText = Object.values(styles).join('\n');
+    const cssText = this.resolveGlobalCss(styles);
 
     const hmrJsFiles = new Set(
       Object.keys(hmrUpdates).map((k) => k.split('@')[0].replace(/\.(mts|ts)$/, '.js')),
@@ -2352,12 +1831,26 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     if (ok) this.reloadIframe();
   }
 
+  private resolveGlobalCss(compiledStyles: Record<string, string>): string {
+    if (this.wasmMod?.resolve_global_styles) {
+      try {
+        return this.wasmMod.resolve_global_styles(
+          JSON.stringify(this.files()),
+          JSON.stringify(this.nodeModulesFiles()),
+          JSON.stringify(compiledStyles),
+        );
+      } catch {}
+    }
+    return Object.values(compiledStyles).filter(Boolean).join('\n');
+  }
+
   private async runNgrsBuildIntoDist(): Promise<boolean> {
     if (!this.wasmMod || !this.container) {
       this.appendLog('error', 'ngrs_wasm or Dockrs container is not ready yet.');
       return false;
     }
     const t0 = performance.now();
+    if (this.hydratePromise) await this.hydratePromise.catch(() => {});
     await this.container.mount(toDockrsTree(this.files()));
     const raw = this.wasmMod.compile_workspace(
       JSON.stringify({ hmr: true, files: this.files() }),
@@ -2391,7 +1884,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       const jsPath = id.split('@')[0].replace(/\.(mts|ts)$/, '.js');
       rewrittenHmr[id] = this.rewriteSandboxJs(jsPath, code, true);
     }
-    const cssText = Object.values(styles).join('\n');
+    const cssText = this.resolveGlobalCss(styles);
     distFiles['/dist/styles.css'] = cssText;
 
     const vendorMap: Record<string, string> = {
@@ -2587,6 +2080,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     const safeExternalJson = JSON.stringify(externalUrls).replace(/<\/script>/gi, '<\\/script>');
     const safeHmrJson = JSON.stringify(rewrittenHmr).replace(/<\/script>/gi, '<\\/script>');
     const userHtml = this.files()['/src/index.html'] || '<app-root></app-root>';
+    const headMatch = userHtml.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+    const headTags = (headMatch?.[1] || '').match(/<(?:link|style|meta)\b[^>]*>(?:[\s\S]*?<\/style>)?/gi)?.join('\n  ') || '';
     const bodyMatch = userHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
     const bodyHtml = bodyMatch ? bodyMatch[1] : '<app-root></app-root>';
     const initialTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
@@ -2595,6 +2090,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 <head>
   <meta charset="utf-8" />
   <title>ngrs + Dockrs App</title>
+  ${headTags}
   <style id="ngrs-global-style">${cssText}</style>
   <script>
     (function () {
@@ -2692,6 +2188,14 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     void navigator.serviceWorker?.ready?.then((reg) => {
       reg.active?.postMessage({ type: 'dockrs-sw-init' });
     });
+  }
+
+  onPreviewLoad() {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    this.previewFrameRef?.nativeElement?.contentWindow?.postMessage(
+      { source: 'ngrs-pg-theme', theme: isLight ? 'light' : 'dark' },
+      '*',
+    );
   }
 
   reloadIframe() {
@@ -2873,14 +2377,14 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.appendLog('info', `ℹ Using package manager: npm (Dockrs VFS)`);
     const expanded = [...pkgs];
     for (const spec of pkgs) {
-      const { name } = this.parsePackageSpec(spec);
+      const { name } = this.npmSvc.parsePackageSpec(spec);
       if (name === '@angular/material' && !expanded.some((p) => p.startsWith('@angular/cdk'))) {
         expanded.push('@angular/cdk');
       }
     }
     await this.installNpmPackages(expanded, false);
     for (const spec of pkgs) {
-      const { name } = this.parsePackageSpec(spec);
+      const { name } = this.npmSvc.parsePackageSpec(spec);
       if (name === '@angular/material') {
         const htmlPath = '/src/index.html';
         const html = this.files()[htmlPath] || '';
@@ -2898,57 +2402,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.appendLog('ok', `✔ ng add completed for ${pkgs.join(', ')}`);
   }
 
-  private openSandboxIdb(): Promise<IDBDatabase | null> {
-    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-    return new Promise((resolve) => {
-      try {
-        const req = indexedDB.open('ngrs-sandbox-v1', 1);
-        req.onupgradeneeded = () => {
-          if (!req.result.objectStoreNames.contains('workspaces')) {
-            req.result.createObjectStore('workspaces');
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
-  }
-
-  private async idbGet<T>(key: string): Promise<T | null> {
-    const db = await this.openSandboxIdb();
-    if (!db) return null;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction('workspaces', 'readonly');
-        const req = tx.objectStore('workspaces').get(key);
-        req.onsuccess = () => resolve((req.result as T) ?? null);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
-  }
-
-  private async idbSet(key: string, value: unknown): Promise<void> {
-    const db = await this.openSandboxIdb();
-    if (!db) return;
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction('workspaces', 'readwrite');
-        tx.objectStore('workspaces').put(value, key);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
-
   private async persistDraft() {
     if (!isPlatformBrowser(this.platformId)) return;
-    await this.idbSet('draft', {
+    await this.cloudSvc.idbSet('draft', {
       files: this.files(),
       publishedId: this.publishedId(),
       publishedUrl: this.publishedUrl(),
@@ -2956,48 +2412,18 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   private async restoreFromUrlOrStorage() {
-    try {
-      const searchParams = new URLSearchParams(window.location.search);
-      const id = searchParams.get('id');
-      if (id) {
-        const resp = await fetch(`/api/playground/${encodeURIComponent(id)}`);
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data?.files && typeof data.files === 'object') {
-            this.files.set(data.files);
-            this.cloudId.set(data.id || id);
-            const tokens = (await this.idbGet<Record<string, string>>('tokens')) || {};
-            this.canEditCloud.set(Boolean(tokens[data.id || id]));
-            const keys = Object.keys(data.files);
-            if (keys.length > 0 && !(this.activePath() in data.files)) {
-              this.activePath.set(keys[0]);
-              this.openTabs.set([keys[0]]);
-            }
-            return;
-          }
-        }
-      }
-
-      const hash = window.location.hash;
-      if (hash.startsWith('#vfs=')) {
-        const saved = JSON.parse(decodeURIComponent(escape(atob(hash.slice(5)))));
-        if (saved?.files && typeof saved.files === 'object') {
-          this.files.set(saved.files);
-          return;
-        }
-      }
-
-      const draft = await this.idbGet<{
-        files?: Record<string, string>;
-        publishedId?: string | null;
-        publishedUrl?: string | null;
-      }>('draft');
-      if (draft?.files && Object.keys(draft.files).length > 0) {
-        this.files.set(draft.files);
-        if (draft.publishedId) this.publishedId.set(draft.publishedId);
-        if (draft.publishedUrl) this.publishedUrl.set(draft.publishedUrl);
-      }
-    } catch {}
+    const restored = await this.cloudSvc.restoreWorkspace();
+    if (!restored?.files) return;
+    this.files.set(restored.files);
+    if (restored.cloudId) this.cloudId.set(restored.cloudId);
+    if (restored.canEditCloud !== undefined) this.canEditCloud.set(restored.canEditCloud);
+    if (restored.publishedId) this.publishedId.set(restored.publishedId);
+    if (restored.publishedUrl) this.publishedUrl.set(restored.publishedUrl);
+    const keys = Object.keys(restored.files);
+    if (keys.length > 0 && !(this.activePath() in restored.files)) {
+      this.activePath.set(keys[0]);
+      this.openTabs.set([keys[0]]);
+    }
   }
 
   shareWorkspace() {
@@ -3024,51 +2450,20 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.savingCloud.set(true);
     this.cloudStatus.set('');
     try {
-      const existingId = this.cloudId();
-      const tokens = (await this.idbGet<Record<string, string>>('tokens')) || {};
-      const token = existingId ? tokens[existingId] : undefined;
-
-      if (existingId && token) {
-        const resp = await fetch(`/api/playground/${existingId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json', 'x-edit-token': token },
-          body: JSON.stringify({ presetId: 'sandbox-angular', files: this.files() }),
-        });
-        if (resp.ok) {
-          this.dirtyFiles.set(new Set());
-          this.setTransientCloudStatus('Updated R2');
-          return;
-        }
-      }
-
-      const resp = await fetch('/api/playground', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ presetId: 'sandbox-angular', files: this.files() }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        if (resp.status === 404 || resp.status === 501 || err?.code === 'R2_NOT_CONFIGURED') {
-          this.shareWorkspace();
-          this.setTransientCloudStatus('Local dev: copied #vfs URL (R2 active on Cloudflare)');
-          return;
-        }
-        this.setTransientCloudStatus(err?.error || 'R2 save failed');
-        return;
-      }
-
-      const data = await resp.json();
-      if (data?.id && data?.editToken) {
-        tokens[data.id] = data.editToken;
-        await this.idbSet('tokens', tokens);
-        this.cloudId.set(data.id);
+      const res = await this.cloudSvc.saveToCloud(this.files(), this.cloudId());
+      if (res.fallbackShare) {
+        this.shareWorkspace();
+      } else if (res.id) {
+        this.cloudId.set(res.id);
         this.canEditCloud.set(true);
         this.dirtyFiles.set(new Set());
-        const shareUrl = `${window.location.origin}${window.location.pathname}?id=${data.id}`;
-        window.history.replaceState(null, '', `${window.location.pathname}?id=${data.id}`);
-        navigator.clipboard?.writeText(shareUrl).catch(() => {});
-        this.setTransientCloudStatus(`Saved R2 (${data.id}) — URL copied`);
+        if (!res.updated) {
+          const shareUrl = `${window.location.origin}${window.location.pathname}?id=${res.id}`;
+          window.history.replaceState(null, '', `${window.location.pathname}?id=${res.id}`);
+          navigator.clipboard?.writeText(shareUrl).catch(() => {});
+        }
       }
+      this.setTransientCloudStatus(res.status);
     } catch {
       this.shareWorkspace();
       this.setTransientCloudStatus('Offline/Local: copied #vfs URL');
@@ -3081,32 +2476,16 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     if (!isPlatformBrowser(this.platformId) || this.savingCloud()) return;
     this.savingCloud.set(true);
     try {
-      const resp = await fetch('/api/playground', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          presetId: 'sandbox-angular',
-          forkedFrom: this.cloudId(),
-          files: this.files(),
-        }),
-      });
-      if (!resp.ok) {
-        this.setTransientCloudStatus('Fork requires Cloudflare R2');
-        return;
-      }
-      const data = await resp.json();
-      if (data?.id && data?.editToken) {
-        const tokens = (await this.idbGet<Record<string, string>>('tokens')) || {};
-        tokens[data.id] = data.editToken;
-        await this.idbSet('tokens', tokens);
-        this.cloudId.set(data.id);
+      const res = await this.cloudSvc.forkInCloud(this.files(), this.cloudId());
+      if (res.id) {
+        this.cloudId.set(res.id);
         this.canEditCloud.set(true);
         this.dirtyFiles.set(new Set());
-        const shareUrl = `${window.location.origin}${window.location.pathname}?id=${data.id}`;
-        window.history.replaceState(null, '', `${window.location.pathname}?id=${data.id}`);
+        const shareUrl = `${window.location.origin}${window.location.pathname}?id=${res.id}`;
+        window.history.replaceState(null, '', `${window.location.pathname}?id=${res.id}`);
         navigator.clipboard?.writeText(shareUrl).catch(() => {});
-        this.setTransientCloudStatus(`Forked -> ${data.id}`);
       }
+      this.setTransientCloudStatus(res.status);
     } finally {
       this.savingCloud.set(false);
     }
@@ -3126,7 +2505,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       }
       const emitted: Record<string, string> = parsed.emittedFiles ?? {};
       const styles: Record<string, string> = parsed.styles ?? {};
-      const cssText = Object.values(styles).join('\n');
+      const cssText = this.resolveGlobalCss(styles);
 
       const vfsModules: Record<string, string> = {};
       for (const [jsPath, code] of Object.entries(emitted)) {
@@ -3205,42 +2584,15 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 </body>
 </html>`;
 
-      const tokens = (await this.idbGet<Record<string, string>>('tokens')) || {};
-      const existingId = this.publishedId() || this.cloudId();
-      const token = existingId ? tokens[existingId] : undefined;
-      const endpoint = existingId && token ? `/api/publish/${existingId}` : '/api/publish';
-      const method = existingId && token ? 'PUT' : 'POST';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token && method === 'PUT') headers['x-edit-token'] = token;
-
-      const resp = await fetch(endpoint, {
-        method,
-        headers,
-        body: JSON.stringify({ title: 'ngrs Sandbox Preview', html: publishedHtml }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        if (resp.status === 404 || resp.status === 501 || err?.code === 'R2_NOT_CONFIGURED') {
-          this.setTransientCloudStatus('Publish requires Cloudflare R2 deployment');
-          return;
-        }
-        this.setTransientCloudStatus(err?.error || 'Publish failed');
-        return;
-      }
-
-      const data = await resp.json();
-      if (data?.id && data?.previewUrl) {
-        if (data.editToken) {
-          tokens[data.id] = data.editToken;
-          await this.idbSet('tokens', tokens);
-        }
-        this.publishedId.set(data.id);
-        this.publishedUrl.set(data.previewUrl);
+      const res = await this.cloudSvc.publishHtml(publishedHtml, this.publishedId() || this.cloudId());
+      if (res.id && res.previewUrl) {
+        this.publishedId.set(res.id);
+        this.publishedUrl.set(res.previewUrl);
         await this.persistDraft();
         this.publishModalOpen.set(true);
         this.copyPublishedUrl();
-        this.setTransientCloudStatus(`Published p-${data.id}.ngrs.dev`);
       }
+      this.setTransientCloudStatus(res.status);
     } catch {
       this.setTransientCloudStatus('Publish failed (offline or R2 unavailable)');
     } finally {
