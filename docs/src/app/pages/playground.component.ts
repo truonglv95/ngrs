@@ -660,9 +660,21 @@ export class AppComponent {}
         </div>
       </header>
 
+      <nav class="mobile-pane-bar" aria-label="Mobile workspace tabs">
+        <button type="button" [class.active]="mobilePane() === 'files'" (click)="mobilePane.set('files')">
+          Files
+        </button>
+        <button type="button" [class.active]="mobilePane() === 'code'" (click)="setMobileCodePane()">
+          Code
+        </button>
+        <button type="button" [class.active]="mobilePane() === 'preview'" (click)="mobilePane.set('preview')">
+          Preview
+        </button>
+      </nav>
+
       <div #ideBody class="ide-body" [style.grid-template-columns]="ideGridColumns()">
         <!-- Left Sidebar: File Explorer -->
-        <aside class="explorer">
+        <aside class="explorer" [class.mobile-active]="mobilePane() === 'files'">
           <div class="explorer-head">
             <span>EXPLORER</span>
             <div class="explorer-head-btns">
@@ -836,7 +848,7 @@ export class AppComponent {}
         <div class="col-splitter" (pointerdown)="startResize('explorer', $event)" title="Drag to resize Explorer"></div>
 
         <!-- Center Pane: Multi-tab Editor -->
-        <section class="editor-pane">
+        <section class="editor-pane" [class.mobile-active]="mobilePane() === 'code'">
           <div class="tab-bar">
             @for (tab of openTabs(); track tab) {
               <div
@@ -873,7 +885,7 @@ export class AppComponent {}
         <div class="col-splitter" (pointerdown)="startResize('editor', $event)" title="Drag to resize Editor &amp; Preview"></div>
 
         <!-- Right Pane: Preview / Console / Emitted JS / Diagnostics -->
-        <section class="output-pane">
+        <section class="output-pane" [class.mobile-active]="mobilePane() === 'preview'">
           <div class="tab-bar">
             <button type="button" class="out-tab" [class.active]="activeOut() === 'preview'" (click)="activeOut.set('preview')">
               <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="14" x="3" y="4" rx="2"/><path d="M8 20h8M12 18v2"/></svg>
@@ -962,7 +974,12 @@ export class AppComponent {}
               <div class="term-empty">{{ consoleLogs().length === 0 ? 'Type "help", "ls", "npm install dayjs", or "ngrs build"...' : 'No logs matching current filter.' }}</div>
             } @else {
               @for (c of filteredConsoleLogs(); track $index) {
-                <div class="console-line" [attr.data-level]="c.level">
+                <div
+                  class="console-line"
+                  [attr.data-level]="c.level"
+                  [class.clickable]="hasFileLocation(c.text)"
+                  (click)="onTerminalLogClick(c.text)"
+                >
                   <span class="c-time">{{ c.time }}</span>
                   <span class="c-text">{{ c.text }}</span>
                 </div>
@@ -1254,11 +1271,91 @@ export class AppComponent {}
       opacity: 1;
       background: var(--accent);
     }
+    .mobile-pane-bar {
+      display: none;
+    }
     @media (max-width: 1060px) {
-      .ide-shell { height: auto; }
-      .ide-body { grid-template-columns: 1fr !important; gap: 10px; }
+      .ide-shell {
+        height: auto;
+        min-height: calc(100vh - 110px);
+        width: 100%;
+        max-width: 100vw;
+        overflow-x: hidden;
+        box-sizing: border-box;
+        padding: 8px;
+        gap: 8px;
+      }
+      .ide-toolbar,
+      .ide-title,
+      .ide-actions,
+      .ide-body,
+      .explorer,
+      .editor-pane,
+      .output-pane,
+      .terminal-drawer {
+        min-width: 0;
+        max-width: 100%;
+      }
+      .ide-toolbar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 8px 10px;
+      }
+      .ide-actions {
+        width: 100%;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: none;
+        padding-bottom: 2px;
+      }
+      .ide-actions::-webkit-scrollbar { display: none; }
+      .ide-actions > * { flex-shrink: 0; white-space: nowrap; }
+      .mobile-pane-bar {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .mobile-pane-bar button {
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--pg-panel);
+        color: var(--pg-muted);
+        font-size: 0.82rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .mobile-pane-bar button.active {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .ide-body { grid-template-columns: 1fr !important; gap: 8px; }
       .col-splitter, .row-splitter { display: none; }
-      .editor-pane, .output-pane { min-height: 460px; }
+      .explorer:not(.mobile-active),
+      .editor-pane:not(.mobile-active),
+      .output-pane:not(.mobile-active) {
+        display: none;
+      }
+      .explorer, .editor-pane, .output-pane {
+        min-height: 430px;
+        max-height: 68vh;
+      }
+      .terminal-head {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .terminal-actions {
+        flex-wrap: wrap;
+      }
+      .pub-url-bar {
+        flex-wrap: wrap;
+      }
+      .pub-url-bar input {
+        width: 100%;
+        flex: 1 1 100%;
+      }
     }
 
     .explorer, .editor-pane, .output-pane {
@@ -1592,6 +1689,8 @@ export class AppComponent {}
     .console-line[data-level='error'] { color: var(--pg-err-text); background: rgba(248, 113, 113, 0.06); }
     .console-line[data-level='warn'] { color: #fbbf24; }
     .console-line[data-level='info'] { color: #60a5fa; }
+    .console-line.clickable { cursor: pointer; }
+    .console-line.clickable:hover { background: var(--pg-hover); text-decoration: underline; }
     .c-time { color: var(--pg-muted); margin-right: 8px; }
     .c-text { white-space: pre-wrap; }
 
@@ -1745,6 +1844,7 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly activePath = signal('/src/app/app.component.ts');
   readonly activeOut = signal<'preview' | 'js' | 'diag'>('preview');
   readonly terminalOpen = signal(true);
+  readonly mobilePane = signal<'files' | 'code' | 'preview'>('code');
   readonly terminalFilter = signal<'all' | 'log' | 'warn' | 'error'>('all');
   readonly terminalCwd = signal('/');
   readonly terminalCmd = signal('');
@@ -2787,6 +2887,33 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private parseFileLocation(text: string): { file: string; line?: number; col?: number } | null {
+    const m = text.match(/(\/(?:src|tsconfig\.json|package\.json|angular\.json)[^\s:()]*)(?::(\d+))?(?::(\d+))?/);
+    if (!m || !(m[1] in this.files())) return null;
+    return {
+      file: m[1],
+      line: m[2] ? Number(m[2]) : undefined,
+      col: m[3] ? Number(m[3]) : undefined,
+    };
+  }
+
+  hasFileLocation(text: string): boolean {
+    return this.parseFileLocation(text) !== null;
+  }
+
+  onTerminalLogClick(text: string) {
+    const loc = this.parseFileLocation(text);
+    if (!loc) return;
+    this.jumpToDiagnostic({
+      file: loc.file,
+      line: loc.line,
+      col: loc.col,
+      code: 0,
+      category: 'error',
+      message: text,
+    });
+  }
+
   selectPreset(id: string) {
     const found = PRESETS.find((p) => p.id === id);
     if (!found) return;
@@ -2805,6 +2932,11 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     this.compileNow();
   }
 
+  setMobileCodePane() {
+    this.mobilePane.set('code');
+    setTimeout(() => this.monacoEditor?.layout(), 0);
+  }
+
   openFile(path: string) {
     if (!(path in this.files())) return;
     if (!this.openTabs().includes(path)) {
@@ -2812,6 +2944,9 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     this.activePath.set(path);
     this.syncEditorDocument(path);
+    if (isPlatformBrowser(this.platformId) && window.innerWidth <= 1060) {
+      this.setMobileCodePane();
+    }
   }
 
   closeTab(path: string, ev: Event) {
@@ -3259,6 +3394,40 @@ export class PlaygroundComponent implements OnInit, AfterViewInit, OnDestroy {
           if (cached.startsWith('http')) urls[spec] = cached;
           else linkedInline[spec] = cached;
           return;
+        }
+
+        // Prefer locally unpacked ESM from Rust flate2+tar when available (and pure ESM)
+        const localPkgRaw = this.unpackedNodeModules.get(`/node_modules/${rootPkg}/package.json`);
+        if (localPkgRaw && !subpath) {
+          try {
+            const pkgJson = JSON.parse(localPkgRaw);
+            const relEntry =
+              pkgJson?.fesm2022 ||
+              pkgJson?.module ||
+              pkgJson?.esm2022 ||
+              pkgJson?.exports?.['.']?.import ||
+              pkgJson?.exports?.['.']?.default ||
+              (pkgJson?.type === 'module' ? pkgJson?.main : undefined);
+            if (typeof relEntry === 'string') {
+              const normEntry = `/node_modules/${rootPkg}/${relEntry.replace(/^\.\//, '')}`;
+              const rawLocalCode = this.unpackedNodeModules.get(normEntry);
+              if (rawLocalCode && !/\brequire\s*\(|\bmodule\.exports\b/.test(rawLocalCode)) {
+                let localCode = rawLocalCode;
+                if (this.wasmMod?.link_angular_js) {
+                  const linkRes = JSON.parse(this.wasmMod.link_angular_js(normEntry, localCode));
+                  if (linkRes?.linked && typeof linkRes.code === 'string') {
+                    localCode = linkRes.code;
+                  }
+                }
+                const relRe = /(?:from\s+|import\s*\(\s*)(['"])(\.\.?\/[^'"]+)\1/;
+                if (!relRe.test(localCode)) {
+                  this.linkedPkgCache.set(esmUrl, localCode);
+                  linkedInline[spec] = localCode;
+                  return;
+                }
+              }
+            }
+          } catch {}
         }
 
         try {

@@ -143,3 +143,9 @@ jobs:
 
       - name: Run full test:js including real Angular E2E & Bun TestBed suites
         run: npm run test:js
+
+      - name: Test ngrs_wasm, typecheck Cloudflare Worker/Functions & build docs
+        run: |
+          cargo test -p ngrs_wasm
+          ./node_modules/.bin/tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict docs/functions/api/_shared.ts 'docs/functions/api/playground/[[id]].ts' 'docs/functions/api/publish/[[id]].ts' docs/preview-worker/src/index.ts
+          npm run docs:build

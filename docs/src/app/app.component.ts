@@ -234,9 +234,35 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
     .res-desc { font-size: 0.84rem; color: var(--text-muted); }
     .empty { padding: 24px; text-align: center; color: var(--text-muted); }
 
-    @media (max-width: 720px) {
-      .search-trigger span { display: none; }
-      .top-nav { gap: 10px; font-size: 0.84rem; }
+    @media (max-width: 768px) {
+      .topbar-inner {
+        height: auto;
+        min-height: 54px;
+        flex-wrap: wrap;
+        padding: 8px 0;
+        gap: 8px;
+      }
+      .search-trigger {
+        gap: 8px;
+        padding: 6px 10px;
+        margin-left: auto;
+      }
+      .search-trigger span,
+      .search-trigger kbd { display: none; }
+      .top-nav {
+        width: 100%;
+        overflow-x: auto;
+        scrollbar-width: none;
+        gap: 14px;
+        font-size: 0.84rem;
+        padding-bottom: 2px;
+      }
+      .top-nav::-webkit-scrollbar { display: none; }
+      .top-nav a { white-space: nowrap; flex-shrink: 0; }
+      .theme-btn { margin-left: auto; flex-shrink: 0; }
+    }
+    @media (max-width: 480px) {
+      .ver { display: none; }
     }
   `],
 })
