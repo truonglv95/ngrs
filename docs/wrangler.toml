@@ -11,8 +11,8 @@ preview_bucket_name = "ngrs-playground-preview"
 
 [vars]
 # Editable in Cloudflare Dashboard -> Pages -> Settings -> Environment variables
-PLAYGROUND_MAX_BYTES = "524288"
-PLAYGROUND_PREVIEW_MAX_BYTES = "1048576"
+PLAYGROUND_MAX_BYTES = "1048576"
+PLAYGROUND_PREVIEW_MAX_BYTES = "4194304"
 PLAYGROUND_MAX_FILES = "100"
 PLAYGROUND_IP_WRITE_LIMIT = "10"
 PLAYGROUND_IP_WINDOW_SEC = "600"

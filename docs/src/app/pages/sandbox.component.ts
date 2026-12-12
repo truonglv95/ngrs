@@ -1931,7 +1931,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         if (code) vendorJson[spec] = code;
       }),
     );
-    const { linkedInline, externalUrls } = await this.collectLinkedExternalModules(vendorMap);
+    const { linkedInline, externalUrls } = await this.collectLinkedExternalModules(vendorMap, emitted);
     Object.assign(vendorJson, linkedInline);
     const safeVendorJson = JSON.stringify(vendorJson).replace(/<\/script>/gi, '<\\/script>');
     const safeExternalJson = JSON.stringify(externalUrls).replace(/<\/script>/gi, '<\\/script>');
@@ -2270,6 +2270,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   private async collectLinkedExternalModules(
     knownVendorMap: Record<string, string>,
+    emittedJs?: Record<string, string>,
   ): Promise<{ linkedInline: Record<string, string>; externalUrls: Record<string, string> }> {
     const linkedInline: Record<string, string> = {};
     const externalUrls: Record<string, string> = {};
@@ -2289,18 +2290,14 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
       const queue: string[] = [];
       const visited = new Set<string>();
-      for (const pkgName of Object.keys(deps)) {
-        if (!(pkgName in knownVendorMap) && !visited.has(pkgName)) {
-          visited.add(pkgName);
-          queue.push(pkgName);
-        }
-      }
-      for (const [p, content] of Object.entries(this.files())) {
-        if (!p.endsWith('.ts') && !p.endsWith('.mts') && !p.endsWith('.js')) continue;
-        const re = /(?:from\s+|import\s*\(\s*)['"]([^'"./][^'"]*)['"]/g;
+      const sourceEntries = emittedJs ? Object.entries(emittedJs) : Object.entries(this.files());
+      for (const [p, content] of sourceEntries) {
+        if (!p.endsWith('.ts') && !p.endsWith('.mts') && !p.endsWith('.js') && !p.endsWith('.mjs')) continue;
+        const re = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"./][^'"]*)['"]/g;
         let match: RegExpExecArray | null;
         while ((match = re.exec(content)) !== null) {
           const spec = match[1];
+          if (spec.includes('$') || spec.includes(' ') || spec.includes('*')) continue;
           if (!(spec in knownVendorMap) && !visited.has(spec)) {
             visited.add(spec);
             queue.push(spec);
@@ -2615,7 +2612,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         'rxjs/operators': `${cdnBase}/vendor/angular/rxjs-operators.mjs`,
         tslib: `${cdnBase}/vendor/angular/tslib.mjs`,
       };
-      const { linkedInline, externalUrls } = await this.collectLinkedExternalModules(baseImports);
+      const { linkedInline, externalUrls } = await this.collectLinkedExternalModules(baseImports, emitted);
       Object.assign(vfsModules, linkedInline);
       Object.assign(baseImports, externalUrls);
 

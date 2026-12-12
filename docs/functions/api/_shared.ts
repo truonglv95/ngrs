@@ -51,8 +51,8 @@ export interface PlaygroundLimits {
 }
 
 export const DEFAULT_LIMITS: PlaygroundLimits = {
-  maxBytes: 524_288, // 512 KB
-  previewMaxBytes: 1_048_576, // 1 MB
+  maxBytes: 1_048_576, // 1 MB
+  previewMaxBytes: 4_194_304, // 4 MB
   maxFiles: 100,
   ipWriteLimit: 10,
   ipWindowSec: 600, // 10 min
