@@ -1,7 +1,7 @@
 ---
 title: Vite 8 & Bun Tooling
 section: Integrations
-order: 4
+order: 5
 description: Use @ngrs/vite with Vite 8 Rolldown or @ngrs/bun for Bun.build, Bun.serve SSR, and isolated bun test.
 ---
 

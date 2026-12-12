@@ -1,7 +1,7 @@
 ---
 title: Nx & Native Federation
 section: Integrations
-order: 5
+order: 6
 description: Zero-config Nx monorepo graph inference (@ngrs/nx) and zero-Webpack Module Federation (@ngrs/module-federation).
 ---
 

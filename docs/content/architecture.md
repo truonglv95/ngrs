@@ -1,7 +1,7 @@
 ---
 title: Architecture
 section: Guide
-order: 2
+order: 3
 description: How ngrs replaces Babel, ngc, TypeScript tsc, sass, and beasties with an in-process Rust pipeline.
 ---
 

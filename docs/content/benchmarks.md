@@ -1,7 +1,7 @@
 ---
 title: Benchmarks
 section: Performance
-order: 6
+order: 9
 description: Head-to-head benchmarks on Apple M2 (16 GiB RAM, Angular 21.2.26) comparing ngrs against the official TypeScript toolchain.
 ---
 

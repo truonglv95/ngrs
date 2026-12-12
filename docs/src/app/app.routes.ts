@@ -1,14 +1,26 @@
 import { Routes } from '@angular/router';
-import { HomeComponent } from './pages/home.component';
-import { DocsComponent } from './pages/docs.component';
-import { PlaygroundComponent } from './pages/playground.component';
-import { SandboxComponent } from './pages/sandbox.component';
 
 export const routes: Routes = [
-  { path: '', component: HomeComponent },
+  {
+    path: '',
+    loadComponent: () =>
+      import('./pages/home.component').then((m) => m.HomeComponent),
+  },
   { path: 'docs', redirectTo: 'docs/getting-started', pathMatch: 'full' },
-  { path: 'docs/:slug', component: DocsComponent },
-  { path: 'playground', component: PlaygroundComponent },
-  { path: 'sandbox', component: SandboxComponent },
+  {
+    path: 'docs/:slug',
+    loadComponent: () =>
+      import('./pages/docs.component').then((m) => m.DocsComponent),
+  },
+  {
+    path: 'playground',
+    loadComponent: () =>
+      import('./pages/playground.component').then((m) => m.PlaygroundComponent),
+  },
+  {
+    path: 'sandbox',
+    loadComponent: () =>
+      import('./pages/sandbox.component').then((m) => m.SandboxComponent),
+  },
   { path: '**', redirectTo: '' },
 ];

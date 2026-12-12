@@ -22,6 +22,21 @@ import {
 } from './sandbox/sandbox.defaults';
 import { SandboxNpmService } from './sandbox/sandbox-npm.service';
 import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
+import { SANDBOX_PRESETS, SandboxPreset } from './sandbox/sandbox-presets';
+import { downloadWorkspaceZip } from './sandbox/sandbox-zip.util';
+import {
+  generateAngularSchematic,
+  removePackagesFromPackageJson,
+} from './sandbox/sandbox-cli.util';
+import {
+  WorkspaceCompilerDiagnostic,
+  collectTemplateSemanticDiagnostics,
+  projectDiagnosticsToMonaco,
+} from './sandbox/sandbox-diagnostics.util';
+import {
+  registerSandboxHtmlLanguageProviders,
+  syncSandboxMonacoExtraLibs,
+} from './sandbox/sandbox-monaco.util';
 
 @Component({
   selector: 'app-sandbox',
@@ -42,6 +57,11 @@ import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
               p-{{ publishedId() || cloudId() }}.ngrs.dev ↗
             </a>
           }
+          @if (diagCount() > 0) {
+            <span class="cm-badge diag-badge" title="Angular template / compiler diagnostics">
+              {{ diagCount() }} {{ diagCount() === 1 ? 'Diagnostic' : 'Diagnostics' }}
+            </span>
+          }
           @if (cloudStatus()) {
             <span class="timing">{{ cloudStatus() }}</span>
           } @else if (syncNotice()) {
@@ -50,6 +70,24 @@ import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
         </div>
 
         <div class="ide-actions">
+          <select
+            class="preset-select"
+            aria-label="Starter template preset"
+            [value]="selectedPreset()"
+            (change)="onSelectPreset($any($event.target).value)"
+          >
+            @for (preset of presets; track preset.id) {
+              <option [value]="preset.id">{{ preset.label }}</option>
+            }
+          </select>
+          <button type="button" class="btn-ghost" title="Download workspace as .zip" (click)="exportWorkspaceZip()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            ZIP
+          </button>
+          <button type="button" class="btn-ghost" title="Reset local draft to starter template" (click)="resetWorkspace()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            Reset
+          </button>
           <button type="button" class="btn-ghost" (click)="saveToCloud()" [disabled]="savingCloud()">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
             {{ savingCloud() ? 'Saving...' : (cloudId() && canEditCloud() ? 'Update R2' : 'Save R2') }}
@@ -431,8 +469,8 @@ import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
             <strong>ngrs_wasm</strong> (in-browser TypeScript, Ivy AOT, SCSS &amp; HMR compiler).
           </p>
         </div>
-        <a class="btn-run sb-bench-link" href="/sandbox?id=rwb55uq5">
-          Load 36-File Benchmark ↗
+        <a class="btn-run sb-bench-link" href="/sandbox?id=vohkecby">
+          Load 40-File Enterprise Suite ↗
         </a>
       </div>
 
@@ -448,23 +486,23 @@ import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
         <article class="sb-card">
           <h3>2. Real npm Packages (.tgz)</h3>
           <p>
-            Run <code>npm install &lt;pkg&gt;</code> or <code>ng add @angular/material</code> in the terminal.
-            Original npm tarballs are unpacked in Rust (<code>flate2 + tar</code>) into <code>/node_modules</code>
-            with full <code>.d.ts</code> IntelliSense and Go to Definition.
+            Run <code>npm install &lt;pkg&gt;</code>, <code>npm uninstall &lt;pkg&gt;</code>, or
+            <code>ng add @angular/material</code>. Original npm tarballs are unpacked in Rust into
+            <code>/node_modules</code> with full <code>.d.ts</code> IntelliSense.
           </p>
         </article>
         <article class="sb-card">
-          <h3>3. Virtual Port &amp; Service Worker</h3>
+          <h3>3. Live Template Diagnostics &amp; LSP</h3>
           <p>
-            <code>npm run start</code> / <code>ngrs serve</code> boots a virtual HTTP server on port
-            <code>3000</code> served at <code>/__dockrs_preview__/3000/</code> with zero remote backend containers.
+            <code>Cmd/Ctrl + Click</code> from <code>.html</code> templates jumps directly into <code>.ts</code>
+            classes and members, while compiler &amp; template diagnostics highlight inline in Monaco.
           </p>
         </article>
         <article class="sb-card">
-          <h3>4. R2 Save &amp; Subdomain Publish</h3>
+          <h3>4. R2 Save, Subdomain Publish &amp; ZIP</h3>
           <p>
-            Save workspaces to Cloudflare R2 (<code>/sandbox?id=...</code>), fork any project, or click
-            <strong>Publish</strong> to deploy a self-contained pre-compiled app to <code>p-&lt;id&gt;.ngrs.dev</code>.
+            Save workspaces to Cloudflare R2, export a standard Angular CLI <code>.zip</code> archive, or click
+            <strong>Publish</strong> to deploy a self-contained app to <code>p-&lt;id&gt;.ngrs.dev</code>.
           </p>
         </article>
       </div>
@@ -475,7 +513,8 @@ import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
           <ul>
             <li><code>npm run start</code> / <code>ngrs serve</code> — Build &amp; start live preview on port 3000</li>
             <li><code>ngrs build</code> — Compile workspace into <code>/dist</code> and print chunk sizes</li>
-            <li><code>npm install &lt;pkg&gt;</code> — Unpack original npm package + <code>.d.ts</code> into <code>/node_modules</code></li>
+            <li><code>ng g c features/hero</code> — Generate standalone component, service, pipe, directive, or guard</li>
+            <li><code>npm install &lt;pkg&gt;</code> / <code>npm uninstall &lt;pkg&gt;</code> — Manage real npm packages</li>
             <li><code>ng add @angular/material</code> — Install Angular Material, CDK &amp; prebuilt theme</li>
             <li><code>Ctrl + C</code> / <code>Ctrl + L</code> — Stop dev server / clear terminal</li>
           </ul>
@@ -548,6 +587,13 @@ import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
     }
     .status-badge.ready { border-color: rgba(34, 197, 94, 0.4); color: #22c55e; background: rgba(34, 197, 94, 0.12); }
     .cm-badge { border-color: rgba(96, 165, 250, 0.35); color: #60a5fa; }
+    .cm-badge.diag-badge { border-color: rgba(239, 68, 68, 0.45); color: #f87171; background: rgba(239, 68, 68, 0.12); }
+    :host-context(:root[data-theme='light']) .cm-badge.diag-badge { color: #dc2626; border-color: rgba(220, 38, 38, 0.35); background: rgba(239, 68, 68, 0.1); }
+    .preset-select {
+      border-radius: 8px; border: 1px solid var(--border); background: var(--pg-soft);
+      color: var(--pg-text); padding: 6px 10px; font-size: 0.81rem; cursor: pointer; outline: none;
+    }
+    .preset-select:focus { border-color: var(--accent); }
     .timing { font-size: 0.78rem; font-weight: 600; color: var(--accent); }
 
     .btn-ghost, .btn-run, .btn-mini {
@@ -848,6 +894,9 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   @ViewChild('terminalBody') terminalBodyRef?: ElementRef<HTMLDivElement>;
   @ViewChild('termInput') termInputRef?: ElementRef<HTMLInputElement>;
 
+  readonly presets: SandboxPreset[] = SANDBOX_PRESETS;
+  readonly selectedPreset = signal<SandboxPreset['id']>('minimal');
+  readonly diagCount = signal(0);
   readonly crossOriginOk = signal(true);
   readonly bootReady = signal(false);
   readonly wasmReady = signal(false);
@@ -964,6 +1013,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   private prevHmrUpdates = new Map<string, string>();
   private prevGlobalCss = '';
   private hmrSeq = 0;
+  private diagTimer: any = null;
 
   @HostListener('window:keydown', ['$event'])
   onWindowKeydown(ev: KeyboardEvent) {
@@ -986,6 +1036,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       this.wasmReady.set(true);
       this.loadBuiltinAngularDts();
       this.syncMonacoLibs();
+      this.scheduleDiagnosticsCheck(60);
       this.hydratePromise = this.hydrateNodeModulesFromPackageJson();
     } catch (err: any) {
       this.appendLog('warn', `ngrs_wasm load warning: ${err?.message || String(err)}`);
@@ -1087,6 +1138,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     this.registerAngularHtmlLanguageService();
     this.monacoReady.set(true);
     this.syncMonacoLibs();
+    this.scheduleDiagnosticsCheck(60);
     this.monacoEditor?.layout();
     this.themeObserver = new MutationObserver(() => {
       const isLightNow = document.documentElement.getAttribute('data-theme') === 'light';
@@ -1260,95 +1312,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   private syncMonacoLibs() {
-    const tsDefaults = this.monacoApi?.languages?.typescript?.typescriptDefaults;
-    if (!tsDefaults) return;
-    try {
-      tsDefaults.setEagerModelSync(true);
-
-      let baseUrl = 'file:///';
-      let userPaths: Record<string, string[]> = {};
-      const tsconfigRaw = this.files()['/tsconfig.json'];
-      if (tsconfigRaw) {
-        try {
-          const parsed = JSON.parse(tsconfigRaw);
-          const co = parsed?.compilerOptions;
-          if (co?.baseUrl) {
-            const cleaned = String(co.baseUrl).replace(/^\.\//, '').replace(/\/+$/, '');
-            baseUrl = cleaned ? `file:///${cleaned}/` : 'file:///';
-          }
-          if (co?.paths && typeof co.paths === 'object') {
-            userPaths = { ...co.paths };
-          }
-        } catch {}
-      }
-
-      const nm = this.nodeModulesFiles();
-      const resolvedPaths: Record<string, string[]> = { ...userPaths };
-
-      // Resolve package.json "types", "typings", and "exports" for every original npm package
-      for (const [vfsPath, content] of Object.entries(nm)) {
-        const pkgMatch = vfsPath.match(/^\/node_modules\/(@[^/]+\/[^/]+|[^/]+)\/package\.json$/);
-        if (!pkgMatch) continue;
-        const pkgName = pkgMatch[1];
-        try {
-          const pkgJson = JSON.parse(content);
-          const rootTypes = pkgJson?.types || pkgJson?.typings;
-          if (typeof rootTypes === 'string') {
-            const full = `/node_modules/${pkgName}/${rootTypes.replace(/^\.\//, '')}`;
-            if (full in nm) resolvedPaths[pkgName] = [full.replace(/^\/+/, '')];
-          }
-          const exps = pkgJson?.exports;
-          if (exps && typeof exps === 'object') {
-            for (const [subKey, val] of Object.entries<any>(exps)) {
-              if (subKey.includes('*') || subKey.endsWith('.json') || subKey.endsWith('.css')) continue;
-              const importSpec = subKey === '.' ? pkgName : `${pkgName}/${subKey.replace(/^\.\//, '')}`;
-              const typesTarget =
-                typeof val === 'object' && val
-                  ? val.types || val.typings || val.default?.types || val.import?.types
-                  : undefined;
-              if (typeof typesTarget === 'string') {
-                const full = `/node_modules/${pkgName}/${typesTarget.replace(/^\.\//, '')}`;
-                if (full in nm) {
-                  resolvedPaths[importSpec] = [full.replace(/^\/+/, '')];
-                }
-              } else {
-                const subClean = subKey.replace(/^\.\//, '');
-                const candidate =
-                  subKey === '.'
-                    ? `/node_modules/${pkgName}/index.d.ts`
-                    : `/node_modules/${pkgName}/${subClean}/index.d.ts`;
-                if (candidate in nm) {
-                  resolvedPaths[importSpec] = [candidate.replace(/^\/+/, '')];
-                }
-              }
-            }
-          }
-        } catch {}
-      }
-
-      tsDefaults.setCompilerOptions({
-        target: this.monacoApi.languages.typescript.ScriptTarget.ES2022,
-        module: this.monacoApi.languages.typescript.ModuleKind.ESNext,
-        moduleResolution: this.monacoApi.languages.typescript.ModuleResolutionKind.NodeJs,
-        experimentalDecorators: true,
-        allowNonTsExtensions: true,
-        skipLibCheck: true,
-        baseUrl,
-        paths: resolvedPaths,
-      });
-      const libs: Array<{ content: string; filePath: string }> = [];
-      for (const [p, content] of Object.entries(nm)) {
-        if (p.endsWith('.d.ts') || p.endsWith('/package.json')) {
-          libs.push({ content, filePath: `file://${p}` });
-        }
-      }
-      for (const [p, content] of Object.entries(this.files())) {
-        if (p.endsWith('.ts') || p.endsWith('.mts') || p.endsWith('.d.ts')) {
-          libs.push({ content, filePath: `file://${p}` });
-        }
-      }
-      tsDefaults.setExtraLibs(libs);
-    } catch {}
+    syncSandboxMonacoExtraLibs(this.monacoApi, this.files(), this.nodeModulesFiles());
   }
 
   private htmlLangServiceRegistered = false;
@@ -1356,85 +1320,164 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   private registerAngularHtmlLanguageService() {
     if (this.htmlLangServiceRegistered || !this.monacoApi?.languages) return;
     this.htmlLangServiceRegistered = true;
-    const monaco = this.monacoApi;
-
-    monaco.languages.registerDefinitionProvider('html', {
-      provideDefinition: (model: any, position: any) => {
-        const htmlPath = String(model.uri?.path || this.activePath());
-        const target = this.resolveHtmlTargetViaWasm(htmlPath, position.lineNumber, position.column);
-        if (!target) return null;
-        return {
-          uri: monaco.Uri.parse(`file://${target.path}`),
-          range: new monaco.Range(target.line, target.col, target.line, target.col + 1),
-        };
-      },
+    registerSandboxHtmlLanguageProviders(this.monacoApi, {
+      getActivePath: () => this.activePath(),
+      getFiles: () => this.files(),
+      getWasmMod: () => this.wasmMod,
+      resolveHtmlTarget: (htmlPath, line, col) => this.resolveHtmlTargetViaWasm(htmlPath, line, col),
     });
+  }
 
-    monaco.languages.registerHoverProvider('html', {
-      provideHover: (model: any, position: any) => {
-        const htmlPath = String(model.uri?.path || this.activePath());
-        const target = this.resolveHtmlTargetViaWasm(htmlPath, position.lineNumber, position.column);
-        if (!target) return null;
-        return {
-          contents: [
-            { value: `**${target.path}:${target.line}**` },
-            { value: `\`\`\`ts\n${target.lineText}\n\`\`\`` },
-          ],
-        };
-      },
-    });
+  private scheduleDiagnosticsCheck(delayMs = 320) {
+    if (!isPlatformBrowser(this.platformId)) return;
+    if (this.diagTimer) clearTimeout(this.diagTimer);
+    this.diagTimer = setTimeout(() => {
+      this.diagTimer = null;
+      this.runDiagnosticsProjection();
+    }, delayMs);
+  }
 
-    monaco.languages.registerCompletionItemProvider('html', {
-      triggerCharacters: ['.', '<', '@', '[', '('],
-      provideCompletionItems: (model: any, position: any) => {
-        const htmlPath = String(model.uri?.path || this.activePath());
-        const suggestions: any[] = [];
-        const word = model.getWordUntilPosition(position);
-        const range = new monaco.Range(
-          position.lineNumber,
-          word.startColumn,
-          position.lineNumber,
-          word.endColumn,
+  private runDiagnosticsProjection(precomputedCompilerDiags?: WorkspaceCompilerDiagnostic[]) {
+    if (!this.wasmMod || !this.monacoApi) return;
+    try {
+      let compilerDiags = precomputedCompilerDiags;
+      if (!compilerDiags) {
+        const raw = this.wasmMod.compile_workspace(
+          JSON.stringify({ hmr: false, files: this.files() }),
         );
-        if (this.wasmMod?.get_angular_template_completions) {
-          try {
-            const parsed = JSON.parse(
-              this.wasmMod.get_angular_template_completions(JSON.stringify(this.files()), htmlPath),
-            );
-            for (const m of parsed?.members ?? []) {
-              suggestions.push({
-                label: m.name,
-                kind: m.isMethod
-                  ? monaco.languages.CompletionItemKind.Method
-                  : monaco.languages.CompletionItemKind.Property,
-                detail: m.detail,
-                insertText: m.isMethod ? `${m.name}()` : m.name,
-                range,
-              });
-            }
-            for (const sel of parsed?.selectors ?? []) {
-              suggestions.push({
-                label: sel.selector,
-                kind: monaco.languages.CompletionItemKind.Class,
-                detail: `${this.baseName(sel.path)} (${sel.className})`,
-                insertText: sel.selector,
-                range,
-              });
-            }
-          } catch {}
+        const parsed = JSON.parse(raw);
+        compilerDiags = parsed?.diagnostics ?? [];
+      }
+      const templateDiags = collectTemplateSemanticDiagnostics(this.files(), this.wasmMod);
+      const merged = [...(compilerDiags ?? []), ...templateDiags];
+      const count = projectDiagnosticsToMonaco(
+        this.monacoApi,
+        (p) => this.getOrCreateModel(p),
+        this.files(),
+        this.monacoModels,
+        merged,
+      );
+      this.diagCount.set(count);
+    } catch {}
+  }
+
+  async onSelectPreset(presetId: SandboxPreset['id']) {
+    const preset = this.presets.find((p) => p.id === presetId);
+    if (!preset || !isPlatformBrowser(this.platformId)) return;
+    this.selectedPreset.set(preset.id);
+    if (preset.cloudId) {
+      window.location.href = `${window.location.pathname}?id=${encodeURIComponent(preset.cloudId)}`;
+      return;
+    }
+    if (preset.files) {
+      await this.applyWorkspaceFiles({ ...preset.files }, preset.label);
+    }
+  }
+
+  async resetWorkspace() {
+    if (!isPlatformBrowser(this.platformId)) return;
+    await this.cloudSvc.idbDelete('draft');
+    window.history.replaceState(null, '', window.location.pathname);
+    const activePreset =
+      this.presets.find((p) => p.id === this.selectedPreset() && p.files) ?? this.presets[0];
+    this.selectedPreset.set(activePreset.id);
+    await this.applyWorkspaceFiles(
+      { ...(activePreset.files ?? DEFAULT_ANGULAR_SANDBOX_FILES) },
+      'Reset to starter',
+    );
+  }
+
+  private async applyWorkspaceFiles(nextFiles: Record<string, string>, label: string) {
+    this.cloudId.set(null);
+    this.canEditCloud.set(false);
+    this.publishedId.set(null);
+    this.publishedUrl.set(null);
+    this.dirtyFiles.set(new Set());
+    for (const m of this.monacoModels.values()) m?.dispose?.();
+    this.monacoModels.clear();
+    this.files.set(nextFiles);
+    const defaultTabs = ['/src/app/app.component.ts', '/src/app/app.component.html', '/src/styles.scss'].filter(
+      (p) => p in nextFiles,
+    );
+    const firstFile = defaultTabs[0] || Object.keys(nextFiles)[0] || '/src/main.ts';
+    this.openTabs.set(defaultTabs.length > 0 ? defaultTabs : [firstFile]);
+    this.openFile(firstFile);
+    this.syncMonacoLibs();
+    this.scheduleDiagnosticsCheck(50);
+    this.hydratePromise = this.hydrateNodeModulesFromPackageJson();
+    if (this.container) {
+      await this.container.mount(toDockrsTree(nextFiles)).catch(() => {});
+      if (this.serverRunning()) {
+        const ok = await this.runNgrsBuildIntoDist();
+        if (ok) this.reloadIframe();
+      }
+    }
+    this.setTransientCloudStatus(label);
+  }
+
+  exportWorkspaceZip() {
+    if (!isPlatformBrowser(this.platformId)) return;
+    const suffix = this.cloudId() || this.selectedPreset();
+    downloadWorkspaceZip(this.files(), `ngrs-${suffix}.zip`);
+    this.setTransientCloudStatus(`Downloaded ngrs-${suffix}.zip`);
+  }
+
+  private async uninstallNpmPackages(specs: string[]) {
+    const names = specs.map((s) => this.npmSvc.parsePackageSpec(s).name).filter(Boolean);
+    if (names.length === 0) {
+      this.appendLog('warn', 'Usage: npm uninstall <package>');
+      return;
+    }
+    const { nextJson, removed } = removePackagesFromPackageJson(
+      this.files()['/package.json'] || '{}',
+      names,
+    );
+    this.files.update((m) => ({ ...m, '/package.json': nextJson }));
+    const pkgModel = this.monacoModels.get('/package.json');
+    if (pkgModel && pkgModel.getValue() !== nextJson) {
+      this.isApplyingDoc = true;
+      pkgModel.setValue(nextJson);
+      this.isApplyingDoc = false;
+    }
+    this.nodeModulesFiles.update((prev) => {
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!names.some((n) => k.startsWith(`/node_modules/${n}/`))) {
+          next[k] = v;
         }
-        for (const kw of ['@if', '@else', '@for', '@switch', '@case', '@defer']) {
-          suggestions.push({
-            label: kw,
-            kind: monaco.languages.CompletionItemKind.Keyword,
-            detail: 'Angular control flow',
-            insertText: kw,
-            range,
-          });
-        }
-        return { suggestions };
-      },
+      }
+      return next;
     });
+    this.syncMonacoLibs();
+    void this.persistDraft();
+    if (this.container) {
+      await this.container.fs.writeFile('package.json', nextJson).catch(() => {});
+    }
+    this.appendLog(
+      'ok',
+      `removed ${Math.max(removed.length, names.length)} package(s): ${names.join(', ')}`,
+    );
+  }
+
+  private async runNgGenerate(args: string[]) {
+    const positional = args.filter((a) => !a.startsWith('-'));
+    const flat = args.includes('--flat');
+    const res = generateAngularSchematic(positional[0] || '', positional[1] || '', this.files(), flat);
+    if ('error' in res) {
+      this.appendLog('error', res.error);
+      return;
+    }
+    this.files.update((prev) => ({ ...prev, ...res.created }));
+    this.syncMonacoLibs();
+    this.openFile(res.primaryPath);
+    this.scheduleDiagnosticsCheck(50);
+    void this.persistDraft();
+    if (this.container) {
+      await this.container.mount(toDockrsTree(res.created)).catch(() => {});
+    }
+    for (const line of res.summary) {
+      this.appendLog('ok', line);
+    }
   }
 
   private resolveHtmlTargetViaWasm(
@@ -1708,6 +1751,10 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       next.add(p);
       return next;
     });
+    if (p.endsWith('.ts') || p.endsWith('.mts') || p === '/tsconfig.json') {
+      this.syncMonacoLibs();
+    }
+    this.scheduleDiagnosticsCheck(320);
     void this.persistDraft();
   }
 
@@ -1767,8 +1814,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       JSON.stringify({ hmr: true, files: this.files() }),
     );
     const parsed = JSON.parse(raw);
-    const diags: Array<{ category: string; message: string; file?: string; line?: number }> =
-      parsed.diagnostics ?? [];
+    const diags: WorkspaceCompilerDiagnostic[] = parsed.diagnostics ?? [];
+    this.runDiagnosticsProjection(diags);
     for (const d of diags) {
       this.appendLog(
         d.category === 'warning' ? 'warn' : 'error',
@@ -1868,8 +1915,8 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       JSON.stringify({ hmr: true, files: this.files() }),
     );
     const parsed = JSON.parse(raw);
-    const diags: Array<{ category: string; message: string; file?: string; line?: number }> =
-      parsed.diagnostics ?? [];
+    const diags: WorkspaceCompilerDiagnostic[] = parsed.diagnostics ?? [];
+    this.runDiagnosticsProjection(diags);
     for (const d of diags) {
       this.appendLog(
         d.category === 'warning' ? 'warn' : 'error',
@@ -2164,6 +2211,18 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       const saveDev = parts.includes('-D') || parts.includes('--save-dev');
       const pkgs = parts.slice(2).filter((a) => !a.startsWith('-'));
       await this.installNpmPackages(pkgs, saveDev);
+      return;
+    }
+    if (
+      (parts[0] === 'npm' || parts[0] === 'pnpm' || parts[0] === 'bun') &&
+      (parts[1] === 'uninstall' || parts[1] === 'rm' || parts[1] === 'remove' || parts[1] === 'un')
+    ) {
+      const pkgs = parts.slice(2).filter((a) => !a.startsWith('-'));
+      await this.uninstallNpmPackages(pkgs);
+      return;
+    }
+    if ((parts[0] === 'ng' || parts[0] === 'ngrs') && (parts[1] === 'g' || parts[1] === 'generate')) {
+      await this.runNgGenerate(parts.slice(2));
       return;
     }
     if ((parts[0] === 'ng' || parts[0] === 'ngrs') && parts[1] === 'add') {
@@ -2685,6 +2744,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   }
 
   ngOnDestroy() {
+    if (this.diagTimer) clearTimeout(this.diagTimer);
     this.themeObserver?.disconnect();
     for (const m of this.monacoModels.values()) m?.dispose?.();
     this.monacoModels.clear();

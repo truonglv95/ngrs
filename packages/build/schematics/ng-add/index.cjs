@@ -24,6 +24,10 @@ const BUILDER_MIGRATIONS = Object.freeze({
   '@angular/build:extract-i18n': '@ngrs/build:extract-i18n',
   '@angular-devkit/build-angular:extract-i18n': '@ngrs/build:extract-i18n',
   '@angular/build:unit-test': '@ngrs/build:unit-test',
+  '@angular/build:karma': '@ngrs/build:unit-test',
+  '@angular-devkit/build-angular:karma': '@ngrs/build:unit-test',
+  '@angular-devkit/build-angular:jest': '@ngrs/build:unit-test',
+  '@angular-devkit/build-angular:web-test-runner': '@ngrs/build:unit-test',
   '@angular/build:ng-packagr': '@ngrs/build:ng-packagr',
   '@angular-devkit/build-angular:ng-packagr': '@ngrs/build:ng-packagr',
 });
@@ -147,7 +151,7 @@ function migrateWorkspaceJsoncText(rawText, options = {}) {
 
   return {
     updatedText,
-    changed: updates.length > 0 && updatedText !== rawText,
+    changed: updatedText !== rawText,
     updates,
     alreadyConfiguredCount,
   };

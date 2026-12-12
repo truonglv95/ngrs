@@ -56,6 +56,21 @@ export class SandboxCloudService {
     });
   }
 
+  async idbDelete(key: string): Promise<void> {
+    const db = await this.openDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction('workspaces', 'readwrite');
+        tx.objectStore('workspaces').delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
   async restoreWorkspace(): Promise<{
     files?: Record<string, string>;
     cloudId?: string;

@@ -1,10 +1,14 @@
 /
 /docs
 /playground
+/sandbox
 /docs/getting-started
+/docs/migration-guide
 /docs/architecture
 /docs/cli-and-builders
 /docs/vite-and-bun
 /docs/nx-and-federation
+/docs/editor-extensions
+/docs/browser-sandbox-wasm
 /docs/benchmarks
 /docs/deploy-cloudflare

@@ -1,7 +1,7 @@
 ---
 title: Deploy to Cloudflare
 section: Deployment
-order: 7
+order: 10
 description: Prerender Angular docs with @ngrs/build SSG and deploy static HTML + hashed assets to Cloudflare Pages.
 ---
 

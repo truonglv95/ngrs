@@ -25,11 +25,11 @@ ngrs-build v${pkgJson.version} — Rust-native Angular Application Builder & Vit
 
 USAGE:
   ng add @ngrs/build [--project <name>]
-  ngrs init [project] [--dry-run]
+  ngrs init [project] [--dry-run] [--bun] [--lint]
   ngrs build [project] [options]
   ngrs serve [project] [options]
   ngrs test [project] [options]
-  ngrs-build init [project] [--dry-run]
+  ngrs-build init [project] [--dry-run] [--bun] [--lint]
   ngrs-build build [project] [options]
   ngrs-build serve [project] [options]
   ngrs-build test [project] [options]

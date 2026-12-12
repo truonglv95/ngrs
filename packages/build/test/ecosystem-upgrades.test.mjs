@@ -332,6 +332,36 @@ test('ngrs init --bun --lint migrates angular.json builders, bundler/runner opti
   assert.equal(parsed.projects.portal.architect.test.options.runner, 'bun');
   assert.equal(parsed.projects.portal.architect.lint.builder, '@ngrs/lint:lint');
 
+  // Legacy Karma/Jest test builders and re-running `--bun` on already-migrated `@ngrs/build:*` targets
+  const legacyKarmaJson = JSON.stringify(
+    {
+      version: 1,
+      projects: {
+        legacy: {
+          architect: {
+            build: { builder: '@ngrs/build:application', options: {} },
+            test: { builder: '@angular-devkit/build-angular:karma', options: {} },
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const migratedKarma = migrateWorkspaceJsoncText(legacyKarmaJson);
+  assert.equal(migratedKarma.changed, true);
+  assert.equal(
+    JSON.parse(migratedKarma.updatedText).projects.legacy.architect.test.builder,
+    '@ngrs/build:unit-test',
+  );
+  // Applying `{ bun: true }` to an already-migrated workspace still reports `changed: true`
+  const upgradedToBun = migrateWorkspaceJsoncText(migratedKarma.updatedText, { bun: true });
+  assert.equal(upgradedToBun.changed, true);
+  assert.equal(
+    JSON.parse(upgradedToBun.updatedText).projects.legacy.architect.build.options.bundler,
+    'bun',
+  );
+
   const pkgRes = migratePackageJsonForHappyDom(
     JSON.stringify({ name: 'portal', devDependencies: { '@angular/cli': '^21.2.0' } }, null, 2),
     { bun: true, lint: true },
