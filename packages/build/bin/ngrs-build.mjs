@@ -237,13 +237,29 @@ function parseCliArgs(argv) {
         case '--namedChunks':
           overrides.namedChunks = parseBooleanInline(long.value, true);
           break;
+        case '--no-named-chunks':
+          overrides.namedChunks = false;
+          break;
+        case '--extract-licenses':
+        case '--extractLicenses':
+          overrides.extractLicenses = parseBooleanInline(long.value, true);
+          break;
+        case '--no-extract-licenses':
+          overrides.extractLicenses = false;
+          break;
         case '--subresource-integrity':
         case '--subresourceIntegrity':
           overrides.subresourceIntegrity = parseBooleanInline(long.value, true);
           break;
+        case '--no-subresource-integrity':
+          overrides.subresourceIntegrity = false;
+          break;
         case '--stats-json':
         case '--statsJson':
           overrides.statsJson = parseBooleanInline(long.value, true);
+          break;
+        case '--no-stats-json':
+          overrides.statsJson = false;
           break;
         case '--analyze':
         case '--bundle-analyzer':
@@ -270,6 +286,9 @@ function parseCliArgs(argv) {
         case '--verbose':
           overrides.verbose = parseBooleanInline(long.value, true);
           break;
+        case '--no-verbose':
+          overrides.verbose = false;
+          break;
         case '--progress':
           overrides.progress = parseBooleanInline(long.value, true);
           break;
@@ -285,7 +304,11 @@ function parseCliArgs(argv) {
           overrides.colors = false;
           break;
         case '--project':
-          project = takeValue(long.value);
+          if (command === 'generate') {
+            overrides.targetProject = takeValue(long.value);
+          } else {
+            project = takeValue(long.value);
+          }
           break;
         case '--dry-run':
         case '--dryRun':
@@ -412,8 +435,8 @@ function parseCliArgs(argv) {
         case '--lint':
           overrides.lint = parseBooleanInline(long.value, true);
           break;
-        case '--project':
-          overrides.targetProject = takeValue(long.value);
+        case '--no-lint':
+          overrides.lint = false;
           break;
         case '--prefix':
           overrides.prefix = takeValue(long.value);
@@ -431,13 +454,22 @@ function parseCliArgs(argv) {
         case '--inlineTemplate':
           overrides.inlineTemplate = parseBooleanInline(long.value, true);
           break;
+        case '--no-inline-template':
+          overrides.inlineTemplate = false;
+          break;
         case '--inline-style':
         case '--inlineStyle':
           overrides.inlineStyle = parseBooleanInline(long.value, true);
           break;
+        case '--no-inline-style':
+          overrides.inlineStyle = false;
+          break;
         case '--skip-tests':
         case '--skipTests':
           overrides.skipTests = parseBooleanInline(long.value, true);
+          break;
+        case '--no-skip-tests':
+          overrides.skipTests = false;
           break;
         case '--skip-install':
         case '--skipInstall':
@@ -631,7 +663,7 @@ async function main() {
       logger,
     });
 
-    if (declaredBuilder.endsWith(':ng-packagr')) {
+    if (declaredBuilder.endsWith(':ng-packagr') || declaredBuilder.endsWith(':library')) {
       const { executeNgPackagrBuilder } = await import('../src/builders/ng-packagr/index.mjs');
       let lastSuccess = true;
       for await (const output of executeNgPackagrBuilder(resolvedBuildOpts, context)) {

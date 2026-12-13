@@ -28,6 +28,7 @@ const BUILDER_MIGRATIONS = Object.freeze({
   '@angular-devkit/build-angular:karma': '@ngrs/build:unit-test',
   '@angular-devkit/build-angular:jest': '@ngrs/build:unit-test',
   '@angular-devkit/build-angular:web-test-runner': '@ngrs/build:unit-test',
+  '@angular/build:library': '@ngrs/build:library',
   '@angular/build:ng-packagr': '@ngrs/build:ng-packagr',
   '@angular-devkit/build-angular:ng-packagr': '@ngrs/build:ng-packagr',
 });

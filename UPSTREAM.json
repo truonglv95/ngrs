@@ -10,11 +10,16 @@
       "commitSubject": "fix(core): avoid leaking TracingSnapshot on no-op notify and ApplicationRef destroy",
       "trackedPaths": [
         "packages/compiler",
-        "packages/compiler-cli"
+        "packages/compiler-cli",
+        "packages/language-service",
+        "integration"
       ],
       "mappedTargets": [
         "crates/ngrs_compiler",
         "crates/ngrs_ngtsc",
+        "crates/ngrs_wasm",
+        "packages/language-server",
+        "tests/integration",
         "bins/ngrs",
         "napi"
       ]
@@ -28,11 +33,15 @@
       "commitSubject": "build: update cross-repo angular dependencies",
       "trackedPaths": [
         "packages/angular/build",
-        "packages/angular/cli"
+        "packages/angular/cli",
+        "tests/e2e"
       ],
       "mappedTargets": [
         "packages/vite",
+        "packages/bun",
         "packages/build",
+        "tests/integration",
+        "tests/conformance",
         "bins/ngrs",
         "napi"
       ]

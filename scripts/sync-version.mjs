@@ -82,10 +82,25 @@ for (const genJsonPath of [
 for (const relCargo of [
   'crates/ngrs_compiler/Cargo.toml',
   'crates/ngrs_ngtsc/Cargo.toml',
+  'crates/ngrs_wasm/Cargo.toml',
   'bins/ngrs/Cargo.toml',
   'napi/Cargo.toml',
 ]) {
   updateCargoTomlVersion(path.join(REPO_ROOT, relCargo));
+}
+
+// 3b. Docs generated version constant (if present)
+const docsVerPath = path.join(REPO_ROOT, 'docs', 'src', 'app', 'data', 'version.generated.ts');
+if (fs.existsSync(docsVerPath)) {
+  const rawDocsVer = fs.readFileSync(docsVerPath, 'utf8');
+  const nextDocsVer = rawDocsVer.replace(
+    /NGRS_VERSION\s*=\s*"[^"]+"/,
+    `NGRS_VERSION = "${newVersion}"`,
+  );
+  if (nextDocsVer !== rawDocsVer) {
+    fs.writeFileSync(docsVerPath, nextDocsVer, 'utf8');
+    console.log(`Updated docs/src/app/data/version.generated.ts -> ${newVersion}`);
+  }
 }
 
 // 4. Patch expected version strings inside `napi/index.js` if present

@@ -32,6 +32,7 @@ const NX_EXECUTOR_MIGRATIONS = Object.freeze({
   // Buildable/Publishable Angular libraries
   '@nx/angular:package': '@ngrs/nx:package',
   '@nx/angular:ng-packagr-lite': '@ngrs/nx:package',
+  '@angular/build:library': '@ngrs/nx:package',
   '@angular/build:ng-packagr': '@ngrs/nx:package',
   '@angular-devkit/build-angular:ng-packagr': '@ngrs/nx:package',
 });

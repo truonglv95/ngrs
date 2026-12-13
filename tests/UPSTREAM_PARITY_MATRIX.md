@@ -61,6 +61,7 @@ This document provides **1:1 traceability** between every compiler, Language Ser
 | `vitest/*` + `test/*` *(excl. `karma-junit-output.ts`)* | 26 | Ported | `tests/integration/cli-vitest-and-test-e2e.test.mjs`, `packages/bun/test/vitest-dom-parity-matrix.test.mjs` |
 | `i18n/*` (`extract-ivy*`, `ivy-localize-*`) | 18 | Ported | `tests/integration/cli-i18n-localize-e2e.test.mjs` |
 | `generate/*` + `commands/{add,cache,unknown-*}` | 54 | Ported | `tests/integration/cli-generate-and-commands-e2e.test.mjs` |
+| `misc/*` (`negated-boolean-options`, `forwardref-es2015`, `es2015-nometa`, `multiple-targets`, `target-default-configuration`, `version`) | 22 | Ported | `tests/integration/cli-misc-e2e.test.mjs` |
 | `mcp/*`, `schematics_cli/*`, `update/*`, `commands/{analytics,completion,config}` & Karma-only E2Es | ~35 | Excluded (N/A) | `@angular/cli` telemetry, shell completion, global `~/.angular-config.json`, AI MCP tutor, and deprecated Karma runner |
 
 ---

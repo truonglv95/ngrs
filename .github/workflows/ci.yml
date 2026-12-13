@@ -121,7 +121,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          targets: x86_64-unknown-linux-gnu
+          targets: x86_64-unknown-linux-gnu, wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 
@@ -138,8 +138,11 @@ jobs:
         working-directory: benchmarks
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Build host N-API binary
-        run: node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
+      - name: Build host N-API binary & browser WASM bundle
+        run: |
+          node scripts/build-napi.mjs --release --target x86_64-unknown-linux-gnu
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+          wasm-pack build crates/ngrs_wasm --target web --release --out-dir ../../docs/public/wasm
 
       - name: Run full test:js including real Angular E2E & Bun TestBed suites
         run: npm run test:js

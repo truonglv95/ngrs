@@ -150,7 +150,7 @@ jobs:
         run: node scripts/verify-cleanroom-pack.mjs
 
   publish:
-    name: Publish all 16 @ngrs/* packages to npmjs & VSIX to GitHub Release
+    name: Publish all 17 @ngrs/* & create-ngrs packages to npmjs & VSIX to GitHub Release
     needs: [build-napi, smoke-test]
     runs-on: ubuntu-latest
     steps:

@@ -33,6 +33,18 @@
       "type": "boolean",
       "default": true,
       "description": "Roll up each entry point's .d.ts graph into a single flat APF types/<entry>.d.ts bundle."
+    },
+    "deleteOutputPath": {
+      "type": "boolean",
+      "default": true
+    },
+    "keepLifecycleScripts": {
+      "type": "boolean",
+      "default": false
+    },
+    "allowedNonPeerDependencies": {
+      "type": "array",
+      "items": { "type": "string" }
     }
   },
   "additionalProperties": true

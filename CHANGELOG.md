@@ -2,6 +2,16 @@
 
 All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs_wasm`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Bun integration (`@ngrs/bun`), Angular CLI builders (`@ngrs/build`, `create-ngrs`), Language Server (`@ngrs/language-server`), Linter (`@ngrs/lint`), Nx plugin (`@ngrs/nx`), Native Federation (`@ngrs/module-federation`), and `https://ngrs.dev` are documented in this file.
 
+## [Unreleased]
+
+### Added & Fixed
+- **100% Upstream Submodule E2E, Builder Conformance & WASM Test Parity (`tests/integration/*`, `tests/conformance/*`, `tests/UPSTREAM_PARITY_MATRIX.md`)**:
+  - Ported all applicable End-to-End (`integration` & `e2e`) and 151 non-Karma `@angular/build` option/behavior conformance suites from `_submodules/angular` and `_submodules/angular-cli`, plus automated Node-side regression tests for all 10 `ngrs_wasm` browser exports and CI `wasm-pack` gating.
+- **Angular 21 `@ngrs/build:library` Builder & Migration Alias**:
+  - Added `@ngrs/build:library` (`./builders/library`), `ng add` / `ngrs init` / `@ngrs/nx` migration from `@angular/build:library`, `keepLifecycleScripts`, `allowedNonPeerDependencies`, and full `--no-*` negated CLI flags.
+- **Builder & Vite 8 Parity Fixes**:
+  - Added `security.autoCsp` hash-based strict-dynamic CSP generation, custom asset `options.loader` (`text`, `binary`, `file`, `dataurl`, `base64`, `empty`), Dart Sass `pkg:` `NodePackageImporter` + `package.json` `"style"`/`"sass"` export resolution (e.g. `@angular/material/prebuilt-themes/azure-blue.css`), `/*#__PURE__*/` TS-decorator tree-shaking for `sideEffects: false` APF libraries, local APF `tsconfig.json` `paths` resolution, zero-dependency self-signed X.509v3 TLS for `ngrs serve --ssl`, `extract-i18n` `json`/`arb` + `.ts` `$localize` scanning, `i18n` `subPath` vs absolute `baseHref`, and Vite 8 dev-server Oxc type-stripping + `define` injection.
+
 ## [0.3.31] - 2026-12-13
 
 ### Added

@@ -41,6 +41,10 @@
       "import": "./src/builders/unit-test/index.mjs",
       "require": "./src/builders/unit-test/index.cjs"
     },
+    "./builders/library": {
+      "import": "./src/builders/ng-packagr/index.mjs",
+      "require": "./src/builders/ng-packagr/index.cjs"
+    },
     "./builders/ng-packagr": {
       "import": "./src/builders/ng-packagr/index.mjs",
       "require": "./src/builders/ng-packagr/index.cjs"
