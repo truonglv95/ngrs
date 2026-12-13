@@ -11,6 +11,10 @@
 //! - Native Angular Ivy partial-declaration linking (`needs_linking` and `link_file`)
 //! - Native global stylesheet bundling (`bundle_global_style`) & Critical CSS HTML inlining (`inline_critical_css`)
 
+mod analyzer_licenses_napi;
+mod apf_package_napi;
+mod bundler_tsconfig_napi;
+mod diagnostics_format_napi;
 mod disk_cache;
 mod dts_skeleton;
 mod i18n_localize_napi;
@@ -18,15 +22,21 @@ mod linker_i18n_napi;
 mod program_napi;
 mod program_sass_utils;
 mod program_snapshot;
+mod routes_discovery_napi;
 mod sass_napi;
 mod styles_pipeline;
 mod tooling_napi;
 #[cfg(test)]
 mod tests;
 
+pub use analyzer_licenses_napi::*;
+pub use apf_package_napi::*;
+pub use bundler_tsconfig_napi::*;
+pub use diagnostics_format_napi::*;
 pub use i18n_localize_napi::*;
 pub use linker_i18n_napi::*;
 pub use program_napi::*;
+pub use routes_discovery_napi::*;
 pub use sass_napi::*;
 pub use tooling_napi::*;
 
@@ -304,6 +314,16 @@ pub struct LinkerOptions {
     pub optimize_for_bundling: Option<bool>,
     pub enable_css_var_namespacing: Option<bool>,
     pub cache_dir: Option<String>,
+    pub wrap_pure_decorators: Option<bool>,
+}
+
+/// Input entry for [`link_files_cached`] / [`link_files_cached_async`], where `content` may be
+/// omitted so O(1) `(size, mtime_ns)` stat-cache hits avoid reading multi-MB FESM files in JS.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkerBatchFile {
+    pub path: String,
+    pub content: Option<String>,
 }
 
 /// Output of [`compile_sass_with_deps`].

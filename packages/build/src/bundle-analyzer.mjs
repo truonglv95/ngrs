@@ -1,54 +1,18 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import zlib from 'node:zlib';
+
+const localRequire = createRequire(import.meta.url);
+const { buildBundleAnalysisModelJson } = localRequire('@ngrs/compiler');
 
 function toPosix(p) {
   return String(p || '').replace(/\\/g, '/');
 }
 
-function classifyModuleId(rawId, workspaceRoot) {
-  const clean = toPosix(String(rawId || '').replace(/^\0+/, '').split('?')[0]);
-  if (!clean) {
-    return { label: '(runtime)', packageName: '(runtime)', isVendor: false };
-  }
-  const nmIdx = clean.lastIndexOf('/node_modules/');
-  if (nmIdx !== -1) {
-    const after = clean.slice(nmIdx + '/node_modules/'.length);
-    const parts = after.split('/');
-    const pkgName =
-      parts[0]?.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
-    return {
-      label: `node_modules/${after}`,
-      packageName: pkgName || 'vendor',
-      isVendor: true,
-    };
-  }
-  const wsPosix = `${toPosix(path.resolve(workspaceRoot || '.')).replace(/\/+$/, '')}/`;
-  const rel = clean.startsWith(wsPosix) ? clean.slice(wsPosix.length) : clean;
-  return {
-    label: rel,
-    packageName: '(app)',
-    isVendor: false,
-  };
-}
-
-function computeCompressedSizes(contents) {
-  const buf = Buffer.isBuffer(contents) ? contents : Buffer.from(String(contents ?? ''), 'utf8');
-  const raw = buf.byteLength;
-  if (raw === 0) {
-    return { raw: 0, gzip: 0, brotli: 0 };
-  }
-  const gzip = zlib.gzipSync(buf, { level: 6 }).byteLength;
-  const brotli = zlib.brotliCompressSync(buf, {
-    params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
-    },
-  }).byteLength;
-  return { raw, gzip, brotli };
-}
-
 /**
- * Builds normalized bundle + module treemap analysis data from emitted build outputs.
+ * Builds normalized bundle + module treemap analysis data from emitted build outputs,
+ * delegating parallel gzip compression & module treemap aggregation to native Rust (`@ngrs/compiler`).
  *
  * @param {{
  *   projectName?: string,
@@ -66,42 +30,17 @@ export function buildBundleAnalysisModel(input) {
     }
   }
 
-  const bundles = [];
-  const packageTotals = new Map();
-  let totalRaw = 0;
-  let totalGzip = 0;
-  let totalBrotli = 0;
-  let initialRaw = 0;
-  let initialGzip = 0;
-  let initialBrotli = 0;
-
-  for (const sf of input.statsFiles || []) {
+  const chunks = (input.statsFiles || []).map((sf) => {
     const fileName = toPosix(sf.path);
-    const sizes =
-      sf.contents !== undefined
-        ? computeCompressedSizes(sf.contents)
-        : { raw: sf.size || 0, gzip: Math.round((sf.size || 0) * 0.35), brotli: Math.round((sf.size || 0) * 0.3) };
-
-    const isStyle = fileName.endsWith('.css');
-    const initial = Boolean(sf.initial);
-    totalRaw += sizes.raw;
-    totalGzip += sizes.gzip;
-    totalBrotli += sizes.brotli;
-    if (initial) {
-      initialRaw += sizes.raw;
-      initialGzip += sizes.gzip;
-      initialBrotli += sizes.brotli;
-    }
-
-    const rawModules = [];
     const bundlerChunk = chunkByFile.get(fileName);
+    const modules = [];
     if (bundlerChunk?.modules && typeof bundlerChunk.modules === 'object') {
       for (const [modId, modMeta] of Object.entries(bundlerChunk.modules)) {
         const weight = Math.max(
           1,
           Number(modMeta?.renderedLength ?? modMeta?.originalLength ?? 0) || 1,
         );
-        rawModules.push({ modId, weight });
+        modules.push({ modId, weight });
       }
     } else if (Array.isArray(bundlerChunk?.moduleIds) && bundlerChunk.moduleIds.length > 0) {
       for (const modId of bundlerChunk.moduleIds) {
@@ -110,100 +49,45 @@ export function buildBundleAnalysisModel(input) {
           if (fs.existsSync(modId)) {
             weight = Math.max(1, fs.statSync(modId).size);
           }
-        } catch {
-          // Keep default weight
-        }
-        rawModules.push({ modId, weight });
+        } catch {}
+        modules.push({ modId, weight });
       }
     }
 
-    const modules = [];
-    if (rawModules.length > 0 && sizes.raw > 0) {
-      const weightSum = rawModules.reduce((acc, m) => acc + m.weight, 0) || 1;
-      for (const m of rawModules) {
-        const ratio = m.weight / weightSum;
-        const info = classifyModuleId(m.modId, workspaceRoot);
-        const modRaw = Math.max(1, Math.round(sizes.raw * ratio));
-        const modGzip = Math.max(1, Math.round(sizes.gzip * ratio));
-        const modBrotli = Math.max(1, Math.round(sizes.brotli * ratio));
-        modules.push({
-          id: info.label,
-          pkg: info.packageName,
-          vendor: info.isVendor,
-          raw: modRaw,
-          gzip: modGzip,
-          brotli: modBrotli,
-        });
-        const prev = packageTotals.get(info.packageName) || {
-          name: info.packageName,
-          vendor: info.isVendor,
-          raw: 0,
-          gzip: 0,
-          brotli: 0,
-          moduleCount: 0,
-        };
-        prev.raw += modRaw;
-        prev.gzip += modGzip;
-        prev.brotli += modBrotli;
-        prev.moduleCount += 1;
-        packageTotals.set(info.packageName, prev);
-      }
-      modules.sort((a, b) => b.raw - a.raw);
-    } else {
-      const pkgKey = isStyle ? '(styles)' : '(bundle)';
-      modules.push({
-        id: fileName,
-        pkg: pkgKey,
-        vendor: false,
-        raw: sizes.raw,
-        gzip: sizes.gzip,
-        brotli: sizes.brotli,
-      });
-      const prev = packageTotals.get(pkgKey) || {
-        name: pkgKey,
-        vendor: false,
-        raw: 0,
-        gzip: 0,
-        brotli: 0,
-        moduleCount: 0,
-      };
-      prev.raw += sizes.raw;
-      prev.gzip += sizes.gzip;
-      prev.brotli += sizes.brotli;
-      prev.moduleCount += 1;
-      packageTotals.set(pkgKey, prev);
+    let textContent;
+    let brotliSize;
+    if (sf.contents !== undefined) {
+      const buf = Buffer.isBuffer(sf.contents)
+        ? sf.contents
+        : Buffer.from(String(sf.contents ?? ''), 'utf8');
+      textContent = buf.toString('utf8');
+      brotliSize =
+        buf.byteLength === 0
+          ? 0
+          : zlib.brotliCompressSync(buf, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+            }).byteLength;
     }
 
-    bundles.push({
-      file: fileName,
+    return {
+      path: fileName,
       name: sf.name || path.basename(fileName),
-      kind: isStyle ? 'style' : initial ? 'initial' : 'lazy',
-      initial,
-      raw: sizes.raw,
-      gzip: sizes.gzip,
-      brotli: sizes.brotli,
-      modules,
-    });
-  }
+      initial: Boolean(sf.initial),
+      size: Number(sf.size || 0),
+      ...(textContent !== undefined ? { contents: textContent, brotliSize } : {}),
+      ...(modules.length > 0 ? { modules } : {}),
+    };
+  });
 
-  bundles.sort((a, b) => b.raw - a.raw);
-  const packages = [...packageTotals.values()].sort((a, b) => b.raw - a.raw);
-
-  return {
-    projectName: input.projectName || 'angular-app',
-    generatedAt: new Date().toISOString(),
-    totals: {
-      raw: totalRaw,
-      gzip: totalGzip,
-      brotli: totalBrotli,
-      initialRaw,
-      initialGzip,
-      initialBrotli,
-      bundleCount: bundles.length,
-    },
-    bundles,
-    packages,
-  };
+  const parsed = JSON.parse(
+    buildBundleAnalysisModelJson({
+      projectName: input.projectName || 'angular-app',
+      workspaceRoot,
+      chunks,
+    }),
+  );
+  parsed.generatedAt = new Date().toISOString();
+  return parsed;
 }
 
 /**

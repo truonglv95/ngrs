@@ -301,4 +301,20 @@ test('ngrs_wasm E2E: resolve_global_styles, unpack_npm_tgz, exec_shell & get_bui
       Object.keys(shellRes.files || {}).includes('/src/features/home.ts'),
     `Expected shell VFS mutation in ${JSON.stringify(shellRes)}`,
   );
+
+  // 5. assemble_sandbox_preview_html
+  const previewHtml = wasm.assemble_sandbox_preview_html(
+    JSON.stringify({
+      mode: 'live',
+      userHtml: '<!doctype html><html><head></head><body><app-root></app-root></body></html>',
+      cssText: 'body { margin: 0; }',
+      theme: 'dark',
+      vendorModules: { '@angular/core': 'export const VERSION = "21";' },
+      entrySrc: './src/main.js',
+    }),
+  );
+  assert.match(previewHtml, /im\.type = 'importmap'/);
+  assert.match(previewHtml, /globalThis\.__ngrsHot/);
+  assert.match(previewHtml, /id="ngrs-global-style"/);
+  assert.match(previewHtml, /body \{ margin: 0; \}/);
 });

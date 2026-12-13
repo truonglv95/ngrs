@@ -1,9 +1,13 @@
 import fs from 'node:fs';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+
+const localRequire = createRequire(import.meta.url);
+const { discoverAngularStaticRoutes } = localRequire('@ngrs/compiler');
 
 function escapeHtml(str) {
   return String(str)
@@ -52,429 +56,33 @@ export function resolvePrerenderDestinationFile(
   return path.join(browserOutDir, cleanRoute, 'index.html');
 }
 
-function skipQuoted(src, start) {
-  const q = src[start];
-  let i = start + 1;
-  while (i < src.length) {
-    if (src[i] === '\\') {
-      i += 2;
-      continue;
-    }
-    if (src[i] === q) {
-      return i + 1;
-    }
-    i++;
-  }
-  return src.length;
-}
-
-function findMatchingClose(src, startAfterOpen, openCh, closeCh) {
-  let depth = 1;
-  let i = startAfterOpen;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '/' && src[i + 1] === '/') {
-      i += 2;
-      while (i < src.length && src[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && src[i + 1] === '*') {
-      i += 2;
-      while (i + 1 < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
-      i = Math.min(src.length, i + 2);
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      i = skipQuoted(src, i);
-      continue;
-    }
-    if (ch === openCh) depth++;
-    else if (ch === closeCh) {
-      depth--;
-      if (depth === 0) return i;
-    }
-    i++;
-  }
-  return -1;
-}
-
-/**
- * Extracts top-level `{ ... }` object literal slices directly inside an array body `...`.
- */
-function extractTopLevelObjectsInArray(arrayBody) {
-  const objects = [];
-  let paren = 0;
-  let bracket = 0;
-  let i = 0;
-  while (i < arrayBody.length) {
-    const ch = arrayBody[i];
-    if (ch === '/' && arrayBody[i + 1] === '/') {
-      i += 2;
-      while (i < arrayBody.length && arrayBody[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && arrayBody[i + 1] === '*') {
-      i += 2;
-      while (i + 1 < arrayBody.length && !(arrayBody[i] === '*' && arrayBody[i + 1] === '/')) i++;
-      i = Math.min(arrayBody.length, i + 2);
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      i = skipQuoted(arrayBody, i);
-      continue;
-    }
-    if (ch === '(') paren++;
-    else if (ch === ')') paren = Math.max(0, paren - 1);
-    else if (ch === '[') bracket++;
-    else if (ch === ']') bracket = Math.max(0, bracket - 1);
-    else if (ch === '{' && paren === 0 && bracket === 0) {
-      const closeIdx = findMatchingClose(arrayBody, i + 1, '{', '}');
-      if (closeIdx === -1) break;
-      objects.push(arrayBody.slice(i + 1, closeIdx));
-      i = closeIdx + 1;
-      continue;
-    }
-    i++;
-  }
-  return objects;
-}
-
-/**
- * Strips nested `{...}`, `[...]`, `(...)` bodies so property regexes on a route object only inspect
- * top-level properties of that route object (never matching inner `children` properties!).
- */
-function maskNestedStructures(objBody) {
-  let out = '';
-  let i = 0;
-  while (i < objBody.length) {
-    const ch = objBody[i];
-    if (ch === '/' && objBody[i + 1] === '/') {
-      i += 2;
-      while (i < objBody.length && objBody[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && objBody[i + 1] === '*') {
-      i += 2;
-      while (i + 1 < objBody.length && !(objBody[i] === '*' && objBody[i + 1] === '/')) i++;
-      i = Math.min(objBody.length, i + 2);
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const end = skipQuoted(objBody, i);
-      out += objBody.slice(i, end);
-      i = end;
-      continue;
-    }
-    if (ch === '{' || ch === '[' || ch === '(') {
-      const closeCh = ch === '{' ? '}' : ch === '[' ? ']' : ')';
-      const end = findMatchingClose(objBody, i + 1, ch, closeCh);
-      if (end === -1) break;
-      out += `${ch}${closeCh}`;
-      i = end + 1;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-function extractChildrenArrayBody(objBody) {
-  let i = 0;
-  while (i < objBody.length) {
-    const ch = objBody[i];
-    if (ch === '/' && objBody[i + 1] === '/') {
-      i += 2;
-      while (i < objBody.length && objBody[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && objBody[i + 1] === '*') {
-      i += 2;
-      while (i + 1 < objBody.length && !(objBody[i] === '*' && objBody[i + 1] === '/')) i++;
-      i = Math.min(objBody.length, i + 2);
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      i = skipQuoted(objBody, i);
-      continue;
-    }
-    if (ch === '{' || ch === '[' || ch === '(') {
-      const closeCh = ch === '{' ? '}' : ch === '[' ? ']' : ')';
-      const end = findMatchingClose(objBody, i + 1, ch, closeCh);
-      if (end === -1) break;
-      i = end + 1;
-      continue;
-    }
-    const rest = objBody.slice(i);
-    const m = /^children\s*:\s*\[/.exec(rest);
-    if (m && (i === 0 || !/[A-Za-z0-9_$]/.test(objBody[i - 1]))) {
-      const openBracket = i + m[0].length - 1;
-      const closeBracket = findMatchingClose(objBody, openBracket + 1, '[', ']');
-      if (closeBracket !== -1) {
-        return objBody.slice(openBracket + 1, closeBracket);
-      }
-    }
-    i++;
-  }
-  return null;
-}
-
-function extractLoadChildrenImportSpec(objBody) {
-  const m = /\bloadChildren\s*:[\s\S]*?\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/.exec(objBody);
-  return m ? m[1] : null;
-}
-
-function joinRoutePaths(prefix, segment) {
-  const cleanPrefix = (prefix || '').replace(/^\/+|\/+$/g, '');
-  const cleanSeg = (segment || '').trim().replace(/^\/+|\/+$/g, '');
-  if (!cleanPrefix && !cleanSeg) return '/';
-  if (!cleanPrefix) return `/${cleanSeg}`;
-  if (!cleanSeg) return `/${cleanPrefix}`;
-  return `/${cleanPrefix}/${cleanSeg}`;
-}
-
-function resolveRouteTsFile(fromFile, importSpec) {
-  if (!importSpec || !importSpec.startsWith('.')) return null;
-  const base = path.resolve(path.dirname(fromFile), importSpec);
-  for (const cand of [
-    base,
-    `${base}.ts`,
-    `${base}.mts`,
-    base.replace(/\.[cm]?js$/, '.ts'),
-    path.join(base, 'index.ts'),
-  ]) {
-    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-      return cand;
-    }
-  }
-  return null;
-}
-
-function findTopLevelRouteArrayBodies(fileText) {
-  const bodies = [];
-  let i = 0;
-  while (i < fileText.length) {
-    const ch = fileText[i];
-    if (ch === '/' && fileText[i + 1] === '/') {
-      i += 2;
-      while (i < fileText.length && fileText[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && fileText[i + 1] === '*') {
-      i += 2;
-      while (i + 1 < fileText.length && !(fileText[i] === '*' && fileText[i + 1] === '/')) i++;
-      i = Math.min(fileText.length, i + 2);
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      i = skipQuoted(fileText, i);
-      continue;
-    }
-    if (ch === '[') {
-      // Skip TypeScript type annotations like `Routes[]`
-      const closeIdx = findMatchingClose(fileText, i + 1, '[', ']');
-      if (closeIdx === -1) break;
-      const body = fileText.slice(i + 1, closeIdx);
-      if (body.includes('path')) {
-        bodies.push(body);
-      }
-      i = closeIdx + 1;
-      continue;
-    }
-    i++;
-  }
-  return bodies;
-}
-
 /**
  * Statically parses `*.routes.ts` (including nested `children: [...]` and cross-file
- * `loadChildren: () => import(...)` hierarchies) and `*.routes.server.ts` under `sourceRoot` to
- * discover non-parameterized static Angular routes and respect Angular 19-22 `RenderMode.Client` /
- * `RenderMode.Server` exclusions when `discoverRoutes !== false`.
+ * `loadChildren: () => import(...)` hierarchies) and `*.routes.server.ts` under `sourceRoot`
+ * natively in Rust via `tsrs_parser` AST traversal (`@ngrs/compiler.discoverAngularStaticRoutes`).
  */
 export async function discoverStaticRoutesFromSource(sourceRoot) {
-  const discovered = new Set();
-  const excludedExact = new Set();
-  const excludedPrefixes = [];
   const staticRedirects = new Map();
   const routeHeaders = new Map();
   if (!sourceRoot || !fs.existsSync(sourceRoot)) {
     return {
       discovered: [],
-      excludedNonPrerender: excludedExact,
+      excludedNonPrerender: new Set(),
       staticRedirects,
       routeHeaders,
     };
   }
 
-  const clientRouteFiles = [];
-  const serverRouteFiles = [];
-
-  async function walk(dir) {
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (ent.name === 'node_modules' || ent.name === 'dist') continue;
-        await walk(full);
-      } else if (ent.isFile() && /\.routes(?:\.server)?\.ts$/.test(ent.name)) {
-        if (ent.name.endsWith('.routes.server.ts')) {
-          serverRouteFiles.push(full);
-        } else {
-          clientRouteFiles.push(full);
-        }
-      }
-    }
+  const res = discoverAngularStaticRoutes(path.resolve(sourceRoot));
+  for (const redir of res.staticRedirects || []) {
+    staticRedirects.set(redir.from, redir.to);
   }
-
-  await walk(sourceRoot);
-
-  // Cache file contents & pre-scan which `.routes.ts` files are loaded lazily via `loadChildren`
-  // so child route files are only mounted under their parent prefix rather than duplicated at `/`.
-  const fileTextCache = new Map();
-  const referencedChildFiles = new Set();
-
-  for (const file of clientRouteFiles) {
-    const text = await readFile(file, 'utf8').catch(() => '');
-    fileTextCache.set(file, text);
-    for (const m of text.matchAll(/\bloadChildren\s*:[\s\S]*?\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-      const target = resolveRouteTsFile(file, m[1]);
-      if (target) {
-        referencedChildFiles.add(path.resolve(target));
-      }
-    }
+  for (const hdr of res.routeHeaders || []) {
+    routeHeaders.set(hdr.route, hdr.headers);
   }
-
-  async function getFileText(absFile) {
-    if (fileTextCache.has(absFile)) return fileTextCache.get(absFile);
-    const text = await readFile(absFile, 'utf8').catch(() => '');
-    fileTextCache.set(absFile, text);
-    return text;
-  }
-
-  async function parseRoutesArray(arrayBody, fromFile, prefix, visitedStack) {
-    const objects = extractTopLevelObjectsInArray(arrayBody);
-    for (const objBody of objects) {
-      const masked = maskNestedStructures(objBody);
-      const pathMatch = /\bpath\s*:\s*['"]([^'"]*)['"]/.exec(masked);
-      if (!pathMatch) continue;
-      const rawSeg = pathMatch[1].trim();
-      if (rawSeg.includes(':') || rawSeg.includes('*')) continue;
-
-      const fullRoute = joinRoutePaths(prefix, rawSeg);
-      const childrenBody = extractChildrenArrayBody(objBody);
-      const loadChildrenSpec = extractLoadChildrenImportSpec(objBody);
-      const hasComponent = /\b(?:component|loadComponent)\s*:/.test(masked);
-      const hasRedirect = /\bredirectTo\s*:/.test(masked);
-      const redirectMatch = /\bredirectTo\s*:\s*['"]([^'"]*)['"]/.exec(masked);
-
-      if (redirectMatch) {
-        const rawTarget = redirectMatch[1].trim();
-        const targetUrl =
-          /^https?:\/\//i.test(rawTarget) || rawTarget.startsWith('/')
-            ? rawTarget || '/'
-            : joinRoutePaths(prefix, rawTarget);
-        discovered.add(fullRoute);
-        staticRedirects.set(fullRoute, targetUrl);
-      } else if (hasComponent || (!childrenBody && !loadChildrenSpec && !hasRedirect)) {
-        // Emit the route itself unless it is a pure prefix wrapper (`children`/`loadChildren` with no `component`)
-        discovered.add(fullRoute);
-      }
-
-      if (childrenBody) {
-        await parseRoutesArray(childrenBody, fromFile, fullRoute, visitedStack);
-      }
-
-      if (loadChildrenSpec) {
-        const childFile = resolveRouteTsFile(fromFile, loadChildrenSpec);
-        if (childFile) {
-          const absChild = path.resolve(childFile);
-          if (!visitedStack.has(absChild)) {
-            visitedStack.add(absChild);
-            const childText = await getFileText(absChild);
-            for (const arr of findTopLevelRouteArrayBodies(childText)) {
-              await parseRoutesArray(arr, absChild, fullRoute, visitedStack);
-            }
-            visitedStack.delete(absChild);
-          }
-        }
-      }
-    }
-  }
-
-  const rootRouteFiles = clientRouteFiles.filter((f) => !referencedChildFiles.has(path.resolve(f)));
-  const entryFiles = rootRouteFiles.length > 0 ? rootRouteFiles : clientRouteFiles;
-
-  for (const rootFile of entryFiles) {
-    const absRoot = path.resolve(rootFile);
-    const text = await getFileText(absRoot);
-    const stack = new Set([absRoot]);
-    for (const arrBody of findTopLevelRouteArrayBodies(text)) {
-      await parseRoutesArray(arrBody, absRoot, '', stack);
-    }
-  }
-
-  // Parse `*.routes.server.ts` (`RenderMode.Prerender` / `RenderMode.Server` / `RenderMode.Client`)
-  for (const sFile of serverRouteFiles) {
-    const text = await readFile(sFile, 'utf8').catch(() => '');
-    for (const arrBody of findTopLevelRouteArrayBodies(text)) {
-      for (const objBody of extractTopLevelObjectsInArray(arrBody)) {
-        const masked = maskNestedStructures(objBody);
-        const pMatch = /\bpath\s*:\s*['"]([^'"]*)['"]/.exec(masked);
-        const mMatch = /\brenderMode\s*:\s*RenderMode\.(\w+)/.exec(masked);
-        if (!pMatch || !mMatch) continue;
-        const rawPath = pMatch[1].trim().replace(/^\/+|\/+$/g, '');
-        const mode = mMatch[1];
-
-        if (rawPath.endsWith('/**') && (mode === 'Server' || mode === 'Client')) {
-          const basePrefix = rawPath.slice(0, -3).replace(/^\/+|\/+$/g, '');
-          if (basePrefix) {
-            excludedExact.add(`/${basePrefix}`);
-            excludedPrefixes.push(`/${basePrefix}/`);
-          }
-          continue;
-        }
-        if (rawPath.includes(':') || rawPath.includes('*')) continue;
-        const route = rawPath ? `/${rawPath}` : '/';
-        if (mode === 'Prerender') {
-          discovered.add(route);
-          const hdrMatch = /\bheaders\s*:\s*\{([\s\S]*?)\}/.exec(objBody);
-          if (hdrMatch) {
-            const hdrs = {};
-            for (const kv of hdrMatch[1].matchAll(
-              /(?:['"]([^'"]+)['"]|([A-Za-z0-9_-]+))\s*:\s*['"]([^'"]*)['"]/g,
-            )) {
-              const k = kv[1] || kv[2];
-              if (k) hdrs[k] = kv[3];
-            }
-            if (Object.keys(hdrs).length > 0) {
-              routeHeaders.set(route, hdrs);
-            }
-          }
-        } else if (mode === 'Server' || mode === 'Client') {
-          excludedExact.add(route);
-        }
-      }
-    }
-  }
-
-  const isExcluded = (r) =>
-    excludedExact.has(r) || excludedPrefixes.some((pref) => r.startsWith(pref));
-
-  for (const r of discovered) {
-    if (excludedPrefixes.some((pref) => r.startsWith(pref))) {
-      excludedExact.add(r);
-    }
-  }
-
   return {
-    discovered: [...discovered].filter((r) => !isExcluded(r)),
-    excludedNonPrerender: excludedExact,
+    discovered: res.discovered || [],
+    excludedNonPrerender: new Set(res.excludedNonPrerender || []),
     staticRedirects,
     routeHeaders,
   };

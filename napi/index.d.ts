@@ -150,12 +150,21 @@ export declare class NgrsProgram {
   rebuild(changedFiles: Array<string>): RebuildResult
 }
 
+/** Computes parallel gzip sizes (`flate2` across Rayon) and builds the JSON bundle analysis model. */
+export declare function buildBundleAnalysisModelJson(input: NapiBundleAnalysisInput): string
+
 /**
  * Bundles one or more global `.scss`, `.sass`, or `.css` stylesheets (resolving `@use`, `@forward`,
  * and recursive plain-CSS `@import`s, rebasing relative `url(...)` assets, and optionally minifying)
  * 100% natively in Rust.
  */
 export declare function bundleGlobalStyle(files: Array<string>, options: GlobalStyleBundleOptions): SassResult
+
+/**
+ * Scans all non-spec `.ts` files under `dir` (excluding `exclude_subdirs`) in parallel via Rayon
+ * and extracts real AST module specifiers using `tsrs_parser`.
+ */
+export declare function collectTsImportsInDir(dir: string, excludeSubdirs: Array<string>): Array<string>
 
 /**
  * Compiles an Angular TypeScript project from disk given a path to `tsconfig.json` (or its
@@ -197,6 +206,27 @@ export declare function compileSassWithDeps(filePath: string, loadPaths?: Array<
  * (`ɵɵdefineComponent` or `ɵɵngDeclareComponent` in `"partial"` mode).
  */
 export declare function compileTemplate(template: string, componentName: string, selector: string, options?: TemplateOptions | undefined | null): TemplateCompileResult
+
+/**
+ * Detects whether the workspace installed under or above `start_dir` uses an Angular runtime
+ * supporting `%NS%` CSS custom-property namespacing (`provideCssVarNamespacing` / Angular >= 22.4).
+ */
+export declare function detectWorkspaceCssVarNamespacing(startDir: string): boolean
+
+/**
+ * Discovers static Angular routes, `redirectTo` targets, `RenderMode` exclusions, and `ServerRoute`
+ * headers across `*.routes.ts` and `*.routes.server.ts` using `tsrs_parser` AST traversal.
+ */
+export declare function discoverAngularStaticRoutes(sourceRoot: string): NapiDiscoveredRoutes
+
+/**
+ * Discovers local folder-linked packages (`file:`, `link:`, `portal:`, relative paths, or
+ * symlinks in `node_modules/`) across `search_dirs`.
+ */
+export declare function discoverLocalLinkedPackages(searchDirs: Array<string>): NapiLinkedPackagesResult
+
+/** Recursively discovers nested secondary `ng-package.json` entry points under `root_dir`. */
+export declare function discoverSecondaryNgPackages(rootDir: string): Array<NapiSecondaryNgPackage>
 
 /**
  * Clears all entries (or a single namespace such as `"sass"`, `"linker"`, `"program"`, `"lint"`)
@@ -291,6 +321,9 @@ export interface ExtractI18nOptions {
   outFile?: string
 }
 
+/** Extracts `3rdpartylicenses.txt` across all bundled `node_modules` module paths in parallel via Rayon. */
+export declare function extractThirdPartyLicenses(inputPaths: Array<string>, workspaceRoot: string): string
+
 /** File replacement rule (`angular.json` `fileReplacements` entry) mapping `replace` -> `with`. */
 export interface FileReplacement {
   replace: string
@@ -302,6 +335,15 @@ export declare function formatAngularFile(filePath: string, source: string, opti
 
 /** Formats an Angular HTML & Control-Flow template string in-process in Rust. */
 export declare function formatAngularTemplate(source: string, options?: NapiFormatOptions | undefined | null): NapiFormatResult
+
+/** Formats `NgrsDiagnostic[]` into concise single-line compiler messages. */
+export declare function formatDiagnosticsSummary(diagnostics: Array<NgrsDiagnostic>, rootDir?: string | undefined | null): NapiFormattedDiagnostics
+
+/**
+ * Formats `NgrsDiagnostic[]` in 1:1 `@angular/build` / `esbuild.formatMessages` style with
+ * `▲ [WARNING]` / `✘ [ERROR]` badges, code frames, and `relatedInformation` notes.
+ */
+export declare function formatEsbuildDiagnostics(diagnostics: Array<NgrsDiagnostic>, options?: NapiFormatDiagnosticsOptions | undefined | null): NapiFormattedDiagnostics
 
 /** Multi-core Rayon workspace formatter for `.html` and `.component.ts` files (`ngrs fmt`). */
 export declare function formatWorkspace(options?: NapiFormatWorkspaceOptions | undefined | null): NapiFormatWorkspaceReport
@@ -315,6 +357,12 @@ export interface GlobalStyleBundleOptions {
   removeSpecialComments?: boolean
   assetMap?: Record<string, string>
 }
+
+/**
+ * Topologically sorts APF entry points, detects circular dependencies, and groups independent
+ * entry points into parallel DAG execution waves (`Vec<Vec<moduleName>>`).
+ */
+export declare function groupApfEntryPointsByTopoWave(entries: Array<NapiApfEntryPointDep>): Array<Array<string>>
 
 /** Output of [`extract_i18n_from_template`]. */
 export interface I18nResult {
@@ -339,6 +387,15 @@ export interface InlineCriticalCssOptions {
   stylesheets?: Record<string, string>
 }
 
+/**
+ * Input entry for [`link_files_cached`] / [`link_files_cached_async`], where `content` may be
+ * omitted so O(1) `(size, mtime_ns)` stat-cache hits avoid reading multi-MB FESM files in JS.
+ */
+export interface LinkerBatchFile {
+  path: string
+  content?: string
+}
+
 /** Options controlling Angular Ivy partial-declaration linking via [`link_file`]. */
 export interface LinkerOptions {
   sourceMapping?: boolean
@@ -347,6 +404,7 @@ export interface LinkerOptions {
   optimizeForBundling?: boolean
   enableCssVarNamespacing?: boolean
   cacheDir?: string
+  wrapPureDecorators?: boolean
 }
 
 /**
@@ -378,6 +436,15 @@ export declare function linkFiles(files: Array<VirtualFile>, options?: LinkerOpt
 /** Asynchronous multi-core Rayon variant of [`link_files`] returning `Promise<LinkResult[]>`. */
 export declare function linkFilesAsync(files: Array<VirtualFile>, options?: LinkerOptions | undefined | null): Promise<Array<LinkResult>>
 
+/**
+ * Multi-core Rayon batch variant of [`link_file_cached`] that links & caches all files against
+ * `ngrs-cache.bin` (`NGRSLST1` stat index + `NGRSLNK1` binary output) in one N-API call.
+ */
+export declare function linkFilesCached(cacheDir: string, files: Array<LinkerBatchFile>, options?: LinkerOptions | undefined | null): Array<LinkResult>
+
+/** Asynchronous multi-core Rayon variant of [`link_files_cached`] returning `Promise<LinkResult[]>`. */
+export declare function linkFilesCachedAsync(cacheDir: string, files: Array<LinkerBatchFile>, options?: LinkerOptions | undefined | null): Promise<Array<LinkResult>>
+
 /** Output of [`link_file`]. */
 export interface LinkResult {
   code: string
@@ -388,6 +455,9 @@ export interface LinkResult {
 
 /** Runs the native Rust Angular Component & Template Linter (`ngrs lint`) in-process. */
 export declare function lintProject(options?: NapiLintOptions | undefined | null): NapiLintReport
+
+/** Loads flattened `compilerOptions.paths` + `baseUrl` fallback mappings across `extends` chains. */
+export declare function loadTsconfigPathMappings(tsconfigFile: string): Array<NapiTsconfigPathMapping>
 
 export interface LocalizeLocaleOutput {
   locale: string
@@ -414,12 +484,50 @@ export interface LocalizeTranslateResult {
  */
 export declare function migrateProject(options: NapiMigrateOptions): NapiMigrateReport
 
+export interface NapiApfEntryPointDep {
+  moduleName: string
+  deps: Array<string>
+}
+
+export interface NapiBundleAnalysisInput {
+  projectName?: string
+  workspaceRoot?: string
+  chunks: Array<NapiBundleChunkInput>
+}
+
+export interface NapiBundleChunkInput {
+  path: string
+  name?: string
+  initial?: boolean
+  size: number
+  contents?: string
+  brotliSize?: number
+  modules?: Array<NapiBundleModuleWeight>
+}
+
+export interface NapiBundleModuleWeight {
+  modId: string
+  weight: number
+}
+
+export interface NapiDiscoveredRoutes {
+  discovered: Array<string>
+  excludedNonPrerender: Array<string>
+  staticRedirects: Array<NapiStaticRedirect>
+  routeHeaders: Array<NapiRouteHeaderEntry>
+}
+
 export interface NapiDtsSkeletonCacheStats {
   memoryEntries: number
   memoryHits: number
   diskHits: number
   misses: number
   bytesSaved: number
+}
+
+export interface NapiFormatDiagnosticsOptions {
+  rootDir?: string
+  colors?: boolean
 }
 
 export interface NapiFormatOptions {
@@ -434,6 +542,12 @@ export interface NapiFormatResult {
   changed: boolean
 }
 
+export interface NapiFormattedDiagnostics {
+  warnings: Array<string>
+  errors: Array<string>
+  firstError?: NgrsDiagnostic
+}
+
 export interface NapiFormatWorkspaceOptions {
   targets?: Array<string>
   checkOnly?: boolean
@@ -446,6 +560,13 @@ export interface NapiFormatWorkspaceOptions {
 export interface NapiFormatWorkspaceReport {
   checkedFiles: number
   changedFiles: Array<string>
+}
+
+export interface NapiLinkedPackagesResult {
+  allowDirs: Array<string>
+  jsPackageNames: Array<string>
+  jsRealDirs: Array<string>
+  missingNodeModulesAliases: Array<NapiMissingNodeModulesAlias>
 }
 
 export interface NapiLintDiagnostic {
@@ -495,6 +616,36 @@ export interface NapiMigrateReport {
   dryRun: boolean
   modifiedFiles: Array<NapiMigratedFile>
   totalEdits: number
+}
+
+export interface NapiMissingNodeModulesAlias {
+  pkgName: string
+  targetDir: string
+}
+
+export interface NapiRouteHeaderEntry {
+  route: string
+  headers: Record<string, string>
+}
+
+export interface NapiSecondaryNgPackage {
+  subPath: string
+  dir: string
+  ngPkgPath: string
+}
+
+export interface NapiStaticRedirect {
+  from: string
+  to: string
+}
+
+export interface NapiTsconfigPathMapping {
+  pattern: string
+  hasWildcard: boolean
+  isBaseUrlFallback: boolean
+  prefix: string
+  suffix: string
+  targets: Array<string>
 }
 
 /**
@@ -562,6 +713,12 @@ export interface NgrsRelatedInformation {
   lineText?: string
 }
 
+/**
+ * Returns a bundler-safe `tsconfig.json` path for `tsconfig_file` (stripping `.d.ts`-only
+ * `node_modules` `paths` targets and resolving local APF directories to runtime FESM `.mjs` files).
+ */
+export declare function prepareBundlerTsconfig(tsconfigFile: string): string | null
+
 /** Output of [`extract_i18n_for_project`]. */
 export interface ProjectI18nResult {
   outputFiles: Array<string>
@@ -587,6 +744,16 @@ export interface RebuildResult {
   diagnostics: Array<NgrsDiagnostic>
   exitCode: number
 }
+
+/** Resolves an import `source` specifier against pre-loaded `NapiTsconfigPathMapping[]`. */
+export declare function resolveViaTsconfigPaths(source: string, mappings: Array<NapiTsconfigPathMapping>): string | null
+
+/**
+ * AST-exact `.d.ts` declaration bundler powered by `tsrs_parser` for Angular Package Format
+ * (`types/<flatName>.d.ts`), deduplicating Ivy `import * as i0` namespace aliases and keeping
+ * internal non-re-exported symbols private.
+ */
+export declare function rollupApfEntryPointDts(entryDtsRel: string, emittedDts: Array<EmittedDtsFile>): string | null
 
 /**
  * Runs the native Rust Angular Language Server (`ngrs lsp`) over JSON-RPC `stdio`.
@@ -619,6 +786,12 @@ export interface SourceEmittedModule {
   code: string
   map?: string
 }
+
+/**
+ * String-aware JSONC stripper for `tsconfig*.json` that preserves `/*`, `//`, and `,` inside
+ * `"..."` string literals while stripping line comments, block comments, and trailing commas.
+ */
+export declare function stripJsonc(text: string): string
 
 /** Output of [`compile_template`]. */
 export interface TemplateCompileResult {
@@ -666,3 +839,9 @@ export interface VirtualFile {
   path: string
   content: string
 }
+
+/**
+ * Wraps top-level TypeScript `__decorate([...], ClassName...)` class sequences in
+ * `/*#__PURE__*\/ (() => { ... })()` for tree-shaking in `sideEffects: false` packages.
+ */
+export declare function wrapPureDecoratedClasses(code: string): string

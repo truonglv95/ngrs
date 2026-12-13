@@ -241,6 +241,9 @@ pub fn link_file(
     };
 
     let optimize_bundling = opts.optimize_for_bundling.unwrap_or(false);
+    let want_wrap_pure = opts.wrap_pure_decorators.unwrap_or(false)
+        && source.contains("__decorate")
+        && (path.trim().is_empty() || is_package_side_effect_free(&path));
     let can_optimize_without_linking = optimize_bundling
         && (path.replace('\\', "/").contains("/node_modules/@angular/")
             || source.contains("setClassMetadata")
@@ -253,6 +256,16 @@ pub fn link_file(
         && !ngrs_ngtsc::linker::needs_linking(&path, &source)
         && !source.contains("\\u0275")
     {
+        if want_wrap_pure
+            && let Some(wrapped) = wrap_pure_decorated_classes_inner(&source)
+        {
+            return LinkResult {
+                code: wrapped,
+                source_map: None,
+                linked: true,
+                diagnostics: Vec::new(),
+            };
+        }
         return LinkResult {
             code: source,
             source_map: None,
@@ -312,12 +325,22 @@ pub fn link_file(
     }
 
     match link_outcome {
-        Ok(res) => LinkResult {
-            code: res.code,
-            source_map: res.map_json,
-            linked: res.has_linked_declarations,
-            diagnostics,
-        },
+        Ok(res) => {
+            let mut out_code = res.code;
+            let mut has_linked = res.has_linked_declarations;
+            if want_wrap_pure
+                && let Some(wrapped) = wrap_pure_decorated_classes_inner(&out_code)
+            {
+                out_code = wrapped;
+                has_linked = true;
+            }
+            LinkResult {
+                code: out_code,
+                source_map: res.map_json,
+                linked: has_linked,
+                diagnostics,
+            }
+        }
         Err(err) => {
             let err_text = err.to_string();
             let (line, column, start) = extract_linker_error_location(&err_text, &source);
@@ -588,7 +611,7 @@ fn linker_file_len_and_mtime_ns(path: &str) -> Option<(u64, u128)> {
 
 fn format_linker_options_key(opts: &LinkerOptions) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         env!("CARGO_PKG_VERSION"),
         u8::from(opts.source_mapping.unwrap_or(false)),
         u8::from(opts.linker_jit_mode.unwrap_or(false)),
@@ -600,7 +623,8 @@ fn format_linker_options_key(opts: &LinkerOptions) -> String {
             Some(true) => "1",
             Some(false) => "0",
             None => "auto",
-        }
+        },
+        u8::from(opts.wrap_pure_decorators.unwrap_or(false))
     )
 }
 
@@ -656,8 +680,14 @@ fn link_file_cached_with_disk(
     source: Option<String>,
     opts: &LinkerOptions,
 ) -> LinkResult {
-    let stat_info = (!path.trim().is_empty()).then(|| linker_file_len_and_mtime_ns(&path)).flatten();
-    let stat_key = format!("{opts_key}|{path}");
+    let effective_wrap_pure = opts.wrap_pure_decorators.unwrap_or(false)
+        && (path.trim().is_empty() || is_package_side_effect_free(&path));
+    let file_opts_key = format!("{opts_key}|wp={}", u8::from(effective_wrap_pure));
+    let stat_info = (!path.trim().is_empty())
+        .then(|| linker_file_len_and_mtime_ns(&path))
+        .flatten()
+        .filter(|(len, _)| source.as_ref().is_none_or(|s| s.len() as u64 == *len));
+    let stat_key = format!("{file_opts_key}|{path}");
 
     // 1. O(1) stat-index hit (avoids reading or hashing multi-MB FESM2022 files completely!)
     if let Some((file_len, mtime_ns)) = stat_info {
@@ -724,7 +754,7 @@ fn link_file_cached_with_disk(
     };
 
     // 3. Content-addressed lookup using fast 128-bit FNV-1a in Rust
-    let content_key = fnv1a_128_hex(&[opts_key, &raw_source]);
+    let content_key = fnv1a_128_hex(&[&file_opts_key, &raw_source]);
     if let Some(mut hit) = lookup_cached_linker_output(disk.as_deref(), &content_key) {
         if !hit.linked && hit.code.is_empty() && !source_was_none {
             hit.code = raw_source;
@@ -836,4 +866,524 @@ pub fn link_file_cached_async(
         source,
         options,
     })
+}
+
+/// Multi-core Rayon batch variant of [`link_file_cached`] that links & caches all files against
+/// `ngrs-cache.bin` (`NGRSLST1` stat index + `NGRSLNK1` binary output) in one N-API call.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn link_files_cached(
+    cache_dir: String,
+    files: Vec<LinkerBatchFile>,
+    options: Option<LinkerOptions>,
+) -> Vec<LinkResult> {
+    use rayon::prelude::*;
+    let opts = options.unwrap_or_default();
+    let opts_key = format_linker_options_key(&opts);
+    let disk = (!cache_dir.trim().is_empty())
+        .then(|| disk_cache::NativeDiskCache::open_for(&cache_dir));
+
+    if files.len() <= 1 {
+        return files
+            .into_iter()
+            .map(|f| {
+                link_file_cached_with_disk(
+                    disk.clone(),
+                    &opts_key,
+                    f.path,
+                    f.content,
+                    &opts,
+                )
+            })
+            .collect();
+    }
+
+    let mut indexed: Vec<(usize, LinkerBatchFile)> = files.into_iter().enumerate().collect();
+    indexed.sort_unstable_by_key(|a| {
+        std::cmp::Reverse(a.1.content.as_ref().map_or(4096, String::len))
+    });
+    let mut ordered: Vec<(usize, LinkResult)> = linker_worker_pool().install(|| {
+        indexed
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|(idx, f)| {
+                tsrs_ast::use_id_blocks();
+                let res = link_file_cached_with_disk(
+                    disk.clone(),
+                    &opts_key,
+                    f.path,
+                    f.content,
+                    &opts,
+                );
+                tsrs_core::ptr::release_own_arena();
+                (idx, res)
+            })
+            .collect()
+    });
+    ordered.sort_unstable_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, r)| r).collect()
+}
+
+pub struct LinkFilesCachedAsyncTask {
+    cache_dir: String,
+    files: Vec<LinkerBatchFile>,
+    options: Option<LinkerOptions>,
+}
+
+#[napi]
+impl napi::Task for LinkFilesCachedAsyncTask {
+    type Output = Vec<LinkResult>;
+    type JsValue = Vec<LinkResult>;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        Ok(link_files_cached(
+            std::mem::take(&mut self.cache_dir),
+            std::mem::take(&mut self.files),
+            self.options.take(),
+        ))
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+/// Asynchronous multi-core Rayon variant of [`link_files_cached`] returning `Promise<LinkResult[]>`.
+#[napi]
+pub fn link_files_cached_async(
+    cache_dir: String,
+    files: Vec<LinkerBatchFile>,
+    options: Option<LinkerOptions>,
+) -> napi::bindgen_prelude::AsyncTask<LinkFilesCachedAsyncTask> {
+    napi::bindgen_prelude::AsyncTask::new(LinkFilesCachedAsyncTask {
+        cache_dir,
+        files,
+        options,
+    })
+}
+
+static CSS_VAR_NS_CACHE: std::sync::LazyLock<RwLock<FxHashMap<String, bool>>> =
+    std::sync::LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+/// Detects whether the workspace installed under or above `start_dir` uses an Angular runtime
+/// supporting `%NS%` CSS custom-property namespacing (`provideCssVarNamespacing` / Angular >= 22.4).
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn detect_workspace_css_var_namespacing(start_dir: String) -> bool {
+    let base = if start_dir.trim().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        PathBuf::from(&start_dir)
+    };
+    let root = strip_windows_verbatim_path(std::fs::canonicalize(&base).unwrap_or(base));
+    let key = root.to_string_lossy().into_owned();
+    if let Some(&cached) = CSS_VAR_NS_CACHE.read().unwrap().get(&key) {
+        return cached;
+    }
+
+    let mut cur: Option<&Path> = Some(root.as_path());
+    let mut supported = false;
+    while let Some(dir) = cur {
+        let pb_pkg = dir.join("node_modules/@angular/platform-browser/package.json");
+        if pb_pkg.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&pb_pkg)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                let ver = val
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let major: u32 = ver
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if !ver.is_empty() && !ver.starts_with("0.0.0") && major < 22 {
+                    supported = false;
+                    break;
+                }
+                for rel in [
+                    "types/platform-browser.d.ts",
+                    "index.d.ts",
+                    "fesm2022/platform-browser.mjs",
+                ] {
+                    let cand = dir.join("node_modules/@angular/platform-browser").join(rel);
+                    if let Ok(text) = std::fs::read_to_string(&cand) {
+                        supported = text.contains("provideCssVarNamespacing")
+                            || text.contains("CSS_VAR_NAMESPACE");
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+
+        let core_pkg = dir.join("node_modules/@angular/core/package.json");
+        if core_pkg.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&core_pkg)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                let ver = val
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let mut parts = ver.split('.');
+                let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let minor: u32 = parts
+                    .next()
+                    .and_then(|s| {
+                        s.chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                supported = !ver.starts_with("0.0.0") && (major > 22 || (major == 22 && minor >= 4));
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    CSS_VAR_NS_CACHE.write().unwrap().insert(key, supported);
+    supported
+}
+
+type SideEffectDirCacheEntry = (Option<(String, u64, u128)>, bool);
+
+static SIDE_EFFECT_FREE_DIR_CACHE: std::sync::LazyLock<
+    RwLock<FxHashMap<String, SideEffectDirCacheEntry>>,
+> = std::sync::LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+pub(crate) fn is_package_side_effect_free(abs_file_path: &str) -> bool {
+    let Some(start_dir) = Path::new(abs_file_path).parent() else {
+        return false;
+    };
+    let dir_key = start_dir.to_string_lossy().into_owned();
+    if let Some((pkg_meta, cached)) = SIDE_EFFECT_FREE_DIR_CACHE
+        .read()
+        .unwrap()
+        .get(&dir_key)
+        .cloned()
+    {
+        match pkg_meta {
+            Some((ref pkg_str, len, mtime_ns)) => {
+                if linker_file_len_and_mtime_ns(pkg_str) == Some((len, mtime_ns)) {
+                    return cached;
+                }
+            }
+            None => return cached,
+        }
+    }
+    let mut cur: Option<&Path> = Some(start_dir);
+    let mut result = false;
+    let mut found_meta: Option<(String, u64, u128)> = None;
+    for _ in 0..6 {
+        let Some(d) = cur else { break };
+        let pkg_path = d.join("package.json");
+        if pkg_path.is_file() {
+            let pkg_str = pkg_path.to_string_lossy().into_owned();
+            if let Some((len, mtime_ns)) = linker_file_len_and_mtime_ns(&pkg_str) {
+                found_meta = Some((pkg_str, len, mtime_ns));
+            }
+            if let Ok(raw) = std::fs::read_to_string(&pkg_path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                result = val.get("sideEffects") == Some(&serde_json::Value::Bool(false));
+            }
+            break;
+        }
+        cur = d.parent();
+    }
+    SIDE_EFFECT_FREE_DIR_CACHE
+        .write()
+        .unwrap()
+        .insert(dir_key, (found_meta, result));
+    result
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn find_matching_js_delim(bytes: &[u8], open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = open_idx + 1;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if ch == b'\'' || ch == b'"' || ch == b'`' {
+            let q = ch;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == open_ch {
+            depth += 1;
+        } else if ch == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_js_ident(code: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = code.as_bytes();
+    if start >= bytes.len() || !is_js_ident_start(bytes[start]) {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && is_js_ident_cont(bytes[end]) {
+        end += 1;
+    }
+    Some((&code[start..end], end))
+}
+
+fn skip_inline_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_all_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn call_body_targets_class(call_body: &str, class_name: &str) -> bool {
+    let bytes = call_body.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel_comma) = call_body[i..].find(',') {
+        let comma_pos = i + rel_comma;
+        let after_ws = skip_all_ws(bytes, comma_pos + 1);
+        if call_body[after_ws..].starts_with(class_name) {
+            let after_cls = after_ws + class_name.len();
+            if after_cls >= bytes.len() || !is_js_ident_cont(bytes[after_cls]) {
+                return true;
+            }
+        }
+        i = comma_pos + 1;
+    }
+    false
+}
+
+pub(crate) fn wrap_pure_decorated_classes_inner(code: &str) -> Option<String> {
+    if !code.contains("__decorate") {
+        return None;
+    }
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len() + 128);
+    let mut cursor = 0usize;
+    let mut line_start = 0usize;
+    let mut changed = false;
+
+    while line_start < bytes.len() {
+        if line_start < cursor {
+            if let Some(nl) = code[cursor..].find('\n') {
+                line_start = cursor + nl + 1;
+                continue;
+            }
+            break;
+        }
+        let indent_end = skip_inline_ws(bytes, line_start);
+        let indent = &code[line_start..indent_end];
+        let mut p = indent_end;
+
+        let mut export_prefix = "";
+        if let Some(("export", after_exp)) = parse_js_ident(code, p)
+            && after_exp < bytes.len()
+            && (bytes[after_exp] == b' ' || bytes[after_exp] == b'\t')
+        {
+            let after_exp_ws = skip_inline_ws(bytes, after_exp);
+            export_prefix = &code[p..after_exp_ws];
+            p = after_exp_ws;
+        }
+
+        let mut matched_class: Option<(&str, usize)> = None;
+        if let Some((kw, after_kw)) = parse_js_ident(code, p) {
+            if matches!(kw, "let" | "var" | "const") {
+                let after_kw_ws = skip_inline_ws(bytes, after_kw);
+                if after_kw_ws > after_kw
+                    && let Some((cls_name, after_name)) = parse_js_ident(code, after_kw_ws)
+                {
+                    let eq_pos = skip_inline_ws(bytes, after_name);
+                    if bytes.get(eq_pos) == Some(&b'=') {
+                        let rhs = skip_inline_ws(bytes, eq_pos + 1);
+                        if let Some(("class", after_cls_kw)) = parse_js_ident(code, rhs)
+                            && let Some(rel_brace) = code[after_cls_kw..].find('{')
+                        {
+                            let brace_idx = after_cls_kw + rel_brace;
+                            if !code[after_cls_kw..brace_idx].contains(';') {
+                                matched_class = Some((cls_name, brace_idx));
+                            }
+                        }
+                    }
+                }
+            } else if kw == "class" {
+                let after_kw_ws = skip_inline_ws(bytes, after_kw);
+                if after_kw_ws > after_kw
+                    && let Some((cls_name, after_name)) = parse_js_ident(code, after_kw_ws)
+                    && let Some(rel_brace) = code[after_name..].find('{')
+                {
+                    let brace_idx = after_name + rel_brace;
+                    if !code[after_name..brace_idx].contains(';') {
+                        matched_class = Some((cls_name, brace_idx));
+                    }
+                }
+            }
+        }
+
+        if let Some((class_name, open_brace_idx)) = matched_class
+            && let Some(close_brace_idx) =
+                find_matching_js_delim(bytes, open_brace_idx, b'{', b'}')
+        {
+            let mut after_class = close_brace_idx + 1;
+            if bytes.get(after_class) == Some(&b';') {
+                after_class += 1;
+            }
+
+            let mut tail_cursor = after_class;
+            let mut decorate_count = 0usize;
+            while tail_cursor < bytes.len() {
+                let mut q = skip_all_ws(bytes, tail_cursor);
+                let Some((first_ident, after_first)) = parse_js_ident(code, q) else {
+                    break;
+                };
+                q = skip_all_ws(bytes, after_first);
+                let dec_ident = if bytes.get(q) == Some(&b'=') {
+                    if first_ident != class_name {
+                        break;
+                    }
+                    q = skip_all_ws(bytes, q + 1);
+                    let Some((id2, after_id2)) = parse_js_ident(code, q) else {
+                        break;
+                    };
+                    q = after_id2;
+                    if bytes.get(q) == Some(&b'.') {
+                        let Some((id3, after_id3)) = parse_js_ident(code, q + 1) else {
+                            break;
+                        };
+                        q = after_id3;
+                        id3
+                    } else {
+                        id2
+                    }
+                } else if bytes.get(q) == Some(&b'.') {
+                    let Some((id2, after_id2)) = parse_js_ident(code, q + 1) else {
+                        break;
+                    };
+                    q = after_id2;
+                    id2
+                } else {
+                    first_ident
+                };
+
+                if dec_ident != "__decorate" {
+                    break;
+                }
+                let open_paren = skip_all_ws(bytes, q);
+                if bytes.get(open_paren) != Some(&b'(') {
+                    break;
+                }
+                let Some(close_paren) =
+                    find_matching_js_delim(bytes, open_paren, b'(', b')')
+                else {
+                    break;
+                };
+                let call_body = &code[open_paren + 1..close_paren];
+                if !call_body_targets_class(call_body, class_name) {
+                    break;
+                }
+                let mut next_tail = close_paren + 1;
+                if bytes.get(next_tail) == Some(&b';') {
+                    next_tail += 1;
+                }
+                tail_cursor = next_tail;
+                decorate_count += 1;
+            }
+
+            if decorate_count > 0 {
+                out.push_str(&code[cursor..line_start]);
+                let raw_class_decl =
+                    code[line_start + indent.len() + export_prefix.len()..after_class].trim();
+                let inner_decl = if let Some(rest) = raw_class_decl.strip_prefix("var ") {
+                    format!("let {rest}")
+                } else if let Some(rest) = raw_class_decl.strip_prefix("const ") {
+                    format!("let {rest}")
+                } else if raw_class_decl.starts_with("let ") {
+                    raw_class_decl.to_owned()
+                } else {
+                    format!("let {class_name} = {};", raw_class_decl.trim_end_matches(';'))
+                };
+                let decorate_block = code[after_class..tail_cursor].trim();
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
+                    "{indent}{export_prefix}let {class_name} = /*#__PURE__*/ (() => {{\n  {inner_decl}\n  {decorate_block}\n  return {class_name};\n}})();"
+                );
+                cursor = tail_cursor;
+                line_start = tail_cursor;
+                changed = true;
+                continue;
+            }
+        }
+
+        if let Some(nl) = code[line_start..].find('\n') {
+            line_start += nl + 1;
+        } else {
+            break;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&code[cursor..]);
+    Some(out)
+}
+
+/// Wraps top-level TypeScript `__decorate([...], ClassName...)` class sequences in
+/// `/*#__PURE__*/ (() => { ... })()` for tree-shaking in `sideEffects: false` packages.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn wrap_pure_decorated_classes(code: String) -> String {
+    wrap_pure_decorated_classes_inner(&code).unwrap_or(code)
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 pub mod lang_service;
 pub mod pkg;
+pub mod preview;
 pub mod shell;
 pub mod vfs;
 
@@ -874,6 +875,13 @@ pub fn exec_shell(files_json: &str, folders_json: &str, cwd: &str, command: &str
         "folders": if exec.fs_changed { Some(out_dirs) } else { None },
     })
     .to_string()
+}
+
+/// Assembles the full live Dockrs preview or published standalone `index.html` document
+/// (including `<script type="importmap">` Blob bootstrap, HMR bridge, and runtime console forwarding).
+#[wasm_bindgen]
+pub fn assemble_sandbox_preview_html(input_json: &str) -> String {
+    preview::assemble_sandbox_preview_html_impl(input_json)
 }
 
 #[cfg(test)]

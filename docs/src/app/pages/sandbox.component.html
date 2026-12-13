@@ -1,0 +1,653 @@
+<div class="ide-shell" [class.resizing]="resizingPane() !== null" [class.embed]="embedMode()">
+  <header class="ide-toolbar">
+    <div class="ide-title">
+      <span class="status-badge" [class.ready]="bootReady()">{{ statusText() }}</span>
+      @if (serverUrl()) {
+        <span class="cm-badge">localhost:{{ serverPort() }}</span>
+      }
+      @if (cloudId()) {
+        <span class="cm-badge">R2: {{ cloudId() }}</span>
+      }
+      @if (publishedUrl()) {
+        <a class="cm-badge preview-link" [href]="publishedUrl()" target="_blank" rel="noopener" title="Open published standalone preview">
+          p-{{ publishedId() || cloudId() }}.ngrs.dev ↗
+        </a>
+      }
+      @if (diagCount() > 0) {
+        <button
+          type="button"
+          class="cm-badge diag-badge diag-btn"
+          title="Open Problems panel"
+          (click)="openProblemsPanel()"
+        >
+          {{ diagCount() }} {{ diagCount() === 1 ? 'Problem' : 'Problems' }}
+        </button>
+      }
+      @if (cloudStatus()) {
+        <span class="timing">{{ cloudStatus() }}</span>
+      } @else if (syncNotice()) {
+        <span class="timing">{{ syncNotice() }}</span>
+      }
+    </div>
+
+    <div class="ide-actions">
+      <select
+        class="preset-select"
+        aria-label="Starter template preset"
+        [value]="selectedPreset()"
+        (change)="onSelectPreset($any($event.target).value)"
+      >
+        @for (preset of presets; track preset.id) {
+          <option [value]="preset.id">{{ preset.label }}</option>
+        }
+      </select>
+      <input
+        #zipInput
+        type="file"
+        accept=".zip,application/zip"
+        style="display:none"
+        (change)="onImportZipSelected($event)"
+      />
+      <button type="button" class="btn-ghost" title="Import an Angular project .zip from disk" (click)="zipInput.click()">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        Import
+      </button>
+      <button type="button" class="btn-ghost" title="Download workspace as .zip" (click)="exportWorkspaceZip()">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        ZIP
+      </button>
+      <button type="button" class="btn-ghost" title="Reset local draft to starter template" (click)="resetWorkspace()">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+        Reset
+      </button>
+      <button type="button" class="btn-ghost" (click)="saveToCloud()" [disabled]="savingCloud()">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+        {{ savingCloud() ? 'Saving...' : (cloudId() && canEditCloud() ? 'Update R2' : 'Save R2') }}
+      </button>
+      @if (cloudId()) {
+        <button type="button" class="btn-ghost" (click)="forkInCloud()" [disabled]="savingCloud()">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/></svg>
+          Fork
+        </button>
+      }
+      <button type="button" class="btn-ghost" (click)="publishToPreview()" [disabled]="publishingPreview() || !wasmReady()">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v13"/><polyline points="17 7 12 2 7 7"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        {{ publishingPreview() ? 'Publishing...' : 'Publish' }}
+      </button>
+      <button type="button" class="btn-ghost" (click)="shareWorkspace()">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        {{ copiedShare() ? 'Copied URL!' : 'Share' }}
+      </button>
+      <button type="button" class="btn-ghost" title="Embed sandbox in an iframe" (click)="openEmbedModal()">
+        &lt;/&gt; Embed
+      </button>
+      @if (embedMode()) {
+        <a class="btn-run pub-open-btn" [href]="fullSandboxUrl()" target="_blank" rel="noopener">
+          Open in ngrs.dev ↗
+        </a>
+      }
+    </div>
+  </header>
+
+  @if (!crossOriginOk()) {
+    <div class="sb-warn">
+      <strong>Cross-Origin Isolation (COOP/COEP) required for SharedArrayBuffer.</strong>
+      <span>
+        This route requires <code>Cross-Origin-Opener-Policy: same-origin</code> and
+        <code>Cross-Origin-Embedder-Policy: credentialless</code> (active automatically on
+        <code>https://ngrs.dev/sandbox</code>).
+      </span>
+    </div>
+  }
+
+  <nav class="mobile-pane-bar" aria-label="Mobile container tabs">
+    <button type="button" [class.active]="mobilePane() === 'files'" (click)="mobilePane.set('files')">Files</button>
+    <button type="button" [class.active]="mobilePane() === 'code'" (click)="setMobileCodePane()">Code</button>
+    <button type="button" [class.active]="mobilePane() === 'preview'" (click)="mobilePane.set('preview')">Preview</button>
+  </nav>
+
+  <div #ideBody class="ide-body" [style.grid-template-columns]="ideGridColumns()">
+    <aside class="explorer" [class.mobile-active]="mobilePane() === 'files'">
+      <div class="explorer-head">
+        <span>EXPLORER</span>
+        <div class="explorer-head-btns">
+          <button type="button" class="icon-btn" title="Quick Open file (Cmd/Ctrl+P)" (click)="openQuickOpen()">
+            <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+          <button type="button" class="icon-btn" title="Collapse/Expand all folders" (click)="toggleCollapseAll()">
+            @if (collapsedDirs().size > 0) {
+              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8M12 8v8"/></svg>
+            } @else {
+              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8"/></svg>
+            }
+          </button>
+          <button type="button" class="icon-btn" title="New folder" (click)="creatingFolder.update(v => !v)">
+            <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          </button>
+          <button type="button" class="icon-btn" title="New file" (click)="creatingFile.update(v => !v)">
+            <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6M9 15h6"/></svg>
+          </button>
+        </div>
+      </div>
+      @if (creatingFolder()) {
+        <div class="new-file-box">
+          <input
+            type="text"
+            [value]="newFolderDraft()"
+            (input)="newFolderDraft.set($any($event.target).value)"
+            (keyup.enter)="confirmNewFolder()"
+            (keyup.escape)="creatingFolder.set(false)"
+            placeholder="/src/shared"
+          />
+          <button type="button" (click)="confirmNewFolder()">Dir</button>
+        </div>
+      }
+      @if (creatingFile()) {
+        <div class="new-file-box">
+          <input
+            type="text"
+            [value]="newFileDraft()"
+            (input)="newFileDraft.set($any($event.target).value)"
+            (keyup.enter)="confirmNewFile()"
+            (keyup.escape)="creatingFile.set(false)"
+            placeholder="/src/app/widget.ts"
+          />
+          <button type="button" (click)="confirmNewFile()">Add</button>
+        </div>
+      }
+      <div class="tree-list">
+        @for (node of treeNodes(); track node.path + ':' + node.isDir) {
+          @if (node.isDir) {
+            <div
+              class="tree-dir"
+              [style.padding-left.px]="10 + node.depth * 12"
+              (click)="toggleDir(node.path)"
+            >
+              <svg class="dir-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                @if (isDirCollapsed(node.path)) {
+                  <polyline points="9 18 15 12 9 6"/>
+                } @else {
+                  <polyline points="6 9 12 15 18 9"/>
+                }
+              </svg>
+              <svg class="dir-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                @if (isDirCollapsed(node.path)) {
+                  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+                } @else {
+                  <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>
+                }
+              </svg>
+              <span class="dir-name">{{ node.name }}</span>
+              <button
+                type="button"
+                class="dir-add"
+                title="New file in folder"
+                (click)="startNewFileInDir(node.path, $event)"
+              >
+                <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+            </div>
+          } @else if (renamingPath() === node.path) {
+            <div class="new-file-box" [style.padding-left.px]="10 + node.depth * 12">
+              <input
+                type="text"
+                [value]="renameDraft()"
+                (input)="renameDraft.set($any($event.target).value)"
+                (keyup.enter)="confirmRename()"
+                (keyup.escape)="renamingPath.set(null)"
+              />
+              <button type="button" (click)="confirmRename()">OK</button>
+            </div>
+          } @else {
+            <div
+              class="tree-file"
+              [class.active]="activePath() === node.path"
+              [style.padding-left.px]="12 + node.depth * 12"
+              (click)="openFile(node.path)"
+              (dblclick)="startRename(node.path, $event)"
+            >
+              <span class="file-ico" [attr.data-ext]="fileExt(node.path)">
+                @switch (fileExt(node.path)) {
+                  @case ('spec') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 8a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-8V3"/><path d="M7.5 14h9"/></svg>
+                  }
+                  @case ('ts') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                  }
+                  @case ('mts') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                  }
+                  @case ('html') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                  }
+                  @case ('scss') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                  }
+                  @case ('css') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                  }
+                  @case ('json') {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg>
+                  }
+                  @default {
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  }
+                }
+              </span>
+              <span class="file-name">{{ node.name }}</span>
+              @if (dirtyFiles().has(node.path)) {
+                <span class="dirty-dot" title="Unsaved changes (Cmd/Ctrl+S)"></span>
+              }
+              @if (!isReadOnlyTab(node.path) && node.path !== '/src/main.ts' && node.path !== '/package.json') {
+                <button type="button" class="file-act" title="Rename" (click)="startRename(node.path, $event)">
+                  <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                </button>
+                <button type="button" class="file-del" title="Delete" (click)="deleteFile(node.path, $event)">
+                  <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+              }
+            </div>
+          }
+        }
+      </div>
+    </aside>
+
+    <div class="col-splitter" (pointerdown)="startResize('explorer', $event)"></div>
+
+    <section class="editor-pane" [class.mobile-active]="mobilePane() === 'code'">
+      <div class="tab-bar">
+        @for (tab of openTabs(); track tab) {
+          <div class="tab" [class.active]="activePath() === tab" (click)="openFile(tab)">
+            <span class="file-ico" [attr.data-ext]="fileExt(tab)">
+              @switch (fileExt(tab)) {
+                @case ('spec') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 8a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-8V3"/><path d="M7.5 14h9"/></svg>
+                }
+                @case ('ts') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                }
+                @case ('mts') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 10h6M10 10v7"/><path d="M17.5 11.2c-.6-.4-1.3-.5-2-.2-.8.3-1.2 1-1 1.7.2.8 1 1.1 1.9 1.4.9.3 1.4.7 1.3 1.5-.1.9-.9 1.4-2 1.4-.8 0-1.5-.2-2-.6"/></svg>
+                }
+                @case ('html') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                }
+                @case ('scss') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                }
+                @case ('css') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                }
+                @case ('json') {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg>
+                }
+                @default {
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                }
+              }
+            </span>
+            <span>{{ baseName(tab) }}</span>
+            @if (dirtyFiles().has(tab)) {
+              <span class="dirty-dot" title="Unsaved changes (Cmd/Ctrl+S)"></span>
+            }
+            @if (isReadOnlyTab(tab)) {
+              <span class="ro-pill" title="Read-only module">RO</span>
+            }
+            @if (openTabs().length > 1) {
+              <button type="button" class="tab-close" (click)="closeTab(tab, $event)">×</button>
+            }
+          </div>
+        }
+      </div>
+      <div class="breadcrumb">
+        <span class="bc-path">
+          {{ activePath() }}
+          @if (isReadOnlyTab(activePath())) {
+            <span class="ro-pill">read-only</span>
+          }
+        </span>
+        @if (!isReadOnlyTab(activePath())) {
+          <button
+            type="button"
+            class="bc-fmt-btn"
+            title="Format active file (Shift+Alt+F)"
+            (click)="formatActiveFile()"
+          >
+            Format
+          </button>
+        }
+      </div>
+      <div class="editor-host">
+        <div #monacoHost class="cm-container"></div>
+        @if (!monacoReady()) {
+          <textarea
+            class="fallback-editor"
+            spellcheck="false"
+            [value]="activeContent()"
+            (input)="onEditActive($any($event.target).value)"
+          ></textarea>
+        }
+      </div>
+    </section>
+
+    <div class="col-splitter" (pointerdown)="startResize('editor', $event)"></div>
+
+    <section class="output-pane" [class.mobile-active]="mobilePane() === 'preview'">
+      <div class="tab-bar">
+        <div class="out-tab active">
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="14" x="3" y="4" rx="2"/><path d="M8 20h8M12 18v2"/></svg>
+          Virtual Localhost Preview
+        </div>
+        @if (serverUrl()) {
+          <button type="button" class="btn-mini refresh-btn" (click)="reloadIframe()">↻ Reload</button>
+        }
+      </div>
+      <div class="out-body">
+        @if (safePreviewUrl()) {
+          <iframe #previewFrame class="preview-frame" [src]="safePreviewUrl()" (load)="onPreviewLoad()"></iframe>
+        } @else {
+          <div class="sb-empty">
+            Click <strong>ngrs serve</strong> (or run <code>ngrs serve</code> in Terminal) to build with <code>ngrs_wasm</code> and serve via Dockrs <code>node:http</code>.
+          </div>
+        }
+      </div>
+    </section>
+  </div>
+
+  <section
+    class="terminal-drawer"
+    tabindex="0"
+    (keydown)="onTermKeydown($event)"
+    [class.collapsed]="!terminalOpen()"
+    [style.height.px]="terminalOpen() ? terminalHeight() : 34"
+    [style.min-height.px]="terminalOpen() ? terminalHeight() : 34"
+  >
+    @if (terminalOpen()) {
+      <div class="row-splitter" (pointerdown)="startResize('terminal', $event)"></div>
+    }
+    <div class="terminal-head" (click)="terminalOpen.update(v => !v)">
+      <div class="terminal-title" (click)="$event.stopPropagation()">
+        <span class="term-dots" (click)="terminalOpen.update(v => !v)"><i></i><i></i><i></i></span>
+        <button
+          type="button"
+          class="drawer-tab"
+          [class.active]="bottomTab() === 'terminal'"
+          (click)="selectBottomTab('terminal')"
+        >
+          TERMINAL
+        </button>
+        <button
+          type="button"
+          class="drawer-tab"
+          [class.active]="bottomTab() === 'problems'"
+          [class.has-err]="diagCount() > 0"
+          (click)="selectBottomTab('problems')"
+        >
+          PROBLEMS
+          <span class="prob-pill" [class.err]="diagCount() > 0">{{ diagCount() }}</span>
+        </button>
+        <button
+          type="button"
+          class="drawer-tab"
+          [class.active]="bottomTab() === 'console'"
+          [class.has-err]="runtimeErrCount() > 0"
+          (click)="selectBottomTab('console')"
+        >
+          CONSOLE
+          <span class="prob-pill" [class.err]="runtimeErrCount() > 0">{{ runtimeLogs().length }}</span>
+        </button>
+        <span class="term-sub">{{ serverRunning() ? 'ngrs serve (watching)' : 'zsh · dockrs + ngrs' }}</span>
+      </div>
+      <div class="terminal-actions" (click)="$event.stopPropagation()">
+        @if (serverRunning()) {
+          <button type="button" class="btn-mini term-stop" (click)="stopServer()">
+            Stop (Ctrl+C)
+          </button>
+        }
+        @if (bottomTab() === 'terminal') {
+          <button type="button" class="btn-mini term-filter" [class.active]="termFilter() === 'all'" (click)="termFilter.set('all')">
+            All
+          </button>
+          <button type="button" class="btn-mini term-filter err" [class.active]="termFilter() === 'error'" (click)="termFilter.set('error')">
+            Errors ({{ termErrCount() }})
+          </button>
+          <button type="button" class="btn-mini" (click)="termLogs.set([])">Clear</button>
+        } @else if (bottomTab() === 'console') {
+          <button type="button" class="btn-mini" (click)="runtimeLogs.set([])">Clear</button>
+        }
+      </div>
+    </div>
+    @if (terminalOpen()) {
+      @if (bottomTab() === 'problems') {
+        <div class="terminal-body problems-body">
+          @if (activeDiagnostics().length === 0) {
+            <div class="term-empty">✔ No problems have been detected in the workspace.</div>
+          } @else {
+            @for (d of activeDiagnostics(); track $index) {
+              <button type="button" class="problem-row" (click)="openDiagnostic(d)">
+                <span class="prob-sev" [class.warn]="d.category === 'warning'">
+                  {{ d.category === 'warning' ? 'WARN' : 'ERR' }}
+                </span>
+                <span class="prob-msg">{{ d.message }}</span>
+                @if (d.code) {
+                  <span class="prob-code">NG{{ d.code }}</span>
+                }
+                <span class="prob-loc">{{ d.file || activePath() }}:{{ d.line || 1 }}:{{ d.col || 1 }}</span>
+              </button>
+            }
+          }
+        </div>
+      } @else if (bottomTab() === 'console') {
+        <div class="terminal-body">
+          @if (runtimeLogs().length === 0) {
+            <div class="term-empty">Runtime <code>console.log / warn / error</code> &amp; uncaught exceptions from the live Preview iframe appear here.</div>
+          } @else {
+            @for (r of runtimeLogs(); track $index) {
+              <div class="console-line" [attr.data-level]="r.level">{{ r.text }}</div>
+            }
+          }
+        </div>
+      } @else {
+        <div #terminalBody class="terminal-body" (click)="focusTerminalInput()">
+          @if (filteredLogs().length === 0) {
+            <div class="term-empty">Type <code>ngrs build</code>, <code>ngrs serve</code>, <code>npm run start</code>, or <code>ls</code>...</div>
+          } @else {
+            @for (c of filteredLogs(); track $index) {
+              <div class="console-line" [attr.data-level]="c.level">{{ c.text }}</div>
+            }
+          }
+          @if (serverRunning()) {
+            <div class="terminal-running-hint">
+              <span>Watch mode active — press <code>Ctrl+C</code> (or click Stop) to cancel</span>
+            </div>
+          } @else {
+            <div class="terminal-prompt">
+              <span class="term-arrow">➜</span>
+              <span class="term-cwd">ngrs-angular</span>
+              <span class="term-caret">&gt;</span>
+              <input
+                #termInput
+                type="text"
+                class="term-input"
+                spellcheck="false"
+                autocomplete="off"
+                [value]="cmdInput()"
+                (input)="cmdInput.set($any($event.target).value)"
+                (keydown)="onTermKeydown($event)"
+                placeholder="ngrs build, ngrs serve, ng g c hero, npm i, ls..."
+              />
+            </div>
+          }
+        </div>
+      }
+    }
+  </section>
+
+  @if (quickOpenVisible()) {
+    <div class="pub-modal-backdrop quick-open-backdrop" (click)="quickOpenVisible.set(false)">
+      <div class="quick-open-modal" (click)="$event.stopPropagation()">
+        <input
+          #quickOpenInput
+          type="search"
+          class="quick-open-input"
+          placeholder="Go to file in workspace (Cmd/Ctrl+P)..."
+          [value]="quickOpenQuery()"
+          (input)="onQuickOpenInput($any($event.target).value)"
+          (keydown)="onQuickOpenKeydown($event)"
+          autofocus
+        />
+        <div class="quick-open-list">
+          @for (p of quickOpenHits(); track p; let idx = $index) {
+            <button
+              type="button"
+              class="quick-open-item"
+              [class.selected]="idx === quickOpenIndex()"
+              (mouseenter)="quickOpenIndex.set(idx)"
+              (click)="selectQuickOpenFile(p)"
+            >
+              <strong>{{ baseName(p) }}</strong>
+              <span>{{ p }}</span>
+            </button>
+          } @empty {
+            <div class="term-empty">No matching files in workspace.</div>
+          }
+        </div>
+      </div>
+    </div>
+  }
+
+  @if (publishModalOpen() && publishedUrl()) {
+    <div class="pub-modal-backdrop" (click)="publishModalOpen.set(false)">
+      <div class="pub-modal" (click)="$event.stopPropagation()">
+        <div class="pub-modal-head">
+          <div class="pub-modal-title">
+            <span class="pub-dot"></span>
+            <strong>Published Standalone Preview</strong>
+          </div>
+          <button type="button" class="icon-btn" title="Close" (click)="publishModalOpen.set(false)">×</button>
+        </div>
+        <p class="pub-modal-desc">
+          Pre-compiled Angular app deployed to R2. Runs directly on an isolated subdomain without loading WASM or Monaco Editor.
+        </p>
+        <div class="pub-url-bar">
+          <input
+            type="text"
+            readonly
+            [value]="publishedUrl()"
+            (click)="$any($event.target).select()"
+          />
+          <button type="button" class="btn-ghost" (click)="copyPublishedUrl()">
+            {{ copiedPublishUrl() ? 'Copied!' : 'Copy' }}
+          </button>
+          <a class="btn-run pub-open-btn" [href]="publishedUrl()" target="_blank" rel="noopener">
+            Open ↗
+          </a>
+        </div>
+      </div>
+    </div>
+  }
+  @if (embedModalOpen()) {
+    <div class="pub-modal-backdrop" (click)="embedModalOpen.set(false)">
+      <div class="pub-modal" (click)="$event.stopPropagation()">
+        <div class="pub-modal-head">
+          <div class="pub-modal-title">
+            <span class="pub-dot"></span>
+            <strong>Embed Live ngrs Sandbox</strong>
+          </div>
+          <button type="button" class="icon-btn" title="Close" (click)="embedModalOpen.set(false)">×</button>
+        </div>
+        <p class="pub-modal-desc">
+          Save to R2 first for a short permanent ID, then embed this iframe into any blog post, tutorial, or internal documentation.
+        </p>
+        <div class="pub-url-bar">
+          <input
+            type="text"
+            readonly
+            [value]="embedIframeCode()"
+            (click)="$any($event.target).select()"
+          />
+          <button type="button" class="btn-ghost" (click)="copyEmbedSnippet()">
+            {{ copiedEmbed() ? 'Copied!' : 'Copy Embed Code' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  }
+</div>
+
+@if (!embedMode()) {
+<section class="sb-docs" aria-label="Sandbox guide and architecture">
+  <div class="sb-docs-head">
+    <div>
+      <span class="sb-eyebrow">Browser-Native Angular 21 + Rust/WASM</span>
+      <h2>Dockrs Micro-Kernel &amp; ngrs AOT Sandbox</h2>
+      <p>
+        Full Angular 21 workspace running directly inside your browser via <strong>Dockrs</strong>
+        (Rust/WASM kernel + SharedArrayBuffer + Service Worker virtual localhost) and
+        <strong>ngrs_wasm</strong> (in-browser TypeScript, Ivy AOT, SCSS &amp; HMR compiler).
+      </p>
+    </div>
+    <a class="btn-run sb-bench-link" href="/sandbox?id=vohkecby">
+      Load 40-File Enterprise Suite ↗
+    </a>
+  </div>
+
+  <div class="sb-cards">
+    <article class="sb-card">
+      <h3>1. Pure-Rust Ivy AOT &amp; HMR</h3>
+      <p>
+        Compiles <code>.ts</code>, <code>.html</code>, and <code>.scss</code> files in milliseconds via
+        <code>ngrs_wasm</code>. Pressing <code>Cmd/Ctrl + S</code> patches components live with
+        <code>ɵɵreplaceMetadata</code> while preserving Signal state.
+      </p>
+    </article>
+    <article class="sb-card">
+      <h3>2. Real npm Packages (.tgz)</h3>
+      <p>
+        Run <code>npm install &lt;pkg&gt;</code>, <code>npm uninstall &lt;pkg&gt;</code>, or
+        <code>ng add @angular/material</code>. Original npm tarballs are unpacked in Rust into
+        <code>/node_modules</code> with full <code>.d.ts</code> IntelliSense.
+      </p>
+    </article>
+    <article class="sb-card">
+      <h3>3. Live Template Diagnostics &amp; LSP</h3>
+      <p>
+        <code>Cmd/Ctrl + Click</code> from <code>.html</code> templates jumps directly into <code>.ts</code>
+        classes and members, while compiler &amp; template diagnostics highlight inline in Monaco.
+      </p>
+    </article>
+    <article class="sb-card">
+      <h3>4. R2 Save, Subdomain Publish &amp; ZIP</h3>
+      <p>
+        Save workspaces to Cloudflare R2, export a standard Angular CLI <code>.zip</code> archive, or click
+        <strong>Publish</strong> to deploy a self-contained app to <code>p-&lt;id&gt;.ngrs.dev</code>.
+      </p>
+    </article>
+  </div>
+
+  <div class="sb-ref-grid">
+    <div class="sb-ref-box">
+      <h3>Terminal CLI Commands</h3>
+      <ul>
+        <li><code>npm run start</code> / <code>ngrs serve</code> — Build &amp; start live preview on port 3000</li>
+        <li><code>ngrs build</code> — Compile workspace into <code>/dist</code> and print chunk sizes</li>
+        <li><code>ngrs test</code> / <code>npm test</code> — Run Pure-AOT <code>*.spec.ts</code> unit tests in-browser</li>
+        <li><code>ng g c features/hero</code> — Generate standalone component, service, pipe, directive, or guard</li>
+        <li><code>npm install &lt;pkg&gt;</code> / <code>npm uninstall &lt;pkg&gt;</code> — Manage real npm packages</li>
+        <li><code>ng add @angular/material</code> — Install Angular Material, CDK &amp; prebuilt theme</li>
+        <li><code>Ctrl + C</code> / <code>Ctrl + L</code> — Stop dev server / clear terminal</li>
+      </ul>
+    </div>
+    <div class="sb-ref-box">
+      <h3>IDE &amp; Editor Shortcuts</h3>
+      <ul>
+        <li><code>Cmd/Ctrl + S</code> — Sync active file to Dockrs VFS &amp; trigger instant HMR</li>
+        <li><code>Cmd/Ctrl + P</code> — Quick Open any workspace file by name</li>
+        <li><code>Shift + Alt + F</code> — Format Angular HTML template via Rust <code>ngrs_ngtsc::fmt</code></li>
+        <li><code>Cmd/Ctrl + Click</code> or <code>F12</code> — Go to Definition (<code>.html</code> -> <code>.ts</code> &amp; <code>node_modules/*.d.ts</code>)</li>
+        <li><code>PROBLEMS</code> tab — Click any diagnostic to jump directly to <code>file:line:col</code></li>
+      </ul>
+    </div>
+  </div>
+</section>
+}

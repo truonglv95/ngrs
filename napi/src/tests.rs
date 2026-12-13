@@ -2343,3 +2343,141 @@ export { StubCmp, mockProvider };
         assert!(out.files[0].js.contains("StubCmp"));
         assert!(out.files[0].js.contains("MockSvc"));
     }
+
+
+    #[test]
+    fn rust_core_consolidation_exports_work_end_to_end() {
+        // 1. wrap_pure_decorated_classes
+        let raw_dec = "export class UnusedService {\n  run() { return 1; }\n}\nUnusedService = __decorate([Injectable()], UnusedService);\n";
+        let wrapped = wrap_pure_decorated_classes(raw_dec.to_owned());
+        assert!(wrapped.contains("/*#__PURE__*/ (() => {"), "got:\n{wrapped}");
+        assert!(wrapped.contains("return UnusedService;"));
+
+        // 2. strip_jsonc preserves /* inside strings while stripping comments & trailing commas
+        let jsonc = r#"{
+          // line comment
+          "paths": { "@app/*": ["src/app/*"], }, /* block */
+        }"#;
+        let stripped = strip_jsonc(jsonc.to_owned());
+        let parsed_json: serde_json::Value = serde_json::from_str(&stripped).expect("valid json");
+        assert_eq!(parsed_json["paths"]["@app/*"][0], "src/app/*");
+
+        // 3. rollup_apf_entry_point_dts & group_apf_entry_points_by_topo_wave
+        let waves = group_apf_entry_points_by_topo_wave(vec![
+            apf_package_napi::NapiApfEntryPointDep {
+                module_name: "@my/ui/card".to_owned(),
+                deps: vec!["@my/ui".to_owned()],
+            },
+            apf_package_napi::NapiApfEntryPointDep {
+                module_name: "@my/ui".to_owned(),
+                deps: vec![],
+            },
+        ])
+        .expect("acyclic waves");
+        assert_eq!(waves, vec![vec!["@my/ui"], vec!["@my/ui/card"]]);
+
+        let rolled = rollup_apf_entry_point_dts(
+            "public-api.d.ts".to_owned(),
+            vec![
+                EmittedDtsFile {
+                    path: "public-api.d.ts".to_owned(),
+                    dts: "export * from './lib/button.component';\n".to_owned(),
+                },
+                EmittedDtsFile {
+                    path: "lib/button.component.d.ts".to_owned(),
+                    dts: "import * as i0 from '@angular/core';\nexport declare class ButtonComponent {\n  static ɵcmp: i0.ɵɵComponentDeclaration<ButtonComponent, 'ui-btn', never, {}, {}, never, never, true, never>;\n}\n".to_owned(),
+                },
+            ],
+        )
+        .expect("rolled dts");
+        assert!(rolled.contains("import * as i0 from '@angular/core';"), "got:\n{rolled}");
+        assert!(rolled.contains("export declare class ButtonComponent"), "got:\n{rolled}");
+
+        // 4. format_esbuild_diagnostics & format_diagnostics_summary
+        let diag = NgrsDiagnostic {
+            code: -998001,
+            category: "error".to_owned(),
+            message: "Unknown property 'bad'.".to_owned(),
+            file: Some("/workspace/src/app.component.html".to_owned()),
+            start: Some(5),
+            length: Some(3),
+            line: Some(1),
+            column: Some(6),
+            character: Some(5),
+            line_text: Some("<div [bad]=\"1\"></div>".to_owned()),
+            source: Some("ngtsc".to_owned()),
+            plugin: Some("angular-compiler".to_owned()),
+            related_information: None,
+        };
+        let esb = format_esbuild_diagnostics(
+            vec![diag.clone()],
+            Some(diagnostics_format_napi::NapiFormatDiagnosticsOptions {
+                root_dir: Some("/workspace".to_owned()),
+                colors: Some(false),
+            }),
+        );
+        assert_eq!(esb.errors.len(), 1);
+        assert!(esb.errors[0].contains("✘ [ERROR] NG8001: Unknown property 'bad'."));
+        assert!(esb.errors[0].contains("src/app.component.html:1:5:"));
+
+        let summary = format_diagnostics_summary(vec![diag], Some("/workspace".to_owned()));
+        assert_eq!(summary.errors.len(), 1);
+        assert!(summary.errors[0].contains("NG998001"));
+
+        // 5. discover_angular_static_routes & extract_third_party_licenses
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ngrs-consolidation-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let app_dir = tmp_dir.join("src/app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("app.routes.ts"),
+            "export const routes = [{ path: '', pathMatch: 'full', redirectTo: 'home' }, { path: 'home' }, { path: 'users/:id' }];\n",
+        )
+        .unwrap();
+        let discovered = discover_angular_static_routes(tmp_dir.join("src").to_string_lossy().into_owned());
+        assert!(discovered.discovered.contains(&"/".to_owned()));
+        assert!(discovered.discovered.contains(&"/home".to_owned()));
+        assert!(
+            discovered
+                .static_redirects
+                .iter()
+                .any(|r| r.from == "/" && r.to == "/home")
+        );
+
+        let pkg_dir = tmp_dir.join("node_modules/demo-lib");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"demo-lib","version":"1.0.0","license":"MIT"}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("LICENSE"), "MIT License Body").unwrap();
+        let licenses = extract_third_party_licenses(
+            vec![pkg_dir.join("fesm2022/demo-lib.mjs").to_string_lossy().into_owned()],
+            tmp_dir.to_string_lossy().into_owned(),
+        );
+        assert!(licenses.contains("Package: demo-lib"));
+        assert!(licenses.contains("MIT License Body"));
+
+        let model_json = build_bundle_analysis_model_json(
+            analyzer_licenses_napi::NapiBundleAnalysisInput {
+                project_name: Some("demo".to_owned()),
+                workspace_root: Some(tmp_dir.to_string_lossy().into_owned()),
+                chunks: vec![analyzer_licenses_napi::NapiBundleChunkInput {
+                    path: "main.js".to_owned(),
+                    name: Some("main".to_owned()),
+                    initial: Some(true),
+                    size: 26,
+                    contents: Some("console.log('hello ngrs');".to_owned()),
+                    brotli_size: Some(20),
+                    modules: None,
+                }],
+            },
+        );
+        let model: serde_json::Value = serde_json::from_str(&model_json).unwrap();
+        assert_eq!(model["projectName"], "demo");
+        assert_eq!(model["totals"]["bundleCount"], 1);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }

@@ -1,10 +1,9 @@
 import fs from 'node:fs';
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { formatDiagnostics, stripJsoncForTsconfig } from '@ngrs/vite';
+import { formatDiagnostics } from '@ngrs/vite';
 import { parse as parseJsonc } from 'jsonc-parser';
-import picomatch from 'picomatch';
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
 import { formatBuildMessage, resolveColorsOption } from '../../stats-table.mjs';
 import {
@@ -13,600 +12,49 @@ import {
   resolveTargetOptions,
   toPosixPath,
 } from '../../workspace.mjs';
+import {
+  bundleLibraryFesmWithBun,
+  bundleLibraryFesmWithVite,
+  collectInheritedTsconfigPaths,
+  copyNgPackageAssets,
+  resolveEntryFileForDir,
+  slugifyPackageName,
+} from './helpers.mjs';
 
 const localRequire = createRequire(import.meta.url);
-const { NgrsProgram } = localRequire('@ngrs/compiler');
-
-let cachedViteLibDeps = null;
-async function loadViteLibDeps() {
-  if (!cachedViteLibDeps) {
-    const [viteMod, ngrsViteMod] = await Promise.all([import('vite'), import('@ngrs/vite')]);
-    cachedViteLibDeps = {
-      vite: viteMod,
-      isRolldownVite: 'rolldownVersion' in viteMod && Boolean(viteMod.rolldownVersion),
-      angular: ngrsViteMod.angular,
-    };
-  }
-  return cachedViteLibDeps;
-}
-
-async function bundleLibraryFesmWithBun({
-  compiler,
-  entryFile,
-  fesmDir,
-  epFesmName,
-  sourceMap,
-}) {
-  const lookupEmitted = (filePath) =>
-    sourceMap
-      ? compiler.getEmittedJs(filePath)
-      : typeof compiler.getEmittedCode === 'function'
-        ? compiler.getEmittedCode(filePath)
-        : compiler.getEmittedJs(filePath);
-
-  const res = await globalThis.Bun.build({
-    entrypoints: [entryFile],
-    outdir: fesmDir,
-    target: 'browser',
-    format: 'esm',
-    splitting: false,
-    minify: false,
-    sourcemap: sourceMap ? 'external' : 'none',
-    naming: {
-      entry: epFesmName,
-    },
-    plugins: [
-      {
-        name: 'ngrs-bun-ng-packagr-fesm',
-        setup(build) {
-          build.onResolve({ filter: /^[^./\\]/ }, (args) => {
-            if (path.isAbsolute(args.path)) return undefined;
-            return { path: args.path, external: true };
-          });
-          build.onLoad({ filter: /\.[cm]?tsx?$/ }, (args) => {
-            let code = lookupEmitted(args.path);
-            if (code === null || code === undefined) {
-              try {
-                const real = fs.realpathSync(args.path);
-                if (real !== args.path) {
-                  code = lookupEmitted(real);
-                }
-              } catch {}
-            }
-            if (code !== null && code !== undefined) {
-              return { contents: code, loader: 'js' };
-            }
-            return undefined;
-          });
-        },
-      },
-    ],
-  });
-
-  if (!res.success) {
-    const msgs = (res.logs || []).map((l) => l.message || String(l));
-    throw new Error(msgs.join('\n') || `Bun.build() FESM2022 library bundle failed for ${epFesmName}`);
-  }
-}
-
-const IGNORE_SCAN_DIRS = new Set([
-  'node_modules',
-  'dist',
-  '.git',
-  '.angular',
-  '.nx',
-  'coverage',
-  'out-tsc',
-]);
-
-function slugifyPackageName(pkgName) {
-  return pkgName.replace(/^@/, '').replace(/[\\/]/g, '-');
-}
-
-async function discoverSecondaryNgPackages(rootDir) {
-  const found = [];
-
-  async function walk(curDir) {
-    let entries;
-    try {
-      entries = await readdir(curDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory() || IGNORE_SCAN_DIRS.has(entry.name) || entry.name.startsWith('.')) {
-        continue;
-      }
-      const subAbs = path.join(curDir, entry.name);
-      const candPkg = path.join(subAbs, 'ng-package.json');
-      if (fs.existsSync(candPkg) && fs.statSync(candPkg).isFile()) {
-        const subPath = toPosixPath(path.relative(rootDir, subAbs));
-        found.push({ subPath, dir: subAbs, ngPkgPath: candPkg });
-      }
-      await walk(subAbs);
-    }
-  }
-
-  await walk(rootDir);
-  return found.sort((a, b) => a.subPath.localeCompare(b.subPath));
-}
-
-async function collectTsImportsInDir(dir, excludeSubdirs) {
-  const imports = new Set();
-  const importRe = /(?:from|import)\s*['"]([^'"]+)['"]/g;
-
-  async function walk(curDir) {
-    let entries;
-    try {
-      entries = await readdir(curDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(curDir, entry.name);
-      if (entry.isDirectory()) {
-        if (
-          IGNORE_SCAN_DIRS.has(entry.name) ||
-          entry.name.startsWith('.') ||
-          excludeSubdirs.has(path.resolve(full))
-        ) {
-          continue;
-        }
-        await walk(full);
-      } else if (
-        entry.isFile() &&
-        entry.name.endsWith('.ts') &&
-        !entry.name.endsWith('.spec.ts') &&
-        !entry.name.endsWith('.test.ts')
-      ) {
-        try {
-          const text = await readFile(full, 'utf8');
-          let m;
-          while ((m = importRe.exec(text)) !== null) {
-            imports.add(m[1]);
-          }
-        } catch {
-          // Ignore unreadable file
-        }
-      }
-    }
-  }
-
-  await walk(dir);
-  return imports;
-}
-
-function topoSortEntryPoints(entries) {
-  const byName = new Map(entries.map((e) => [e.moduleName, e]));
-  const visited = new Set();
-  const visiting = new Set();
-  const sorted = [];
-
-  function visit(entry) {
-    if (visited.has(entry.moduleName)) return;
-    if (visiting.has(entry.moduleName)) {
-      throw new Error(
-        `Circular dependency detected between library entry points involving "${entry.moduleName}".`,
-      );
-    }
-    visiting.add(entry.moduleName);
-    for (const dep of entry.deps) {
-      const depEntry = byName.get(dep);
-      if (depEntry) {
-        visit(depEntry);
-      }
-    }
-    visiting.delete(entry.moduleName);
-    visited.add(entry.moduleName);
-    sorted.push(entry);
-  }
-
-  for (const e of entries) {
-    visit(e);
-  }
-  return sorted;
-}
+const {
+  NgrsProgram,
+  discoverSecondaryNgPackages: nativeDiscoverSecondaryNgPackages,
+  collectTsImportsInDir: nativeCollectTsImportsInDir,
+  groupApfEntryPointsByTopoWave: nativeGroupApfEntryPointsByTopoWave,
+  rollupApfEntryPointDts: nativeRollupApfEntryPointDts,
+} = localRequire('@ngrs/compiler');
 
 /**
- * Groups library entry points into DAG topological waves so all independent entry points
- * within the same wave compile and bundle concurrently across threads.
+ * Groups library entry points into DAG topological waves via native Rust `groupApfEntryPointsByTopoWave`.
  */
 export function groupEntryPointsByTopoWave(entries) {
-  const sorted = topoSortEntryPoints(entries);
-  const byName = new Map(sorted.map((e) => [e.moduleName, e]));
-  const waveOf = new Map();
-  const waves = [];
-
-  for (const ep of sorted) {
-    let level = 0;
-    for (const dep of ep.deps || []) {
-      if (byName.has(dep)) {
-        level = Math.max(level, (waveOf.get(dep) ?? 0) + 1);
-      }
-    }
-    waveOf.set(ep.moduleName, level);
-    while (waves.length <= level) {
-      waves.push([]);
-    }
-    waves[level].push(ep);
-  }
-
-  return waves;
-}
-
-function resolveLocalDtsRel(fromRel, spec, emittedDtsMap) {
-  if (!spec.startsWith('.')) return null;
-  const fromDir = path.posix.dirname(fromRel);
-  const cleanSpec = spec.replace(/\.(?:d\.ts|[cm]?[jt]s)$/, '');
-  const base = path.posix.normalize(
-    fromDir === '.' ? cleanSpec : path.posix.join(fromDir, cleanSpec),
-  );
-  for (const cand of [`${base}.d.ts`, `${base}/index.d.ts`, path.posix.normalize(fromDir === '.' ? spec : path.posix.join(fromDir, spec))]) {
-    if (emittedDtsMap.has(cand)) {
-      return cand;
-    }
-  }
-  return null;
+  const byName = new Map(entries.map((e) => [e.moduleName, e]));
+  const depInputs = entries.map((e) => ({
+    moduleName: e.moduleName,
+    deps: Array.isArray(e.deps) ? e.deps : [],
+  }));
+  const nameWaves = nativeGroupApfEntryPointsByTopoWave(depInputs);
+  return nameWaves.map((wave) => wave.map((name) => byName.get(name)).filter(Boolean));
 }
 
 /**
- * Rolls up an entry point's local `.d.ts` graph into a single flat APF `.d.ts` bundle
- * (`types/<flatName>.d.ts`), deduplicating `import * as i0` Ivy namespace imports and keeping
- * internal non-re-exported helper symbols unexported. Returns `null` if an unresolvable
- * identifier collision is detected so the caller can fall back safely to multi-file `.d.ts`.
+ * Rolls up an entry point's local `.d.ts` graph into a single flat APF `.d.ts` bundle via Rust AST.
  */
 export function bundleEntryPointDts(entryDtsRelName, emittedDtsMap) {
-  if (!emittedDtsMap.has(entryDtsRelName)) {
+  if (!emittedDtsMap || !emittedDtsMap.has(entryDtsRelName)) {
     return null;
   }
-
-  const starExportedFiles = new Set([entryDtsRelName]);
-  const starQueue = [entryDtsRelName];
-  const exportStarRe = /^\s*export\s+\*\s+from\s+['"]([^'"]+)['"]\s*;?\s*$/gm;
-
-  while (starQueue.length > 0) {
-    const cur = starQueue.shift();
-    const text = emittedDtsMap.get(cur) || '';
-    exportStarRe.lastIndex = 0;
-    let m;
-    while ((m = exportStarRe.exec(text)) !== null) {
-      const target = resolveLocalDtsRel(cur, m[1], emittedDtsMap);
-      if (target && !starExportedFiles.has(target)) {
-        starExportedFiles.add(target);
-        starQueue.push(target);
-      }
-    }
+  const list = [];
+  for (const [relPath, dts] of emittedDtsMap.entries()) {
+    list.push({ path: relPath, dts });
   }
-
-  // Topological post-order walk of all reachable local `.d.ts` files.
-  const orderedFiles = [];
-  const visited = new Set();
-  const relRefRe = /^\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]\s*;?\s*$/gm;
-
-  function visitFile(rel) {
-    if (visited.has(rel)) return;
-    visited.add(rel);
-    const text = emittedDtsMap.get(rel) || '';
-    relRefRe.lastIndex = 0;
-    let m;
-    while ((m = relRefRe.exec(text)) !== null) {
-      const target = resolveLocalDtsRel(rel, m[1], emittedDtsMap);
-      if (target) {
-        visitFile(target);
-      }
-    }
-    orderedFiles.push(rel);
-  }
-  visitFile(entryDtsRelName);
-
-  const canonicalNsByPkg = new Map();
-  let nextNsIdx = 0;
-  const externalNamedByPkg = new Map(); // pkg -> Set<specifier>
-  const seenLocalImportOwner = new Map(); // localIdent -> pkg
-  const externalDefaultByPkg = new Map(); // pkg -> ident
-  const sideEffectImports = new Set();
-  const deferredExports = new Set();
-  const declaredTopLevelIdents = new Set();
-  const bodyChunks = [];
-
-  for (const rel of orderedFiles) {
-    const raw = emittedDtsMap.get(rel) || '';
-    const isStarExported = starExportedFiles.has(rel);
-    const localNsRemap = new Map(); // localAlias -> canonicalAlias
-    const keptLines = [];
-
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('//# sourceMappingURL=')) {
-        continue;
-      }
-
-      // 1. Namespace import: `import * as i0 from "@angular/core";`
-      const nsMatch = trimmed.match(/^import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?$/);
-      if (nsMatch) {
-        const [, alias, spec] = nsMatch;
-        if (spec.startsWith('.')) {
-          // Namespace import of a local relative module cannot be flattened without module wrapper.
-          return null;
-        }
-        let canon = canonicalNsByPkg.get(spec);
-        if (!canon) {
-          canon = `i${nextNsIdx++}`;
-          canonicalNsByPkg.set(spec, canon);
-        }
-        if (alias !== canon) {
-          localNsRemap.set(alias, canon);
-        }
-        continue;
-      }
-
-      // 2. Named import: `import [type] { A, B as C } from "...";`
-      const namedImpMatch = trimmed.match(
-        /^import\s+(type\s+)?\{([^}]*)\}\s+from\s+['"]([^'"]+)['"]\s*;?$/,
-      );
-      if (namedImpMatch) {
-        const [, isTypeKw, specList, modSpec] = namedImpMatch;
-        const targetLocal = resolveLocalDtsRel(rel, modSpec, emittedDtsMap);
-        const items = specList
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (targetLocal) {
-          for (const item of items) {
-            const cleanItem = item.replace(/^type\s+/, '').trim();
-            if (/\s+as\s+/.test(cleanItem)) {
-              return null;
-            }
-          }
-          continue;
-        }
-        let pkgSet = externalNamedByPkg.get(modSpec);
-        if (!pkgSet) {
-          pkgSet = new Set();
-          externalNamedByPkg.set(modSpec, pkgSet);
-        }
-        for (const item of items) {
-          const cleanItem = item.replace(/^type\s+/, '').trim();
-          const parts = cleanItem.split(/\s+as\s+/);
-          const localIdent = (parts[1] || parts[0]).trim();
-          const prevPkg = seenLocalImportOwner.get(localIdent);
-          if (prevPkg && prevPkg !== modSpec) {
-            return null;
-          }
-          seenLocalImportOwner.set(localIdent, modSpec);
-          pkgSet.add(isTypeKw && !item.startsWith('type ') ? `type ${cleanItem}` : item);
-        }
-        continue;
-      }
-
-      // 3. Default import: `import Foo from "pkg";`
-      const defImpMatch = trimmed.match(
-        /^import\s+(?:type\s+)?([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?$/,
-      );
-      if (defImpMatch) {
-        const [, ident, modSpec] = defImpMatch;
-        if (modSpec.startsWith('.')) return null;
-        const prevIdent = externalDefaultByPkg.get(modSpec);
-        if (prevIdent && prevIdent !== ident) return null;
-        const prevOwner = seenLocalImportOwner.get(ident);
-        if (prevOwner && prevOwner !== modSpec) return null;
-        seenLocalImportOwner.set(ident, modSpec);
-        externalDefaultByPkg.set(modSpec, ident);
-        continue;
-      }
-
-      // 4. Side-effect import: `import "pkg";`
-      const sideImpMatch = trimmed.match(/^import\s+['"]([^'"]+)['"]\s*;?$/);
-      if (sideImpMatch) {
-        if (!sideImpMatch[1].startsWith('.')) {
-          sideEffectImports.add(sideImpMatch[1]);
-        }
-        continue;
-      }
-
-      // 5. `export * from "...";`
-      const expStarMatch = trimmed.match(/^export\s+\*\s+from\s+['"]([^'"]+)['"]\s*;?$/);
-      if (expStarMatch) {
-        const modSpec = expStarMatch[1];
-        const targetLocal = resolveLocalDtsRel(rel, modSpec, emittedDtsMap);
-        if (!targetLocal) {
-          if (isStarExported) {
-            deferredExports.add(`export * from '${modSpec}';`);
-          }
-        }
-        continue;
-      }
-
-      // 6. `export [type] { A, B as C } from "...";`
-      const expNamedFromMatch = trimmed.match(
-        /^export\s+(type\s+)?\{([^}]*)\}\s+from\s+['"]([^'"]+)['"]\s*;?$/,
-      );
-      if (expNamedFromMatch) {
-        const [, isTypeKw, specList, modSpec] = expNamedFromMatch;
-        const targetLocal = resolveLocalDtsRel(rel, modSpec, emittedDtsMap);
-        if (targetLocal) {
-          if (isStarExported) {
-            const items = specList
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean);
-            const targetIsAlreadyStarExported = starExportedFiles.has(targetLocal);
-            const needed = targetIsAlreadyStarExported
-              ? items.filter((it) => /\s+as\s+/.test(it))
-              : items;
-            if (needed.length > 0) {
-              deferredExports.add(`export ${isTypeKw || ''}{ ${needed.join(', ')} };`);
-            }
-          }
-        } else if (isStarExported) {
-          deferredExports.add(`export ${isTypeKw || ''}{ ${specList.trim()} } from '${modSpec}';`);
-        }
-        continue;
-      }
-
-      // 7. Local `export { ... };` without `from`
-      const expLocalBraceMatch = trimmed.match(/^export\s+(type\s+)?\{([^}]*)\}\s*;?$/);
-      if (expLocalBraceMatch) {
-        const [, isTypeKw, specList] = expLocalBraceMatch;
-        const cleaned = specList.trim();
-        if (cleaned && isStarExported) {
-          deferredExports.add(`export ${isTypeKw || ''}{ ${cleaned} };`);
-        }
-        continue;
-      }
-
-      // Check top-level declaration names for collisions across flattened files.
-      const declMatch = line.match(
-        /^(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?(?:class|interface|type|const|let|var|function|enum|namespace)\s+([A-Za-z_$][\w$]*)/,
-      );
-      if (declMatch) {
-        const ident = declMatch[1];
-        if (declaredTopLevelIdents.has(ident) || seenLocalImportOwner.has(ident)) {
-          return null;
-        }
-        declaredTopLevelIdents.add(ident);
-      }
-
-      let outLine = line;
-      if (!isStarExported && /^export\s+(?:declare\s+|interface\s+|type\s+|abstract\s+)/.test(outLine)) {
-        outLine = outLine.replace(/^export\s+/, '');
-        if (/^(?:class|const|let|var|function|enum|abstract\s+class)\b/.test(outLine)) {
-          outLine = `declare ${outLine}`;
-        }
-      }
-      keptLines.push(outLine);
-    }
-
-    if (keptLines.length > 0) {
-      let chunk = keptLines.join('\n');
-      if (localNsRemap.size > 0) {
-        const pattern = new RegExp(
-          `\\b(${[...localNsRemap.keys()].map((k) => k.replace(/\$/g, '\\$')).join('|')})(?=\\s*\\.|\\b)`,
-          'g',
-        );
-        chunk = chunk.replace(pattern, (matched) => localNsRemap.get(matched) || matched);
-      }
-      bodyChunks.push(chunk);
-    }
-  }
-
-  const headerLines = [];
-  for (const [pkg, canon] of canonicalNsByPkg.entries()) {
-    headerLines.push(`import * as ${canon} from '${pkg}';`);
-  }
-  for (const [pkg, ident] of externalDefaultByPkg.entries()) {
-    headerLines.push(`import ${ident} from '${pkg}';`);
-  }
-  for (const [pkg, specSet] of externalNamedByPkg.entries()) {
-    if (specSet.size > 0) {
-      headerLines.push(`import { ${[...specSet].join(', ')} } from '${pkg}';`);
-    }
-  }
-  for (const pkg of sideEffectImports) {
-    headerLines.push(`import '${pkg}';`);
-  }
-
-  const sections = [];
-  if (headerLines.length > 0) {
-    sections.push(headerLines.join('\n'));
-  }
-  if (bodyChunks.length > 0) {
-    sections.push(bodyChunks.join('\n\n'));
-  }
-  if (deferredExports.size > 0) {
-    sections.push([...deferredExports].join('\n'));
-  }
-
-  return `${sections.join('\n\n')}\n`;
-}
-
-async function copyNgPackageAssets(assetsConfig, ngPkgDir, destDir) {
-  if (!Array.isArray(assetsConfig) || assetsConfig.length === 0) {
-    return;
-  }
-
-  async function walkFiles(dirAbs, relPrefix = '') {
-    const out = [];
-    let entries;
-    try {
-      entries = await readdir(dirAbs, { withFileTypes: true });
-    } catch {
-      return out;
-    }
-    for (const entry of entries) {
-      if (IGNORE_SCAN_DIRS.has(entry.name)) continue;
-      const full = path.join(dirAbs, entry.name);
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        out.push(...(await walkFiles(full, rel)));
-      } else if (entry.isFile()) {
-        out.push({ full, rel });
-      }
-    }
-    return out;
-  }
-
-  for (const rawAsset of assetsConfig) {
-    if (typeof rawAsset === 'string') {
-      const cleanPat = toPosixPath(rawAsset).replace(/^\.\//, '');
-      const directAbs = path.resolve(ngPkgDir, cleanPat);
-      if (!picomatch.scan(cleanPat).isGlob && fs.existsSync(directAbs)) {
-        const st = await stat(directAbs);
-        if (st.isFile()) {
-          const destFile = path.join(destDir, cleanPat);
-          await mkdir(path.dirname(destFile), { recursive: true });
-          await copyFile(directAbs, destFile);
-        } else if (st.isDirectory()) {
-          const files = await walkFiles(directAbs);
-          for (const f of files) {
-            const destFile = path.join(destDir, cleanPat, f.rel);
-            await mkdir(path.dirname(destFile), { recursive: true });
-            await copyFile(f.full, destFile);
-          }
-        }
-        continue;
-      }
-      const matcher = picomatch(cleanPat, { dot: false });
-      const allFiles = await walkFiles(ngPkgDir);
-      for (const f of allFiles) {
-        if (matcher(f.rel)) {
-          const destFile = path.join(destDir, f.rel);
-          await mkdir(path.dirname(destFile), { recursive: true });
-          await copyFile(f.full, destFile);
-        }
-      }
-    } else if (rawAsset && typeof rawAsset === 'object' && typeof rawAsset.input === 'string') {
-      const inputAbs = path.resolve(ngPkgDir, rawAsset.input);
-      if (!fs.existsSync(inputAbs)) continue;
-      const globPat = rawAsset.glob || '**/*';
-      const outPrefix = toPosixPath(rawAsset.output || '').replace(/^\/+|^\.\//g, '');
-      const matcher = picomatch(globPat, {
-        dot: false,
-        ignore: Array.isArray(rawAsset.ignore) ? rawAsset.ignore : undefined,
-      });
-      const files = await walkFiles(inputAbs);
-      for (const f of files) {
-        if (matcher(f.rel)) {
-          const destFile = path.join(destDir, outPrefix, f.rel);
-          await mkdir(path.dirname(destFile), { recursive: true });
-          await copyFile(f.full, destFile);
-        }
-      }
-    }
-  }
-}
-
-function resolveEntryFileForDir(dir, ngPkgConfig) {
-  const candidates = [
-    ngPkgConfig?.lib?.entryFile && path.resolve(dir, ngPkgConfig.lib.entryFile),
-    path.join(dir, 'src', 'public-api.ts'),
-    path.join(dir, 'src', 'public_api.ts'),
-    path.join(dir, 'src', 'index.ts'),
-    path.join(dir, 'public-api.ts'),
-    path.join(dir, 'public_api.ts'),
-    path.join(dir, 'index.ts'),
-  ].filter(Boolean);
-  return candidates.find((p) => fs.existsSync(p)) || null;
+  return nativeRollupApfEntryPointDts(entryDtsRelName, list) ?? null;
 }
 
 /**
@@ -618,16 +66,26 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
   const workspaceRoot = context?.workspaceRoot || rawOptions?.workspaceRoot || process.cwd();
   const logger = context?.logger || createConsoleLogger(Boolean(rawOptions?.verbose));
 
-  let workspace = null;
+  let workspace = context?._workspace || null;
   let projectName = context?.target?.project || rawOptions?.projectName;
   let projectMeta = {};
-  try {
-    const loaded = await loadWorkspace(workspaceRoot);
-    workspace = loaded.workspace;
+  if (workspace) {
     projectName = resolveProjectName(workspace, projectName);
     projectMeta = workspace.projects?.[projectName] || {};
-  } catch {
-    projectName = projectName || path.basename(workspaceRoot);
+  } else {
+    try {
+      const loaded = await loadWorkspace(workspaceRoot);
+      workspace = loaded.workspace;
+      projectName = resolveProjectName(workspace, projectName);
+      projectMeta = workspace.projects?.[projectName] || {};
+    } catch {
+      if (typeof context?.getProjectMetadata === 'function' && projectName) {
+        try {
+          projectMeta = (await context.getProjectMetadata(projectName)) || {};
+        } catch {}
+      }
+      projectName = projectName || path.basename(workspaceRoot);
+    }
   }
 
   let options = { ...(rawOptions || {}) };
@@ -653,7 +111,6 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
   const colors = resolveColorsOption(options.colors);
   const projectRoot = path.resolve(workspaceRoot, projectMeta.root || '');
 
-  // Resolve primary `ng-package.json` or `package.json`
   let ngPkgConfig = {};
   let ngPkgDir = projectRoot;
   if (typeof options.project === 'string') {
@@ -718,7 +175,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
   const fesmDir = path.join(destDir, 'fesm2022');
   await mkdir(fesmDir, { recursive: true });
 
-  const discoveredSecondaries = await discoverSecondaryNgPackages(ngPkgDir);
+  const discoveredSecondaries = nativeDiscoverSecondaryNgPackages(ngPkgDir);
   const secondaryDirSet = new Set(discoveredSecondaries.map((s) => path.resolve(s.dir)));
 
   const rawEntryPoints = [
@@ -760,8 +217,8 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
             (d) => d !== path.resolve(ep.dir) && d.startsWith(path.resolve(ep.dir) + path.sep),
           ),
         );
-    const imps = await collectTsImportsInDir(ep.dir, excludeDirs);
-    ep.deps = [...imps].filter((imp) => imp !== ep.moduleName && allModuleNames.has(imp));
+    const imps = nativeCollectTsImportsInDir(ep.dir, [...excludeDirs]);
+    ep.deps = imps.filter((imp) => imp !== ep.moduleName && allModuleNames.has(imp));
   }
 
   const topoWaves = groupEntryPointsByTopoWave(rawEntryPoints);
@@ -769,8 +226,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
   const compilationMode = options.compilationMode || 'partial';
   const shouldFlattenDts = options.flattenDts !== false;
   const useBunFesmBundler =
-    typeof globalThis.Bun?.build === 'function' &&
-    options.bundler !== 'vite';
+    typeof globalThis.Bun?.build === 'function' && options.bundler !== 'vite';
   const pkgSlug = slugifyPackageName(rootPkgName);
 
   const builtEntryDtsMap = new Map();
@@ -782,36 +238,8 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     await mkdir(tempTsconfigDir, { recursive: true });
   }
 
-  const baseInheritedAbsPaths = {};
-  if (orderedEntryPoints.length > 1) {
-    let curTs = baseTsconfigPath;
-    const seenTs = new Set();
-    while (curTs && !seenTs.has(curTs) && fs.existsSync(curTs)) {
-      seenTs.add(curTs);
-      try {
-        const parsedTs = JSON.parse(stripJsoncForTsconfig(await readFile(curTs, 'utf8')));
-        if (parsedTs?.compilerOptions?.paths) {
-          const curDir = path.dirname(curTs);
-          const curBase = parsedTs.compilerOptions.baseUrl
-            ? path.resolve(curDir, parsedTs.compilerOptions.baseUrl)
-            : curDir;
-          for (const [k, arr] of Object.entries(parsedTs.compilerOptions.paths)) {
-            if (!(k in baseInheritedAbsPaths) && Array.isArray(arr)) {
-              baseInheritedAbsPaths[k] = arr.map((p) => path.resolve(curBase, p));
-            }
-          }
-        }
-        if (typeof parsedTs?.extends === 'string') {
-          const cand = path.resolve(path.dirname(curTs), parsedTs.extends);
-          curTs = fs.existsSync(cand) ? cand : fs.existsSync(`${cand}.json`) ? `${cand}.json` : null;
-        } else {
-          curTs = null;
-        }
-      } catch {
-        curTs = null;
-      }
-    }
-  }
+  const baseInheritedAbsPaths =
+    orderedEntryPoints.length > 1 ? await collectInheritedTsconfigPaths(baseTsconfigPath) : {};
 
   const toTsconfigRelPath = (fromDir, targetAbs) => {
     const rel = toPosixPath(path.relative(fromDir, targetAbs));
@@ -847,10 +275,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
       ];
       const synthTsconfig = {
         extends: toTsconfigRelPath(tempTsconfigDir, baseTsconfigPath),
-        compilerOptions: {
-          declaration: true,
-          paths: mergedPaths,
-        },
+        compilerOptions: { declaration: true, paths: mergedPaths },
         files: [toTsconfigRelPath(tempTsconfigDir, ep.entryFile)],
         include: [],
         exclude: excludeGlobs,
@@ -858,11 +283,12 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
       await writeFile(activeTsconfig, JSON.stringify(synthTsconfig, null, 2) + '\n', 'utf8');
     }
 
+    const sourceMapEnabled = Boolean(options.sourceMap ?? true);
     const compilerOpts = {
       compilationMode,
       emitDts: true,
       hmr: false,
-      sourceMap: Boolean(options.sourceMap ?? true),
+      sourceMap: sourceMapEnabled,
       ...(epIncludePaths.length > 0 ? { styleIncludePaths: epIncludePaths } : {}),
     };
     const compiler =
@@ -891,48 +317,19 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
         entryFile: ep.entryFile,
         fesmDir,
         epFesmName,
-        workspaceRoot,
-        sourceMap: Boolean(options.sourceMap ?? true),
+        sourceMap: sourceMapEnabled,
       });
     } else {
-      const { vite, isRolldownVite, angular } = await loadViteLibDeps();
-      const bundlerOptionsKey = isRolldownVite ? 'rolldownOptions' : 'rollupOptions';
-      await vite.build({
-        configFile: false,
-        envDir: false,
-        root: ep.dir,
-        logLevel: 'silent',
-        publicDir: false,
-        plugins: [
-          ...angular({
-            tsconfig: activeTsconfig,
-            workspaceRoot,
-            compilationMode,
-            hmr: false,
-            emitDts: false,
-            deferTypecheck: false,
-            useRolldown: isRolldownVite,
-            suppressViteDiagnosticsLog: true,
-            ...(epIncludePaths.length > 0
-              ? { stylePreprocessorOptions: { includePaths: epIncludePaths } }
-              : {}),
-          }),
-        ],
-        build: {
-          outDir: fesmDir,
-          emptyOutDir: false,
-          target: 'es2022',
-          minify: false,
-          sourcemap: Boolean(options.sourceMap ?? true),
-          lib: {
-            entry: ep.entryFile,
-            formats: ['es'],
-            fileName: () => epFesmName,
-          },
-          [bundlerOptionsKey]: {
-            external: (id) => !id.startsWith('.') && !path.isAbsolute(id) && !id.startsWith('\0'),
-          },
-        },
+      await bundleLibraryFesmWithVite({
+        epDir: ep.dir,
+        entryFile: ep.entryFile,
+        activeTsconfig,
+        workspaceRoot,
+        compilationMode,
+        epIncludePaths,
+        fesmDir,
+        epFesmName,
+        sourceMap: sourceMapEnabled,
       });
     }
 
@@ -1044,11 +441,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
 
     ep.entryDtsRel = rootTypesRel;
     ep.fesmRel = `./fesm2022/${epFesmName}`;
-    return {
-      ok: true,
-      ep,
-      emittedEntryDtsAbs,
-    };
+    return { ok: true, ep, emittedEntryDtsAbs };
   }
 
   try {
@@ -1058,9 +451,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
         wave.map((ep) => buildSingleEntryPoint(ep, snapshot)),
       );
       for (const res of waveResults) {
-        if (!res.ok) {
-          return { success: false, errors: res.errors };
-        }
+        if (!res.ok) return { success: false, errors: res.errors };
       }
       for (const res of waveResults) {
         builtEntryDtsMap.set(res.ep.moduleName, res.emittedEntryDtsAbs);
@@ -1134,7 +525,9 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
 
   await copyNgPackageAssets(ngPkgConfig.assets, ngPkgDir, destDir);
   for (const docName of ['README.md', 'LICENSE']) {
-    const srcDoc = path.join(ngPkgDir, docName);
+    const srcDoc = fs.existsSync(path.join(ngPkgDir, docName))
+      ? path.join(ngPkgDir, docName)
+      : path.join(projectRoot, docName);
     const destDoc = path.join(destDir, docName);
     if (fs.existsSync(srcDoc) && !fs.existsSync(destDoc)) {
       await copyFile(srcDoc, destDoc);
@@ -1146,10 +539,7 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     `Built Angular library ${rootPkgName} (${orderedEntryPoints.length} entry point${orderedEntryPoints.length > 1 ? 's' : ''}, ${compilationMode} Ivy) to ${destDir} [${sec} seconds]`,
   );
 
-  return {
-    success: true,
-    outputPath: destDir,
-  };
+  return { success: true, outputPath: destDir };
 }
 
 export async function* executeNgPackagrBuilder(options = {}, context = {}) {
