@@ -823,6 +823,13 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
   /** @type {(() => Promise<{ warnings: string[], errors: string[] }>) | null} */
   let flushDeferredTypecheck = null;
 
+  // Inherit `conditions` from `buildTarget` options (preserving an empty array `[]` to omit default conditions)
+  const buildConditions = Array.isArray(options.conditions)
+    ? options.conditions.filter((c) => typeof c === 'string')
+    : Array.isArray(baseBuildOpts?.conditions)
+      ? baseBuildOpts.conditions.filter((c) => typeof c === 'string')
+      : undefined;
+
   const testingPlugins = angularTesting({
     workspaceRoot,
     projectRoot: path.relative(workspaceRoot, projectRoot) || '.',
@@ -833,6 +840,7 @@ export async function* executeUnitTestBuilder(options = {}, context = {}) {
     inlineStyleLanguage: effectiveInlineStyleLanguage,
     stylePreprocessorOptions: effectiveStylePreprocessorOptions,
     fileReplacements,
+    ...(buildConditions !== undefined ? { conditions: buildConditions } : {}),
     environment: explicitEnv ?? (externalConfigPath ? undefined : targetEnv),
     isolate: options.isolate,
     pool: options.pool,

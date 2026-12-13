@@ -167,3 +167,31 @@ test('conformance/dev-server [options/proxy-config CJS/ESM array format & behavi
     await new Promise((resolve) => apiServer.close(resolve));
   }
 });
+
+test('conformance/dev-server [vite/server_spec getDevServerConditions]: resolves browser & server package conditions (including custom conditions, empty conditions: [], and neutral SSR platform)', async () => {
+  const { getDevServerConditions } = await import('../../packages/build/src/resolve-conditions.mjs');
+
+  assert.deepEqual(getDevServerConditions({ optimization: false }), {
+    browser: ['es2015', 'es2020', 'browser', 'module', 'development'],
+    server: ['es2015', 'es2020', 'node', 'module', 'development'],
+  });
+  assert.deepEqual(getDevServerConditions({}), {
+    browser: ['es2015', 'es2020', 'browser', 'module', 'production'],
+    server: ['es2015', 'es2020', 'node', 'module', 'production'],
+  });
+  assert.deepEqual(getDevServerConditions({ conditions: ['my-condition'], optimization: false }), {
+    browser: ['es2015', 'es2020', 'browser', 'my-condition'],
+    server: ['es2015', 'es2020', 'node', 'my-condition'],
+  });
+  assert.deepEqual(getDevServerConditions({ conditions: [], optimization: false }), {
+    browser: ['es2015', 'es2020', 'browser'],
+    server: ['es2015', 'es2020', 'node'],
+  });
+  assert.deepEqual(
+    getDevServerConditions({
+      optimization: false,
+      ssr: { entry: 'src/server.ts', platform: 'neutral' },
+    }).server,
+    ['es2015', 'es2020', 'module', 'development'],
+  );
+});

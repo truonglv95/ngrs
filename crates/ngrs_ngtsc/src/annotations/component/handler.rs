@@ -837,9 +837,7 @@ impl<'a, H: ReflectionHost + ?Sized> ComponentDecoratorHandler<'a, H> {
         {
             let mut import_diags: Vec<NgDiagnostic> = Vec::new();
 
-            if let Some(raw_foreign) = raw_foreign_imports
-                && !self.options.emit_declaration_only
-            {
+            if let Some(raw_foreign) = raw_foreign_imports {
                 let extracted = extract_foreign_imports_from_ast(raw_foreign);
                 import_diags.extend(extracted.diagnostics);
                 foreign_imports = Some(extracted.foreign_imports);

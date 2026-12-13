@@ -1,6 +1,6 @@
 # Upstream Submodule Test Parity Matrix (`_submodules/angular` & `_submodules/angular-cli`)
 
-This document provides **1:1 traceability** between every compiler, Language Service, builder, and End-to-End (`integration` / `e2e`) test suite in `_submodules/angular` (`0af5e2a2`) and `_submodules/angular-cli` (`ad095f3b`) and its corresponding automated test suite in `ngrs`.
+This document provides **1:1 traceability** between every compiler, Language Service, builder, and End-to-End (`integration` / `e2e`) test suite in `_submodules/angular` (`5dd2c450`) and `_submodules/angular-cli` (`8d2eee89`) and its corresponding automated test suite in `ngrs`.
 
 ---
 
@@ -9,11 +9,11 @@ This document provides **1:1 traceability** between every compiler, Language Ser
 | Upstream Submodule Area | Upstream Files | Status | `ngrs` Target Suite(s) |
 | :--- | ---: | :--- | :--- |
 | `angular/packages/compiler/test` | 56 `*_spec.ts` | **100% Ported** | `crates/ngrs_compiler/tests/` (`2,184` Rust `#[test]`s) |
-| `angular/packages/compiler-cli/test` | 59 `*_spec.ts` | **100% Ported** | `crates/ngrs_ngtsc/tests/` (`6,173` Rust `#[test]`s) |
+| `angular/packages/compiler-cli/test` | 59 `*_spec.ts` | **100% Ported** | `crates/ngrs_ngtsc/tests/` (`6,175` Rust `#[test]`s) |
 | `angular/packages/language-service/test` | 23 modern `*_spec.ts` | **100% Ported** | `crates/ngrs_ngtsc/tests/lsp_spec.rs` + `packages/language-server/test/lsp.test.mjs` |
 | `angular/integration/*` | 19 E2E apps *(+4 N/A)* | **100% Ported** | `tests/integration/angular-core-{runtime,ssr-i18n-security}-e2e.test.mjs` |
 | `angular-cli/tests/e2e/tests/*` | ~230 E2E scenarios *(+35 N/A)* | **100% Ported** | `tests/integration/cli-*-e2e.test.mjs` (9 modular E2E suites) |
-| `angular-cli/packages/angular/build/src/builders/*` | 151 `*_spec.ts` *(excl. 18 Karma)* | **100% Ported** | `tests/conformance/builder-{application,dev-server,unit-test,library}-parity.test.mjs` |
+| `angular-cli/packages/angular/build/src/builders/*` | 154 `*_spec.ts` *(excl. 19 Karma)* | **100% Ported** | `tests/conformance/builder-{application,dev-server,unit-test,library}-parity.test.mjs` |
 | `crates/ngrs_wasm` (`docs/public/wasm`) | 10 WASM exports | **100% Covered** | `tests/integration/wasm-sandbox-e2e.test.mjs` |
 
 ---

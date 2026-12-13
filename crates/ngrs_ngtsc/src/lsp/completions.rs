@@ -968,6 +968,20 @@ fn build_control_flow_completions() -> Vec<Value> {
             "insertTextFormat": 2
         }),
         json!({
+            "label": "@boundary",
+            "kind": 14,
+            "detail": "Angular error @boundary block",
+            "insertText": "boundary {\n  $0\n}",
+            "insertTextFormat": 2
+        }),
+        json!({
+            "label": "@content",
+            "kind": 14,
+            "detail": "Angular foreign component @content slot block",
+            "insertText": "content (${1:slot}) {\n  $0\n}",
+            "insertTextFormat": 2
+        }),
+        json!({
             "label": "@let",
             "kind": 14,
             "detail": "Angular local template variable declaration",

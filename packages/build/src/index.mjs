@@ -90,9 +90,15 @@ export { createNewAngularWorkspace } from './new-workspace.mjs';
 export {
   discoverStaticRoutesFromSource,
   expandDynamicPrerenderRoutes,
+  generateRedirectStaticPage,
   prerenderStaticRoutes,
   resolvePrerenderRoutes,
 } from './prerender.mjs';
+export {
+  createVitestPackageConditionsPlugin,
+  getDevServerConditions,
+  getPackageConditions,
+} from './resolve-conditions.mjs';
 export {
   createAngularSsrManifestPlugin,
   emitAngularSsrManifests,

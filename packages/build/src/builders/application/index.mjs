@@ -22,6 +22,7 @@ import {
   transformIndexHtmlContent,
 } from '../../index-html.mjs';
 import { prerenderStaticRoutes } from '../../prerender.mjs';
+import { getPackageConditions } from '../../resolve-conditions.mjs';
 import { augmentAppWithServiceWorker } from '../../service-worker.mjs';
 import {
   createAngularSsrManifestPlugin,
@@ -1916,7 +1917,11 @@ async function executeDirectRolldownBrowserBuild({
 
   const aliasRecord = buildDirectRolldownAliasRecord(appOptions);
   const modeEnv = appOptions.optimization.scripts ? 'production' : 'development';
-  const defaultConditions = ['es2022', 'es2015', 'module', 'import', 'browser', modeEnv, 'default'];
+  const browserConditions = getPackageConditions({
+    platform: 'browser',
+    customConditions: appOptions.conditions,
+    optimization: Boolean(appOptions.optimization.scripts),
+  });
 
   const bundlerTsconfig = fs.existsSync(resolvedTsconfig)
     ? prepareBundlerTsconfig(resolvedTsconfig)
@@ -1939,7 +1944,7 @@ async function executeDirectRolldownBrowserBuild({
         symlinks: !appOptions.preserveSymlinks,
         tsconfigFilename: bundlerTsconfig,
         alias: aliasRecord,
-        conditionNames: appOptions.conditions?.length ? appOptions.conditions : defaultConditions,
+        conditionNames: browserConditions,
         mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
       },
       transform: {
@@ -2098,7 +2103,15 @@ async function executeDirectRolldownServerBuild({
   const linkerCacheDir = path.join(appOptions.workspaceRoot, '.angular', 'cache', 'ngrs-linker');
   const aliasRecord = buildDirectRolldownAliasRecord(appOptions);
   const modeEnv = appOptions.optimization.scripts ? 'production' : 'development';
-  const defaultServerConditions = ['es2022', 'es2015', 'node', 'module', 'import', modeEnv, 'default'];
+  const isNeutralServer =
+    typeof appOptions.ssr === 'object' &&
+    appOptions.ssr !== null &&
+    appOptions.ssr.platform === 'neutral';
+  const serverConditions = getPackageConditions({
+    platform: isNeutralServer ? undefined : 'node',
+    customConditions: appOptions.conditions,
+    optimization: Boolean(appOptions.optimization.scripts),
+  });
   const bundlerTsconfig = fs.existsSync(resolvedTsconfig)
     ? prepareBundlerTsconfig(resolvedTsconfig)
     : undefined;
@@ -2123,9 +2136,7 @@ async function executeDirectRolldownServerBuild({
         symlinks: !appOptions.preserveSymlinks,
         tsconfigFilename: bundlerTsconfig,
         alias: aliasRecord,
-        conditionNames: appOptions.conditions?.length
-          ? appOptions.conditions
-          : defaultServerConditions,
+        conditionNames: serverConditions,
         mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'main'],
       },
       transform: {
@@ -2564,7 +2575,11 @@ export async function executeApplicationBuild(
                 find: r.replace,
                 replacement: r.with,
               })),
-              ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
+              conditions: getPackageConditions({
+                platform: 'browser',
+                customConditions: appOptions.conditions,
+                optimization: Boolean(appOptions.optimization.scripts),
+              }),
             },
             css: {
               preprocessorOptions: {
@@ -3041,12 +3056,13 @@ export async function executeApplicationBuild(
           });
 
           // Optional SSG static/dynamic route prerendering & App Shell (`prerender` / `outputMode: "static"` / `appShell`)
+          let prerenderRoutesRecord = {};
           if (
             appOptions.prerender ||
             appOptions.outputMode === 'static' ||
             appOptions.appShell
           ) {
-            await prerenderStaticRoutes({
+            const prerenderRes = await prerenderStaticRoutes({
               serverOutDir: outputOptions.serverDir,
               browserOutDir: outputOptions.browserDir,
               prerenderOption:
@@ -3057,7 +3073,15 @@ export async function executeApplicationBuild(
               indexHtmlFile: appOptions.indexHtmlOptions?.output || 'index.html',
               logger,
             });
+            prerenderRoutesRecord = prerenderRes.routesRecord || {};
           }
+
+          await mkdir(outputOptions.base, { recursive: true });
+          await writeFile(
+            path.join(outputOptions.base, 'prerendered-routes.json'),
+            `${JSON.stringify({ routes: prerenderRoutesRecord }, null, 2)}\n`,
+            'utf8',
+          );
         }
 
         // Optional Angular i18n multi-locale localization (`localize: true | ["vi", "en"]`)

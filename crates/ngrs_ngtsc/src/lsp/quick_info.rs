@@ -790,6 +790,15 @@ fn try_builtin_quick_info(
         Node::SwitchBlockCase(b) if is_within_parse_span(position, &b.name_span) => {
             Some(&b.name_span)
         }
+        Node::BoundaryBlock(b) if is_within_parse_span(position, &b.name_span) => {
+            Some(&b.name_span)
+        }
+        Node::BoundaryErrorBlock(b) if is_within_parse_span(position, &b.name_span) => {
+            Some(&b.name_span)
+        }
+        Node::ContentBlock(b) if is_within_parse_span(position, &b.name_span) => {
+            Some(&b.name_span)
+        }
         _ => None,
     }?;
 
@@ -847,6 +856,16 @@ fn builtin_doc_entry(name: &str) -> Option<(&'static str, &'static str, &'static
             "block",
             "Selects and renders one of several alternative template branches by value equality.",
             "https://angular.dev/guide/templates/control-flow#conditionally-display-content-with-the-switch-block",
+        ),
+        "@boundary" => (
+            "block",
+            "Catches rendering errors thrown inside the block and renders an accompanying `@error` fallback block.",
+            "https://angular.dev/guide/templates/control-flow",
+        ),
+        "@content" => (
+            "block",
+            "Projects template content into a named slot of a foreign component.",
+            "https://angular.dev/guide/templates",
         ),
         "track" => (
             "keyword",

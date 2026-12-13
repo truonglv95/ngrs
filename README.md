@@ -29,7 +29,7 @@
 
 ## Performance Benchmarks (Apple M2, 16 GiB RAM — Angular `21.2.26`)
 
-Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmarks/run-benchmarks.mjs), [`benchmarks/bench-dev-and-build.mjs`](./benchmarks/bench-dev-and-build.mjs), [`benchmarks/bench-ngmodule.mjs`](./benchmarks/bench-ngmodule.mjs), [`benchmarks/bench-material-enterprise.mjs`](./benchmarks/bench-material-enterprise.mjs)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `mimalloc-safe` v3, `tsrs 7.1.0-beta.tsrs9`, `grass_compiler`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
+Real-world head-to-head benchmarks ([`benchmarks/run-benchmarks.mjs`](./benchmarks/run-benchmarks.mjs), [`benchmarks/bench-dev-and-build.mjs`](./benchmarks/bench-dev-and-build.mjs), [`benchmarks/bench-ngmodule.mjs`](./benchmarks/bench-ngmodule.mjs), [`benchmarks/bench-material-enterprise.mjs`](./benchmarks/bench-material-enterprise.mjs)) comparing **`ngrs`** (`rustc 1.100.0`, `lto = "fat"`, `mimalloc-safe` v3, `tsrs 7.1.0-rc.4`, `grass_compiler`, Vite `8.3.8`, Rolldown `1.2.19`) against the official TypeScript Angular toolchain (`@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `@angular/build@21.2.31`) on identical `strict: true` + `strictTemplates: true` projects:
 
 ### Enterprise CLI Production Build, Dev-Server & Component HMR (`@ngrs/build` vs `@angular/build`)
 

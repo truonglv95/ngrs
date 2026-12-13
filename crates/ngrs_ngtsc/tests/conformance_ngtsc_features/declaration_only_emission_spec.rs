@@ -1,4 +1,4 @@
-//! 1:1 Rust port of `_submodules/angular/packages/compiler-cli/test/ngtsc/declaration_only_emission_spec.ts` (37 tests).
+//! 1:1 Rust port of `_submodules/angular/packages/compiler-cli/test/ngtsc/declaration_only_emission_spec.ts` (39 tests).
 
 use ngrs_ngtsc::diagnostics::{ErrorCode, ng_error_code};
 use serde_json::{Value as JsonValue, json};
@@ -1193,5 +1193,63 @@ fn should_show_correct_error_message_when_using_custom_decorators() {
     assert_eq!(
         errors[0].flatten_message(),
         "In experimental declaration-only emission mode, Angular does not support custom decorators. Ensure all class decorators are from Angular."
+    );
+}
+
+#[test]
+fn should_emit_type_declarations_for_components_with_foreign_imports_and_content_blocks() {
+    let env = setup_env();
+    env.write(
+        "test.ts",
+        r#"
+        import {Component} from '@angular/core';
+        import {FancyButton, frameworkImport} from './framework';
+
+        @Component({
+          selector: 'comp',
+          template: '<FancyButton>@content (icon) {<span>Icon</span>}</FancyButton>',
+          // @ts-ignore: @angular/core does not expose the foreignImports property.
+          foreignImports: [frameworkImport(FancyButton)],
+        })
+        export class Comp {}
+        "#,
+    );
+
+    env.drive_main();
+    let dts_content = env.get_contents("test.d.ts");
+    assert!(
+        dts_content.contains(
+            r#"static ɵcmp: i0.ɵɵComponentDeclaration<Comp, "comp", never, {}, {}, never, never, true, never>;"#
+        ),
+        "dts_content:\n{dts_content}"
+    );
+}
+
+#[test]
+fn should_report_a_diagnostic_for_malformed_foreign_imports() {
+    let env = setup_env();
+    env.write(
+        "test.ts",
+        r"
+        import {Component} from '@angular/core';
+
+        export function FancyButton() {}
+
+        @Component({
+          selector: 'comp',
+          template: '<FancyButton></FancyButton>',
+          // @ts-ignore: @angular/core does not expose the foreignImports property.
+          foreignImports: [FancyButton],
+        })
+        export class Comp {}
+        ",
+    );
+
+    let errors = env.drive_diagnostics();
+    assert_eq!(errors.len(), 1, "errors: {errors:#?}");
+    assert_eq!(errors[0].code, ng_error_code(ErrorCode::ValueHasWrongType));
+    assert_eq!(
+        errors[0].flatten_message(),
+        "Each foreign import must be a call expression, e.g. 'myImport(MyComponent)'."
     );
 }

@@ -194,9 +194,7 @@ pub(super) fn analyze_component_parallel_worker<H: ReflectionHost + ?Sized>(
     } else if raw_imports.is_some() || raw_foreign_imports.is_some() {
         let mut import_diags: Vec<NgDiagnostic> = Vec::new();
 
-        if let Some(raw_foreign) = raw_foreign_imports
-            && !options.emit_declaration_only
-        {
+        if let Some(raw_foreign) = raw_foreign_imports {
             let extracted = extract_foreign_imports_from_ast(raw_foreign);
             import_diags.extend(extracted.diagnostics);
             foreign_imports = Some(extracted.foreign_imports);

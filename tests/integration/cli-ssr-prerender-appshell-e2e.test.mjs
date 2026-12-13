@@ -291,3 +291,128 @@ test('angular-cli/e2e [build/app-shell/app-shell-with-service-worker]: renders A
     },
   );
 });
+
+test('angular-cli/e2e [build/server-rendering/prerendered-routes-redirects]: records redirect targets in prerendered-routes.json and emits meta-refresh redirect pages (including format: "file")', async (t) => {
+  if (!hasRealAngular('@angular/platform-server', '@angular/router')) {
+    return t.skip('benchmarks/node_modules/@angular/platform-server not installed');
+  }
+
+  await withAngularWorkspace(
+    {
+      'src/app/app.component.ts': `
+        import { Component } from '@angular/core';
+        import { RouterOutlet } from '@angular/router';
+        @Component({
+          selector: 'app-root',
+          standalone: true,
+          imports: [RouterOutlet],
+          template: '<router-outlet />',
+        })
+        export class AppComponent {}
+      `,
+      'src/app/pages.ts': `
+        import { Component } from '@angular/core';
+        @Component({ selector: 'app-home', standalone: true, template: '<p>home works!</p>' })
+        export class HomeComponent {}
+        @Component({ selector: 'app-foo', standalone: true, template: '<p>foo works!</p>' })
+        export class FooComponent {}
+        @Component({ selector: 'app-bar', standalone: true, template: '<p>foo-bar works!</p>' })
+        export class BarComponent {}
+      `,
+      'src/app/app.routes.ts': `
+        import { Routes } from '@angular/router';
+        import { HomeComponent, FooComponent, BarComponent } from './pages';
+        export const routes: Routes = [
+          { path: '', component: HomeComponent },
+          { path: 'foo', component: FooComponent },
+          { path: 'foo/bar', component: BarComponent },
+          { path: 'old-foo', redirectTo: 'foo' },
+        ];
+      `,
+      'src/main.ts': `
+        import { provideZonelessChangeDetection } from '@angular/core';
+        import { bootstrapApplication } from '@angular/platform-browser';
+        import { provideRouter } from '@angular/router';
+        import { AppComponent } from './app/app.component';
+        import { routes } from './app/app.routes';
+        bootstrapApplication(AppComponent, {
+          providers: [provideZonelessChangeDetection(), provideRouter(routes)],
+        });
+      `,
+      'src/main.server.ts': `
+        import { provideZonelessChangeDetection } from '@angular/core';
+        import { bootstrapApplication } from '@angular/platform-browser';
+        import { provideServerRendering, renderApplication } from '@angular/platform-server';
+        import { provideRouter } from '@angular/router';
+        import { AppComponent } from './app/app.component';
+        import { routes } from './app/app.routes';
+
+        export const angularAppEngine = {
+          async handle(request: Request): Promise<Response> {
+            const { pathname } = new URL(request.url);
+            if (pathname === '/old-foo') {
+              return new Response(null, { status: 302, headers: { Location: '/foo' } });
+            }
+            if (pathname === '/guarded-foo') {
+              return new Response(null, { status: 302, headers: { Location: '/foo?via=guard' } });
+            }
+            const html = await renderApplication(
+              (ctx) =>
+                bootstrapApplication(
+                  AppComponent,
+                  {
+                    providers: [
+                      provideZonelessChangeDetection(),
+                      provideServerRendering(),
+                      provideRouter(routes),
+                    ],
+                  },
+                  ctx,
+                ),
+              {
+                url: pathname,
+                document: '<!doctype html><html><head></head><body><app-root></app-root></body></html>',
+              },
+            );
+            return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html' } });
+          },
+        };
+      `,
+    },
+    {
+      buildOptions: {
+        server: 'src/main.server.ts',
+        outputMode: 'static',
+        prerender: {
+          format: 'file',
+          routes: ['/guarded-foo'],
+        },
+      },
+    },
+    async (ws) => {
+      const { result, browserDir } = await runBuild(ws);
+      const outBaseDir = path.dirname(browserDir);
+      assert.equal(result?.success, true);
+
+      assert.match(await fs.readFile(path.join(browserDir, 'index.html'), 'utf8'), /home works!/);
+      assert.match(await fs.readFile(path.join(browserDir, 'foo.html'), 'utf8'), /foo works!/);
+      assert.match(await fs.readFile(path.join(browserDir, 'foo', 'bar.html'), 'utf8'), /foo-bar works!/);
+      assert.equal(ws.exists('dist/app/browser/foo/index.html'), false);
+
+      const oldFooHtml = await fs.readFile(path.join(browserDir, 'old-foo.html'), 'utf8');
+      assert.match(oldFooHtml, /<meta http-equiv="refresh" content="0; url=\/foo">/);
+
+      const guardedFooHtml = await fs.readFile(path.join(browserDir, 'guarded-foo.html'), 'utf8');
+      assert.match(guardedFooHtml, /<meta http-equiv="refresh" content="0; url=\/foo\?via=guard">/);
+
+      const { routes } = JSON.parse(
+        await fs.readFile(path.join(outBaseDir, 'prerendered-routes.json'), 'utf8'),
+      );
+      assert.deepEqual(routes['/'], {});
+      assert.deepEqual(routes['/foo'], {});
+      assert.deepEqual(routes['/foo/bar'], {});
+      assert.deepEqual(routes['/old-foo'], { redirectTo: '/foo' });
+      assert.deepEqual(routes['/guarded-foo'], { redirectTo: '/foo?via=guard' });
+    },
+  );
+});

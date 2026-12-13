@@ -174,7 +174,7 @@ function collectSystemInfo() {
     nodeVersion: process.version,
     versions: {
       ngrs: reqRoot('@ngrs/compiler').version(),
-      tsrs: '7.1.0-beta.tsrs5',
+      tsrs: '7.1.0-rc.4',
       vite: vitePkg.version,
       rolldown: safeExec(
         `node --input-type=module -e 'import * as v from "vite"; process.stdout.write(String(v.rolldownVersion || ""))'`,

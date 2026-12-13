@@ -423,7 +423,6 @@ export function angularTesting(options = {}) {
           : {}),
         resolve: {
           mainFields: ['es2020', 'module', 'main'],
-          conditions: ['es2015', 'es2020', 'module', ...(isBrowserMode ? ['browser'] : [])],
         },
         test: {
           globals: existingTest.globals ?? true,
@@ -541,6 +540,41 @@ export function angularTesting(options = {}) {
     },
   };
 
+  const customConditions = Array.isArray(options.conditions)
+    ? options.conditions.filter((c) => typeof c === 'string')
+    : undefined;
+  const buildTestConditions = (platform) => {
+    const conds = ['es2015', 'es2020'];
+    if (platform) conds.push(platform);
+    if (customConditions) {
+      conds.push(...customConditions);
+    } else {
+      conds.push('module', 'development');
+    }
+    return conds;
+  };
+
+  const packageConditionsPlugin = {
+    name: 'ngrs:vitest-package-conditions',
+    enforce: 'post',
+    config: {
+      order: 'post',
+      handler(config) {
+        const isBrowserMode = Boolean(
+          (Array.isArray(options.browsers) && options.browsers.length > 0) ||
+            config?.test?.browser?.enabled,
+        );
+        config.resolve ??= {};
+        config.resolve.conditions = buildTestConditions(isBrowserMode ? 'browser' : 'node');
+
+        config.environments ??= {};
+        const ssr = (config.environments.ssr ??= {});
+        ssr.resolve ??= {};
+        ssr.resolve.conditions = buildTestConditions('node');
+      },
+    },
+  };
+
   const userOnCompilerReady = options.onCompilerReady;
 
   return [
@@ -560,6 +594,7 @@ export function angularTesting(options = {}) {
         userOnCompilerReady?.(compilerInstance);
       },
     }),
+    packageConditionsPlugin,
   ];
 }
 

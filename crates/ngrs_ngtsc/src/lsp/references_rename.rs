@@ -283,7 +283,9 @@ fn resolve_from_template_target(
         other => other.key_or_name_span(),
     };
 
-    // Element tag rename (`<app-card>` or `</app-card>`)
+    // Element tag rename (`<app-card>` or `</app-card>`): only match directives whose CSS selector
+    // actually matches the element tag name (never fall back to an attribute directive like `[myDir]`
+    // on a plain `<div myDir>` tag — matching `@angular/language-service` `getDirectiveMatchesForElementTag`).
     if let TargetContext::ElementInTagContext {
         node: Node::Element(el),
     } = &target.context
@@ -296,6 +298,29 @@ fn resolve_from_template_target(
                 trigger_span,
             });
         }
+        let elem_symbol = compiler
+            .get_template_type_checker()
+            .get_symbol_of_node(SymbolNode::from(Node::Element(el.clone())), component)?;
+        if let Symbol::Element(elem_sym) = elem_symbol {
+            let tag_dir = elem_sym
+                .directives
+                .iter()
+                .find(|d| selector_matches_element_tag(d.selector.as_deref(), &el.name))?;
+            let ts_sym = compiler
+                .get_template_type_checker()
+                .get_ts_symbol_of_symbol(&Symbol::Directive(tag_dir.clone()))?;
+            let decl_keys = canonical_decl_keys(compiler.get_current_program(), ts_sym);
+            if decl_keys.is_empty() {
+                return None;
+            }
+            return Some(ResolvedRenameTarget::TsSymbol {
+                decl_keys,
+                display_name: ts_sym.name().to_owned(),
+                trigger_span,
+                alias_binding_name: None,
+            });
+        }
+        return None;
     }
 
     // Pipe name rename (`{{ val | myPipe }}`)

@@ -1186,7 +1186,7 @@ Every benchmark in the `ngrs` repository compares **`ngrs`** head-to-head agains
 
 - **Hardware**: Apple M2 (8-core CPU: 4 performance + 4 efficiency cores, 16 GiB unified RAM, macOS)
 - **Angular Application Runtime**: Angular `21.2.26` (`@angular/core`, `@angular/common`, `@angular/router`, `@angular/forms`, `@angular/material`, `@angular/cdk`)
-- **`ngrs` Stack**: `rustc 1.100.0` (`opt-level = 3`, `lto = "fat"`, `mimalloc-safe` v3), `tsrs 7.1.0-beta.tsrs9`, `grass_compiler` (Rust Sass), Vite `8.3.8`, Rolldown `1.2.19`, Oxc + LightningCSS, Bun `1.2+`
+- **`ngrs` Stack**: `rustc 1.100.0` (`opt-level = 3`, `lto = "fat"`, `mimalloc-safe` v3), `tsrs 7.1.0-rc.4`, `grass_compiler` (Rust Sass), Vite `8.3.8`, Rolldown `1.2.19`, Oxc + LightningCSS, Bun `1.2+`
 - **Official Baseline Stack**: `@angular/build@21.2.31`, `@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `sass` (Dart Sass), `esbuild`
 - **Memory Accounting**: Kernel-reported **Peak Resident Set Size (Peak RSS)** captured via `/usr/bin/time -l` across clean subprocesses (accounting for both V8 heap and native Rust allocations).
 

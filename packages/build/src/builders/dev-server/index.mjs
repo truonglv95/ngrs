@@ -112,6 +112,7 @@ async function ensureViteRuntimeLoaded() {
   isRolldownVite = 'rolldownVersion' in viteMod && Boolean(viteMod.rolldownVersion);
 }
 import { createBuilder, createConsoleLogger } from '../../architect-compat.mjs';
+import { getDevServerConditions } from '../../resolve-conditions.mjs';
 import { transformIndexHtmlContent } from '../../index-html.mjs';
 import { loadProxyConfiguration } from '../../proxy.mjs';
 import {
@@ -719,15 +720,11 @@ function createDevServerAppBundler({
       }
     };
 
-    const defaultConditions = [
-      'es2022',
-      'es2015',
-      'module',
-      'import',
-      'browser',
-      'development',
-      'default',
-    ];
+    const devConditions = getDevServerConditions({
+      conditions: appOptions.conditions,
+      optimization: false,
+      ssr: appOptions.ssr,
+    });
 
     let bundle = null;
     try {
@@ -752,7 +749,7 @@ function createDevServerAppBundler({
           symlinks: !appOptions.preserveSymlinks,
           tsconfigFilename: bundlerTsconfig,
           alias: hasAliasEntries ? aliasRecord : undefined,
-          conditionNames: appOptions.conditions?.length ? appOptions.conditions : defaultConditions,
+          conditionNames: devConditions.browser,
           mainFields: ['fesm2022', 'es2022', 'es2020', 'module', 'browser', 'main'],
         },
         transform: {
@@ -2374,7 +2371,12 @@ export async function startDevServer(
               replacement: a.targetDir,
             })),
           ],
-          ...(appOptions.conditions?.length ? { conditions: appOptions.conditions } : {}),
+          conditions: getDevServerConditions(appOptions).browser,
+        },
+        ssr: {
+          resolve: {
+            conditions: getDevServerConditions(appOptions).server,
+          },
         },
         ...(isRolldownVite
           ? {

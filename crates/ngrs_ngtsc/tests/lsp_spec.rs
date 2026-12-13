@@ -1850,3 +1850,187 @@ fn lsp_smart_selection_ranges_outlining_spans_and_pipe_completions() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn lsp_block_keywords_builtin_hover_spans_and_element_tag_directive_matching() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-upstream-ngp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(core_dir.join("index.d.ts"), ngrs_ngtsc::core::DEFAULT_ANGULAR_CORE_DTS).unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true
+  },
+  "files": ["src/my-comp.ts", "src/attr-dir.ts", "src/app.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    let comp_ts = src_dir.join("my-comp.ts");
+    fs::write(
+        &comp_ts,
+        "import { Component } from '@angular/core';\n@Component({ selector: 'my-comp', standalone: true, template: '' })\nexport class MyComp {}\n",
+    )
+    .unwrap();
+
+    let dir_ts = src_dir.join("attr-dir.ts");
+    fs::write(
+        &dir_ts,
+        "import { Directive } from '@angular/core';\n@Directive({ selector: '[myDir]', standalone: true })\nexport class MyDir {}\n",
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    fs::write(
+        &app_ts,
+        "import { Component } from '@angular/core';\nimport { MyComp } from './my-comp';\nimport { MyDir } from './attr-dir';\n@Component({\n  selector: 'app-root',\n  standalone: true,\n  imports: [MyComp, MyDir],\n  templateUrl: './app.component.html',\n})\nexport class AppComponent {\n  title = 'hello';\n}\n",
+    )
+    .unwrap();
+
+    let html_text = concat!(
+        "{{ $any(title) }} {{ $safeNavigationMigration(title) }}\n",
+        "<my-comp></my-comp>\n",
+        "<div myDir></div>\n",
+        "@\n"
+    );
+    fs::write(&app_html, html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+    let comp_uri = fs_path_to_uri(&comp_ts.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": html_text } }
+        }),
+        // 2. `@` completions must include all 13 control-flow block keywords (`@boundary`, `@if`, `@else if`, `@for`, `@switch`, `@case`, `@defer`, `@else`, `@empty`, `@placeholder`, `@error`, `@loading`, `@default`)
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 3, "character": 1 } }
+        }),
+        // 3. Hover on `$any(title)` -> `(method) $any` with exact `$any` span (chars 3..7)
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 4 } }
+        }),
+        // 4. Hover on `$safeNavigationMigration(title)` -> `(method) $safeNavigationMigration` with exact span (chars 21..45)
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 0, "character": 25 } }
+        }),
+        // 5. `<my-comp>` tag (line 1, char 3): references finds `MyComp` selector & prepareRename succeeds with `my-comp`
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/references",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 1, "character": 3 }, "context": { "includeDeclaration": true } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/prepareRename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 1, "character": 3 } }
+        }),
+        // 6. `<div myDir>` plain element tag (line 2, char 2): must NOT match `[myDir]` attribute directive!
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/references",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 2 }, "context": { "includeDeclaration": true } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "textDocument/prepareRename",
+            "params": { "textDocument": { "uri": html_uri }, "position": { "line": 2, "character": 2 } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    AngularLanguageServer::new().run_stdio(&mut reader, &mut output_bytes).unwrap();
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .unwrap_or_else(|| panic!("missing response for id={req_id}"))
+    };
+
+    let block_labels: Vec<&str> = by_id(2)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    for kw in [
+        "@if",
+        "@else if",
+        "@for",
+        "@switch",
+        "@case",
+        "@defer",
+        "@else",
+        "@empty",
+        "@placeholder",
+        "@error",
+        "@loading",
+        "@default",
+        "@boundary",
+    ] {
+        assert!(
+            block_labels.contains(&kw),
+            "expected `{kw}` in @ block completions, got {block_labels:?}"
+        );
+    }
+
+    // Exact identifier hover spans for `$any` and `$safeNavigationMigration`
+    let any_hover = &by_id(3)["result"];
+    assert!(any_hover["contents"]["value"].as_str().unwrap().contains("(method) $any"));
+    assert_eq!(any_hover["range"]["start"]["character"], 3);
+    assert_eq!(any_hover["range"]["end"]["character"], 7);
+
+    let safe_hover = &by_id(4)["result"];
+    assert!(
+        safe_hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("(method) $safeNavigationMigration")
+    );
+    assert_eq!(safe_hover["range"]["start"]["character"], 21);
+    assert_eq!(safe_hover["range"]["end"]["character"], 45);
+
+    // `<my-comp>` tag matches `my-comp.ts` selector & can be renamed
+    let comp_refs = by_id(5)["result"].as_array().unwrap();
+    assert!(
+        comp_refs.iter().any(|r| r["uri"] == comp_uri),
+        "expected my-comp.ts reference on <my-comp>, got {comp_refs:?}"
+    );
+    assert_eq!(by_id(6)["result"]["placeholder"], "my-comp");
+
+    // `<div myDir>` plain element tag must NOT match `[myDir]`
+    assert_eq!(by_id(7)["result"], json!([]), "plain <div myDir> tag must return no directive references");
+    assert_eq!(by_id(8)["result"], Value::Null, "plain <div myDir> tag must not be renameable");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
