@@ -173,16 +173,19 @@ async function collectStagingFiles(rootDir, curDir = rootDir, out = []) {
   return out;
 }
 
-function rewriteLocaleIndexHtml(rawHtml, locale, baseHrefSubPath) {
+function rewriteLocaleIndexHtml(rawHtml, locale, localeBaseHref) {
   let html = rawHtml;
   if (/<html\b[^>]*\blang=/.test(html)) {
     html = html.replace(/(<html\b[^>]*\blang=)["'][^"']*["']/, `$1"${locale}"`);
   } else {
     html = html.replace(/<html\b/, `<html lang="${locale}"`);
   }
-  const localeBaseHref = `/${baseHrefSubPath}/`;
-  if (/<base\b[^>]*\bhref=/.test(html)) {
-    html = html.replace(/(<base\b[^>]*\bhref=)["'][^"']*["']/, `$1"${localeBaseHref}"`);
+  if (typeof localeBaseHref === 'string') {
+    if (/<base\b[^>]*\bhref=/.test(html)) {
+      html = html.replace(/(<base\b[^>]*\bhref=)["'][^"']*["']/, `$1"${localeBaseHref}"`);
+    } else if (/<head\b[^>]*>/i.test(html)) {
+      html = html.replace(/<head\b[^>]*>/i, (m) => `${m}\n  <base href="${localeBaseHref}">`);
+    }
   }
   return html;
 }
@@ -257,27 +260,47 @@ export async function applyI18nLocalizeBuilds({
       }),
     );
 
+    const sourceLocaleObj =
+      typeof i18nConfig.sourceLocale === 'object' && i18nConfig.sourceLocale !== null
+        ? i18nConfig.sourceLocale
+        : null;
+
     // 2. Parse each locale's translation dictionaries
     const localePlans = [];
     for (const locale of uniqueLocales) {
-      const localeCfg = configuredLocales[locale];
+      const isSource = locale === sourceLocale;
+      const localeCfg = isSource ? sourceLocaleObj : configuredLocales[locale];
       const translations = new Map();
-      let baseHrefSubPath = locale;
+      let subPathDir = locale;
+      let explicitBaseHref;
 
-      if (locale !== sourceLocale && localeCfg) {
+      if (localeCfg && typeof localeCfg === 'object' && !Array.isArray(localeCfg)) {
+        if (typeof localeCfg.subPath === 'string') {
+          subPathDir = localeCfg.subPath.replace(/^\/+|\/+$/g, '');
+        }
+        if (typeof localeCfg.baseHref === 'string') {
+          explicitBaseHref = localeCfg.baseHref;
+        }
+      }
+
+      const effectiveBaseHref =
+        explicitBaseHref !== undefined
+          ? explicitBaseHref
+          : subPathDir
+            ? `/${subPathDir}/`
+            : '/';
+
+      if (!isSource && localeCfg) {
         const transFiles =
           typeof localeCfg === 'string'
             ? [localeCfg]
-            : Array.isArray(localeCfg.translation)
-              ? localeCfg.translation
-              : localeCfg.translation
-                ? [localeCfg.translation]
-                : [];
-        if (typeof localeCfg === 'object' && typeof localeCfg.subPath === 'string') {
-          baseHrefSubPath = localeCfg.subPath;
-        } else if (typeof localeCfg === 'object' && typeof localeCfg.baseHref === 'string') {
-          baseHrefSubPath = localeCfg.baseHref.replace(/^\/+|\/+$/g, '') || locale;
-        }
+            : Array.isArray(localeCfg)
+              ? localeCfg
+              : Array.isArray(localeCfg.translation)
+                ? localeCfg.translation
+                : localeCfg.translation
+                  ? [localeCfg.translation]
+                  : [];
         const duplicateIds = [];
         for (const relFile of transFiles) {
           const absFile = path.resolve(workspaceRoot, relFile);
@@ -303,9 +326,10 @@ export async function applyI18nLocalizeBuilds({
 
       localePlans.push({
         locale,
-        isSourceLocale: locale === sourceLocale,
-        baseHrefSubPath,
-        localeOutDir: path.join(browserOutDir, baseHrefSubPath),
+        isSourceLocale: isSource,
+        baseHrefSubPath: subPathDir,
+        effectiveBaseHref,
+        localeOutDir: subPathDir ? path.join(browserOutDir, subPathDir) : browserOutDir,
         translations,
       });
     }
@@ -326,7 +350,7 @@ export async function applyI18nLocalizeBuilds({
 
     // 4. Write localized bundles, rewritten `index.html`, and shared static assets concurrently
     for (const plan of localePlans) {
-      const { locale, isSourceLocale, baseHrefSubPath, localeOutDir, translations } = plan;
+      const { locale, isSourceLocale, baseHrefSubPath, effectiveBaseHref, localeOutDir, translations } = plan;
       await mkdir(localeOutDir, { recursive: true });
       const missingIds = [];
 
@@ -356,7 +380,7 @@ export async function applyI18nLocalizeBuilds({
 
       for (const [relHtml, rawHtml] of htmlTemplates.entries()) {
         const dest = path.join(localeOutDir, relHtml);
-        const localizedHtml = rewriteLocaleIndexHtml(rawHtml, locale, baseHrefSubPath);
+        const localizedHtml = rewriteLocaleIndexHtml(rawHtml, locale, effectiveBaseHref);
         writeTasks.push(
           mkdir(path.dirname(dest), { recursive: true }).then(() =>
             writeFile(dest, localizedHtml, 'utf8'),

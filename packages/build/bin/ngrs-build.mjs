@@ -114,7 +114,13 @@ function parseCliArgs(argv) {
       argv[0] === 'xi18n' ||
       argv[0] === 'test' ||
       argv[0] === 't' ||
-      argv[0] === 'init'
+      argv[0] === 'init' ||
+      argv[0] === 'cache' ||
+      argv[0] === 'generate' ||
+      argv[0] === 'g' ||
+      argv[0] === 'new' ||
+      argv[0] === 'n' ||
+      argv[0] === 'version'
     ) {
       command =
         argv[0] === 'b'
@@ -125,7 +131,11 @@ function parseCliArgs(argv) {
               ? 'test'
               : argv[0] === 'xi18n'
                 ? 'extract-i18n'
-                : argv[0];
+                : argv[0] === 'g'
+                  ? 'generate'
+                  : argv[0] === 'n'
+                    ? 'new'
+                    : argv[0];
       i = 1;
     }
   }
@@ -402,6 +412,50 @@ function parseCliArgs(argv) {
         case '--lint':
           overrides.lint = parseBooleanInline(long.value, true);
           break;
+        case '--project':
+          overrides.targetProject = takeValue(long.value);
+          break;
+        case '--prefix':
+          overrides.prefix = takeValue(long.value);
+          break;
+        case '--style':
+          overrides.style = takeValue(long.value);
+          break;
+        case '--flat':
+          overrides.flat = parseBooleanInline(long.value, true);
+          break;
+        case '--no-flat':
+          overrides.flat = false;
+          break;
+        case '--inline-template':
+        case '--inlineTemplate':
+          overrides.inlineTemplate = parseBooleanInline(long.value, true);
+          break;
+        case '--inline-style':
+        case '--inlineStyle':
+          overrides.inlineStyle = parseBooleanInline(long.value, true);
+          break;
+        case '--skip-tests':
+        case '--skipTests':
+          overrides.skipTests = parseBooleanInline(long.value, true);
+          break;
+        case '--skip-install':
+        case '--skipInstall':
+          overrides.skipInstall = parseBooleanInline(long.value, true);
+          break;
+        case '--skip-git':
+        case '--skipGit':
+          overrides.skipGit = parseBooleanInline(long.value, true);
+          break;
+        case '--zoneless':
+          overrides.zoneless = parseBooleanInline(long.value, true);
+          break;
+        case '--ssr':
+          overrides.ssr = parseBooleanInline(long.value, true);
+          break;
+        case '--directory':
+          overrides.directory = takeValue(long.value);
+          break;
         default:
           throw new Error(`Unknown CLI option "${raw}". Run with --help for usage.`);
       }
@@ -409,10 +463,17 @@ function parseCliArgs(argv) {
       continue;
     }
 
-    if (!raw.startsWith('-') && project === undefined) {
-      project = raw;
-      i += 1;
-      continue;
+    if (!raw.startsWith('-')) {
+      if (project === undefined) {
+        project = raw;
+        i += 1;
+        continue;
+      }
+      if ((command === 'generate' || command === 'cache') && overrides._extraArg === undefined) {
+        overrides._extraArg = raw;
+        i += 1;
+        continue;
+      }
     }
 
     throw new Error(`Unexpected argument "${raw}". Run with --help for usage.`);
@@ -435,12 +496,79 @@ async function main() {
     process.stdout.write(HELP_TEXT);
     return 0;
   }
-  if (parsed.version) {
+  if (parsed.version || parsed.command === 'version') {
     process.stdout.write(`${pkgJson.version}\n`);
     return 0;
   }
 
   const logger = createConsoleLogger(Boolean(parsed.overrides.verbose));
+
+  if (parsed.command === 'cache') {
+    const sub = parsed.project || 'info';
+    const cacheDir = path.join(process.cwd(), '.angular', 'cache');
+    if (sub === 'clean') {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+      logger.info('Deleted .angular/cache directory.');
+      return 0;
+    }
+    if (sub === 'info') {
+      const exists = fs.existsSync(cacheDir);
+      logger.info(`Cache directory: ${cacheDir} (${exists ? 'present' : 'empty'})`);
+      return 0;
+    }
+    if (sub === 'enable' || sub === 'on' || sub === 'disable' || sub === 'off') {
+      const enabled = sub === 'enable' || sub === 'on';
+      const angularJsonPath = path.join(process.cwd(), 'angular.json');
+      if (fs.existsSync(angularJsonPath)) {
+        const wsJson = JSON.parse(fs.readFileSync(angularJsonPath, 'utf8'));
+        wsJson.cli = { ...(wsJson.cli || {}), cache: { ...(wsJson.cli?.cache || {}), enabled } };
+        fs.writeFileSync(angularJsonPath, JSON.stringify(wsJson, null, 2) + '\n', 'utf8');
+      }
+      logger.info(`Disk cache ${enabled ? 'enabled' : 'disabled'}.`);
+      return 0;
+    }
+    throw new Error(`Unknown cache subcommand "${sub}". Expected: clean | info | enable | disable.`);
+  }
+
+  if (parsed.command === 'generate') {
+    const { generateAngularArtifact } = await import('../src/generate.mjs');
+    const res = await generateAngularArtifact({
+      schematic: parsed.project,
+      name: parsed.overrides._extraArg,
+      workspaceRoot: process.cwd(),
+      project: parsed.overrides.targetProject,
+      prefix: parsed.overrides.prefix,
+      style: parsed.overrides.style,
+      inlineTemplate: Boolean(parsed.overrides.inlineTemplate),
+      inlineStyle: Boolean(parsed.overrides.inlineStyle),
+      skipTests: Boolean(parsed.overrides.skipTests),
+      flat: Boolean(parsed.overrides.flat),
+      dryRun: Boolean(parsed.overrides.dryRun),
+      logger,
+    });
+    for (const f of res?.files || []) {
+      logger.info(`CREATE ${f}`);
+    }
+    return 0;
+  }
+
+  if (parsed.command === 'new') {
+    const { createNewAngularWorkspace } = await import('../src/new-workspace.mjs');
+    await createNewAngularWorkspace({
+      name: parsed.project,
+      cwd: process.cwd(),
+      directory: parsed.overrides.directory,
+      style: parsed.overrides.style || 'css',
+      prefix: parsed.overrides.prefix || 'app',
+      ssr: Boolean(parsed.overrides.ssr),
+      zoneless: Boolean(parsed.overrides.zoneless),
+      bun: Boolean(parsed.overrides.bun),
+      skipInstall: Boolean(parsed.overrides.skipInstall ?? true),
+      skipGit: Boolean(parsed.overrides.skipGit ?? true),
+      dryRun: Boolean(parsed.overrides.dryRun),
+    });
+    return 0;
+  }
 
   if (parsed.command === 'init') {
     const { initWorkspaceWithNgrsBuild } = await import('../src/ng-add.mjs');

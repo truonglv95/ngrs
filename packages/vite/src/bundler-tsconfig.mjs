@@ -143,6 +143,100 @@ const IGNORED_BASEURL_DIRS = new Set([
 
 const DTS_PATH_RE = /\.d\.[cm]?ts$/i;
 
+function pickPackageExportRuntimeRel(expNode) {
+  if (typeof expNode === 'string') {
+    return DTS_PATH_RE.test(expNode) ? null : expNode;
+  }
+  if (expNode && typeof expNode === 'object') {
+    for (const key of ['es2022', 'esm2022', 'fesm2022', 'es2020', 'import', 'module', 'browser', 'default', 'require']) {
+      const val = expNode[key];
+      const picked = pickPackageExportRuntimeRel(val);
+      if (picked) return picked;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a local (non-`node_modules`) Angular Package Format directory or `.d.ts` entry target
+ * (such as `dist/my-lib`, `dist/my-lib/testing`, or `libs/widget/index.d.ts`) to its concrete
+ * runtime FESM/ESM `.mjs`/`.js` module via `package.json` (`exports` / `fesm2022` / `module`).
+ */
+function resolveLocalApfRuntimeEntry(absTarget) {
+  if (!absTarget || absTarget.includes('*')) return null;
+  const posixTarget = toPosixPath(absTarget);
+  if (posixTarget.includes('/node_modules/')) return null;
+
+  let dir = null;
+  try {
+    if (fs.existsSync(absTarget) && fs.statSync(absTarget).isDirectory()) {
+      dir = absTarget;
+    } else if (
+      DTS_PATH_RE.test(absTarget) ||
+      ['.d.ts', '.d.mts', '.d.cts'].some((ext) => fs.existsSync(`${absTarget}${ext}`))
+    ) {
+      const candidateDir = path.dirname(absTarget);
+      if (fs.existsSync(candidateDir) && fs.statSync(candidateDir).isDirectory()) {
+        dir = candidateDir;
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!dir) return null;
+
+  // 1. Check `package.json` directly inside `dir`
+  const ownPkgPath = path.join(dir, 'package.json');
+  if (fs.existsSync(ownPkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(ownPkgPath, 'utf8'));
+      const expRoot = pkg?.exports?.['.'] ?? pkg?.exports;
+      const rel =
+        pickPackageExportRuntimeRel(expRoot) ||
+        pkg?.fesm2022 ||
+        pkg?.es2022 ||
+        pkg?.esm2022 ||
+        pkg?.module ||
+        pkg?.main;
+      if (typeof rel === 'string' && !DTS_PATH_RE.test(rel)) {
+        const resolved = path.resolve(dir, rel);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+          return resolved;
+        }
+      }
+    } catch {
+      // Fall through to parent exports check
+    }
+  }
+
+  // 2. Check parent package's `exports["./<subpath>"]` for APF secondary entry points (e.g. `dist/my-lib/testing`)
+  let parentDir = dir;
+  for (let depth = 0; depth < 3; depth++) {
+    const nextParent = path.dirname(parentDir);
+    if (!nextParent || nextParent === parentDir) break;
+    parentDir = nextParent;
+    const parentPkgPath = path.join(parentDir, 'package.json');
+    if (!fs.existsSync(parentPkgPath)) continue;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(parentPkgPath, 'utf8'));
+      if (pkg?.exports && typeof pkg.exports === 'object') {
+        const subKey = `./${toPosixPath(path.relative(parentDir, dir))}`;
+        const rel = pickPackageExportRuntimeRel(pkg.exports[subKey]);
+        if (typeof rel === 'string') {
+          const resolved = path.resolve(parentDir, rel);
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+            return resolved;
+          }
+        }
+      }
+    } catch {
+      // Continue
+    }
+  }
+
+  return null;
+}
+
 function isDtsOnlyRuntimeTarget(absTarget) {
   if (DTS_PATH_RE.test(absTarget)) {
     return true;
@@ -301,8 +395,13 @@ export function prepareBundlerTsconfig(tsconfigFile) {
     for (const rawTarget of rawTargets) {
       if (typeof rawTarget !== 'string') continue;
       const expanded = rawTarget.replace(/\$\{configDir\}/g, chain[chain.length - 1].dir);
-      const absTarget = path.resolve(pathsBase, expanded);
-      if (isDtsOnlyRuntimeTarget(absTarget)) {
+      const rawAbsTarget = path.resolve(pathsBase, expanded);
+      const localApfEntry = resolveLocalApfRuntimeEntry(rawAbsTarget);
+      if (localApfEntry && localApfEntry !== rawAbsTarget) {
+        strippedAny = true;
+      }
+      const absTarget = localApfEntry || rawAbsTarget;
+      if (!localApfEntry && isDtsOnlyRuntimeTarget(absTarget)) {
         strippedAny = true;
         continue;
       }
@@ -406,7 +505,10 @@ export function loadTsconfigPathMappings(tsconfigFile, visited = new Set()) {
       if (!Array.isArray(targets) || targets.length === 0) continue;
       const resolvedTargets = targets
         .filter((t) => typeof t === 'string')
-        .map((t) => path.resolve(baseDir, t.replace(/\$\{configDir\}/g, configDir)))
+        .map((t) => {
+          const abs = path.resolve(baseDir, t.replace(/\$\{configDir\}/g, configDir));
+          return resolveLocalApfRuntimeEntry(abs) || abs;
+        })
         .filter((absTarget) => !isDtsOnlyRuntimeTarget(absTarget));
       if (resolvedTargets.length === 0) continue;
       const starIdx = pattern.indexOf('*');
@@ -466,6 +568,10 @@ function resolveCandidateModuleTarget(absCandidate) {
   }
 
   if (fs.existsSync(absCandidate) && fs.statSync(absCandidate).isDirectory()) {
+    const localApf = resolveLocalApfRuntimeEntry(absCandidate);
+    if (localApf) {
+      return toPosixPath(localApf);
+    }
     const pkgJsonPath = path.join(absCandidate, 'package.json');
     if (fs.existsSync(pkgJsonPath)) {
       try {

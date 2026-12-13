@@ -1075,6 +1075,32 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
     }
   }
 
+  const keepLifecycleScripts = Boolean(
+    options.keepLifecycleScripts ?? ngPkgConfig.keepLifecycleScripts ?? false,
+  );
+  const allowedNonPeer =
+    options.allowedNonPeerDependencies ?? ngPkgConfig.allowedNonPeerDependencies ?? [];
+  if (libPkgJson.dependencies && typeof libPkgJson.dependencies === 'object') {
+    const allowedRegexes = ['^tslib$', ...allowedNonPeer].map((p) => {
+      try {
+        return new RegExp(p);
+      } catch {
+        return new RegExp(`^${String(p).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+      }
+    });
+    for (const depName of Object.keys(libPkgJson.dependencies)) {
+      if (!allowedRegexes.some((re) => re.test(depName))) {
+        logger.warn(
+          formatBuildMessage(
+            `Distributing npm packages with 'dependencies' is not recommended ("${depName}"). Please consider adding ${depName} to 'peerDependencies' or 'allowedNonPeerDependencies'.`,
+            'warning',
+            colors,
+          ),
+        );
+      }
+    }
+  }
+
   const primaryEp = orderedEntryPoints.find((e) => e.isPrimary);
   const outPkgJson = {
     ...libPkgJson,
@@ -1097,6 +1123,9 @@ export async function executeNgPackagrBuild(rawOptions = {}, context = {}) {
       ...(libPkgJson.exports || {}),
     },
   };
+  if (!keepLifecycleScripts) {
+    delete outPkgJson.scripts;
+  }
   await writeFile(
     path.join(destDir, 'package.json'),
     JSON.stringify(outPkgJson, null, 2) + '\n',

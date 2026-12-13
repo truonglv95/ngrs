@@ -1714,3 +1714,139 @@ fn lsp_multi_attribute_selector_completions() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn lsp_smart_selection_ranges_outlining_spans_and_pipe_completions() {
+    set_global_file_system(Arc::new(OsFileSystem::new()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ngrs-lsp-smart-sel-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = tmp_dir.join("src");
+    let core_dir = tmp_dir.join("node_modules/@angular/core");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        core_dir.join("package.json"),
+        r#"{"name":"@angular/core","version":"21.0.0","types":"./index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(core_dir.join("index.d.ts"), ngrs_ngtsc::core::DEFAULT_ANGULAR_CORE_DTS).unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.app.json"),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true
+  },
+  "files": ["src/shout.pipe.ts", "src/app.component.ts"]
+}"#,
+    )
+    .unwrap();
+
+    let pipe_ts = src_dir.join("shout.pipe.ts");
+    fs::write(
+        &pipe_ts,
+        "import { Pipe } from '@angular/core';\n@Pipe({ name: 'shout', standalone: true })\nexport class ShoutPipe {\n  transform(v: string): string { return v.toUpperCase(); }\n}\n",
+    )
+    .unwrap();
+
+    let app_ts = src_dir.join("app.component.ts");
+    let app_html = src_dir.join("app.component.html");
+    fs::write(
+        &app_ts,
+        "import { Component } from '@angular/core';\nimport { ShoutPipe } from './shout.pipe';\n@Component({\n  selector: 'app-root',\n  standalone: true,\n  imports: [ShoutPipe],\n  templateUrl: './app.component.html',\n})\nexport class AppComponent {\n  show = true;\n  name = 'Ada';\n}\n",
+    )
+    .unwrap();
+
+    let html_text = concat!(
+        "<div>@if (show) {<span>{{ name | sh }}</span>}</div>\n",
+        "@switch (name) {\n",
+        "  @case ('Ada') {\n",
+        "    <p>Matched</p>\n",
+        "  }\n",
+        "}\n"
+    );
+    fs::write(&app_html, html_text).unwrap();
+
+    let root_uri = fs_path_to_uri(&tmp_dir.to_string_lossy());
+    let html_uri = fs_path_to_uri(&app_html.to_string_lossy());
+
+    let input_bytes = encode_messages(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": html_uri, "languageId": "html", "version": 1, "text": html_text } }
+        }),
+        // 2. `textDocument/selectionRange` (`smart_selection_spec.ts`) on `name` (line 0, char 27)
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/selectionRange",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "positions": [{ "line": 0, "character": 27 }]
+            }
+        }),
+        // 3. Pipe completion after `| sh` (line 0, char 35)
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": html_uri },
+                "position": { "line": 0, "character": 35 }
+            }
+        }),
+        // 4. Outlining / folding spans (`get_outlining_spans_spec.ts`) for `@switch` + `@case`
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/foldingRange",
+            "params": { "textDocument": { "uri": html_uri } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let mut reader = Cursor::new(input_bytes);
+    let mut output_bytes = Vec::new();
+    AngularLanguageServer::new().run_stdio(&mut reader, &mut output_bytes).unwrap();
+    let responses = decode_all_messages(&output_bytes);
+    let by_id = |req_id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .unwrap_or_else(|| panic!("missing response for id={req_id}"))
+    };
+
+    assert_eq!(by_id(1)["result"]["capabilities"]["selectionRangeProvider"], true);
+
+    // Walk `SelectionRange.parent` chain and verify strictly widening ranges from `name` -> `<span>` -> `@if` -> `<div>`
+    let mut depth = 0usize;
+    let mut cur = &by_id(2)["result"][0];
+    assert!(cur.is_object(), "expected SelectionRange object, got {cur}");
+    while cur.is_object() {
+        depth += 1;
+        cur = &cur["parent"];
+    }
+    assert!(depth >= 4, "expected >=4 nested smart selection ranges (`name` -> interpolation -> `<span>` -> `@if` -> `<div>`), got depth={depth}");
+
+    // Pipe completions include `shout`
+    let comp_labels: Vec<&str> = by_id(3)["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(comp_labels.contains(&"shout"), "expected `shout` pipe in completions, got {comp_labels:?}");
+
+    // Folding ranges cover multiline `@switch` and `@case` blocks
+    let folds = by_id(4)["result"].as_array().unwrap();
+    assert!(folds.iter().any(|f| f["startLine"] == 1 && f["endLine"] == 5), "expected @switch folding span 1..5, got {folds:?}");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

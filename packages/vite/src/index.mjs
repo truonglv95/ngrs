@@ -2596,10 +2596,18 @@ export function angularCompilerPlugin(options = {}) {
                 }
               }
 
-              if (transformOpts?.ssr && typeof viteNamespace.transformWithOxc === 'function') {
+              if (
+                (transformOpts?.ssr || resolvedConfig?.command === 'serve') &&
+                typeof viteNamespace.transformWithOxc === 'function'
+              ) {
+                const userDefines =
+                  resolvedConfig?.define && Object.keys(resolvedConfig.define).length > 0
+                    ? resolvedConfig.define
+                    : undefined;
                 const stripped = await viteNamespace.transformWithOxc(modOut.code, cleanId, {
                   lang: 'ts',
                   sourcemap: Boolean(modOut.map),
+                  ...(userDefines ? { define: userDefines } : {}),
                 });
                 return activeIsRolldown
                   ? { code: stripped.code, map: stripped.map ?? null, moduleType: 'js' }

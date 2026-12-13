@@ -23,15 +23,63 @@ export function resolvePolyfillImportSpecifier(specifier, workspaceRoot, project
   if (fs.existsSync(candidateProject) && fs.statSync(candidateProject).isFile()) {
     return toPosixPath(candidateProject);
   }
-  const bases = [projectRoot, workspaceRoot, process.cwd()];
+  const bases = [projectRoot, workspaceRoot, process.cwd()].filter(Boolean);
   for (const base of bases) {
     try {
       const req = createRequire(path.join(base, 'package.json'));
       return toPosixPath(req.resolve(specifier));
     } catch {
-      // Try next base
+      // Fall through to `style` / `sass` package exports & direct `node_modules` lookup
     }
   }
+
+  // Handle packages (such as `@angular/material/prebuilt-themes/azure-blue.css` or `@angular/cdk/overlay-prebuilt.css`)
+  // whose `package.json` `exports` map uses `"style"` / `"sass"` conditions not matched by CJS `require.resolve`.
+  const cleanSpec = specifier.replace(/^~/, '');
+  const parts = cleanSpec.split('/');
+  const pkgName = cleanSpec.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+  const subRel = cleanSpec.slice(pkgName.length).replace(/^\/+/, '');
+
+  for (const rawBase of bases) {
+    let dir = path.resolve(rawBase);
+    while (true) {
+      const directNmFile = path.join(dir, 'node_modules', ...cleanSpec.split('/'));
+      if (fs.existsSync(directNmFile) && fs.statSync(directNmFile).isFile()) {
+        return toPosixPath(directNmFile);
+      }
+      const pkgDir = path.join(dir, 'node_modules', ...pkgName.split('/'));
+      const pkgJsonPath = path.join(pkgDir, 'package.json');
+      if (fs.existsSync(pkgJsonPath)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+          const key = subRel ? `./${subRel}` : '.';
+          const expEntry = pkg?.exports?.[key];
+          const targetRel =
+            typeof expEntry === 'string'
+              ? expEntry
+              : expEntry?.style ||
+                expEntry?.sass ||
+                expEntry?.css ||
+                expEntry?.default ||
+                expEntry?.import ||
+                expEntry?.require ||
+                (!subRel ? pkg?.style || pkg?.sass : null);
+          if (typeof targetRel === 'string') {
+            const resolved = path.resolve(pkgDir, targetRel);
+            if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+              return toPosixPath(resolved);
+            }
+          }
+        } catch {
+          // Ignore malformed package.json
+        }
+      }
+      const parent = path.dirname(dir);
+      if (!parent || parent === dir) break;
+      dir = parent;
+    }
+  }
+
   return specifier;
 }
 

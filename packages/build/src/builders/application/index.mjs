@@ -16,6 +16,7 @@ import { checkBudgets } from '../../budgets.mjs';
 import { writeBundleAnalyzerReport } from '../../bundle-analyzer.mjs';
 import { applyI18nLocalizeBuilds } from '../../i18n-localize.mjs';
 import {
+  applyAutoCspToHtml,
   inlineCriticalCssInHtml,
   inlineExternalFontsInHtml,
   transformIndexHtmlContent,
@@ -706,6 +707,8 @@ export async function compileGlobalStyleBundle(
             appOptions.projectRoot ? path.join(appOptions.projectRoot, 'src') : null,
             appOptions.projectRoot,
             appOptions.workspaceRoot,
+            appOptions.projectRoot ? path.join(appOptions.projectRoot, 'node_modules') : null,
+            path.join(appOptions.workspaceRoot, 'node_modules'),
           ].filter(Boolean),
         ),
       ];
@@ -862,12 +865,17 @@ export async function compileGlobalStyleBundle(
         }
         const jsSassWarnings = [];
         const userLogger = sassCustomOpts?.logger;
+        const pkgImporters =
+          typeof sass.NodePackageImporter === 'function'
+            ? [new sass.NodePackageImporter(appOptions.workspaceRoot)]
+            : [];
         const compiled = sass.compile(absFile, {
           loadPaths: sassLoadPaths,
           syntax: lower.endsWith('.sass') ? 'indented' : 'scss',
           style: appOptions.optimization.styles.minify ? 'compressed' : 'expanded',
           quietDeps: true,
           ...(sassCustomOpts || {}),
+          importers: [...(sassCustomOpts?.importers || []), ...pkgImporters],
           logger: {
             ...(userLogger || {}),
             warn(text, warnOpts) {
@@ -1383,6 +1391,17 @@ const DIRECT_STATIC_ASSET_MODULE_TYPES = {
   '.eot': 'asset',
 };
 
+function buildRolldownModuleTypes(loaderOption) {
+  if (!loaderOption || typeof loaderOption !== 'object') {
+    return DIRECT_STATIC_ASSET_MODULE_TYPES;
+  }
+  const merged = { ...DIRECT_STATIC_ASSET_MODULE_TYPES };
+  for (const [ext, mode] of Object.entries(loaderOption)) {
+    merged[ext] = mode === 'file' ? 'asset' : mode;
+  }
+  return merged;
+}
+
 function isBundlingOptimizationDisabledByEnv() {
   const raw = process.env.NGRS_OPTIMIZE_FOR_BUNDLING;
   return raw === '0' || raw === 'false';
@@ -1432,11 +1451,29 @@ async function prepareOpenedApplicationCompiler({
             `Component stylesheet "${absStylePath}" requires installing the "sass" package.`,
           );
         }
+        const pkgImporters =
+          typeof sass.NodePackageImporter === 'function'
+            ? [new sass.NodePackageImporter(appOptions.workspaceRoot)]
+            : [];
+        const componentSassLoadPaths = [
+          ...new Set(
+            [
+              path.dirname(absStylePath),
+              ...includePaths,
+              appOptions.projectRoot ? path.join(appOptions.projectRoot, 'node_modules') : null,
+              path.join(appOptions.workspaceRoot, 'node_modules'),
+            ].filter(Boolean),
+          ),
+        ];
         cssText = sass.compile(absStylePath, {
-          loadPaths: includePaths,
+          loadPaths: componentSassLoadPaths,
           syntax: absStylePath.toLowerCase().endsWith('.sass') ? 'indented' : 'scss',
           style: 'expanded',
           ...(appOptions.stylePreprocessorOptions?.sass || {}),
+          importers: [
+            ...(appOptions.stylePreprocessorOptions?.sass?.importers || []),
+            ...pkgImporters,
+          ],
         }).css;
       }
       sassOverrides.push({ path: absStylePath, content: cssText });
@@ -1583,6 +1620,152 @@ function buildDirectRolldownAliasRecord(appOptions) {
   return hasAliasEntries ? aliasRecord : undefined;
 }
 
+function isPackageSideEffectFree(absFilePath) {
+  let dir = path.dirname(absFilePath);
+  for (let depth = 0; depth < 6; depth++) {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        return pkg.sideEffects === false;
+      } catch {
+        return false;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (!parent || parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
+function findMatchingBraceEnd(code, openBraceIdx) {
+  let depth = 1;
+  let i = openBraceIdx + 1;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < code.length && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < code.length && !(code[i] === '*' && code[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < code.length) {
+        if (code[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (code[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Wraps top-level TypeScript `__decorate([...], ClassName...)` class sequences in `/*#__PURE__* / (() => { ... })()`
+ * inside `sideEffects: false` packages (1:1 with `@angular/build` `adjust-static-class-members` `wrapDecorators: true`).
+ */
+function wrapPureDecoratedClassesInJs(code) {
+  if (!code.includes('__decorate')) return code;
+  const classHeaderRe =
+    /(^|\n)([ \t]*)(export\s+)?(?:(?:let|var|const)\s+([A-Za-z_$][\w$]*)\s*=\s*class(?:\s+[A-Za-z_$][\w$]*)?|class\s+([A-Za-z_$][\w$]*))(?:\s+extends\s+[^{]+)?\s*\{/g;
+  let out = '';
+  let cursor = 0;
+  let changed = false;
+
+  for (const m of code.matchAll(classHeaderRe)) {
+    const matchStart = (m.index ?? 0) + m[1].length;
+    if (matchStart < cursor) continue;
+    const indent = m[2] || '';
+    const exportPrefix = m[3] || '';
+    const className = m[4] || m[5];
+    if (!className) continue;
+
+    const openBraceIdx = (m.index ?? 0) + m[0].length - 1;
+    const closeBraceIdx = findMatchingBraceEnd(code, openBraceIdx);
+    if (closeBraceIdx === -1) continue;
+
+    let afterClass = closeBraceIdx + 1;
+    if (code[afterClass] === ';') afterClass++;
+
+    // Consume one or more immediately following `__decorate([...], ClassName...)` statements
+    let tailCursor = afterClass;
+    let matchedDecorateCount = 0;
+    while (tailCursor < code.length) {
+      const rest = code.slice(tailCursor);
+      const decHead =
+        /^\s*(?:([A-Za-z_$][\w$]*)\s*=\s*)?(?:[A-Za-z_$][\w$]*\.)?__decorate\s*\(/.exec(rest);
+      if (!decHead) break;
+      if (decHead[1] && decHead[1] !== className) break;
+      const openParenOffset = tailCursor + decHead[0].length - 1;
+      // Find matching `)` of `__decorate(...)`
+      let pDepth = 1;
+      let j = openParenOffset + 1;
+      while (j < code.length && pDepth > 0) {
+        const c = code[j];
+        if (c === "'" || c === '"' || c === '`') {
+          const q = c;
+          j++;
+          while (j < code.length) {
+            if (code[j] === '\\') { j += 2; continue; }
+            if (code[j] === q) { j++; break; }
+            j++;
+          }
+          continue;
+        }
+        if (c === '(') pDepth++;
+        else if (c === ')') pDepth--;
+        j++;
+      }
+      if (pDepth !== 0) break;
+      const callBody = code.slice(openParenOffset + 1, j - 1);
+      const targetRe = new RegExp(`,\\s*${className}(?:\\.prototype)?\\b`);
+      if (!targetRe.test(callBody)) break;
+      if (code[j] === ';') j++;
+      tailCursor = j;
+      matchedDecorateCount++;
+    }
+
+    if (matchedDecorateCount === 0) continue;
+
+    out += code.slice(cursor, matchStart);
+    const rawClassDecl = code
+      .slice(matchStart + indent.length + exportPrefix.length, afterClass)
+      .trim();
+    const innerDecl = /^(?:let|var|const)\s/.test(rawClassDecl)
+      ? rawClassDecl.replace(/^(?:var|const)\s/, 'let ')
+      : `let ${className} = ${rawClassDecl.replace(/;$/, '')};`;
+    const decorateBlock = code.slice(afterClass, tailCursor).trim();
+    out += `${indent}${exportPrefix}let ${className} = /*#__PURE__*/ (() => {\n  ${innerDecl}\n  ${decorateBlock}\n  return ${className};\n})();`;
+    cursor = tailCursor;
+    changed = true;
+  }
+
+  if (!changed) return code;
+  out += code.slice(cursor);
+  return out;
+}
+
 function createDirectRolldownIvyLinkerPlugin({
   appOptions,
   linkerCacheDir,
@@ -1600,7 +1783,7 @@ function createDirectRolldownIvyLinkerPlugin({
     transform: {
       filter: {
         id: /\.[cm]?js(?:$|\?)/,
-        code: /(?:ngDeclare|setClassMetadata|setClassDebugInfo|static\s+ɵ|InjectionToken|\\u0275)/,
+        code: /(?:ngDeclare|setClassMetadata|setClassDebugInfo|static\s+ɵ|InjectionToken|__decorate|\\u0275)/,
       },
       handler(code, id) {
         if (id.startsWith('\0')) return null;
@@ -1609,6 +1792,11 @@ function createDirectRolldownIvyLinkerPlugin({
         const posixId = toPosixPath(cleanId);
         if (!/\.[cm]?js$/.test(posixId)) return null;
         const isNodeModules = posixId.includes('/node_modules/');
+
+        const needsPureDecoratorWrap =
+          optimizeForBundling &&
+          code.includes('__decorate') &&
+          isPackageSideEffectFree(cleanId);
 
         const canOptimizeWithoutLinking =
           isNodeModules &&
@@ -1620,11 +1808,22 @@ function createDirectRolldownIvyLinkerPlugin({
             code.includes('InjectionToken'));
 
         if (
+          !needsPureDecoratorWrap &&
           !canOptimizeWithoutLinking &&
           !needsLinking(cleanId, code) &&
           !code.includes('\\u0275')
         ) {
           return null;
+        }
+
+        if (
+          needsPureDecoratorWrap &&
+          !canOptimizeWithoutLinking &&
+          !needsLinking(cleanId, code) &&
+          !code.includes('\\u0275')
+        ) {
+          const wrappedOnly = wrapPureDecoratedClassesInJs(code);
+          return wrappedOnly !== code ? { code: wrappedOnly, map: null } : null;
         }
 
         const wantLinkerSourceMap = isNodeModules
@@ -1655,11 +1854,18 @@ function createDirectRolldownIvyLinkerPlugin({
               pluginCtx.error(compilerErrors.join('\n') || 'Angular Ivy Linker failed.');
             }
           }
-          if (!result.linked) {
+          if (!result.linked && !needsPureDecoratorWrap) {
+            return null;
+          }
+          const baseCode = result.linked ? result.code : code;
+          const finalCode = needsPureDecoratorWrap
+            ? wrapPureDecoratedClassesInJs(baseCode)
+            : baseCode;
+          if (!result.linked && finalCode === code) {
             return null;
           }
           return {
-            code: result.code,
+            code: finalCode,
             map: wantLinkerSourceMap && result.sourceMap ? result.sourceMap : null,
           };
         })();
@@ -1723,7 +1929,7 @@ async function executeDirectRolldownBrowserBuild({
       platform: 'browser',
       tsconfig: bundlerTsconfig ?? false,
       external: externalPatterns.length > 0 ? externalPatterns : undefined,
-      moduleTypes: DIRECT_STATIC_ASSET_MODULE_TYPES,
+      moduleTypes: buildRolldownModuleTypes(appOptions.loader),
       onLog(level, log, defaultHandler) {
         if (level === 'error') {
           defaultHandler(level, log);
@@ -1907,7 +2113,7 @@ async function executeDirectRolldownServerBuild({
       platform: 'node',
       tsconfig: bundlerTsconfig ?? false,
       external: serverExternal,
-      moduleTypes: DIRECT_STATIC_ASSET_MODULE_TYPES,
+      moduleTypes: buildRolldownModuleTypes(appOptions.loader),
       onLog(level, log, defaultHandler) {
         if (level === 'error') {
           defaultHandler(level, log);
@@ -2696,6 +2902,10 @@ export async function executeApplicationBuild(
                 `Critical CSS inlining skipped due to error: ${critErr instanceof Error ? critErr.message : String(critErr)}`,
               );
             }
+          }
+
+          if (appOptions.security?.autoCsp) {
+            finalHtml = applyAutoCspToHtml(finalHtml, appOptions.security.autoCsp);
           }
 
           if (typeof extensions?.indexHtmlTransformer === 'function') {

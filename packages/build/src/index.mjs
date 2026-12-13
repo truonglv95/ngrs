@@ -27,6 +27,7 @@ export {
   translateLocalizedCode,
 } from './i18n-localize.mjs';
 export {
+  applyAutoCspToHtml,
   inlineCriticalCssInHtml,
   inlineExternalFontsInHtml,
   transformIndexHtmlContent,

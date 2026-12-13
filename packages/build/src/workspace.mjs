@@ -889,6 +889,24 @@ export function normalizeApplicationOptions(
 
   const outputHashing = rawOptions.outputHashing ?? 'none';
 
+  let loader;
+  if (rawOptions.loader && typeof rawOptions.loader === 'object') {
+    for (const [ext, val] of Object.entries(rawOptions.loader)) {
+      if (!ext.startsWith('.') || /\.[cm]?[jt]sx?$/i.test(ext)) continue;
+      if (
+        val === 'text' ||
+        val === 'binary' ||
+        val === 'file' ||
+        val === 'dataurl' ||
+        val === 'base64' ||
+        val === 'empty'
+      ) {
+        loader ??= {};
+        loader[ext] = val;
+      }
+    }
+  }
+
   return {
     projectName,
     workspaceRoot: resolvedWorkspaceRoot,
@@ -900,6 +918,7 @@ export function normalizeApplicationOptions(
     polyfills,
     outputOptions,
     outputHashing,
+    loader,
     indexHtmlOptions,
     assets,
     globalStyles,
