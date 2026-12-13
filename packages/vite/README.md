@@ -1,5 +1,9 @@
 # `@ngrs/vite`
 
+[![npm version](https://img.shields.io/npm/v/@ngrs/vite.svg)](https://www.npmjs.com/package/@ngrs/vite)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/vite)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
+
 **Native Rust Angular compiler, Component HMR, SCSS preprocessor & Partial-Ivy linker plugin for Vite 8 (Rolldown) and Vitest** — powered by [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) (`tsrs` + Rust `ngtsc` + Rust Ivy Linker + native `grass` SCSS).
 
 - **11×–20.6× faster** Angular AOT builds than `@angular/build` / `@analogjs/vite-plugin-angular`

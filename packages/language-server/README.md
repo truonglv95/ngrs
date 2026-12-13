@@ -2,6 +2,8 @@
 
 [![npm version](https://img.shields.io/npm/v/@ngrs/language-server.svg)](https://www.npmjs.com/package/@ngrs/language-server)
 [![license](https://img.shields.io/npm/l/@ngrs/language-server.svg)](https://github.com/truonglv95/ngrs/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/language-server)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
 
 **100% Rust Angular Language Server (`ngrs-lsp`)** with **1:1 feature parity** with `@angular/language-service` — distributed via prebuilt N-API native binaries ([`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler)) with zero Rust toolchain installation required.
 

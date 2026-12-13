@@ -6,6 +6,8 @@
 [![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev)
 [![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
 
+> **Official Website & Docs:** [https://ngrs.dev](https://ngrs.dev) · **Browser WASM IDE:** [https://ngrs.dev/sandbox](https://ngrs.dev/sandbox) · **Benchmarks:** [https://ngrs.dev/benchmarks](https://ngrs.dev/benchmarks) · **LLM Reference:** [https://ngrs.dev/llms.txt](https://ngrs.dev/llms.txt)
+
 `ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), 1:1 Rust **Angular Language Server** (`@ngrs/language-server` + VS Code / Zed / Neovim extensions), native **Angular Linter & Codemod Migrator** (`@ngrs/lint`), CLI (`ngrs` / `create-ngrs`), Node.js & Bun N-API toolchain (`@ngrs/compiler`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), native **Bun** bundler/test/SSR plugin (`@ngrs/bun`), 1:1 Angular CLI compatible build system (`@ngrs/build`), first-class **Nx Monorepo** plugin (`@ngrs/nx`), zero-Webpack **Native Federation** Micro Frontends (`@ngrs/module-federation`), and a **100% Browser-Native WebAssembly Angular IDE** ([`ngrs.dev/sandbox`](https://ngrs.dev/sandbox)), powered in-process by **`tsrs`** (TypeScript 7 in Rust), **`grass_compiler`** (pure-Rust Sass), and **Vite 8 Rolldown** / **Bun**.
 
 ---

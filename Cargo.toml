@@ -4,6 +4,7 @@ members = ["crates/*", "bins/*", "napi"]
 
 [workspace.package]
 authors = ["Truong Le"]
+homepage = "https://ngrs.dev"
 repository = "https://github.com/truonglv95/ngrs"
 categories = ["compilers", "web-programming"]
 keywords = ["angular", "compiler", "typescript"]

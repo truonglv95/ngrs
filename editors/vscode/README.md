@@ -1,5 +1,8 @@
 # `ngrs` — Rust Angular Language Service (`ngrs lsp`)
 
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/language-server)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
+
 100% Rust Angular Language Server (LSP 3.17 + Angular Protocol Extensions over stdio) powered in-process by `ngrs_ngtsc` (`NgCompiler` + `TemplateTypeChecker` + `SymbolBuilder` + `CompletionEngine` + `tsrs_checker`) with **1:1 feature parity** with `@angular/language-service`:
 
 - **Live Incremental TCB Diagnostics (`textDocument/publishDiagnostics`)**: Real-time Angular template (`NG8001`–`NG8119`), TypeScript semantic, and `@deprecated` (`TS6385` `DiagnosticTag.Deprecated`) diagnostics across `.html`, inline `template: \`...\``, and `@Directive`/`@Component` `host` bindings using `IncrementalResource` & `IncrementalTypeScript` updates.

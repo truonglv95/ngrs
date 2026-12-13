@@ -33,5 +33,8 @@
     "url": "git+https://github.com/truonglv95/ngrs.git",
     "directory": "packages/create-ngrs"
   },
-  "homepage": "https://ngrs.dev"
+  "homepage": "https://ngrs.dev",
+  "bugs": {
+    "url": "https://github.com/truonglv95/ngrs/issues"
+  }
 }

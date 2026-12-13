@@ -27,7 +27,7 @@
     "url": "git+https://github.com/truonglv95/ngrs.git",
     "directory": "npm/linux-x64-musl"
   },
-  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "homepage": "https://ngrs.dev",
   "bugs": {
     "url": "https://github.com/truonglv95/ngrs/issues"
   }

@@ -1,5 +1,9 @@
 # `@ngrs/build`
 
+[![npm version](https://img.shields.io/npm/v/@ngrs/build.svg)](https://www.npmjs.com/package/@ngrs/build)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/build)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
+
 **100% Rust-powered Angular CLI Builder & Dev-Server** — a drop-in 1:1 replacement for `@angular/build` (`application`, `browser-esbuild`, `browser`, `dev-server`, `unit-test` with Vitest, and `extract-i18n`), powered by [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) (`tsrs` + Rust `ngtsc` + Rust Ivy Linker + native `grass` SCSS) and **Vite 8 (Rolldown + Oxc + LightningCSS)**.
 
 - **11×–20.6× faster** Angular production builds (`ng build`)

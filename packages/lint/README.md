@@ -2,6 +2,8 @@
 
 [![npm version](https://img.shields.io/npm/v/@ngrs/lint.svg)](https://www.npmjs.com/package/@ngrs/lint)
 [![license](https://img.shields.io/npm/l/@ngrs/lint.svg)](https://github.com/truonglv95/ngrs/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/lint)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
 
 **Zero-ESLint, multi-core 100% Rust Angular Component & Template Linter** — powered by [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) (**50×–100× faster** than JS/TS AST linters, with safe `--fix` auto-fixes, Accessibility checks, and SARIF 2.1.0 output).
 

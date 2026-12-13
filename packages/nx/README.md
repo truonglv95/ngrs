@@ -1,5 +1,9 @@
 # `@ngrs/nx`
 
+[![npm version](https://img.shields.io/npm/v/@ngrs/nx.svg)](https://www.npmjs.com/package/@ngrs/nx)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/nx)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
+
 **First-class Nx Monorepo plugin, executors, and generators for Angular**, powered by 100% Rust [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) (`tsrs` + Rust `ngtsc` + Rust Ivy Linker + native `grass` SCSS) and **Vite 8 (Rolldown + Oxc + LightningCSS)**.
 
 - **11×–20.6× faster** Angular app & library builds (`nx build`, `nx affected -t build`)

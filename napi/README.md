@@ -1,5 +1,9 @@
 # `@ngrs/compiler`
 
+[![npm version](https://img.shields.io/npm/v/@ngrs/compiler.svg)](https://www.npmjs.com/package/@ngrs/compiler)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/compiler)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
+
 **Native Rust Angular compiler (`ngtsc`), strict template type-checker, Partial-Ivy linker, and SCSS preprocessor N-API bindings for Node.js**, powered by `tsrs` (TypeScript in Rust), `ngrs_ngtsc`, `grass_compiler`, and NAPI-RS.
 
 - **Zero Rust toolchain required** — prebuilt native binaries are installed automatically via `optionalDependencies` for macOS (`arm64`, `x64`), Linux (`x64`/`arm64`, glibc & musl), and Windows (`x64`, `arm64`).

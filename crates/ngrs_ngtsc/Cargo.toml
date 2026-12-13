@@ -3,6 +3,7 @@ name = "ngrs_ngtsc"
 version = "0.3.31"
 description = "Angular ngtsc compiler in Rust (@angular/compiler-cli)"
 authors.workspace = true
+homepage.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords.workspace = true

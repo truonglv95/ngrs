@@ -24,7 +24,7 @@
     "url": "git+https://github.com/truonglv95/ngrs.git",
     "directory": "npm/darwin-arm64"
   },
-  "homepage": "https://github.com/truonglv95/ngrs#readme",
+  "homepage": "https://ngrs.dev",
   "bugs": {
     "url": "https://github.com/truonglv95/ngrs/issues"
   }

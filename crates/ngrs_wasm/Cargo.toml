@@ -3,6 +3,7 @@ name = "ngrs_wasm"
 version = "0.3.31"
 description = "WebAssembly browser bindings for ngrs Angular compiler, SCSS pipeline, and template formatter"
 authors.workspace = true
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 edition.workspace = true

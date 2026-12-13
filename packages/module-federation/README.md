@@ -2,6 +2,8 @@
 
 [![npm version](https://img.shields.io/npm/v/@ngrs/module-federation.svg)](https://www.npmjs.com/package/@ngrs/module-federation)
 [![license](https://img.shields.io/npm/l/@ngrs/module-federation.svg)](https://github.com/truonglv95/ngrs/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/module-federation)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
 
 **Zero-Webpack, Rust-native Micro Frontends (Native Federation) for Angular 17–22 powered by `@ngrs/compiler`, `@ngrs/build`, Vite 8 (Rolldown), and Browser Import Maps.**
 

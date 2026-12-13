@@ -2,6 +2,8 @@
 
 [![npm version](https://img.shields.io/npm/v/@ngrs/bun.svg)](https://www.npmjs.com/package/@ngrs/bun)
 [![license](https://img.shields.io/npm/l/@ngrs/bun.svg)](https://github.com/truonglv95/ngrs/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev/packages/bun)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
 
 **Native Bun 1.2+ / 1.4+ bundler, zero-disk in-memory Dev-Server (`Bun.serve` + `Bun.build`), isolated parallel test runner, Turbo `TestBed` optimizer, and zero-copy SSR adapter for Angular** — powered by 100% Rust [`@ngrs/compiler`](https://www.npmjs.com/package/@ngrs/compiler) (`ngrs_ngtsc` + Rust Ivy Linker + `grass` SCSS).
 
