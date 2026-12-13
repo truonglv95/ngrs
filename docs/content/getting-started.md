@@ -30,14 +30,15 @@ npx ngrs init
 
 `ngrs init` updates `angular.json` / `workspace.json` builders while preserving JSONC comments and indentation, pins `@ngrs/build`, ensures `vite` (`^8.3.8`) and `happy-dom` (unless `jsdom` is already present), and supports `--dry-run`, `--bun`, and `--lint` flags.
 
-## Option B: Scaffold a New Workspace (`ngrs new`)
+## Option B: Scaffold a New Workspace (`create-ngrs`)
 
 Start a fresh Angular 21+ standalone, zoneless, SSR-ready workspace prewired with `@ngrs/build`:
 
 ```bash
-npx @ngrs/build new my-app
+npm create ngrs@latest my-app
+# or: bun create ngrs my-app
 cd my-app
-npx ngrs serve
+npm run start
 ```
 
 ## Option C: Manual Installation

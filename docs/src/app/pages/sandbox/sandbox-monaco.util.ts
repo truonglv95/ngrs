@@ -192,4 +192,19 @@ export function registerSandboxHtmlLanguageProviders(
       return { suggestions };
     },
   });
+
+  monaco.languages.registerDocumentFormattingEditProvider('html', {
+    provideDocumentFormattingEdits: (model: any) => {
+      const wasmMod = deps.getWasmMod();
+      if (!wasmMod?.format_angular_html) return [];
+      try {
+        const current = model.getValue();
+        const formatted = wasmMod.format_angular_html(current);
+        if (typeof formatted === 'string' && formatted !== current) {
+          return [{ range: model.getFullModelRange(), text: formatted }];
+        }
+      } catch {}
+      return [];
+    },
+  });
 }

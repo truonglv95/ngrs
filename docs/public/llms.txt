@@ -1,0 +1,20 @@
+# ngrs (v0.3.31)
+
+> End-to-end 100% Rust Angular Ivy compiler, Babel-free Partial-Ivy linker, Language Server (ngrs lsp), linter, formatter, Vite 8 (Rolldown) & Bun bundler, Nx monorepo plugin, Native Federation, and browser WASM IDE.
+
+- Quick install: `npm i -D @ngrs/build @ngrs/compiler && npx ngrs init`
+- Scaffold new project: `npm create ngrs@latest my-app`
+- Interactive browser WASM IDE: https://ngrs.dev/sandbox
+- Full concatenated LLM reference: https://ngrs.dev/llms-full.txt
+
+## Documentation
+- [Getting Started](https://ngrs.dev/docs/getting-started): Install ngrs and drop-in replace @angular/build & ngc with a 100% Rust compiler, linker, and Vite 8 / Bun bundler.
+- [Migration Guide](https://ngrs.dev/docs/migration-guide): Step-by-step migration from @angular/build and @angular-devkit/build-angular to @ngrs/build with zero application code changes.
+- [Architecture](https://ngrs.dev/docs/architecture): How ngrs replaces Babel, ngc, TypeScript tsc, sass, and beasties with an in-process Rust pipeline.
+- [CLI & Builders](https://ngrs.dev/docs/cli-and-builders): Complete reference for the 15-command ngrs CLI, schematic generators, and 1:1 angular.json Architect builders.
+- [Vite 8 & Bun Tooling](https://ngrs.dev/docs/vite-and-bun): Use @ngrs/vite with Vite 8 Rolldown or @ngrs/bun for Bun.build, Bun.serve SSR, and isolated bun test.
+- [Nx & Native Federation](https://ngrs.dev/docs/nx-and-federation): Zero-config Nx monorepo graph inference (@ngrs/nx) and zero-Webpack Module Federation (@ngrs/module-federation).
+- [Editor Extensions (LSP)](https://ngrs.dev/docs/editor-extensions): 100% Rust Angular Language Server (ngrs lsp) for VS Code, Cursor, Zed, and Neovim with live TCB diagnostics, completions, and signal refactorings.
+- [Browser Sandbox & WASM](https://ngrs.dev/docs/browser-sandbox-wasm): Run the full Rust Angular AOT compiler, Partial-Ivy linker, real npm tarballs, and virtual localhost server 100% inside the browser via WebAssembly.
+- [Benchmarks](https://ngrs.dev/docs/benchmarks): Head-to-head benchmarks on Apple M2 (16 GiB RAM, Angular 21.2.26) comparing ngrs against the official TypeScript toolchain.
+- [Deploy to Cloudflare](https://ngrs.dev/docs/deploy-cloudflare): Prerender Angular docs with @ngrs/build SSG and deploy static HTML + hashed assets to Cloudflare Pages.

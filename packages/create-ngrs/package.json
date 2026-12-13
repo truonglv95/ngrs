@@ -1,0 +1,37 @@
+{
+  "name": "create-ngrs",
+  "version": "0.3.31",
+  "description": "Zero-dependency project initializer for ngrs (npm create ngrs@latest / bun create ngrs)",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "create-ngrs": "bin/create-ngrs.mjs"
+  },
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "keywords": [
+    "angular",
+    "ngrs",
+    "rust",
+    "create-ngrs",
+    "vite",
+    "bun",
+    "scaffolding"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/truonglv95/ngrs.git",
+    "directory": "packages/create-ngrs"
+  },
+  "homepage": "https://ngrs.dev"
+}

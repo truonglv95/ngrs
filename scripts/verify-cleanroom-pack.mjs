@@ -75,6 +75,10 @@ async function main() {
     );
     const packedLint = npmPackJson(path.join(REPO_ROOT, 'packages', 'lint'), tarballsDir);
     const packedBun = npmPackJson(path.join(REPO_ROOT, 'packages', 'bun'), tarballsDir);
+    const packedCreateNgrs = npmPackJson(
+      path.join(REPO_ROOT, 'packages', 'create-ngrs'),
+      tarballsDir,
+    );
 
     // Verify `@ngrs/compiler` tarball hygiene: tiny JS/DTS wrapper ONLY (zero `.node` binaries!)
     const napiFiles = packedNapi.files.map((f) => f.path);
@@ -107,6 +111,7 @@ async function main() {
       packedVite,
       packedBun,
       packedBuild,
+      packedCreateNgrs,
       packedNx,
       packedMf,
       packedLsp,

@@ -1,5 +1,6 @@
-import { Component, PLATFORM_ID, inject, signal } from '@angular/core';
+import { Component, OnInit, PLATFORM_ID, inject, signal } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
+import { Meta, Title } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import { NGRS_VERSION } from '../data/docs.generated';
 
@@ -35,11 +36,16 @@ interface BenchmarkRow {
 
         <div class="cta-row">
           <a routerLink="/docs/getting-started" class="btn primary">Get Started →</a>
-          <a routerLink="/docs/benchmarks" class="btn secondary">View Benchmarks</a>
+          <a routerLink="/sandbox" class="btn sandbox-cta">Try Live Sandbox ⚡</a>
+          <a routerLink="/docs/benchmarks" class="btn secondary">Benchmarks</a>
           <button type="button" class="cmd-pill" (click)="copyInstall()">
-            <code>npm i -D &#64;ngrs/build &#64;ngrs/compiler</code>
+            <code>npx &#64;ngrs/build init</code>
             <span class="tag">{{ copied() ? 'Copied' : 'Copy' }}</span>
           </button>
+        </div>
+        <div class="demo-subrow">
+          <span>Want to stress-test Pure Rust WASM in your browser?</span>
+          <a href="/sandbox?id=vohkecby" class="demo-link">Open 40-File Angular Material Enterprise App ↗</a>
         </div>
       </div>
     </section>
@@ -173,6 +179,25 @@ interface BenchmarkRow {
       border: 1px solid var(--border);
       background: var(--bg-soft);
     }
+    .btn.sandbox-cta {
+      border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .demo-subrow {
+      margin-top: 16px;
+      font-size: 0.86rem;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+    }
+    .demo-link {
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .demo-link:hover { text-decoration: underline; }
     .cmd-pill {
       display: inline-flex;
       align-items: center;
@@ -300,10 +325,21 @@ interface BenchmarkRow {
     .card p { margin: 0; color: var(--text-muted); font-size: 0.92rem; }
   `],
 })
-export class HomeComponent {
+export class HomeComponent implements OnInit {
   private readonly platformId = inject(PLATFORM_ID);
+  private readonly titleSvc = inject(Title);
+  private readonly metaSvc = inject(Meta);
   readonly version = NGRS_VERSION;
   readonly copied = signal(false);
+
+  ngOnInit() {
+    this.titleSvc.setTitle('ngrs — Rust-Powered Angular Compiler & Bundler');
+    this.metaSvc.updateTag({
+      name: 'description',
+      content:
+        'End-to-end 100% Rust Angular Ivy compiler, linker, LSP, linter, Vite 8 / Bun bundler, Nx plugin, Native Federation, and Browser WASM Sandbox.',
+    });
+  }
 
   readonly benchmarks: BenchmarkRow[] = [
     {
@@ -368,20 +404,20 @@ export class HomeComponent {
     {
       kicker: 'IDE & Quality',
       title: 'Rust LSP, Formatter & Linter',
-      desc: 'Single-binary Language Server, control-flow HTML formatter, and zero-ESLint template/TS linter.',
-      link: '/docs/cli-and-builders',
+      desc: 'Single-binary Language Server for VS Code, Zed & Neovim, control-flow HTML formatter, and template/TS linter.',
+      link: '/docs/editor-extensions',
     },
     {
-      kicker: 'Edge Deployment',
-      title: 'Cloudflare Pages SSG',
-      desc: 'Prerender every Angular route into static HTML + immutable hashed chunks ready for Cloudflare Edge.',
-      link: '/docs/deploy-cloudflare',
+      kicker: 'Browser WASM IDE',
+      title: 'Zero-Backend Angular Sandbox',
+      desc: 'Compile Angular 21 + Material tarballs in-browser via ngrs_wasm & Dockrs with live HMR and R2 subdomain publish.',
+      link: '/sandbox',
     },
   ];
 
   copyInstall() {
     if (!isPlatformBrowser(this.platformId)) return;
-    navigator.clipboard?.writeText('npm i -D @ngrs/build @ngrs/compiler').catch(() => {});
+    navigator.clipboard?.writeText('npx @ngrs/build init').catch(() => {});
     this.copied.set(true);
     setTimeout(() => this.copied.set(false), 1800);
   }

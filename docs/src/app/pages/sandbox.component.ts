@@ -13,7 +13,7 @@ import {
   signal,
 } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
-import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
+import { DomSanitizer, Meta, SafeResourceUrl, Title } from '@angular/platform-browser';
 import {
   DEFAULT_ANGULAR_SANDBOX_FILES,
   INTERNAL_STATIC_SERVER_JS,
@@ -23,7 +23,7 @@ import {
 import { SandboxNpmService } from './sandbox/sandbox-npm.service';
 import { SandboxCloudService } from './sandbox/sandbox-cloud.service';
 import { SANDBOX_PRESETS, SandboxPreset } from './sandbox/sandbox-presets';
-import { downloadWorkspaceZip } from './sandbox/sandbox-zip.util';
+import { downloadWorkspaceZip, extractWorkspaceZip } from './sandbox/sandbox-zip.util';
 import {
   generateAngularSchematic,
   removePackagesFromPackageJson,
@@ -58,9 +58,14 @@ import {
             </a>
           }
           @if (diagCount() > 0) {
-            <span class="cm-badge diag-badge" title="Angular template / compiler diagnostics">
-              {{ diagCount() }} {{ diagCount() === 1 ? 'Diagnostic' : 'Diagnostics' }}
-            </span>
+            <button
+              type="button"
+              class="cm-badge diag-badge diag-btn"
+              title="Open Problems panel"
+              (click)="openProblemsPanel()"
+            >
+              {{ diagCount() }} {{ diagCount() === 1 ? 'Problem' : 'Problems' }}
+            </button>
           }
           @if (cloudStatus()) {
             <span class="timing">{{ cloudStatus() }}</span>
@@ -80,6 +85,17 @@ import {
               <option [value]="preset.id">{{ preset.label }}</option>
             }
           </select>
+          <input
+            #zipInput
+            type="file"
+            accept=".zip,application/zip"
+            style="display:none"
+            (change)="onImportZipSelected($event)"
+          />
+          <button type="button" class="btn-ghost" title="Import an Angular project .zip from disk" (click)="zipInput.click()">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            Import
+          </button>
           <button type="button" class="btn-ghost" title="Download workspace as .zip" (click)="exportWorkspaceZip()">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             ZIP
@@ -131,6 +147,9 @@ import {
           <div class="explorer-head">
             <span>EXPLORER</span>
             <div class="explorer-head-btns">
+              <button type="button" class="icon-btn" title="Quick Open file (Cmd/Ctrl+P)" (click)="openQuickOpen()">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              </button>
               <button type="button" class="icon-btn" title="Collapse/Expand all folders" (click)="toggleCollapseAll()">
                 @if (collapsedDirs().size > 0) {
                   <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8M12 8v8"/></svg>
@@ -317,9 +336,21 @@ import {
             }
           </div>
           <div class="breadcrumb">
-            {{ activePath() }}
-            @if (isReadOnlyTab(activePath())) {
-              <span class="ro-pill">read-only</span>
+            <span class="bc-path">
+              {{ activePath() }}
+              @if (isReadOnlyTab(activePath())) {
+                <span class="ro-pill">read-only</span>
+              }
+            </span>
+            @if (!isReadOnlyTab(activePath())) {
+              <button
+                type="button"
+                class="bc-fmt-btn"
+                title="Format active file (Shift+Alt+F)"
+                (click)="formatActiveFile()"
+              >
+                Format
+              </button>
             }
           </div>
           <div class="editor-host">
@@ -371,9 +402,26 @@ import {
           <div class="row-splitter" (pointerdown)="startResize('terminal', $event)"></div>
         }
         <div class="terminal-head" (click)="terminalOpen.update(v => !v)">
-          <div class="terminal-title">
-            <span class="term-dots"><i></i><i></i><i></i></span>
-            <strong>TERMINAL</strong>
+          <div class="terminal-title" (click)="$event.stopPropagation()">
+            <span class="term-dots" (click)="terminalOpen.update(v => !v)"><i></i><i></i><i></i></span>
+            <button
+              type="button"
+              class="drawer-tab"
+              [class.active]="bottomTab() === 'terminal'"
+              (click)="selectBottomTab('terminal')"
+            >
+              TERMINAL
+            </button>
+            <button
+              type="button"
+              class="drawer-tab"
+              [class.active]="bottomTab() === 'problems'"
+              [class.has-err]="diagCount() > 0"
+              (click)="selectBottomTab('problems')"
+            >
+              PROBLEMS
+              <span class="prob-pill" [class.err]="diagCount() > 0">{{ diagCount() }}</span>
+            </button>
             <span class="term-sub">{{ serverRunning() ? 'ngrs serve (watching)' : 'zsh · dockrs + ngrs' }}</span>
           </div>
           <div class="terminal-actions" (click)="$event.stopPropagation()">
@@ -382,49 +430,105 @@ import {
                 Stop (Ctrl+C)
               </button>
             }
-            <button type="button" class="btn-mini term-filter" [class.active]="termFilter() === 'all'" (click)="termFilter.set('all')">
-              All
-            </button>
-            <button type="button" class="btn-mini term-filter err" [class.active]="termFilter() === 'error'" (click)="termFilter.set('error')">
-              Errors ({{ termErrCount() }})
-            </button>
-            <button type="button" class="btn-mini" (click)="termLogs.set([])">Clear</button>
+            @if (bottomTab() === 'terminal') {
+              <button type="button" class="btn-mini term-filter" [class.active]="termFilter() === 'all'" (click)="termFilter.set('all')">
+                All
+              </button>
+              <button type="button" class="btn-mini term-filter err" [class.active]="termFilter() === 'error'" (click)="termFilter.set('error')">
+                Errors ({{ termErrCount() }})
+              </button>
+              <button type="button" class="btn-mini" (click)="termLogs.set([])">Clear</button>
+            }
           </div>
         </div>
         @if (terminalOpen()) {
-          <div #terminalBody class="terminal-body" (click)="focusTerminalInput()">
-            @if (filteredLogs().length === 0) {
-              <div class="term-empty">Type <code>ngrs build</code>, <code>ngrs serve</code>, <code>npm run start</code>, or <code>ls</code>...</div>
-            } @else {
-              @for (c of filteredLogs(); track $index) {
-                <div class="console-line" [attr.data-level]="c.level">{{ c.text }}</div>
+          @if (bottomTab() === 'problems') {
+            <div class="terminal-body problems-body">
+              @if (activeDiagnostics().length === 0) {
+                <div class="term-empty">✔ No problems have been detected in the workspace.</div>
+              } @else {
+                @for (d of activeDiagnostics(); track $index) {
+                  <button type="button" class="problem-row" (click)="openDiagnostic(d)">
+                    <span class="prob-sev" [class.warn]="d.category === 'warning'">
+                      {{ d.category === 'warning' ? 'WARN' : 'ERR' }}
+                    </span>
+                    <span class="prob-msg">{{ d.message }}</span>
+                    @if (d.code) {
+                      <span class="prob-code">NG{{ d.code }}</span>
+                    }
+                    <span class="prob-loc">{{ d.file || activePath() }}:{{ d.line || 1 }}:{{ d.col || 1 }}</span>
+                  </button>
+                }
               }
-            }
-            @if (serverRunning()) {
-              <div class="terminal-running-hint">
-                <span>Watch mode active — press <code>Ctrl+C</code> (or click Stop) to cancel</span>
-              </div>
-            } @else {
-              <div class="terminal-prompt">
-                <span class="term-arrow">➜</span>
-                <span class="term-cwd">ngrs-angular</span>
-                <span class="term-caret">&gt;</span>
-                <input
-                  #termInput
-                  type="text"
-                  class="term-input"
-                  spellcheck="false"
-                  autocomplete="off"
-                  [value]="cmdInput()"
-                  (input)="cmdInput.set($any($event.target).value)"
-                  (keydown)="onTermKeydown($event)"
-                  placeholder="ngrs build, ngrs serve, npm run start, ls -la..."
-                />
-              </div>
-            }
-          </div>
+            </div>
+          } @else {
+            <div #terminalBody class="terminal-body" (click)="focusTerminalInput()">
+              @if (filteredLogs().length === 0) {
+                <div class="term-empty">Type <code>ngrs build</code>, <code>ngrs serve</code>, <code>npm run start</code>, or <code>ls</code>...</div>
+              } @else {
+                @for (c of filteredLogs(); track $index) {
+                  <div class="console-line" [attr.data-level]="c.level">{{ c.text }}</div>
+                }
+              }
+              @if (serverRunning()) {
+                <div class="terminal-running-hint">
+                  <span>Watch mode active — press <code>Ctrl+C</code> (or click Stop) to cancel</span>
+                </div>
+              } @else {
+                <div class="terminal-prompt">
+                  <span class="term-arrow">➜</span>
+                  <span class="term-cwd">ngrs-angular</span>
+                  <span class="term-caret">&gt;</span>
+                  <input
+                    #termInput
+                    type="text"
+                    class="term-input"
+                    spellcheck="false"
+                    autocomplete="off"
+                    [value]="cmdInput()"
+                    (input)="cmdInput.set($any($event.target).value)"
+                    (keydown)="onTermKeydown($event)"
+                    placeholder="ngrs build, ngrs serve, ng g c hero, npm i, ls..."
+                  />
+                </div>
+              }
+            </div>
+          }
         }
       </section>
+
+      @if (quickOpenVisible()) {
+        <div class="pub-modal-backdrop quick-open-backdrop" (click)="quickOpenVisible.set(false)">
+          <div class="quick-open-modal" (click)="$event.stopPropagation()">
+            <input
+              #quickOpenInput
+              type="search"
+              class="quick-open-input"
+              placeholder="Go to file in workspace (Cmd/Ctrl+P)..."
+              [value]="quickOpenQuery()"
+              (input)="onQuickOpenInput($any($event.target).value)"
+              (keydown)="onQuickOpenKeydown($event)"
+              autofocus
+            />
+            <div class="quick-open-list">
+              @for (p of quickOpenHits(); track p; let idx = $index) {
+                <button
+                  type="button"
+                  class="quick-open-item"
+                  [class.selected]="idx === quickOpenIndex()"
+                  (mouseenter)="quickOpenIndex.set(idx)"
+                  (click)="selectQuickOpenFile(p)"
+                >
+                  <strong>{{ baseName(p) }}</strong>
+                  <span>{{ p }}</span>
+                </button>
+              } @empty {
+                <div class="term-empty">No matching files in workspace.</div>
+              }
+            </div>
+          </div>
+        </div>
+      }
 
       @if (publishModalOpen() && publishedUrl()) {
         <div class="pub-modal-backdrop" (click)="publishModalOpen.set(false)">
@@ -523,10 +627,10 @@ import {
           <h3>IDE &amp; Editor Shortcuts</h3>
           <ul>
             <li><code>Cmd/Ctrl + S</code> — Sync active file to Dockrs VFS &amp; trigger instant HMR</li>
-            <li><code>Cmd/Ctrl + Click</code> or <code>F12</code> — Go to Definition into real <code>node_modules/*.d.ts</code></li>
-            <li><code>Double-click</code> file — Rename file in virtual workspace</li>
-            <li>Drag splitters — Resize Explorer, Editor, Preview, and Terminal panes</li>
-            <li>Theme toggle (top bar) — Switches Docs, Monaco Editor, Terminal &amp; Preview together</li>
+            <li><code>Cmd/Ctrl + P</code> — Quick Open any workspace file by name</li>
+            <li><code>Shift + Alt + F</code> — Format Angular HTML template via Rust <code>ngrs_ngtsc::fmt</code></li>
+            <li><code>Cmd/Ctrl + Click</code> or <code>F12</code> — Go to Definition (<code>.html</code> -> <code>.ts</code> &amp; <code>node_modules/*.d.ts</code>)</li>
+            <li><code>PROBLEMS</code> tab — Click any diagnostic to jump directly to <code>file:line:col</code></li>
           </ul>
         </div>
       </div>
@@ -588,12 +692,67 @@ import {
     .status-badge.ready { border-color: rgba(34, 197, 94, 0.4); color: #22c55e; background: rgba(34, 197, 94, 0.12); }
     .cm-badge { border-color: rgba(96, 165, 250, 0.35); color: #60a5fa; }
     .cm-badge.diag-badge { border-color: rgba(239, 68, 68, 0.45); color: #f87171; background: rgba(239, 68, 68, 0.12); }
+    .diag-btn { cursor: pointer; font-family: inherit; }
     :host-context(:root[data-theme='light']) .cm-badge.diag-badge { color: #dc2626; border-color: rgba(220, 38, 38, 0.35); background: rgba(239, 68, 68, 0.1); }
     .preset-select {
       border-radius: 8px; border: 1px solid var(--border); background: var(--pg-soft);
       color: var(--pg-text); padding: 6px 10px; font-size: 0.81rem; cursor: pointer; outline: none;
     }
     .preset-select:focus { border-color: var(--accent); }
+    .breadcrumb {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .bc-path { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bc-fmt-btn {
+      border: 1px solid var(--border); background: var(--pg-soft); color: var(--pg-muted);
+      border-radius: 5px; padding: 1px 7px; font-size: 0.69rem; cursor: pointer; font-family: system-ui, sans-serif;
+    }
+    .bc-fmt-btn:hover { color: var(--accent); border-color: var(--accent); }
+    .drawer-tab {
+      display: inline-flex; align-items: center; gap: 5px; border: none; background: transparent;
+      color: var(--pg-muted); font-size: 0.73rem; font-weight: 700; letter-spacing: 0.04em;
+      padding: 3px 7px; border-radius: 6px; cursor: pointer;
+    }
+    .drawer-tab:hover { color: var(--pg-text); background: var(--pg-hover); }
+    .drawer-tab.active { color: var(--accent); background: var(--accent-soft); }
+    .drawer-tab.has-err:not(.active) { color: #f87171; }
+    .prob-pill {
+      font-size: 0.68rem; padding: 0 5px; border-radius: 999px;
+      background: var(--pg-code-bg); border: 1px solid var(--border); color: var(--pg-muted);
+    }
+    .prob-pill.err { border-color: rgba(239, 68, 68, 0.45); color: #f87171; background: rgba(239, 68, 68, 0.14); }
+    .problems-body { padding: 4px 0; }
+    .problem-row {
+      width: 100%; display: flex; align-items: center; gap: 8px; text-align: left;
+      padding: 5px 14px; border: none; background: transparent; color: var(--pg-code-text);
+      font-family: inherit; font-size: 0.78rem; cursor: pointer;
+    }
+    .problem-row:hover { background: var(--pg-hover); }
+    .prob-sev {
+      font-size: 0.65rem; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+      background: rgba(239, 68, 68, 0.16); color: #f87171; flex-shrink: 0;
+    }
+    .prob-sev.warn { background: rgba(245, 158, 11, 0.16); color: #f59e0b; }
+    .prob-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .prob-code { font-size: 0.71rem; color: var(--pg-muted); flex-shrink: 0; }
+    .prob-loc { font-size: 0.73rem; color: #60a5fa; flex-shrink: 0; }
+    .quick-open-backdrop { place-items: start center; padding-top: 9vh; }
+    .quick-open-modal {
+      width: min(540px, 92vw); border-radius: 12px; border: 1px solid var(--border);
+      background: var(--pg-panel); box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); overflow: hidden;
+    }
+    .quick-open-input {
+      width: 100%; border: none; outline: none; padding: 13px 15px; font-size: 0.92rem;
+      background: var(--pg-code-bg); color: var(--pg-text); border-bottom: 1px solid var(--border);
+    }
+    .quick-open-list { max-height: 330px; overflow-y: auto; padding: 6px; display: grid; gap: 2px; }
+    .quick-open-item {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 11px; border: none; border-radius: 8px; background: transparent;
+      color: var(--pg-text); font-size: 0.82rem; cursor: pointer; text-align: left;
+    }
+    .quick-open-item span { color: var(--pg-muted); font-family: ui-monospace, monospace; font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .quick-open-item:hover, .quick-open-item.selected { background: var(--accent-soft); color: var(--accent); }
     .timing { font-size: 0.78rem; font-weight: 600; color: var(--accent); }
 
     .btn-ghost, .btn-run, .btn-mini {
@@ -885,6 +1044,8 @@ import {
 export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked, OnDestroy {
   private readonly platformId = inject(PLATFORM_ID);
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly titleSvc = inject(Title);
+  private readonly metaSvc = inject(Meta);
   private readonly npmSvc = inject(SandboxNpmService);
   private readonly cloudSvc = inject(SandboxCloudService);
 
@@ -893,10 +1054,22 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   @ViewChild('previewFrame') previewFrameRef?: ElementRef<HTMLIFrameElement>;
   @ViewChild('terminalBody') terminalBodyRef?: ElementRef<HTMLDivElement>;
   @ViewChild('termInput') termInputRef?: ElementRef<HTMLInputElement>;
+  @ViewChild('quickOpenInput') quickOpenInputRef?: ElementRef<HTMLInputElement>;
 
   readonly presets: SandboxPreset[] = SANDBOX_PRESETS;
   readonly selectedPreset = signal<SandboxPreset['id']>('minimal');
   readonly diagCount = signal(0);
+  readonly activeDiagnostics = signal<WorkspaceCompilerDiagnostic[]>([]);
+  readonly bottomTab = signal<'terminal' | 'problems'>('terminal');
+  readonly quickOpenVisible = signal(false);
+  readonly quickOpenQuery = signal('');
+  readonly quickOpenIndex = signal(0);
+  readonly quickOpenHits = computed(() => {
+    const q = this.quickOpenQuery().trim().toLowerCase();
+    const all = this.filePaths();
+    if (!q) return all.slice(0, 40);
+    return all.filter((p) => p.toLowerCase().includes(q)).slice(0, 40);
+  });
   readonly crossOriginOk = signal(true);
   readonly bootReady = signal(false);
   readonly wasmReady = signal(false);
@@ -1020,10 +1193,30 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
       ev.preventDefault();
       void this.saveActiveFile();
+      return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'p' && !ev.shiftKey) {
+      ev.preventDefault();
+      this.openQuickOpen();
+      return;
+    }
+    if (ev.shiftKey && ev.altKey && ev.key.toLowerCase() === 'f') {
+      ev.preventDefault();
+      this.formatActiveFile();
+      return;
+    }
+    if (ev.key === 'Escape' && this.quickOpenVisible()) {
+      this.quickOpenVisible.set(false);
     }
   }
 
   async ngOnInit() {
+    this.titleSvc.setTitle('ngrs Sandbox — Browser-Native Angular 21 + Rust/WASM IDE');
+    this.metaSvc.updateTag({
+      name: 'description',
+      content:
+        'Compile, link, and serve Angular 21 + Angular Material apps 100% in your browser via ngrs_wasm and Dockrs Micro-Kernel.',
+    });
     if (!isPlatformBrowser(this.platformId)) return;
     await this.restoreFromUrlOrStorage();
 
@@ -1177,6 +1370,14 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       this.monacoEditor.addCommand(
         this.monacoApi.KeyMod.CtrlCmd | this.monacoApi.KeyCode.KeyS,
         () => void this.saveActiveFile(),
+      );
+      this.monacoEditor.addCommand(
+        this.monacoApi.KeyMod.CtrlCmd | this.monacoApi.KeyCode.KeyP,
+        () => this.openQuickOpen(),
+      );
+      this.monacoEditor.addCommand(
+        this.monacoApi.KeyMod.Shift | this.monacoApi.KeyMod.Alt | this.monacoApi.KeyCode.KeyF,
+        () => this.formatActiveFile(),
       );
       this.monacoEditor.addAction({
         id: 'ngrs.sandbox.goToDefinition',
@@ -1350,6 +1551,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       }
       const templateDiags = collectTemplateSemanticDiagnostics(this.files(), this.wasmMod);
       const merged = [...(compilerDiags ?? []), ...templateDiags];
+      this.activeDiagnostics.set(merged);
       const count = projectDiagnosticsToMonaco(
         this.monacoApi,
         (p) => this.getOrCreateModel(p),
@@ -1359,6 +1561,125 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       );
       this.diagCount.set(count);
     } catch {}
+  }
+
+  selectBottomTab(tab: 'terminal' | 'problems') {
+    this.bottomTab.set(tab);
+    if (!this.terminalOpen()) this.terminalOpen.set(true);
+  }
+
+  openProblemsPanel() {
+    this.bottomTab.set('problems');
+    this.terminalOpen.set(true);
+  }
+
+  openDiagnostic(d: WorkspaceCompilerDiagnostic) {
+    const rawFile = d.file || this.activePath();
+    const norm = rawFile.startsWith('/') ? rawFile : `/${rawFile}`;
+    if (!(norm in this.files())) return;
+    this.openFile(norm);
+    const line = Math.max(1, Number(d.line || 1));
+    const col = Math.max(1, Number(d.col || 1));
+    setTimeout(() => {
+      this.monacoEditor?.revealLineInCenter?.(line);
+      this.monacoEditor?.setPosition?.({ lineNumber: line, column: col });
+      this.monacoEditor?.focus?.();
+    }, 0);
+  }
+
+  openQuickOpen() {
+    this.quickOpenQuery.set('');
+    this.quickOpenIndex.set(0);
+    this.quickOpenVisible.set(true);
+    setTimeout(() => this.quickOpenInputRef?.nativeElement?.focus(), 0);
+  }
+
+  onQuickOpenInput(val: string) {
+    this.quickOpenQuery.set(val);
+    this.quickOpenIndex.set(0);
+  }
+
+  onQuickOpenKeydown(ev: KeyboardEvent) {
+    const list = this.quickOpenHits();
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      if (list.length > 0) this.quickOpenIndex.set((this.quickOpenIndex() + 1) % list.length);
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      if (list.length > 0) {
+        this.quickOpenIndex.set((this.quickOpenIndex() - 1 + list.length) % list.length);
+      }
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const target = list[this.quickOpenIndex()];
+      if (target) this.selectQuickOpenFile(target);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      this.quickOpenVisible.set(false);
+    }
+  }
+
+  selectQuickOpenFile(path: string) {
+    this.quickOpenVisible.set(false);
+    this.openFile(path);
+    setTimeout(() => this.monacoEditor?.focus?.(), 0);
+  }
+
+  formatActiveFile() {
+    const path = this.activePath();
+    if (this.isReadOnlyTab(path)) return;
+    const current = this.files()[path] ?? '';
+    if (path.endsWith('.html') && this.wasmMod?.format_angular_html) {
+      try {
+        const formatted = this.wasmMod.format_angular_html(current);
+        if (typeof formatted === 'string' && formatted !== current) {
+          this.applyFormattedText(path, formatted);
+          return;
+        }
+      } catch {}
+    } else if (path.endsWith('.json')) {
+      try {
+        const formatted = JSON.stringify(JSON.parse(current), null, 2) + '\n';
+        if (formatted !== current) {
+          this.applyFormattedText(path, formatted);
+          return;
+        }
+      } catch {}
+    }
+    this.monacoEditor?.getAction?.('editor.action.formatDocument')?.run?.();
+  }
+
+  private applyFormattedText(path: string, formatted: string) {
+    const model = this.monacoModels.get(path);
+    if (model && model.getValue() !== formatted) {
+      this.isApplyingDoc = true;
+      model.setValue(formatted);
+      this.isApplyingDoc = false;
+    }
+    this.onEditActive(formatted);
+    this.syncNotice.set('Formatted');
+    setTimeout(() => {
+      if (this.syncNotice() === 'Formatted') this.syncNotice.set('');
+    }, 1500);
+  }
+
+  async onImportZipSelected(ev: Event) {
+    const input = ev.target as HTMLInputElement | null;
+    const file = input?.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const imported = await extractWorkspaceZip(buf);
+      await this.applyWorkspaceFiles(
+        imported,
+        `Imported ${Object.keys(imported).length} files from ${file.name}`,
+      );
+      void this.persistDraft();
+    } catch (err: any) {
+      this.setTransientCloudStatus(err?.message || 'Failed to import .zip archive');
+    } finally {
+      if (input) input.value = '';
+    }
   }
 
   async onSelectPreset(presetId: SandboxPreset['id']) {

@@ -132,3 +132,134 @@ export function downloadWorkspaceZip(
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
+
+const TEXT_FILE_RE =
+  /\.(?:ts|mts|cts|js|mjs|cjs|html|htm|scss|sass|css|json|md|txt|svg|yml|yaml|toml)$/i;
+
+async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream is not supported in this browser.');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  writer.write(compressed as unknown as BufferSource);
+  writer.close();
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Extracts text source files from a `.zip` ArrayBuffer (supports STORE `0` and DEFLATE `8`),
+ * stripping any single top-level wrapper directory (e.g. GitHub repo archives or exported ZIPs).
+ */
+export async function extractWorkspaceZip(
+  buffer: ArrayBuffer,
+): Promise<Record<string, string>> {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const decoder = new TextDecoder('utf-8');
+
+  // Locate End of Central Directory (0x06054b50) scanning backwards
+  let eocdOffset = -1;
+  const minEocd = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minEocd; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Invalid .zip archive (missing End of Central Directory).');
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  const rawEntries: Array<{ relPath: string; content: string }> = [];
+
+  for (let idx = 0; idx < totalEntries && cdOffset + 46 <= bytes.length; idx++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+    const method = view.getUint16(cdOffset + 10, true);
+    const compSize = view.getUint32(cdOffset + 20, true);
+    const uncompSize = view.getUint32(cdOffset + 24, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+    const rawName = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+
+    const norm = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (
+      !norm ||
+      norm.endsWith('/') ||
+      uncompSize > 512 * 1024 ||
+      norm.includes('/node_modules/') ||
+      norm.startsWith('node_modules/') ||
+      norm.includes('/.git/') ||
+      norm.startsWith('.git/') ||
+      norm.includes('/.angular/') ||
+      norm.includes('/dist/') ||
+      norm.endsWith('.DS_Store')
+    ) {
+      continue;
+    }
+    const baseName = norm.split('/').pop() || '';
+    if (!TEXT_FILE_RE.test(baseName) && baseName !== '.gitignore') continue;
+
+    if (localHeaderOffset + 30 > bytes.length || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      continue;
+    }
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const slice = bytes.subarray(dataStart, dataStart + compSize);
+
+    let fileBytes: Uint8Array;
+    if (method === 0) {
+      fileBytes = slice;
+    } else if (method === 8) {
+      fileBytes = await inflateRawBytes(slice);
+    } else {
+      continue;
+    }
+    rawEntries.push({ relPath: norm, content: decoder.decode(fileBytes) });
+  }
+
+  if (rawEntries.length === 0) {
+    throw new Error('No Angular/TypeScript source files found in .zip archive.');
+  }
+
+  // Strip common single top-level directory if present (e.g. `my-app/package.json` -> `/package.json`)
+  const firstSegs = new Set(
+    rawEntries.map((e) => (e.relPath.includes('/') ? e.relPath.split('/')[0] : '')),
+  );
+  const stripPrefix =
+    firstSegs.size === 1 && !firstSegs.has('') ? `${[...firstSegs][0]}/` : '';
+
+  const out: Record<string, string> = {};
+  for (const entry of rawEntries) {
+    const stripped = stripPrefix && entry.relPath.startsWith(stripPrefix)
+      ? entry.relPath.slice(stripPrefix.length)
+      : entry.relPath;
+    if (stripped) {
+      out['/' + stripped.replace(/^\/+/, '')] = entry.content;
+    }
+  }
+  return out;
+}

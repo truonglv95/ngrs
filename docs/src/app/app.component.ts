@@ -59,7 +59,7 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
     <footer class="site-footer">
       <div class="container footer-inner">
         <span>Built &amp; Prerendered with <strong>&#64;ngrs/build</strong> · Deployed on Cloudflare Pages</span>
-        <span>v{{ version }} · MIT License</span>
+        <span>v{{ version }} · MIT License · <a href="/llms.txt" target="_blank" rel="noopener">llms.txt</a></span>
       </div>
     </footer>
 
@@ -69,17 +69,24 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
           <input
             type="search"
             class="search-input"
-            placeholder="Search ngrs documentation..."
+            placeholder="Search ngrs documentation (↑/↓ to navigate, Enter to open)..."
             [value]="query()"
-            (input)="query.set($any($event.target).value)"
+            (input)="onQueryInput($any($event.target).value)"
+            (keydown)="onSearchKeydown($event)"
             autofocus
           />
           <div class="results">
-            @for (hit of hits(); track hit.slug) {
-              <button type="button" class="result-item" (click)="goToDoc(hit.slug)">
+            @for (hit of hits(); track hit.slug; let idx = $index) {
+              <button
+                type="button"
+                class="result-item"
+                [class.selected]="idx === selectedHitIndex()"
+                (mouseenter)="selectedHitIndex.set(idx)"
+                (click)="goToDoc(hit.slug)"
+              >
                 <span class="res-sec">{{ hit.section }}</span>
                 <strong>{{ hit.title }}</strong>
-                <span class="res-desc">{{ hit.description }}</span>
+                <span class="res-desc">{{ hit.snippet }}</span>
               </button>
             } @empty {
               <div class="empty">No matching documentation pages.</div>
@@ -229,7 +236,9 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
       display: grid;
       gap: 3px;
     }
-    .result-item:hover { background: var(--accent-soft); }
+    .result-item:hover,
+    .result-item.selected { background: var(--accent-soft); }
+    .site-footer a { color: var(--accent); }
     .res-sec { font-size: 0.74rem; color: var(--accent); font-weight: 700; text-transform: uppercase; }
     .res-desc { font-size: 0.84rem; color: var(--text-muted); }
     .empty { padding: 24px; text-align: center; color: var(--text-muted); }
@@ -283,23 +292,40 @@ export class AppComponent {
   }
   readonly searchOpen = signal(false);
   readonly query = signal('');
+  readonly selectedHitIndex = signal(0);
 
   readonly hits = computed(() => {
     const q = this.query().trim().toLowerCase();
-    if (!q) return DOC_PAGES;
+    if (!q) {
+      return DOC_PAGES.map((p) => ({ ...p, snippet: p.description }));
+    }
     return DOC_PAGES.filter(
       (p) =>
         p.title.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
         p.plainText.toLowerCase().includes(q),
-    );
+    ).map((p) => {
+      const lower = p.plainText.toLowerCase();
+      const idx = lower.indexOf(q);
+      if (idx === -1 || p.description.toLowerCase().includes(q)) {
+        return { ...p, snippet: p.description };
+      }
+      const start = Math.max(0, idx - 42);
+      const end = Math.min(p.plainText.length, idx + q.length + 74);
+      const excerpt =
+        (start > 0 ? '…' : '') +
+        p.plainText.slice(start, end).trim() +
+        (end < p.plainText.length ? '…' : '');
+      return { ...p, snippet: excerpt };
+    });
   });
 
   @HostListener('document:keydown', ['$event'])
   onKeyDown(ev: KeyboardEvent) {
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
       ev.preventDefault();
-      this.searchOpen.update((v) => !v);
+      if (this.searchOpen()) this.closeSearch();
+      else this.openSearch();
     } else if (ev.key === 'Escape' && this.searchOpen()) {
       this.closeSearch();
     }
@@ -307,7 +333,30 @@ export class AppComponent {
 
   openSearch() {
     this.query.set('');
+    this.selectedHitIndex.set(0);
     this.searchOpen.set(true);
+  }
+
+  onQueryInput(val: string) {
+    this.query.set(val);
+    this.selectedHitIndex.set(0);
+  }
+
+  onSearchKeydown(ev: KeyboardEvent) {
+    const list = this.hits();
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      if (list.length > 0) this.selectedHitIndex.set((this.selectedHitIndex() + 1) % list.length);
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      if (list.length > 0) {
+        this.selectedHitIndex.set((this.selectedHitIndex() - 1 + list.length) % list.length);
+      }
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const target = list[this.selectedHitIndex()];
+      if (target) this.goToDoc(target.slug);
+    }
   }
 
   closeSearch() {

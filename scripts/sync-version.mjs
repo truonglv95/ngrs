@@ -55,6 +55,7 @@ const packageJsonFiles = [
   path.join(REPO_ROOT, 'packages', 'module-federation', 'package.json'),
   path.join(REPO_ROOT, 'packages', 'language-server', 'package.json'),
   path.join(REPO_ROOT, 'packages', 'lint', 'package.json'),
+  path.join(REPO_ROOT, 'packages', 'create-ngrs', 'package.json'),
   path.join(REPO_ROOT, 'editors', 'vscode', 'package.json'),
   ...PLATFORM_TARGETS.map((t) => path.join(REPO_ROOT, 'npm', t.npmDir, 'package.json')),
 ];
@@ -112,18 +113,34 @@ if (fs.existsSync(rootLockPath)) {
       'napi',
       'packages/build',
       'packages/bun',
+      'packages/create-ngrs',
       'packages/language-server',
       'packages/lint',
       'packages/module-federation',
       'packages/nx',
       'packages/vite',
     ]) {
-      const entry = lock.packages[wsKey];
-      if (!entry || typeof entry !== 'object') continue;
       const wsPkgPath = wsKey
         ? path.join(REPO_ROOT, wsKey, 'package.json')
         : path.join(REPO_ROOT, 'package.json');
+      if (!fs.existsSync(wsPkgPath)) continue;
       const wsPkg = JSON.parse(fs.readFileSync(wsPkgPath, 'utf8'));
+      if (!lock.packages[wsKey]) {
+        lock.packages[wsKey] = {
+          name: wsPkg.name,
+          version: newVersion,
+          license: wsPkg.license || 'MIT',
+          ...(wsPkg.bin ? { bin: structuredClone(wsPkg.bin) } : {}),
+          ...(wsPkg.engines ? { engines: structuredClone(wsPkg.engines) } : {}),
+        };
+      }
+      if (wsKey && !lock.packages[`node_modules/${wsPkg.name}`]) {
+        lock.packages[`node_modules/${wsPkg.name}`] = {
+          resolved: wsKey,
+          link: true,
+        };
+      }
+      const entry = lock.packages[wsKey];
       entry.version = newVersion;
       for (const field of [
         'dependencies',

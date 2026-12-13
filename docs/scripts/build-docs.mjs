@@ -199,12 +199,14 @@ async function main() {
   const files = (await fs.readdir(CONTENT_DIR)).filter((f) => f.endsWith('.md')).sort();
   const docs = [];
 
+  const docsWithRaw = [];
+
   for (const file of files) {
     const slug = file.replace(/\.md$/, '');
     const raw = await fs.readFile(path.join(CONTENT_DIR, file), 'utf8');
     const { meta, body } = parseFrontmatter(raw);
     const compiled = compileMarkdown(body);
-    docs.push({
+    const entry = {
       slug,
       title: String(meta.title || slug),
       section: String(meta.section || 'Guide'),
@@ -213,13 +215,16 @@ async function main() {
       toc: compiled.toc,
       html: compiled.html,
       plainText: compiled.plainText,
-    });
+    };
+    docs.push(entry);
+    docsWithRaw.push({ ...entry, rawBody: body.trim() });
   }
 
   docs.sort((a, b) => a.order - b.order);
+  docsWithRaw.sort((a, b) => a.order - b.order);
 
   const rootPkg = JSON.parse(await fs.readFile(path.resolve(DOCS_DIR, '..', 'package.json'), 'utf8'));
-  const version = rootPkg.version || '0.3.29';
+  const version = rootPkg.version || '0.3.31';
 
   await fs.mkdir(path.dirname(OUT_TS), { recursive: true });
   await fs.writeFile(
@@ -232,9 +237,63 @@ async function main() {
     'utf8',
   );
 
-  const routes = ['/', '/docs', '/playground', '/sandbox', ...docs.map((d) => `/docs/${d.slug}`)];
+  const routes = ['/', '/docs', '/sandbox', ...docs.map((d) => `/docs/${d.slug}`)];
   await fs.writeFile(OUT_ROUTES, `${routes.join('\n')}\n`, 'utf8');
-  console.log(`[docs] Compiled ${docs.length} markdown pages -> src/app/data/docs.generated.ts (${routes.length} routes)`);
+
+  // Generate SEO sitemap.xml, robots.txt, and AI-ready llms.txt + llms-full.txt in docs/public/
+  const publicDir = path.join(DOCS_DIR, 'public');
+  const siteOrigin = 'https://ngrs.dev';
+  const today = new Date().toISOString().slice(0, 10);
+
+  const canonicalPaths = ['/', '/sandbox', ...docs.map((d) => `/docs/${d.slug}`)];
+  const sitemapXml =
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    canonicalPaths
+      .map(
+        (p) =>
+          `  <url><loc>${siteOrigin}${p}</loc><lastmod>${today}</lastmod><priority>${
+            p === '/' ? '1.0' : p === '/sandbox' ? '0.9' : '0.8'
+          }</priority></url>`,
+      )
+      .join('\n') +
+    `\n</urlset>\n`;
+  await fs.writeFile(path.join(publicDir, 'sitemap.xml'), sitemapXml, 'utf8');
+
+  const robotsTxt = `User-agent: *\nAllow: /\n\nSitemap: ${siteOrigin}/sitemap.xml\n`;
+  await fs.writeFile(path.join(publicDir, 'robots.txt'), robotsTxt, 'utf8');
+
+  const llmsIndex = [
+    `# ngrs (v${version})`,
+    ``,
+    `> End-to-end 100% Rust Angular Ivy compiler, Babel-free Partial-Ivy linker, Language Server (ngrs lsp), linter, formatter, Vite 8 (Rolldown) & Bun bundler, Nx monorepo plugin, Native Federation, and browser WASM IDE.`,
+    ``,
+    `- Quick install: \`npm i -D @ngrs/build @ngrs/compiler && npx ngrs init\``,
+    `- Scaffold new project: \`npm create ngrs@latest my-app\``,
+    `- Interactive browser WASM IDE: ${siteOrigin}/sandbox`,
+    `- Full concatenated LLM reference: ${siteOrigin}/llms-full.txt`,
+    ``,
+    `## Documentation`,
+    ...docs.map((d) => `- [${d.title}](${siteOrigin}/docs/${d.slug}): ${d.description}`),
+    ``,
+  ].join('\n');
+  await fs.writeFile(path.join(publicDir, 'llms.txt'), llmsIndex, 'utf8');
+
+  const llmsFull = [
+    `# ngrs v${version} — Complete Technical Reference`,
+    ``,
+    `Repository: https://github.com/truonglv95/ngrs`,
+    `Website: ${siteOrigin}`,
+    ``,
+    ...docsWithRaw.map(
+      (d) => `---\nSource: ${siteOrigin}/docs/${d.slug}\nSection: ${d.section}\n\n${d.rawBody}\n`,
+    ),
+  ].join('\n');
+  await fs.writeFile(path.join(publicDir, 'llms-full.txt'), llmsFull, 'utf8');
+
+  console.log(
+    `[docs] Compiled ${docs.length} markdown pages -> src/app/data/docs.generated.ts (${routes.length} routes, sitemap.xml, llms.txt)`,
+  );
 }
 
 main().catch((err) => {

@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a compiler, linker, builder, LSP, or browser sandbox issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! A reproduction link from **[ngrs.dev/sandbox](https://ngrs.dev/sandbox)** helps us fix bugs 10x faster.
+  - type: input
+    id: sandbox_url
+    attributes:
+      label: Sandbox Reproduction URL (Recommended)
+      description: Reproduce on https://ngrs.dev/sandbox, click "Save R2" or "Share", and paste the link here (or link a minimal GitHub repo).
+      placeholder: "https://ngrs.dev/sandbox?id=..."
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `npx ngrs --version`, Angular version, Node/Bun version, and OS.
+      placeholder: "ngrs 0.3.31, Angular 21.2.x, Node 22.14, macOS arm64"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - "@ngrs/compiler (AOT / Template / TCB / SCSS)"
+        - "Partial-Ivy Linker (node_modules / @angular/material)"
+        - "@ngrs/build (application / dev-server / SSR / SSG / unit-test)"
+        - "@ngrs/vite or @ngrs/bun"
+        - "@ngrs/language-server (VS Code / Zed / Neovim)"
+        - "@ngrs/nx or @ngrs/module-federation"
+        - "ngrs.dev/sandbox (Browser WASM IDE)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened vs. Expected behavior
+      description: Include terminal logs, diagnostics, or stack traces.
+    validations:
+      required: true

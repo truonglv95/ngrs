@@ -1,6 +1,6 @@
-import { Component, PLATFORM_ID, computed, inject } from '@angular/core';
+import { Component, PLATFORM_ID, computed, effect, inject } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
-import { DomSanitizer } from '@angular/platform-browser';
+import { DomSanitizer, Meta, Title } from '@angular/platform-browser';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { map } from 'rxjs';
@@ -167,6 +167,21 @@ export class DocsComponent {
   private readonly route = inject(ActivatedRoute);
   private readonly platformId = inject(PLATFORM_ID);
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly titleSvc = inject(Title);
+  private readonly metaSvc = inject(Meta);
+
+  constructor() {
+    effect(() => {
+      const page = this.activePage();
+      const fullTitle = `${page.title} — ngrs Docs`;
+      this.titleSvc.setTitle(fullTitle);
+      if (page.description) {
+        this.metaSvc.updateTag({ name: 'description', content: page.description });
+        this.metaSvc.updateTag({ property: 'og:title', content: fullTitle });
+        this.metaSvc.updateTag({ property: 'og:description', content: page.description });
+      }
+    });
+  }
 
   private readonly slug = toSignal(
     this.route.paramMap.pipe(map((p) => p.get('slug') || DOC_PAGES[0].slug)),

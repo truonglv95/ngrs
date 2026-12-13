@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://ngrs.dev/</loc><lastmod>2026-12-13</lastmod><priority>1.0</priority></url>
+  <url><loc>https://ngrs.dev/sandbox</loc><lastmod>2026-12-13</lastmod><priority>0.9</priority></url>
+  <url><loc>https://ngrs.dev/docs/getting-started</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/migration-guide</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/architecture</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/cli-and-builders</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/vite-and-bun</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/nx-and-federation</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/editor-extensions</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/browser-sandbox-wasm</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/benchmarks</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/deploy-cloudflare</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+</urlset>

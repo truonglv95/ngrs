@@ -1,6 +1,5 @@
 /
 /docs
-/playground
 /sandbox
 /docs/getting-started
 /docs/migration-guide

@@ -12,11 +12,7 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./pages/docs.component').then((m) => m.DocsComponent),
   },
-  {
-    path: 'playground',
-    loadComponent: () =>
-      import('./pages/playground.component').then((m) => m.PlaygroundComponent),
-  },
+  { path: 'playground', redirectTo: 'sandbox', pathMatch: 'full' },
   {
     path: 'sandbox',
     loadComponent: () =>

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest an enhancement for the ngrs compiler, CLI, LSP, or browser sandbox
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation / Use Case
+      description: What workflow or Angular ecosystem feature would this unlock or speed up?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI flag, builder option, LSP action, or Sandbox UX you have in mind.
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Live Browser Sandbox (Create Reproduction)
+    url: https://ngrs.dev/sandbox
+    about: Test Angular 21 + ngrs_wasm directly in your browser and save a shareable R2 link
+  - name: Documentation
+    url: https://ngrs.dev/docs/getting-started
+    about: Read guides for @ngrs/build, migration, Vite 8, Bun, Nx, and LSP

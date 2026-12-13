@@ -133,6 +133,7 @@ async function main() {
     'packages/bun',
     'packages/vite',
     'packages/build',
+    'packages/create-ngrs',
     'packages/nx',
     'packages/module-federation',
   ]) {
