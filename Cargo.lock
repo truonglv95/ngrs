@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "mimalloc-safe",
  "ngrs_compiler",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_compiler"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "indexmap",
  "insta",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_napi"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "codemap",
  "flate2",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_ngtsc"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "indexmap",
  "insta",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "ngrs_wasm"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",

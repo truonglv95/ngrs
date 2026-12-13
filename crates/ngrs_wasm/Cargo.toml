@@ -1,6 +1,6 @@
 [package]
 name = "ngrs_wasm"
-version = "0.3.31"
+version = "0.3.32"
 description = "WebAssembly browser bindings for ngrs Angular compiler, SCSS pipeline, and template formatter"
 authors.workspace = true
 homepage.workspace = true

@@ -1,6 +1,6 @@
 {
   "name": "create-ngrs",
-  "version": "0.3.31",
+  "version": "0.3.32",
   "description": "Zero-dependency project initializer for ngrs (npm create ngrs@latest / bun create ngrs)",
   "type": "module",
   "license": "MIT",
