@@ -94,6 +94,58 @@ export function syncSandboxMonacoExtraLibs(
         libs.push({ content, filePath: `file://${p}` });
       }
     }
+    if (!('/node_modules/@angular/core/testing/index.d.ts' in nm)) {
+      resolvedPaths['@angular/core/testing'] = ['node_modules/@angular/core/testing/index.d.ts'];
+      libs.push({
+        filePath: 'file:///node_modules/@angular/core/testing/index.d.ts',
+        content: `
+export interface ComponentFixture<T> {
+  componentInstance: T;
+  nativeElement: HTMLElement;
+  debugElement: { nativeElement: HTMLElement; componentInstance: T };
+  detectChanges(): void;
+  destroy(): void;
+}
+export declare const TestBed: {
+  configureTestingModule(moduleDef: { imports?: any[]; providers?: any[]; declarations?: any[] }): typeof TestBed;
+  compileComponents(): Promise<void>;
+  createComponent<T>(component: new (...args: any[]) => T): ComponentFixture<T>;
+  inject<T>(token: any, notFoundValue?: T): T;
+  resetTestingModule(): typeof TestBed;
+};
+export declare function fakeAsync(fn: (...args: any[]) => any): (...args: any[]) => any;
+export declare function tick(millis?: number): void;
+export declare function flush(): number;
+export declare function waitForAsync(fn: (...args: any[]) => any): (...args: any[]) => any;
+`,
+      });
+    }
+    libs.push({
+      filePath: 'file:///node_modules/@ngrs/test-globals.d.ts',
+      content: `
+interface NgrsMatchers {
+  toBe(expected: any): void;
+  toEqual(expected: any): void;
+  toContain(expected: any): void;
+  toBeTruthy(): void;
+  toBeFalsy(): void;
+  toBeDefined(): void;
+  toBeUndefined(): void;
+  toBeNull(): void;
+  toBeGreaterThan(n: number): void;
+  toBeLessThan(n: number): void;
+  toMatch(expected: string | RegExp): void;
+  toThrow(): void;
+  not: Omit<NgrsMatchers, 'not'>;
+}
+declare function describe(name: string, fn: () => void): void;
+declare function it(name: string, fn: () => void | Promise<void>): void;
+declare function test(name: string, fn: () => void | Promise<void>): void;
+declare function beforeEach(fn: () => void | Promise<void>): void;
+declare function afterEach(fn: () => void | Promise<void>): void;
+declare function expect(actual: any): NgrsMatchers;
+`,
+    });
     tsDefaults.setExtraLibs(libs);
   } catch {}
 }

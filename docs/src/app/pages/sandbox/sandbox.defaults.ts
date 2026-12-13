@@ -17,6 +17,7 @@ export const DEFAULT_ANGULAR_SANDBOX_FILES: Record<string, string> = {
           ng: 'ngrs',
           start: 'ngrs serve',
           build: 'ngrs build',
+          test: 'ngrs test',
         },
         private: true,
         dependencies: {
@@ -188,6 +189,30 @@ export class AppComponent {
     <p style="color:#22c55e;font-weight:600">Great! Signals &amp; &#64;if control flow are live.</p>
   }
 </main>
+`,
+  '/src/app/app.component.spec.ts': `import { TestBed } from '@angular/core/testing';
+import { AppComponent } from './app.component';
+
+describe('AppComponent', () => {
+  it('renders initial count signal and increments on click', async () => {
+    await TestBed.configureTestingModule({ imports: [AppComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(AppComponent);
+    expect(fixture.componentInstance.count()).toBe(1);
+
+    fixture.componentInstance.inc();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.count()).toBe(2);
+    expect(fixture.nativeElement.textContent).toContain('Count: 2');
+  });
+
+  it('resets count signal back to 0', async () => {
+    await TestBed.configureTestingModule({ imports: [AppComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(AppComponent);
+    fixture.componentInstance.inc();
+    fixture.componentInstance.reset();
+    expect(fixture.componentInstance.count()).toBe(0);
+  });
+});
 `,
 };
 

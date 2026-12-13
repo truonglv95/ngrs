@@ -8,6 +8,7 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
   standalone: true,
   imports: [RouterOutlet, RouterLink, RouterLinkActive],
   template: `
+    @if (!embedMode()) {
     <header class="topbar">
       <div class="container topbar-inner">
         <a routerLink="/" class="brand">
@@ -53,15 +54,18 @@ import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
         </nav>
       </div>
     </header>
+    }
 
     <router-outlet />
 
+    @if (!embedMode()) {
     <footer class="site-footer">
       <div class="container footer-inner">
         <span>Built &amp; Prerendered with <strong>&#64;ngrs/build</strong> · Deployed on Cloudflare Pages</span>
         <span>v{{ version }} · MIT License · <a href="/llms.txt" target="_blank" rel="noopener">llms.txt</a></span>
       </div>
     </footer>
+    }
 
     @if (searchOpen()) {
       <div class="modal-backdrop" (click)="closeSearch()">
@@ -281,6 +285,7 @@ export class AppComponent {
 
   readonly version = NGRS_VERSION;
   readonly theme = signal<'dark' | 'light'>('dark');
+  readonly embedMode = signal(false);
 
   constructor() {
     if (isPlatformBrowser(this.platformId)) {
@@ -288,6 +293,8 @@ export class AppComponent {
       if (cur === 'light' || cur === 'dark') {
         this.theme.set(cur);
       }
+      const params = new URLSearchParams(window.location.search);
+      this.embedMode.set(params.get('embed') === '1' || params.get('embed') === 'true');
     }
   }
   readonly searchOpen = signal(false);

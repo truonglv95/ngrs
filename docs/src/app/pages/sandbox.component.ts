@@ -37,12 +37,13 @@ import {
   registerSandboxHtmlLanguageProviders,
   syncSandboxMonacoExtraLibs,
 } from './sandbox/sandbox-monaco.util';
+import { runSandboxUnitTests } from './sandbox/sandbox-test.util';
 
 @Component({
   selector: 'app-sandbox',
   standalone: true,
   template: `
-    <div class="ide-shell" [class.resizing]="resizingPane() !== null">
+    <div class="ide-shell" [class.resizing]="resizingPane() !== null" [class.embed]="embedMode()">
       <header class="ide-toolbar">
         <div class="ide-title">
           <span class="status-badge" [class.ready]="bootReady()">{{ statusText() }}</span>
@@ -122,6 +123,14 @@ import {
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             {{ copiedShare() ? 'Copied URL!' : 'Share' }}
           </button>
+          <button type="button" class="btn-ghost" title="Embed sandbox in an iframe" (click)="openEmbedModal()">
+            &lt;/&gt; Embed
+          </button>
+          @if (embedMode()) {
+            <a class="btn-run pub-open-btn" [href]="fullSandboxUrl()" target="_blank" rel="noopener">
+              Open in ngrs.dev ↗
+            </a>
+          }
         </div>
       </header>
 
@@ -422,6 +431,16 @@ import {
               PROBLEMS
               <span class="prob-pill" [class.err]="diagCount() > 0">{{ diagCount() }}</span>
             </button>
+            <button
+              type="button"
+              class="drawer-tab"
+              [class.active]="bottomTab() === 'console'"
+              [class.has-err]="runtimeErrCount() > 0"
+              (click)="selectBottomTab('console')"
+            >
+              CONSOLE
+              <span class="prob-pill" [class.err]="runtimeErrCount() > 0">{{ runtimeLogs().length }}</span>
+            </button>
             <span class="term-sub">{{ serverRunning() ? 'ngrs serve (watching)' : 'zsh · dockrs + ngrs' }}</span>
           </div>
           <div class="terminal-actions" (click)="$event.stopPropagation()">
@@ -438,6 +457,8 @@ import {
                 Errors ({{ termErrCount() }})
               </button>
               <button type="button" class="btn-mini" (click)="termLogs.set([])">Clear</button>
+            } @else if (bottomTab() === 'console') {
+              <button type="button" class="btn-mini" (click)="runtimeLogs.set([])">Clear</button>
             }
           </div>
         </div>
@@ -458,6 +479,16 @@ import {
                     }
                     <span class="prob-loc">{{ d.file || activePath() }}:{{ d.line || 1 }}:{{ d.col || 1 }}</span>
                   </button>
+                }
+              }
+            </div>
+          } @else if (bottomTab() === 'console') {
+            <div class="terminal-body">
+              @if (runtimeLogs().length === 0) {
+                <div class="term-empty">Runtime <code>console.log / warn / error</code> &amp; uncaught exceptions from the live Preview iframe appear here.</div>
+              } @else {
+                @for (r of runtimeLogs(); track $index) {
+                  <div class="console-line" [attr.data-level]="r.level">{{ r.text }}</div>
                 }
               }
             </div>
@@ -560,8 +591,36 @@ import {
           </div>
         </div>
       }
+      @if (embedModalOpen()) {
+        <div class="pub-modal-backdrop" (click)="embedModalOpen.set(false)">
+          <div class="pub-modal" (click)="$event.stopPropagation()">
+            <div class="pub-modal-head">
+              <div class="pub-modal-title">
+                <span class="pub-dot"></span>
+                <strong>Embed Live ngrs Sandbox</strong>
+              </div>
+              <button type="button" class="icon-btn" title="Close" (click)="embedModalOpen.set(false)">×</button>
+            </div>
+            <p class="pub-modal-desc">
+              Save to R2 first for a short permanent ID, then embed this iframe into any blog post, tutorial, or internal documentation.
+            </p>
+            <div class="pub-url-bar">
+              <input
+                type="text"
+                readonly
+                [value]="embedIframeCode()"
+                (click)="$any($event.target).select()"
+              />
+              <button type="button" class="btn-ghost" (click)="copyEmbedSnippet()">
+                {{ copiedEmbed() ? 'Copied!' : 'Copy Embed Code' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      }
     </div>
 
+    @if (!embedMode()) {
     <section class="sb-docs" aria-label="Sandbox guide and architecture">
       <div class="sb-docs-head">
         <div>
@@ -617,6 +676,7 @@ import {
           <ul>
             <li><code>npm run start</code> / <code>ngrs serve</code> — Build &amp; start live preview on port 3000</li>
             <li><code>ngrs build</code> — Compile workspace into <code>/dist</code> and print chunk sizes</li>
+            <li><code>ngrs test</code> / <code>npm test</code> — Run Pure-AOT <code>*.spec.ts</code> unit tests in-browser</li>
             <li><code>ng g c features/hero</code> — Generate standalone component, service, pipe, directive, or guard</li>
             <li><code>npm install &lt;pkg&gt;</code> / <code>npm uninstall &lt;pkg&gt;</code> — Manage real npm packages</li>
             <li><code>ng add @angular/material</code> — Install Angular Material, CDK &amp; prebuilt theme</li>
@@ -635,6 +695,7 @@ import {
         </div>
       </div>
     </section>
+    }
   `,
   styles: `
     :host {
@@ -676,6 +737,7 @@ import {
       display: flex; flex-direction: column;
       height: calc(100vh - 64px); min-height: 620px; padding: 10px 14px; gap: 10px;
     }
+    .ide-shell.embed { height: 100vh; min-height: 360px; padding: 6px; gap: 6px; }
     .ide-shell.resizing { user-select: none; }
     .ide-shell.resizing iframe { pointer-events: none; }
 
@@ -1060,7 +1122,14 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   readonly selectedPreset = signal<SandboxPreset['id']>('minimal');
   readonly diagCount = signal(0);
   readonly activeDiagnostics = signal<WorkspaceCompilerDiagnostic[]>([]);
-  readonly bottomTab = signal<'terminal' | 'problems'>('terminal');
+  readonly bottomTab = signal<'terminal' | 'problems' | 'console'>('terminal');
+  readonly runtimeLogs = signal<SandboxTermEntry[]>([]);
+  readonly runtimeErrCount = computed(() =>
+    this.runtimeLogs().filter((l) => l.level === 'error').length,
+  );
+  readonly embedMode = signal(false);
+  readonly embedModalOpen = signal(false);
+  readonly copiedEmbed = signal(false);
   readonly quickOpenVisible = signal(false);
   readonly quickOpenQuery = signal('');
   readonly quickOpenIndex = signal(0);
@@ -1187,6 +1256,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
   private prevGlobalCss = '';
   private hmrSeq = 0;
   private diagTimer: any = null;
+  private runtimeMsgHandler: ((ev: MessageEvent) => void) | null = null;
 
   @HostListener('window:keydown', ['$event'])
   onWindowKeydown(ev: KeyboardEvent) {
@@ -1218,6 +1288,19 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
         'Compile, link, and serve Angular 21 + Angular Material apps 100% in your browser via ngrs_wasm and Dockrs Micro-Kernel.',
     });
     if (!isPlatformBrowser(this.platformId)) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('embed') === '1' || params.get('embed') === 'true') {
+      this.embedMode.set(true);
+      this.terminalOpen.set(false);
+    }
+    this.runtimeMsgHandler = (ev: MessageEvent) => {
+      const d = ev.data;
+      if (!d || typeof d !== 'object' || d.source !== 'ngrs-runtime-console') return;
+      const lvl: SandboxTermEntry['level'] =
+        d.level === 'error' ? 'error' : d.level === 'warn' ? 'warn' : d.level === 'info' ? 'info' : 'log';
+      this.runtimeLogs.update((prev) => [...prev.slice(-200), { level: lvl, text: String(d.text ?? '') }]);
+    };
+    window.addEventListener('message', this.runtimeMsgHandler);
     await this.restoreFromUrlOrStorage();
 
     // Load ngrs_wasm for `ngrs build` / `ngrs serve` inside the container
@@ -1538,18 +1621,29 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     }, delayMs);
   }
 
+  private appSourceFiles(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this.files())) {
+      if (!/\.(?:spec|test)\.(?:ts|mts)$/i.test(k)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
   private runDiagnosticsProjection(precomputedCompilerDiags?: WorkspaceCompilerDiagnostic[]) {
     if (!this.wasmMod || !this.monacoApi) return;
     try {
+      const appFiles = this.appSourceFiles();
       let compilerDiags = precomputedCompilerDiags;
       if (!compilerDiags) {
         const raw = this.wasmMod.compile_workspace(
-          JSON.stringify({ hmr: false, files: this.files() }),
+          JSON.stringify({ hmr: false, files: appFiles }),
         );
         const parsed = JSON.parse(raw);
         compilerDiags = parsed?.diagnostics ?? [];
       }
-      const templateDiags = collectTemplateSemanticDiagnostics(this.files(), this.wasmMod);
+      const templateDiags = collectTemplateSemanticDiagnostics(appFiles, this.wasmMod);
       const merged = [...(compilerDiags ?? []), ...templateDiags];
       this.activeDiagnostics.set(merged);
       const count = projectDiagnosticsToMonaco(
@@ -1563,9 +1657,36 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     } catch {}
   }
 
-  selectBottomTab(tab: 'terminal' | 'problems') {
+  selectBottomTab(tab: 'terminal' | 'problems' | 'console') {
     this.bottomTab.set(tab);
     if (!this.terminalOpen()) this.terminalOpen.set(true);
+  }
+
+  fullSandboxUrl(): string {
+    if (!isPlatformBrowser(this.platformId)) return 'https://ngrs.dev/sandbox';
+    const u = new URL(window.location.href);
+    u.searchParams.delete('embed');
+    return u.toString();
+  }
+
+  embedIframeCode(): string {
+    if (!isPlatformBrowser(this.platformId)) return '';
+    const base = `${window.location.origin}${window.location.pathname}`;
+    const src = this.cloudId()
+      ? `${base}?id=${encodeURIComponent(this.cloudId()!)}&embed=1`
+      : `${base}?embed=1${window.location.hash || ''}`;
+    return `<iframe src="${src}" style="width:100%;height:560px;border:0;border-radius:12px;overflow:hidden" allow="cross-origin-isolated; clipboard-write" loading="lazy"></iframe>`;
+  }
+
+  openEmbedModal() {
+    this.embedModalOpen.set(true);
+  }
+
+  copyEmbedSnippet() {
+    if (!isPlatformBrowser(this.platformId)) return;
+    navigator.clipboard?.writeText(this.embedIframeCode()).catch(() => {});
+    this.copiedEmbed.set(true);
+    setTimeout(() => this.copiedEmbed.set(false), 1800);
   }
 
   openProblemsPanel() {
@@ -2132,7 +2253,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     if (!this.wasmMod || !this.container) return;
     const t0 = performance.now();
     const raw = this.wasmMod.compile_workspace(
-      JSON.stringify({ hmr: true, files: this.files() }),
+      JSON.stringify({ hmr: true, files: this.appSourceFiles() }),
     );
     const parsed = JSON.parse(raw);
     const diags: WorkspaceCompilerDiagnostic[] = parsed.diagnostics ?? [];
@@ -2233,7 +2354,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     if (this.hydratePromise) await this.hydratePromise.catch(() => {});
     await this.container.mount(toDockrsTree(this.files()));
     const raw = this.wasmMod.compile_workspace(
-      JSON.stringify({ hmr: true, files: this.files() }),
+      JSON.stringify({ hmr: true, files: this.appSourceFiles() }),
     );
     const parsed = JSON.parse(raw);
     const diags: WorkspaceCompilerDiagnostic[] = parsed.diagnostics ?? [];
@@ -2356,6 +2477,40 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
       globalThis.__ngrsGetHmrUrl = function (id) {
         return hmrBlobs[id] || hmrBlobs['/' + id] || '';
       };
+
+      (function () {
+        var fmt = function (args) {
+          var parts = [];
+          for (var i = 0; i < args.length; i++) {
+            var a = args[i];
+            if (a instanceof Error) parts.push(a.stack || a.message || String(a));
+            else if (typeof a === 'object' && a !== null) {
+              try { parts.push(JSON.stringify(a)); } catch (e) { parts.push(String(a)); }
+            } else parts.push(String(a));
+          }
+          return parts.join(' ');
+        };
+        ['log', 'info', 'warn', 'error'].forEach(function (lvl) {
+          var orig = console[lvl];
+          console[lvl] = function () {
+            try { parent.postMessage({ source: 'ngrs-runtime-console', level: lvl, text: fmt(arguments) }, '*'); } catch (e) {}
+            if (orig) return orig.apply(console, arguments);
+          };
+        });
+        window.addEventListener('error', function (ev) {
+          try {
+            var msg = ev.error && ev.error.stack ? ev.error.stack : (ev.message || 'Runtime Error');
+            parent.postMessage({ source: 'ngrs-runtime-console', level: 'error', text: msg }, '*');
+          } catch (e) {}
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          try {
+            var r = ev.reason;
+            var msg = 'Unhandled Promise Rejection: ' + (r && r.stack ? r.stack : String(r));
+            parent.postMessage({ source: 'ngrs-runtime-console', level: 'error', text: msg }, '*');
+          } catch (e) {}
+        });
+      })();
 
       window.addEventListener('message', function (ev) {
         var d = ev.data;
@@ -2522,6 +2677,10 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     }
     if (raw === 'ngrs build' || raw === 'npm run build') {
       await this.runNgrsBuildIntoDist();
+      return;
+    }
+    if (raw === 'ngrs test' || raw === 'npm test' || raw === 'npm run test' || raw === 'ng test') {
+      await this.executeUnitTests();
       return;
     }
     const parts = raw.split(/\s+/).filter(Boolean);
@@ -2953,13 +3112,100 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
     }
   }
 
+  private async loadBaseVendorMap(): Promise<{
+    vendorMap: Record<string, string>;
+    vendorJson: Record<string, string>;
+  }> {
+    const vendorMap: Record<string, string> = {
+      '@angular/core': 'core.mjs',
+      '@angular/common': 'common.mjs',
+      '@angular/common/http': 'common-http.mjs',
+      '@angular/router': 'router.mjs',
+      '@angular/forms': 'forms.mjs',
+      '@angular/platform-browser': 'platform-browser.mjs',
+      rxjs: 'rxjs.mjs',
+      'rxjs/operators': 'rxjs-operators.mjs',
+      tslib: 'tslib.mjs',
+    };
+    const vendorJson: Record<string, string> = {};
+    await Promise.all(
+      Object.entries(vendorMap).map(async ([spec, fileName]) => {
+        let code = this.vendorCache.get(fileName);
+        if (code === undefined) {
+          const resp = await fetch(`/vendor/angular/${fileName}`);
+          code = resp.ok ? await resp.text() : '';
+          if (code && spec === '@angular/core') {
+            if (!code.includes(' as Service')) {
+              code = code.replace(/([A-Za-z0-9_$]+) as Injectable\b/, '$1 as Injectable,$1 as Service');
+            }
+            if (!code.includes('ɵɵdefineService')) {
+              code +=
+                '\nexport function ɵɵdefineService(e){return{token:e.token,providedIn:e.autoProvided===!1?null:e.providedIn||"root",factory:e.factory,value:void 0};}\n';
+            }
+          }
+          if (code) this.vendorCache.set(fileName, code);
+        }
+        if (code) vendorJson[spec] = code;
+      }),
+    );
+    return { vendorMap, vendorJson };
+  }
+
+  private async executeUnitTests() {
+    if (!this.wasmMod) {
+      this.appendLog('error', 'ngrs_wasm is not ready yet.');
+      return;
+    }
+    this.appendLog('info', '❯ Running Pure-AOT unit tests via ngrs_wasm...');
+    if (this.hydratePromise) await this.hydratePromise.catch(() => {});
+    const { vendorMap, vendorJson } = await this.loadBaseVendorMap();
+    const res = await runSandboxUnitTests({
+      files: this.files(),
+      wasmMod: this.wasmMod,
+      loadVendorModules: async () => vendorJson,
+      collectExternalModules: (emitted) =>
+        this.collectLinkedExternalModules({ ...vendorMap, '@angular/core/testing': 'shim' }, emitted),
+    });
+    if (res.compileErrors.length > 0) {
+      for (const e of res.compileErrors) this.appendLog('error', e);
+      return;
+    }
+    let passedCases = 0;
+    let failedCases = 0;
+    for (const fileRes of res.results) {
+      if (fileRes.fileError) {
+        failedCases += 1;
+        this.appendLog('error', ` FAIL  ${fileRes.specFile}\n   ${fileRes.fileError}`);
+        continue;
+      }
+      const fileFailed = fileRes.cases.some((c) => !c.passed);
+      this.appendLog(
+        fileFailed ? 'error' : 'ok',
+        ` ${fileFailed ? 'FAIL' : 'PASS'}  ${fileRes.specFile.replace(/^\/+/, '')} (${fileRes.cases.length} test${fileRes.cases.length === 1 ? '' : 's'})`,
+      );
+      for (const c of fileRes.cases) {
+        if (c.passed) {
+          passedCases += 1;
+          this.appendLog('log', `   ✔ ${c.suite} > ${c.name} (${c.durationMs}ms)`);
+        } else {
+          failedCases += 1;
+          this.appendLog('error', `   ✘ ${c.suite} > ${c.name}\n     ${c.error || 'Assertion failed'}`);
+        }
+      }
+    }
+    this.appendLog(
+      failedCases === 0 ? 'ok' : 'error',
+      `\n Test Files  ${res.results.length} total\n      Tests  ${passedCases} passed${failedCases > 0 ? ', ' + failedCases + ' failed' : ''} [${res.durationMs} ms]`,
+    );
+  }
+
   async publishToPreview() {
     if (!isPlatformBrowser(this.platformId) || this.publishingPreview() || !this.wasmMod) return;
     this.publishingPreview.set(true);
     this.cloudStatus.set('');
     try {
       if (this.hydratePromise) await this.hydratePromise.catch(() => {});
-      const raw = this.wasmMod.compile_workspace(JSON.stringify({ hmr: false, files: this.files() }));
+      const raw = this.wasmMod.compile_workspace(JSON.stringify({ hmr: false, files: this.appSourceFiles() }));
       const parsed = JSON.parse(raw);
       const diags: Array<{ category: string; message: string }> = parsed.diagnostics ?? [];
       if (diags.some((d) => d.category !== 'warning')) {
@@ -3066,6 +3312,7 @@ export class SandboxComponent implements OnInit, AfterViewInit, AfterViewChecked
 
   ngOnDestroy() {
     if (this.diagTimer) clearTimeout(this.diagTimer);
+    if (this.runtimeMsgHandler) window.removeEventListener('message', this.runtimeMsgHandler);
     this.themeObserver?.disconnect();
     for (const m of this.monacoModels.values()) m?.dispose?.();
     this.monacoModels.clear();

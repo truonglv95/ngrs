@@ -1,4 +1,4 @@
-import { Component, PLATFORM_ID, computed, effect, inject } from '@angular/core';
+import { Component, PLATFORM_ID, computed, effect, inject, signal } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
 import { DomSanitizer, Meta, Title } from '@angular/platform-browser';
 import { ActivatedRoute, RouterLink } from '@angular/router';
@@ -35,7 +35,22 @@ interface SidebarGroup {
       </aside>
 
       <main class="content">
-        <div class="breadcrumb">{{ activePage().section }} / {{ activePage().title }}</div>
+        <div class="doc-head-bar">
+          <div class="breadcrumb">{{ activePage().section }} / {{ activePage().title }}</div>
+          <div class="doc-meta-actions">
+            <button type="button" class="doc-act-btn" (click)="copyPageMarkdown()">
+              {{ copiedMd() ? 'Copied Markdown!' : 'Copy Markdown for AI' }}
+            </button>
+            <a
+              class="doc-act-btn"
+              [href]="'https://github.com/truonglv95/ngrs/edit/main/docs/content/' + activePage().slug + '.md'"
+              target="_blank"
+              rel="noopener"
+            >
+              Edit on GitHub ↗
+            </a>
+          </div>
+        </div>
         <article class="prose" [innerHTML]="safeHtml()" (click)="onArticleClick($event)"></article>
 
         <nav class="pager" aria-label="Pagination">
@@ -106,11 +121,37 @@ interface SidebarGroup {
       background: var(--accent-soft);
       font-weight: 600;
     }
+    .doc-head-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
     .breadcrumb {
       font-size: 0.82rem;
       color: var(--accent);
       font-weight: 600;
-      margin-bottom: 10px;
+    }
+    .doc-meta-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .doc-act-btn {
+      font-size: 0.77rem;
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-soft);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .doc-act-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
     }
     .pager {
       margin-top: 44px;
@@ -215,6 +256,17 @@ export class DocsComponent {
     const idx = DOC_PAGES.findIndex((p) => p.slug === this.activePage().slug);
     return idx >= 0 && idx < DOC_PAGES.length - 1 ? DOC_PAGES[idx + 1] : null;
   });
+
+  readonly copiedMd = signal(false);
+
+  copyPageMarkdown() {
+    if (!isPlatformBrowser(this.platformId)) return;
+    const page = this.activePage();
+    const md = `# ${page.title}\n\nSource: https://ngrs.dev/docs/${page.slug}\n\n${page.rawMarkdown || page.plainText}`;
+    navigator.clipboard?.writeText(md).catch(() => {});
+    this.copiedMd.set(true);
+    setTimeout(() => this.copiedMd.set(false), 1800);
+  }
 
   onArticleClick(event: Event) {
     if (!isPlatformBrowser(this.platformId)) return;

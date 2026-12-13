@@ -18,5 +18,9 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./pages/sandbox.component').then((m) => m.SandboxComponent),
   },
-  { path: '**', redirectTo: '' },
+  {
+    path: '**',
+    loadComponent: () =>
+      import('./pages/not-found.component').then((m) => m.NotFoundComponent),
+  },
 ];

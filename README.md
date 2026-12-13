@@ -1,6 +1,12 @@
-# `ngrs` — 100% Rust Angular Compiler, Linker, LSP, Linter, Vite 8 / Bun Tooling, Nx Plugin & Native Federation
+# `ngrs` — 100% Rust Angular Compiler, Linker, LSP, Linter, Vite 8 / Bun Tooling, Nx Plugin & Browser WASM IDE
 
-`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), 1:1 Rust **Angular Language Server** (`@ngrs/language-server` + VS Code extension), native **Angular Linter & Codemod Migrator** (`@ngrs/lint`), CLI (`ngrs` / `ngc` / `ng-xi18n`), Node.js & Bun N-API toolchain (`@ngrs/compiler`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), native **Bun** bundler/test/SSR plugin (`@ngrs/bun`), 1:1 Angular CLI compatible build system (`@ngrs/build`), first-class **Nx Monorepo** plugin (`@ngrs/nx`), and zero-Webpack **Native Federation** Micro Frontends (`@ngrs/module-federation`), powered in-process by **`tsrs`** (TypeScript 7 in Rust), **`grass_compiler`** (pure-Rust Sass), and **Vite 8 Rolldown** / **Bun**.
+[![CI](https://github.com/truonglv95/ngrs/actions/workflows/ci.yml/badge.svg)](https://github.com/truonglv95/ngrs/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/@ngrs/build.svg?label=%40ngrs%2Fbuild)](https://www.npmjs.com/package/@ngrs/build)
+[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
+[![Docs](https://img.shields.io/badge/Docs-ngrs.dev-ff7a18)](https://ngrs.dev)
+[![Live Sandbox](https://img.shields.io/badge/WASM%20Sandbox-ngrs.dev%2Fsandbox-22c55e)](https://ngrs.dev/sandbox)
+
+`ngrs` is an end-to-end **100% Rust** Angular Ivy compiler (`@angular/compiler` + `@angular/compiler-cli`), native Ivy Linker (zero `@babel/core`), 1:1 Rust **Angular Language Server** (`@ngrs/language-server` + VS Code / Zed / Neovim extensions), native **Angular Linter & Codemod Migrator** (`@ngrs/lint`), CLI (`ngrs` / `create-ngrs`), Node.js & Bun N-API toolchain (`@ngrs/compiler`), **Vite 8 + Rolldown** plugin (`@ngrs/vite`), native **Bun** bundler/test/SSR plugin (`@ngrs/bun`), 1:1 Angular CLI compatible build system (`@ngrs/build`), first-class **Nx Monorepo** plugin (`@ngrs/nx`), zero-Webpack **Native Federation** Micro Frontends (`@ngrs/module-federation`), and a **100% Browser-Native WebAssembly Angular IDE** ([`ngrs.dev/sandbox`](https://ngrs.dev/sandbox)), powered in-process by **`tsrs`** (TypeScript 7 in Rust), **`grass_compiler`** (pure-Rust Sass), and **Vite 8 Rolldown** / **Bun**.
 
 ---
 
@@ -61,15 +67,17 @@ See [`benchmarks/README.md`](./benchmarks/README.md) for instructions to reprodu
 ngrs/
 ├── crates/
 │   ├── ngrs_compiler/     # Core Angular template, expression, CSS, i18n, Defer & Ivy R3 codegen
-│   └── ngrs_ngtsc/        # Static TypeScript analysis, scope resolution, parallel TCB type-checking,
-│                          # extended diagnostics, LSP, formatter, linter, codemod migrator, incremental graph, xi18n & linker
+│   ├── ngrs_ngtsc/        # Static TypeScript analysis, scope resolution, parallel TCB type-checking,
+│   │                      # extended diagnostics, LSP, formatter, linter, codemod migrator, incremental graph, xi18n & linker
+│   └── ngrs_wasm/         # wasm32-unknown-unknown compiler, Partial-Ivy linker, npm .tgz unpacker & HTML template LSP
 ├── bins/
-│   └── ngrs/              # Unified 14-command `ngrs` CLI (`build`, `serve`, `test`, `compile`, `watch`, `xi18n`, `link`, `lsp`, `lint`, `fmt`, `migrate`, `cache`, `new`, `generate`)
+│   └── ngrs/              # Unified 15-command `ngrs` CLI (`init`, `build`, `serve`, `test`, `compile`, `watch`, `xi18n`, `link`, `lsp`, `lint`, `fmt`, `migrate`, `cache`, `new`, `generate`)
 ├── napi/                  # `@ngrs/compiler` Node.js & Bun N-API native bindings + cross-project `.d.ts` skeleton & unified disk cache
 ├── npm/                   # Prebuilt `@ngrs/<os>-<cpu>` platform binary packages (darwin/linux/win32)
 ├── editors/
-│   └── vscode/            # Zero-install platform-specific VS Code extension (`ngrs.ngrs-vscode`) powered by bundled Rust LSP
+│   └── vscode/            # Zero-install platform-specific VS Code extension (`ngrs.ngrs-vscode`) + Zed & Neovim configs
 ├── packages/
+│   ├── create-ngrs/       # `npm create ngrs@latest` / `bun create ngrs` zero-dependency project initializer
 │   ├── vite/              # `@ngrs/vite` Vite 8 (Rolldown) compiler, Ivy linker & `@ngrs/vite/testing`
 │   ├── bun/               # `@ngrs/bun` Native `Bun.build`, isolated `bun test --parallel` & `Bun.serve` SSR
 │   ├── build/             # `@ngrs/build` 1:1 `angular.json` builders, `ngrs new`/`generate`/`init`, SSR/Prerender & CLI
@@ -77,6 +85,7 @@ ngrs/
 │   ├── module-federation/ # `@ngrs/module-federation` Fault-tolerant Native Federation (ESM + Import Maps + Node SSR)
 │   ├── language-server/   # `@ngrs/language-server` 1:1 Rust Angular Language Server (`ngrs-lsp`)
 │   └── lint/              # `@ngrs/lint` Zero-ESLint native Rust Angular template/TS linter & `@ngrs/lint:lint` builder
+├── docs/                  # `https://ngrs.dev` Angular 21 SSG documentation site, `/llms.txt` & Browser WASM `/sandbox`
 ├── scripts/
 │   └── upstream-sync.sh   # Upstream `angular/angular` & `angular/angular-cli` sync & diff tool
 └── UPSTREAM.json          # Pinned upstream Angular & Angular CLI commit manifest
@@ -111,8 +120,9 @@ Migrate any existing Angular CLI (`angular.json`) or Nx Monorepo workspace in on
 ng add @ngrs/build
 npx ngrs init --bun --lint
 
-# Create a brand-new Angular 21 workspace or scaffold schematics directly
-npx ngrs new my-app --ssr --style scss --bun
+# Create a brand-new Angular 21+ workspace (`npm create ngrs@latest` or `bun create ngrs`)
+npm create ngrs@latest my-app
+bun create ngrs my-app --ssr
 npx ngrs g component features/orders --on-push
 
 # Nx Monorepos (`nx.json` + `apps/*` + `libs/*`) + Nx generators

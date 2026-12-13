@@ -1,6 +1,30 @@
 # Changelog
 
-All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Angular CLI builders (`@ngrs/build`), Nx plugin (`@ngrs/nx`), and Native Federation micro-frontend package (`@ngrs/module-federation`) are documented in this file.
+All notable changes across the `ngrs` Rust crates (`ngrs_compiler`, `ngrs_ngtsc`, `ngrs_wasm`, `ngrs`), N-API addon (`@ngrs/compiler`), Vite plugin (`@ngrs/vite`), Bun integration (`@ngrs/bun`), Angular CLI builders (`@ngrs/build`, `create-ngrs`), Language Server (`@ngrs/language-server`), Linter (`@ngrs/lint`), Nx plugin (`@ngrs/nx`), Native Federation (`@ngrs/module-federation`), and `https://ngrs.dev` are documented in this file.
+
+## [0.3.31] - 2026-12-13
+
+### Added
+- **Official Documentation Site (`https://ngrs.dev`), Lazy SSG Routing & AI-Ready `/llms.txt`**:
+  - Built and prerendered 10 comprehensive documentation guides with `@ngrs/build:application` SSG (`Getting Started`, `Migration Guide`, `Architecture`, `CLI & Builders`, `Vite 8 & Bun`, `Nx & Native Federation`, `Editor Extensions (LSP)`, `Browser Sandbox & WASM`, `Benchmarks`, `Deploy to Cloudflare`), lazy-loaded routes, dynamic SEO/OpenGraph tags, `sitemap.xml`, `robots.txt`, `Copy Markdown for AI`, `Edit on GitHub`, full-text `⌘K` search with excerpts, and auto-generated `/llms.txt` + `/llms-full.txt`.
+- **Browser-Native Angular 21 + Rust/WASM Container IDE (`https://ngrs.dev/sandbox` & `crates/ngrs_wasm`)**:
+  - Compiled `ngrs_ngtsc`, `ngrs_compiler`, `grass_compiler` (SCSS), and `flate2 + tar` npm tarball unpacker to `wasm32-unknown-unknown` (`ngrs_wasm`), paired with the Dockrs Rust/WASM Micro-Kernel and Service Worker virtual localhost (`/__dockrs_preview__/3000/`).
+  - Full real npm tarball hydration (`npm install`, `npm uninstall`, `ng add @angular/material`) with recursive multi-level dependencies, IndexedDB package caching, and in-browser Partial-Ivy linking (`link_angular_js` with `linker_jit_mode` & Angular 22 `ɵɵdefineService` support for `@angular/material` & `@angular/cdk`).
+  - Save-driven Component HMR (`Cmd/Ctrl + S` via `ɵɵreplaceMetadata`), `.html` -> `.ts` Go-to-Definition & completions, live Monaco diagnostics markers + `PROBLEMS` & Runtime `CONSOLE` panels, `Shift + Alt + F` Rust HTML template formatting (`format_angular_html`), `Cmd/Ctrl + P` Quick Open, `ng generate` (`c/s/p/d/guard/interceptor`), Pure-AOT in-browser `ngrs test` (`*.spec.ts`) runner, starter presets, `.zip` Import/Export, `?embed=1` iframe mode, Cloudflare R2 workspace persistence, and zero-JIT subdomain publishing (`https://p-<id>.ngrs.dev`).
+- **`create-ngrs` Scaffolder (`npm create ngrs@latest` / `bun create ngrs`)**:
+  - Added zero-dependency `packages/create-ngrs` initializer for scaffolding standalone, zoneless, SSR- and Bun-ready Angular 21+ workspaces in sub-second time.
+- **Expanded `ngrs init` / `ng add @ngrs/build` Migrations & Repository Governance**:
+  - Added automatic migration of legacy `@angular-devkit/build-angular:karma`, `jest`, `web-test-runner`, and `@angular/build:karma` targets to `@ngrs/build:unit-test`, plus root `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, and GitHub Issue Templates with `/sandbox` reproduction links.
+
+## [0.3.21] - [0.3.30] - 2026-12-06 to 2026-12-11
+
+### Added & Fixed
+- **Unified Binary `.d.ts` Skeleton & Incremental Workspace Cache (`NGRSNAP2`)**:
+  - Added `.angular/cache/ngrs-cache.bin` persistent binary snapshot compaction (`ngrs cache info|clean|compact`) across monorepo projects.
+- **All-in-One Rust Angular Language Server (`@ngrs/language-server`), Formatter (`ngrs fmt`), Linter (`@ngrs/lint`) & Codemods (`ngrs migrate`)**:
+  - Achieved 1:1 LSP parity (CodeFixes `NG8001`–`NG8113`, 8 Signal refactorings, symbol-exact cross-file rename, inlay hints, and zero-install VS Code `.vsix` packaging + Zed/Neovim configs).
+- **Native Bun Bundler, Dev-Server & Isolated Test Runner (`@ngrs/bun`)**:
+  - Added `ngrs init --bun --lint`, non-destructive `bunfig.toml` preload merging, and Vite 8 SCSS `@use` graph invalidation fixes during live `serveApplication` HMR.
 
 ## [0.3.20] - 2026-12-05
 
