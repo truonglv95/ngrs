@@ -5,7 +5,9 @@
   <url><loc>https://ngrs.dev/docs/getting-started</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
   <url><loc>https://ngrs.dev/docs/migration-guide</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
   <url><loc>https://ngrs.dev/docs/architecture</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/ssr-i18n-testing</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
   <url><loc>https://ngrs.dev/docs/cli-and-builders</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
+  <url><loc>https://ngrs.dev/docs/api-reference</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
   <url><loc>https://ngrs.dev/docs/vite-and-bun</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
   <url><loc>https://ngrs.dev/docs/nx-and-federation</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>
   <url><loc>https://ngrs.dev/docs/editor-extensions</loc><lastmod>2026-12-13</lastmod><priority>0.8</priority></url>

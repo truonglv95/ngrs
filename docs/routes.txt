@@ -4,7 +4,9 @@
 /docs/getting-started
 /docs/migration-guide
 /docs/architecture
+/docs/ssr-i18n-testing
 /docs/cli-and-builders
+/docs/api-reference
 /docs/vite-and-bun
 /docs/nx-and-federation
 /docs/editor-extensions

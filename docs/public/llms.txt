@@ -10,11 +10,13 @@
 ## Documentation
 - [Getting Started](https://ngrs.dev/docs/getting-started): Install ngrs and drop-in replace @angular/build & ngc with a 100% Rust compiler, linker, and Vite 8 / Bun bundler.
 - [Migration Guide](https://ngrs.dev/docs/migration-guide): Step-by-step migration from @angular/build and @angular-devkit/build-angular to @ngrs/build with zero application code changes.
-- [Architecture](https://ngrs.dev/docs/architecture): How ngrs replaces Babel, ngc, TypeScript tsc, sass, and beasties with an in-process Rust pipeline.
-- [CLI & Builders](https://ngrs.dev/docs/cli-and-builders): Complete reference for the 15-command ngrs CLI, schematic generators, and 1:1 angular.json Architect builders.
-- [Vite 8 & Bun Tooling](https://ngrs.dev/docs/vite-and-bun): Use @ngrs/vite with Vite 8 Rolldown or @ngrs/bun for Bun.build, Bun.serve SSR, and isolated bun test.
-- [Nx & Native Federation](https://ngrs.dev/docs/nx-and-federation): Zero-config Nx monorepo graph inference (@ngrs/nx) and zero-Webpack Module Federation (@ngrs/module-federation).
+- [Architecture](https://ngrs.dev/docs/architecture): Deep dive into the 100% Rust Angular compilation pipeline — tsrs TypeScript analysis, 70-phase Ivy TemplatePipeline, NGRSNAP2 skeleton cache, grass Sass, and Babel-free Partial-Ivy linking.
+- [SSR, SSG, i18n, PWA & Testing](https://ngrs.dev/docs/ssr-i18n-testing): Enterprise feature guide for Server-Side Rendering, Static Prerendering, Multi-Locale i18n, PWA Service Workers, Web Workers, and TurboTestBed unit testing.
+- [CLI & Builder Options](https://ngrs.dev/docs/cli-and-builders): Complete flag, schema, and environment variable reference for the 15-command ngrs CLI and all 7 @ngrs/build & @ngrs/lint Architect builders.
+- [API Reference (@ngrs/compiler)](https://ngrs.dev/docs/api-reference): Complete JavaScript / TypeScript N-API reference for @ngrs/compiler (NgrsProgram, Partial-Ivy Linker, Sass, Critical CSS, Linter, Formatter, Migrator, Disk Cache) and @ngrs/build.
+- [Vite 8 & Bun Tooling](https://ngrs.dev/docs/vite-and-bun): Complete plugin, bundler, SSR, and test-runner parameter reference for @ngrs/vite (Vite 8 Rolldown + Vitest) and @ngrs/bun (Bun.build + Bun.serve + bun test).
+- [Nx & Native Federation](https://ngrs.dev/docs/nx-and-federation): Complete configuration, executor, generator, and runtime API reference for @ngrs/nx monorepos and @ngrs/module-federation Micro Frontends.
 - [Editor Extensions (LSP)](https://ngrs.dev/docs/editor-extensions): 100% Rust Angular Language Server (ngrs lsp) for VS Code, Cursor, Zed, and Neovim with live TCB diagnostics, completions, and signal refactorings.
-- [Browser Sandbox & WASM](https://ngrs.dev/docs/browser-sandbox-wasm): Run the full Rust Angular AOT compiler, Partial-Ivy linker, real npm tarballs, and virtual localhost server 100% inside the browser via WebAssembly.
-- [Benchmarks](https://ngrs.dev/docs/benchmarks): Head-to-head benchmarks on Apple M2 (16 GiB RAM, Angular 21.2.26) comparing ngrs against the official TypeScript toolchain.
-- [Deploy to Cloudflare](https://ngrs.dev/docs/deploy-cloudflare): Prerender Angular docs with @ngrs/build SSG and deploy static HTML + hashed assets to Cloudflare Pages.
+- [Browser Sandbox & WASM](https://ngrs.dev/docs/browser-sandbox-wasm): Complete architecture and ngrs_wasm WebAssembly SDK reference for compiling, linking, testing, and serving Angular 21+ apps 100% inside the browser.
+- [Benchmarks](https://ngrs.dev/docs/benchmarks): Full methodology, hardware specs, Cold vs Warm timings, Peak RSS memory profiles, and reproduction commands across all 6 ngrs benchmark suites.
+- [Deploy to Cloudflare, Node & Bun](https://ngrs.dev/docs/deploy-cloudflare): Production deployment guide for Static SSG on Cloudflare Pages, COOP/COEP WebAssembly headers, R2 Edge Functions, Node Express SSR, and zero-copy Bun.serve SSR.

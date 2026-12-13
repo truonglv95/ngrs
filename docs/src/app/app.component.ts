@@ -1,7 +1,8 @@
 import { Component, HostListener, PLATFORM_ID, computed, inject, signal } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
-import { DOC_PAGES, NGRS_VERSION } from './data/docs.generated';
+import type { DocPage } from './data/docs.generated';
+import { NGRS_VERSION } from './data/version.generated';
 
 @Component({
   selector: 'app-root',
@@ -298,15 +299,17 @@ export class AppComponent {
     }
   }
   readonly searchOpen = signal(false);
+  readonly searchPages = signal<DocPage[]>([]);
   readonly query = signal('');
   readonly selectedHitIndex = signal(0);
 
   readonly hits = computed(() => {
+    const pages = this.searchPages();
     const q = this.query().trim().toLowerCase();
     if (!q) {
-      return DOC_PAGES.map((p) => ({ ...p, snippet: p.description }));
+      return pages.map((p) => ({ ...p, snippet: p.description }));
     }
-    return DOC_PAGES.filter(
+    return pages.filter(
       (p) =>
         p.title.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
@@ -342,6 +345,9 @@ export class AppComponent {
     this.query.set('');
     this.selectedHitIndex.set(0);
     this.searchOpen.set(true);
+    if (this.searchPages().length === 0) {
+      void import('./data/docs.generated').then((m) => this.searchPages.set(m.DOC_PAGES));
+    }
   }
 
   onQueryInput(val: string) {

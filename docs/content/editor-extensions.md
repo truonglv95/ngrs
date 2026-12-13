@@ -1,7 +1,7 @@
 ---
 title: Editor Extensions (LSP)
 section: Integrations
-order: 7
+order: 9
 description: 100% Rust Angular Language Server (ngrs lsp) for VS Code, Cursor, Zed, and Neovim with live TCB diagnostics, completions, and signal refactorings.
 ---
 

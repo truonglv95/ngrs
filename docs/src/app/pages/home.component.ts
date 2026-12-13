@@ -2,7 +2,7 @@ import { Component, OnInit, PLATFORM_ID, inject, signal } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
 import { Meta, Title } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
-import { NGRS_VERSION } from '../data/docs.generated';
+import { NGRS_VERSION } from '../data/version.generated';
 
 interface BenchmarkRow {
   label: string;

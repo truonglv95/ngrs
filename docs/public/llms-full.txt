@@ -172,94 +172,521 @@ npx ngrs migrate standalone
 Source: https://ngrs.dev/docs/architecture
 Section: Guide
 
-# Architecture
+# Architecture & Rust Pipeline
 
-Instead of spawning multiple JS compilers (`tsc`, `@angular/compiler-cli`, `@babel/core`, `sass`, `beasties`), `ngrs` runs the entire Angular compilation, linking, styling, and diagnostics pipeline **in-process in Rust** via **`tsrs`** (TypeScript in Rust) and **N-API**.
+Instead of orchestrating a chain of JavaScript compilers (`tsc` -> `@angular/compiler-cli` -> `@babel/core` -> `sass` -> `postcss` / `beasties`), `ngrs` executes the entire Angular compilation, template type-checking, styling, linking, and language-service pipeline **in-process in native Rust** via **N-API** (`@ngrs/compiler`) or **WebAssembly** (`ngrs_wasm`).
 
-## End-to-End Rust Pipeline
+## End-to-End Stage Comparison
 
-| Stage | Engine | Language |
+| Pipeline Stage | Official Angular Toolchain | `ngrs` Engine | Execution Runtime |
+| :--- | :--- | :--- | :--- |
+| **TypeScript Parsing, Binding & Type-Checking** | `typescript` (`tsc` in Node V8) | `tsrs` (TypeScript 7 in Rust) + `dts_skeleton` | **Native Rust** (Rayon multi-core) |
+| **Angular Decorator Analysis & TCB Synthesis** | `@angular/compiler-cli` (`ngtsc`) | `ngrs_ngtsc` | **Native Rust** |
+| **HTML/ICU Lexing, 70+ IR Phases & Ivy Codegen** | `@angular/compiler` | `ngrs_compiler` (`TemplatePipeline`) | **Native Rust** |
+| **Component `ShadowCss` & SCSS / Sass** | `sass` (Dart-to-JS) + JS `ShadowCss` | `grass_compiler` + `ngrs_compiler::shadow_css` | **Native Rust** |
+| **Critical Above-the-Fold CSS Inlining** | `beasties` / `critters` | `ngrs_compiler::ml_parser` + `styles_pipeline` | **Native Rust** |
+| **Partial-Ivy Library Linking (`node_modules`)** | `@babel/core` + linker plugin | `ngrs_ngtsc::linker` (LPT work-stealing) | **Native Rust** (zero Babel) |
+| **Bundling, Code-Splitting & Minification** | `esbuild` | Vite 8 (**Rolldown + Oxc + LightningCSS**) or **Bun** | **Rust / Native** |
+| **IDE Language Server, Linter, Formatter & Codemods** | `@angular/language-service` + ESLint + Prettier | `ngrs_ngtsc::{lsp, lint, fmt, migrate}` | **Native Rust** |
+
+## Crate & Module Breakdown
+
+### 1. `ngrs_compiler` — HTML/ICU Parser, 70-Phase `TemplatePipeline` & Ivy Emitter
+
+`ngrs_compiler` is a clean-room 1:1 Rust implementation of `@angular/compiler` aligned with Angular `17`–`22.4`:
+
+- **Zero-Copy HTML / XML / ICU & Expression Parsers (`ml_parser`, `expression_parser`)**: Parses Angular templates, `@if` / `@else if` / `@for` / `@switch` / `@defer` / `@let` blocks, `[prop]` / `(event)` / `[(twoWay)]` / `@animation` bindings, pipes, and ICU plural/select i18n messages into compact arenas.
+- **70+ Phase Intermediate Representation (`TemplatePipeline`)**: Lowers R3 AST nodes into doubly-linked Xref IR lists using cache-friendly boxed 32-byte `OpNode` instructions (`slot_allocation`, `var_counting`, `temporary_variables`, `track_fn_optimization`, `defer_resolve`, `pure_function_extraction`, `const_collection`, `instruction_merging`), emitting identical `ɵɵdomElementStart`, `ɵɵconditional`, `ɵɵrepeaterCreate`, `ɵɵdefer`, and `ɵɵproperty` instructions to upstream Angular.
+- **Native `ShadowCss` & Angular 22 `%NS%` CSS Variables**: Scopes component styles (`[_ngcontent-%COMP%]`, `[_nghost-%COMP%]`), `:host`, `:host-context()`, `::ng-deep`, `@keyframes`, and optional `%NS%` CSS custom property namespacing in a single pass.
+
+### 2. `ngrs_ngtsc` — Reflection, Scope Registries & Parallel TCB Type-Checking
+
+`ngrs_ngtsc` implements Angular's static TypeScript analyzer and compiler driver:
+
+- **All 6 Decorator Handlers**: `@Component`, `@Directive`, `@Pipe`, `@Injectable`, `@NgModule`, and Angular 22 `@Service` (`ɵɵdefineService`), supporting Standalone components, `NgModule` transitive exports, `forwardRef`, `hostDirectives`, Signal inputs (`input()`, `input.required()`, `model()`), Signal outputs (`output()`), and Signal queries (`viewChild()`, `contentChildren()`).
+- **Type Check Block (`TCB`) Synthesis & `TemplateTypeChecker`**: Translates every component's HTML template into synthetic TypeScript type-check blocks (`.ngtypecheck.ts`) preserving exact byte-offset mappings back to `.html`, checking strict nullability, generic directive type guards (`ngTemplateContextGuard`), required inputs, and all 19 extended diagnostics (`NG8101`–`NG8119`).
+- **Overlapped Background Type-Checking (`deferTypecheck: true`)**: During production builds (`NgrsProgram.openAsync`), Rust emits all Ivy JavaScript modules immediately so Rolldown / Bun starts bundling right away, while spawning a dedicated 64 MiB Rust OS thread to finish full semantic + template type-checking concurrently across CPU cores.
+
+### 3. Unified Binary Disk Cache (`NGRSNAP2` in `.angular/cache/ngrs-cache.bin`)
+
+Cold TypeScript builds normally spend 60%–75% of wall-clock time re-parsing `node_modules/@angular/**/*.d.ts`, `rxjs`, and UI library declarations. `ngrs` eliminates this bottleneck via a single append-log binary store (`.angular/cache/ngrs-cache.bin`):
+
+- **`dts_skeleton` Compaction**: Strips dead method bodies, comments, and private internal trivia from `node_modules/**/*.d.ts` into compact binary skeletons shared across every project in an Nx/Angular monorepo.
+- **Namespaced Single-File Store**: Consolidates `program` (`NGRSNAP2` incremental snapshots), `linker-v2` (linked FESM2022 bundles indexed by `(size, mtime_ns)`), `sass` (compiled SCSS + partial dependency lists), and `lint` caches into one atomic file — avoiding thousands of tiny cache files on CI filesystems.
+- **Instant Inspection & Compaction**: Managed via `ngrs cache info`, `ngrs cache compact`, and `ngrs cache clean` (or programmatically via `diskCacheStats` / `diskCacheCompact`).
+
+### 4. Multi-Core Partial-Ivy Linker (Zero `@babel/core`)
+
+Published Angular libraries on npm (`@angular/core`, `@angular/material`, `@angular/cdk`, PrimeNG, NgRx, NG-ZORRO) ship **Partial-Ivy** declarations (`ɵɵngDeclareComponent`, `ɵɵngDeclareNgModule`, `ɵɵngDeclareDirective`, etc.).
+
+- `ngrs_ngtsc::linker` parses and links FESM2022 `.mjs` bundles directly in Rust using Rayon **Longest-Processing-Time-First (`LPT`)** scheduling (`linkFilesAsync`), linking monolithic 112-component bundles in ~190 ms (63x–100x faster than `@babel/core`) while flattening 2-hop `.mjs.map -> .ts` source maps when `sourceMapping: true`.
+- In production builds (`optimizeForBundling: true`), wraps linked definitions in pure IIFEs (`/* @__PURE__ */`) so Rolldown and Bun tree-shake unused components and directives cleanly.
+
+### 5. Author-Import Reuse & `@defer` Import Elision
+
+To guarantee clean tree-shaking and lazy chunk splitting for `@defer` blocks:
+
+- `ngrs_ngtsc` reuses existing author imports (`import { UserCard } from './user-card'`) directly inside generated Ivy factories and `ɵsetClassMetadata` when safe (verifying no local scope shadowing or `export type` barrel elision).
+- `DefaultImportTracker::filter_used_import` narrows mixed declarations (`import { InjectedSvc, DeferredHeavyCmp } from './feature'`) so `InjectedSvc` remains eagerly imported for constructor/DI tokens while `DeferredHeavyCmp` is elided from the eager bundle and emitted exclusively inside a dynamic `() => import('./feature')` chunk.
+
+### 6. Browser WebAssembly Target (`crates/ngrs_wasm`)
+
+Because `ngrs_compiler`, `ngrs_ngtsc`, and `grass_compiler` contain zero OS-specific C/C++ dependencies, the exact same Rust compiler compiles to `wasm32-unknown-unknown` (`ngrs_wasm_bg.wasm`), powering the zero-backend **[Browser Sandbox](/sandbox)** with in-memory `CompilationMode::Local` AOT, Partial-Ivy linking, `.tgz` npm unpacking (`flate2 + tar`), HTML template formatting, and `.html` -> `.ts` Go-to-Definition.
+
+---
+Source: https://ngrs.dev/docs/ssr-i18n-testing
+Section: Guide
+
+# SSR, SSG, i18n, PWA & Unit Testing
+
+`@ngrs/build` implements the full Angular 17–22 enterprise application feature set — including **Server-Side Rendering (`@angular/ssr`)**, **Static Site Generation (SSG)**, **Multi-Locale `$localize` i18n**, **PWA Service Workers (`ngsw.json`)**, **Web Workers**, and **Turbo `TestBed` unit testing**.
+
+---
+
+## 1. Server-Side Rendering (SSR) & Hydration
+
+Scaffold a new SSR app (`npm create ngrs@latest my-app -- --ssr`) or configure `server` and `ssr` on `@ngrs/build:application`:
+
+```json
+{
+  "architect": {
+    "build": {
+      "builder": "@ngrs/build:application",
+      "options": {
+        "outputPath": "dist/my-app",
+        "index": "src/index.html",
+        "browser": "src/main.ts",
+        "server": "src/main.server.ts",
+        "tsConfig": "tsconfig.app.json",
+        "outputMode": "server",
+        "ssr": {
+          "entry": "src/server.ts"
+        }
+      }
+    }
+  }
+}
+```
+
+- Automatically injects `@angular/ssr` server manifests (`ɵsetAngularAppManifest`, `ɵsetAngularAppEngineManifest`), `provideClientHydration(withEventReplay())` asset preloads, and critical above-the-fold CSS (`inlineCritical: true`).
+- Supports **Live Dev-Server SSR** during `npx ngrs serve` as well as production Node Express (`node dist/my-app/server/server.mjs`) and zero-copy Bun (`@ngrs/bun/ssr`).
+
+---
+
+## 2. Static Site Generation (SSG Prerendering)
+
+Prerender static routes at build time into `dist/<project>/browser/<route>/index.html`:
+
+```json
+{
+  "prerender": {
+    "discoverRoutes": true,
+    "routesFile": "routes.txt"
+  }
+}
+```
+
+- **`discoverRoutes: true`**: Walks your Angular `Routes` configuration (including parameterized routes providing `getPrerenderParams` in `app.routes.server.ts`).
+- **`routesFile`**: Newline-delimited text file listing explicit paths (`/`, `/pricing`, `/docs/getting-started`) to prerender.
+- **`outputMode: "static"`**: Emits pure static HTML + hashed assets ready for Cloudflare Pages, GitHub Pages, S3, or Nginx with no server runtime required.
+
+---
+
+## 3. Multi-Locale Internationalization (`i18n` & `$localize`)
+
+`@ngrs/build` supports both **message extraction** (`ngrs xi18n`) and **compile-time multi-locale translation** (`localize`) in Rust across **XLIFF 1.2 (`.xlf`)**, **XLIFF 2.0 (`.xlf2`)**, **XMB / XTB**, **JSON**, and **ARB** formats.
+
+```json
+{
+  "projects": {
+    "my-app": {
+      "i18n": {
+        "sourceLocale": "en-US",
+        "locales": {
+          "vi": {
+            "translation": "src/locale/messages.vi.xlf",
+            "baseHref": "/vi/"
+          },
+          "ja": "src/locale/messages.ja.json"
+        }
+      },
+      "architect": {
+        "build": {
+          "builder": "@ngrs/build:application",
+          "options": {
+            "polyfills": ["@angular/localize/init"],
+            "localize": ["en-US", "vi", "ja"]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Extract messages from templates and `$localize` tagged strings:
+
+```bash
+npx ngrs xi18n --format xlf2 --out-file src/locale/messages.xlf
+```
+
+When `localize` is enabled on `ngrs build`, `@ngrs/compiler` compiles the application once and translates `$localize` chunks in parallel across all target locales (`translateLocalizeBundles`), emitting `dist/my-app/browser/en-US/`, `dist/my-app/browser/vi/`, and `dist/my-app/browser/ja/` with locale-specific `<html lang="...">` and `<base href="...">`.
+
+---
+
+## 4. Progressive Web App Service Worker (`ngsw-config.json`)
+
+Enable Angular PWA asset & API caching by setting `serviceWorker` in `angular.json`:
+
+```json
+{
+  "options": {
+    "serviceWorker": "ngsw-config.json"
+  }
+}
+```
+
+`@ngrs/build` computes SHA-1 content hashes (`hashTable`), expands `assetGroups` and `dataGroups` globs, writes `dist/<project>/browser/ngsw.json`, and copies `ngsw-worker.js` + `safety-worker.js` from `@angular/service-worker`.
+
+---
+
+## 5. Web Workers (`webWorkerTsConfig`)
+
+Standard `new Worker(new URL('./heavy.worker', import.meta.url), { type: 'module' })` expressions are detected automatically when `webWorkerTsConfig` (e.g. `"tsconfig.worker.json"`) is configured, bundling each worker into its own hashed ESM worker chunk.
+
+---
+
+## 6. High-Speed Unit Testing: Turbo `TestBed` & `shallowComponent()`
+
+Both `@ngrs/vite/testing` (Vitest) and `@ngrs/bun/testing` (`bun test`) automatically activate **Turbo `TestBed`**:
+
+- Eliminates JIT `eval` overhead via a zero-`eval` `TurboCompilerFacade`, WeakMap reflection caching, static DI graph memoization, and `NgModule` `TView` preservation (**2.2x – 10.9x faster** `TestBed` execution).
+- Ships **`shallowComponent(Component, options)`** to stub or strip heavy child components/directives/pipes directly on compiled Ivy metadata (`ɵcmp`) **without triggering `@angular/compiler` JIT** (**7.6x – 10.8x faster** than `TestBed.overrideComponent`):
+
+```ts
+import { TestBed } from '@angular/core/testing';
+import { shallowComponent } from '@ngrs/vite/testing'; // or '@ngrs/bun/testing'
+import { OrderPageComponent } from './order-page.component';
+import { HeavyMapComponent } from './heavy-map.component';
+import { Component } from '@angular/core';
+
+@Component({ selector: 'app-heavy-map', standalone: true, template: '<div class="stub-map"></div>' })
+class StubMapComponent {}
+
+describe('OrderPageComponent', () => {
+  it('replaces HeavyMapComponent with StubMapComponent in zero-JIT AOT mode', async () => {
+    shallowComponent(OrderPageComponent, {
+      replace: [[HeavyMapComponent, StubMapComponent]],
+      stripDirectives: false,
+      stripPipes: false,
+    });
+
+    await TestBed.configureTestingModule({ imports: [OrderPageComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(OrderPageComponent);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.stub-map')).toBeTruthy();
+  });
+});
+```
+
+### `ShallowComponentOptions` Parameters
+
+| Option | Type | Description |
 | :--- | :--- | :--- |
-| **TypeScript Analysis & Parallel TCB Type-Checking** | `ngrs_ngtsc` + `tsrs` + `dts_skeleton` | **Rust** |
-| **Angular Ivy Template, Defer, i18n & ShadowCss** | `ngrs_compiler` | **Rust** |
-| **Inline & External SCSS / Sass + Critical CSS Inlining** | `grass_compiler` + `styles_pipeline` | **Rust** |
-| **Partial-Ivy Library Linking (`node_modules`)** | `ngrs_ngtsc::linker` | **Rust** (zero Babel) |
-| **Bundling & Minification** | Vite 8 (Rolldown + Oxc + LightningCSS) / Bun | **Rust / Native** |
-| **IDE Language Server, Formatter, Linter & Codemods** | `ngrs_ngtsc::lsp` / `fmt` / `lint` / `migrate` | **Rust** |
-
-## Shared `.d.ts` Skeleton Cache (`NGRSNAP2`)
-
-In large workspaces and monorepos, parsing `node_modules/@angular/*/index.d.ts` and third-party `.d.ts` typings repeatedly dominates cold-start time. `ngrs` maintains a unified binary `.d.ts` skeleton and incremental graph cache inside `.angular/cache/ngrs-cache.bin`, allowing sibling projects and incremental builds to skip re-parsing unchanged library declarations.
-
-## Author-Import Reuse & `@defer` Elision
-
-`ngrs_ngtsc` aligns 1:1 with Angular `22.4.0-next.0`:
-
-- Reuses author imports (`import { Foo } from './foo'`) directly in generated Ivy factories and `ɵsetClassMetadata` when safe (verified against scope shadowing and `export type` / `export type *` barrels).
-- Narrows shared `@defer` import declarations via `DefaultImportTracker::filter_used_import`, retaining DI-injected bindings while dropping deferred-only symbols into dynamic `import()`.
+| `replace` | `Array<[OriginalType, MockType]>` | Swaps specific child components, directives, or pipes in `Component.ɵcmp.dependencies`. |
+| `remove` | `unknown[]` | Removes listed components/directives/pipes from the component's template dependencies. |
+| `keep` | `unknown[]` | Whitelists dependencies to preserve while stripping all other child components. |
+| `add` | `unknown[]` | Appends mock standalone directives/components/pipes into `ɵcmp.dependencies`. |
+| `stripDirectives` | `boolean` | Strips non-core attribute/structural directives when shallowing (`false` by default). |
+| `stripPipes` | `boolean` | Strips custom pipes when shallowing (`false` by default). |
 
 ---
 Source: https://ngrs.dev/docs/cli-and-builders
 Section: Reference
 
-# CLI & Builders
+# CLI & Builder Options Reference
 
-The unified `ngrs` CLI provides **15 built-in commands** covering workspace initialization, scaffolding, building, serving, testing, linting, formatting, i18n extraction, Partial-Ivy linking, codemod migrations, and IDE language services.
+`@ngrs/build` provides both the unified **`ngrs` CLI** (`npx ngrs <command>`) and **1:1 Angular Architect builders** (`npx ng <command>` or `npx nx <target>`) configured in `angular.json` / `project.json`.
 
-## CLI Command Overview
+## Unified `ngrs` CLI Commands
 
-```bash
-ngrs init [project] [--dry-run] [--bun] [--lint]   # Migrate angular.json & package.json to @ngrs/build
-ngrs new <name> [--ssr] [--zoneless]               # Scaffold standalone Angular 21+ workspace
-ngrs generate <schematic> <name>                   # Generate component, service, pipe, directive, guard, interceptor
-ngrs build [project] [-c production] [--analyze]   # Production browser / SSR / SSG build
-ngrs serve [project] [--port 4200] [--hmr]         # Vite 8 or Bun dev-server with Component HMR
-ngrs test [project] [--coverage] [--runner bun]    # Unit tests via Vitest or Bun
-ngrs compile [-p tsconfig.app.json]                # Direct ngc-compatible AOT compilation
-ngrs watch [-p tsconfig.app.json]                  # Incremental Rust AOT watch pipeline
-ngrs link <dir-or-file>                            # Link Partial-Ivy FESM2022 libraries (zero Babel)
-ngrs xi18n [project] [--format xlf2]               # Extract XLF 1.2 / XLF 2.0 / XMB / JSON / ARB messages
-ngrs lint [project] [--fix]                        # Native Rust Angular template & TypeScript linter
-ngrs fmt [--check] [paths...]                      # Fast Angular HTML & @if/@for control-flow formatter
-ngrs migrate <control-flow|signals|standalone>     # AST codemods for modern Angular idioms
-ngrs lsp                                           # Start stdio Angular Language Server (LSP 3.17)
-ngrs cache <info|clean>                            # Inspect or clean .angular/cache/ngrs-cache.bin
+| Command | Alias | Purpose |
+| :--- | :--- | :--- |
+| `ngrs init [project]` | — | Migrate `angular.json` / `workspace.json` & `package.json` to `@ngrs/build` |
+| `ngrs new <name>` | `n` | Scaffold a standalone Angular 21+ workspace (`npm create ngrs@latest <name>`) |
+| `ngrs generate <type> <name>` | `g` | Generate `component`, `service`, `pipe`, `directive`, `guard`, `interceptor`, `interface`, `environments` |
+| `ngrs build [project]` | `b` | Run production browser, SSR, SSG prerender, or `ng-packagr` library build |
+| `ngrs serve [project]` | `s`, `dev` | Start Vite 8 (Rolldown) or pure-Bun dev-server with Component HMR |
+| `ngrs test [project]` | `t` | Execute unit tests via Vitest 4 (`happy-dom` / `jsdom`) or `bun test` |
+| `ngrs compile` | *(default)* | Direct `ngc`-compatible TypeScript + Angular Ivy AOT compilation |
+| `ngrs watch` | — | Incremental Rust AOT file-watching compiler |
+| `ngrs link <file-or-dir>` | — | Link Partial-Ivy FESM2022 `.mjs`/`.js` files in-place or to an output directory |
+| `ngrs xi18n [project]` | `extract-i18n` | Extract `$localize` & template `i18n` messages (`xlf`, `xlf2`, `xmb`, `json`, `arb`) |
+| `ngrs lint [project]` | — | Multi-core Rust Angular template & TypeScript linter (`--fix`, `--format sarif`) |
+| `ngrs fmt [paths...]` | `format` | Format Angular `.html` templates and inline `@Component` templates (`--check`) |
+| `ngrs migrate <schematic>` | — | Run bulk Rust AST codemods (`control-flow`, `signal-inputs`, `signal-queries`, `inject`, `self-closing-tags`, `all`) |
+| `ngrs lsp` | — | Launch the JSON-RPC `stdio` Angular Language Server (LSP 3.17) |
+| `ngrs cache <action>` | — | Inspect (`info`), compact (`compact`), or clear (`clean`) `.angular/cache/ngrs-cache.bin` |
+
+---
+
+## `@ngrs/build:application` Schema Options
+
+Configured under `projects.<name>.architect.build.options` in `angular.json` (also compatible with `browser-esbuild` and `browser` facades):
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `browser` *(or `main`)* | `string` | *(required)* | Entry TypeScript file for the browser bundle (e.g. `"src/main.ts"`). |
+| `index` | `string \| { input: string, output?: string } \| false` | `"src/index.html"` | HTML entry template, custom input/output mapping, or `false` to skip HTML generation. |
+| `tsConfig` | `string` | `"tsconfig.app.json"` | Path to the project's TypeScript configuration file. |
+| `outputPath` | `string \| { base: string, browser?: string, server?: string, media?: string }` | `"dist/<project>"` | Output directory (emits `browser/` and optional `server/` subdirectories). |
+| `polyfills` | `string[] \| string` | `[]` | Polyfill modules or scripts (e.g. `["zone.js", "@angular/localize/init"]`). Omit for zoneless apps. |
+| `bundler` | `"vite" \| "bun"` | `"vite"` | Bundler backend: Vite 8 Rolldown (`"vite"`) or native `Bun.build` (`"bun"`, or CLI `--bun`). |
+| `assets` | `Array<string \| { glob: string, input: string, output?: string, ignore?: string[] }>` | `[]` | Static files copied to output during `build` and served on-the-fly during `serve`. |
+| `styles` | `Array<string \| { input: string, bundleName?: string, inject?: boolean }>` | `[]` | Global `.css` / `.scss` / `.sass` stylesheets compiled by Rust `grass_compiler` + PostCSS. |
+| `scripts` | `Array<string \| { input: string, bundleName?: string, inject?: boolean }>` | `[]` | Global classic JavaScript files bundled or emitted as standalone named scripts. |
+| `inlineStyleLanguage` | `"css" \| "scss" \| "sass"` | `"css"` | Preprocessor language for `@Component({ styles: [...] })` inline styles. |
+| `stylePreprocessorOptions` | `{ includePaths?: string[], sass?: object }` | `{}` | Additional lookup directories for `@use` / `@import` Sass partials. |
+| `fileReplacements` | `Array<{ replace: string, with: string }>` | `[]` | Virtual source file substitutions (e.g. `environment.ts` -> `environment.prod.ts`). |
+| `optimization` | `boolean \| { scripts?: boolean, styles?: boolean \| { minify?: boolean, inlineCritical?: boolean }, fonts?: boolean \| { inline?: boolean } }` | `true` (prod) | Controls Oxc JS minification, LightningCSS minification, Rust critical CSS inlining, and Google/Adobe Fonts CSS inlining. |
+| `outputHashing` | `"none" \| "all" \| "media" \| "bundles"` | `"none"` (`"all"` in prod) | Content-hash mode for cache-busting emitted filenames. |
+| `sourceMap` | `boolean \| { scripts?: boolean, styles?: boolean, hidden?: boolean, vendor?: boolean }` | `false` (`true` in dev) | Emit V3 source maps for application scripts, styles, and linked vendor libraries. |
+| `budgets` | `Array<{ type: string, name?: string, baseline?: string, maximumWarning?: string, maximumError?: string }>` | `[]` | Size budgets (`initial`, `anyComponentStyle`, `any`, `anyScript`, `all`, `allScript`, `bundle`). |
+| `server` | `string` | `undefined` | Server entry point (e.g. `"src/main.server.ts"`) enabling SSR bundle compilation. |
+| `ssr` | `boolean \| { entry?: string }` | `false` | Enables Express / Node / Edge SSR entry bundling (e.g. `{ "entry": "src/server.ts" }`). |
+| `prerender` | `boolean \| { discoverRoutes?: boolean, routesFile?: string, routes?: string[] }` | `false` | Static Site Generation (SSG): renders routes at build time into `browser/<route>/index.html`. |
+| `outputMode` | `"static" \| "server"` | `undefined` | Angular 19–21 unified output mode (`"static"` for pure SSG, `"server"` for hybrid SSR + SSG). |
+| `appShell` | `boolean` | `false` | Renders the Angular App Shell route into the fallback `index.html`. |
+| `localize` | `boolean \| string[]` | `false` | Multi-locale build (`true` for all configured `i18n.locales`, or `["en", "vi"]`). |
+| `serviceWorker` | `boolean \| string` | `false` | Generates Angular PWA `ngsw.json` + copies `ngsw-worker.js` (default config `"ngsw-config.json"`). |
+| `webWorkerTsConfig` | `string` | `undefined` | Bundles `new Worker(new URL('./app.worker', import.meta.url))` workers with Rolldown. |
+| `define` | `Record<string, string>` | `{}` | Compile-time global constant replacements (must be valid JSON/JS expressions). |
+| `externalDependencies` | `string[]` | `[]` | Module specifiers left external (unbundled) in browser and server outputs. |
+| `baseHref` / `deployUrl` | `string` | `undefined` | Rewrites `<base href="...">` and asset/chunk URL prefixes in `index.html`. |
+| `subresourceIntegrity` | `boolean` | `false` | Computes and injects SHA-384 `integrity="sha384-..."` hashes onto `<script>` and `<link>` tags. |
+| `crossOrigin` | `"none" \| "anonymous" \| "use-credentials"` | `"none"` | Adds `crossorigin` attributes to generated `<script>` and `<link>` tags. |
+| `namedChunks` | `boolean` | `false` | Uses human-readable source names for lazy-loaded chunks. |
+| `statsJson` | `boolean` | `false` | Writes Rollup/Vite-compatible `stats.json` bundle metadata to `outputPath`. |
+| `analyze` | `boolean \| string` | `false` | Generates an interactive zero-dependency HTML treemap (`stats.html` with Raw / Gzip / Brotli toggle). |
+| `deleteOutputPath` | `boolean` | `true` | Cleans `outputPath` prior to writing new build artifacts. |
+
+---
+
+## `@ngrs/build:dev-server` Options
+
+Configured under `projects.<name>.architect.serve.options` or via `ngrs serve` CLI flags:
+
+| Option / CLI Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `buildTarget` (`--build-target`) | `string` | `"<project>:build:development"` | Target specification `"project:target[:configuration]"` (legacy `browserTarget` also accepted). |
+| `port` (`-p, --port`) | `number` | `4200` *(or `$PORT`)* | TCP port to listen on (`0` selects an ephemeral free port). |
+| `host` (`--host`) | `string` | `"localhost"` | Network interface to bind (`"0.0.0.0"` to expose on LAN/Docker). |
+| `hmr` (`--hmr` / `--no-hmr`) | `boolean` | `true` | Enables live Angular Component HMR (`ɵɵreplaceMetadata`) and instant CSS hot-swapping. |
+| `liveReload` (`--no-live-reload`) | `boolean` | `true` | Reloads page automatically when non-HMR files (`main.ts`, `index.html`) change. |
+| `proxyConfig` (`--proxy-config`) | `string` | `undefined` | Path to `proxy.conf.json`, `.js`, `.mjs`, or `.cjs` (supports array/glob contexts & `pathRewrite`). |
+| `ssl` / `sslKey` / `sslCert` | `boolean / string` | `false` | Serves over HTTPS using auto-generated or custom PEM key/certificate files. |
+| `open` (`-o, --open`) | `boolean` | `false` | Opens the served URL in the system default browser on startup. |
+| `servePath` (`--serve-path`) | `string` | `undefined` | URL pathname prefix under which the app is served. |
+| `allowedHosts` (`--allowed-hosts`) | `string[] \| true` | `[]` | Permitted `Host` headers (or `true` to allow all tunnel/reverse-proxy hosts). |
+| `headers` | `Record<string, string>` | `{}` | Custom HTTP response headers attached to dev-server responses (e.g. COOP/COEP). |
+| `poll` (`--poll <ms>`) | `number` | `undefined` | Enables filesystem polling interval in ms (useful inside WSL2 / Docker bind mounts). |
+| `bundler` (`--bun`) | `"vite" \| "bun"` | `"vite"` | Set `"bun"` (or pass `--bun`) to launch the pure-Bun zero-disk dev-server (`@ngrs/bun/dev-server`). |
+
+---
+
+## `@ngrs/build:unit-test` Options
+
+Configured under `projects.<name>.architect.test.options` or via `ngrs test`:
+
+| Option / CLI Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `runner` (`--runner`) | `"vitest" \| "bun"` | `"vitest"` | Test execution engine: Vitest 4 (`"vitest"`) or native parallel `bun test` (`"bun"`). |
+| `tsConfig` | `string` | `"tsconfig.spec.json"` | TypeScript config used to compile `.ts` and `.spec.ts` files. |
+| `setupFiles` | `string[]` | `[]` | Custom test setup scripts executed after `TestBed` initialization. |
+| `providersFile` | `string` | `undefined` | Module default-exporting global `Provider[]` injected into every `TestBed` test. |
+| `environment` (`--environment`) | `"happy-dom" \| "jsdom"` | `"happy-dom"` | DOM implementation (`jsdom` is auto-respected if installed in `package.json`). |
+| `include` / `exclude` | `string[]` | `["**/*.spec.ts"]` | Glob patterns selecting or excluding spec files. |
+| `filter` (`--filter`) | `string` | `undefined` | Substring/regex test-name filter (`-t`). |
+| `coverage` (`--coverage`) | `boolean` | `false` | Collects V8 code coverage mapped accurately back to original `.ts` & `.html` files. |
+| `reporters` (`--reporters`) | `string[]` | `["default"]` | Test reporters (e.g. `["default", "junit", "json"]`). |
+| `watch` (`-w` / `--no-watch`) | `boolean` | `false` | Re-runs affected specs interactively on file save. |
+| `browsers` / `headless` | `string[] / boolean` | `undefined / true` | Runs specs in real Playwright browsers via Vitest Browser Mode when `browsers` is set. |
+
+---
+
+## `@ngrs/build:ng-packagr`, `extract-i18n` & `@ngrs/lint:lint`
+
+- **`@ngrs/build:ng-packagr`**: Accepts `{ project: "projects/my-lib/ng-package.json", tsConfig: "projects/my-lib/tsconfig.lib.prod.json", watch?: boolean }`. Compiles primary & secondary entry points (`my-lib/button`, `my-lib/table`) in topological DAG order into Angular Package Format (`fesm2022/*.mjs` + `.d.ts` + copied `assets`).
+- **`@ngrs/build:extract-i18n`**: Accepts `{ buildTarget?: string, format?: "xlf" | "xlf2" | "xmb" | "json" | "arb", outputPath?: string, outFile?: string }`.
+- **`@ngrs/lint:lint`**: Accepts `{ tsConfig?: string, lintFilePatterns?: string[], fix?: boolean, cache?: boolean, maxWarnings?: number, format?: "stylish" | "json" | "sarif" }`. Automatically reads rule severities from `eslint.config.*` / `.eslintrc*` and honors `<!-- eslint-disable -->` / `// eslint-disable-next-line`.
+
+---
+
+## Environment Variables (Compiler & Memory Tuning)
+
+| Variable | Values | Effect |
+| :--- | :--- | :--- |
+| `NGRS_FAST` | `1` / `true` | Enables `tsrs` lazy `.d.ts` binding + locality optimizations for maximum cold-build throughput. |
+| `NGRS_TYPECHECK` *(or `NG_BUILD_TYPE_CHECK`)* | `0` / `false` | Skips `.ngtypecheck.ts` synthesis and full semantic checking during dev-server iteration for minimal RAM. |
+| `NGRS_MAX_MEMORY` | e.g. `"2048MB"` or `"2GB"` | Automatically recycles internal `tsrs` checker arenas and calls OS page purging (`purgeMemory()`) when RSS crosses the threshold. |
+| `NGRS_TIMING` | `1` | Prints per-phase Rust profiler timings (parse, scope, TCB, Ivy emit, Sass, linker, disk cache). |
+| `BUN_BIN` | `/path/to/bun` | Overrides the `bun` executable path when `--bun` delegates from Node.js to Bun. |
+
+---
+Source: https://ngrs.dev/docs/api-reference
+Section: Reference
+
+# Programmatic API Reference
+
+Framework authors, custom build pipelines, and monorepo tooling can call the native Rust engine directly via **`@ngrs/compiler`** (zero-IPC Node.js & Bun N-API bindings) and **`@ngrs/build`**.
+
+---
+
+## 1. `NgrsProgram` — Stateful Incremental Project Compiler
+
+`NgrsProgram` manages a full TypeScript + Angular Ivy compilation session backed by the OS filesystem, in-memory output caches, and `.angular/cache/ngrs-cache.bin` (`NGRSNAP2`) persistence.
+
+```ts
+import { NgrsProgram } from '@ngrs/compiler';
+
+const program = await NgrsProgram.openAsync('tsconfig.app.json', {
+  workspaceRoot: process.cwd(),
+  hmr: false,
+  sourceMap: true,
+  deferTypecheck: true,
+  inlineStyleLanguage: 'scss',
+  styleIncludePaths: ['src/styles'],
+});
+
+// Bulk-fetch all emitted Ivy JS modules in a single FFI call:
+const modules = program.getAllEmittedModules(true);
+
+// Join concurrent background TCB type-checker thread:
+const diagnostics = await program.finishDeferredTypecheckAsync();
+
+// Incremental watch-mode rebuild on file save (2ms for .html, 8ms for .ts):
+const update = program.rebuild(['/abs/path/src/app/app.component.html']);
 ```
 
-## Useful Build & Analysis Flags
+### `NgrsProgram` Methods
 
-| Flag | Description |
-| :--- | :--- |
-| `-c, --configuration <name>` | Select `angular.json` configuration (`production`, `development`, etc.) |
-| `--analyze [stats.html]` | Emit an interactive zero-dependency HTML bundle treemap report |
-| `--stats-json` | Write Rollup/Vite-compatible `stats.json` into the output directory |
-| `--bun` / `--bundler bun` | Delegate bundling or dev-serving to the native Bun pipeline (`@ngrs/bun`) |
-| `--subresource-integrity` | Compute and inject SHA-384 `integrity` attributes on `<script>` and `<link>` tags |
-| `--output-hashing <mode>` | `all`, `bundles`, `media`, or `none` |
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `NgrsProgram.open` | `(tsconfigPath: string, options?: NgrsProgramOptions) => NgrsProgram` | Synchronously opens and compiles an Angular `tsconfig.json` project. |
+| `NgrsProgram.openAsync` | `(tsconfigPath: string, options?: NgrsProgramOptions) => Promise<NgrsProgram>` | Opens the project asynchronously on a dedicated 64 MiB Rust thread without blocking Node's event loop. |
+| `getAllEmittedModules` | `(includeMaps?: boolean) => SourceEmittedModule[]` | Bulk-fetches `{ path, code, map? }` for all compiled `.ts` files in one N-API call. |
+| `getEmittedModule` / `getEmittedCode` | `(filePath: string) => EmittedModule \| string \| null` | Fetches `{ code, map }` or code-only string for a single `.ts` file. |
+| `getEmittedJsFingerprint` | `(filePath: string) => string \| null` | Returns a 128-bit FNV-1a hex digest of emitted output without copying JS strings to V8. |
+| `getAllEmittedDtsFiles` | `() => Array<{ path: string, dts: string }>` | Returns emitted `.d.ts` files (used by APF library builds). |
+| `startDeferredTypecheck` | `() => void` | Spawns background full TS + Angular TCB checking on a parallel OS thread. |
+| `finishDeferredTypecheckAsync` | `() => Promise<NgrsDiagnostic[]>` | Awaits the background type-checker thread and returns all semantic & template diagnostics. |
+| `getDiagnostics` | `() => NgrsDiagnostic[]` | Returns diagnostics from the latest synchronous `open` or `rebuild`. |
+| `rebuild` | `(changedFiles: string[]) => RebuildResult` | Incrementally recompiles after `.ts`, `.html`, `.scss`, or `tsconfig.json` changes. |
+| `getHmrIdsForFile` / `getHmrUpdateModule` | `(pathOrId: string) => string[] \| string \| null` | Retrieves encoded `file%40ClassName` IDs and `ɵɵreplaceMetadata` ESM update modules. |
+| `getResourceDependencies` / `getOwnersForResource` | `(path: string) => string[]` | Queries bidirectional `.ts` <-> `.html`/`.scss` component dependency edges. |
+| `getCompiledStyleCss` / `getSassPartialsForStyle` | `(stylePath: string) => string \| string[]` | Reads compiled CSS and `@use` partial dependencies tracked by `grass_compiler`. |
+| `isRestoredFromDiskCache` | `() => boolean` | Returns `true` when `open` hydrated directly from `ngrs-cache.bin`. |
+| `releaseEmittedJsCache` | `() => void` | Frees Rust's in-memory JS/sourcemap buffers in one-shot builds after bundler ingestion. |
 
-## Schematic Code Generation (`ngrs generate` / `ngrs g`)
+### `NgrsProgramOptions` Fields
 
-Generate idiomatic standalone Angular 21+ artifacts without waiting for heavy Schematics cold starts:
+| Field | Type | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `workspaceRoot` | `string` | `tsconfig` dir | Root directory for `.angular/cache/ngrs-cache.bin` and relative paths. |
+| `hmr` | `boolean` | `false` | Emits Angular Component HMR update hooks and `getHmrUpdateModule` payloads. |
+| `sourceMap` | `boolean` | `false` | Generates V3 source maps for emitted JavaScript. |
+| `compilationMode` | `"full" \| "partial" \| "experimental-local"` | `"full"` | Ivy full AOT, APF library partial `ɵɵngDeclare*`, or fast local compilation. |
+| `emitDts` | `boolean` | `false` | Emits `.d.ts` declaration artifacts alongside JavaScript. |
+| `deferTypecheck` | `boolean` | `false` | Separates immediate Ivy JS emission from concurrent background TCB checking. |
+| `skipTypecheck` | `boolean` | `false` | Disables TypeScript semantic and template type-checking completely. |
+| `oneShot` | `boolean` | `false` | Optimizes memory lifecycle for non-watch production builds. |
+| `fileReplacements` | `Array<{ replace: string, with: string }>` | `[]` | Overlays replacement files transparently on `OsFileSystem`. |
+| `inlineStyleLanguage` | `"css" \| "scss" \| "sass"` | `"css"` | Preprocessor applied to inline component styles. |
+| `styleIncludePaths` | `string[]` | `[]` | Additional lookup directories for `@use` / `@import` Sass partials. |
+| `supportTestBed` | `boolean` | `true` *(dev/test)* | Controls `ɵsetClassMetadata` emission for Angular `TestBed`. |
+| `stripStyles` | `boolean` | `false` | Elides component CSS loading & compilation for ultra-fast unit test runs. |
+| `fast` | `boolean` | `false` | Activates `tsrs` lazy `.d.ts` binding optimizations (`NGRS_FAST=1`). |
+| `maxMemory` | `string` | `undefined` | RSS ceiling (e.g. `"2GB"`) triggering checker recycling and OS page purging. |
 
-```bash
-ngrs g component features/checkout
-ngrs g service core/auth
-ngrs g pipe shared/currency-short
-ngrs g directive shared/auto-focus
-ngrs g guard core/admin
-ngrs g interceptor core/auth-token
+---
+
+## 2. In-Memory & Single-Template Compilation
+
+- **`transformAngularFiles(files: VirtualFile[], options?: TransformOptions): CompileResult`**
+  Compiles virtual `{ path, content }` files 100% in memory via `MockFileSystemPosix` (zero disk I/O). Options: `{ compilationMode?, sourceMap?, strictTemplates?, additionalFiles?, stripStyles? }`.
+- **`compileProjectOnDisk(tsconfigPath: string): CompileResult`**
+  One-call `ngc`-style disk compilation returning `{ files: EmittedFile[], diagnostics: NgrsDiagnostic[], exitCode: number }`.
+- **`compileTemplate(template: string, componentName: string, selector: string, options?: TemplateOptions): TemplateCompileResult`**
+  Compiles a raw Angular HTML template string directly into Ivy instructions (`{ jsCode, styles, diagnostics }`).
+
+---
+
+## 3. Native Partial-Ivy Linker Functions (Zero Babel)
+
+```ts
+import { needsLinking, linkFileAsync, linkFilesAsync } from '@ngrs/compiler';
+
+if (needsLinking(filePath, mjsSource)) {
+  const res = await linkFileAsync(filePath, mjsSource, {
+    sourceMapping: false,
+    linkerJitMode: false,
+    optimizeForBundling: true,
+    unknownDeclarationVersionHandling: 'ignore',
+  });
+  // res.code -> Full-AOT ɵɵdefine* ESM
+}
 ```
 
-## `@ngrs/build` Architect Builders
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `needsLinking` | `(path: string, source: string) => boolean` | Fast SIMD/byte scan returning `true` only if `ɵɵngDeclare*` calls exist. |
+| `linkFile` / `linkFileAsync` | `(path: string, source: string, options?: LinkerOptions) => LinkResult \| Promise<LinkResult>` | Links a single Partial-Ivy `.mjs`/`.js` module synchronously or on the async worker pool. |
+| `linkFileCached` / `linkFileCachedAsync` | `(cacheDir: string, path: string, source?: string, options?: LinkerOptions) => LinkResult \| Promise<LinkResult>` | Checks `(size, mtime_ns)` in Rust memory + `ngrs-cache.bin` before linking, avoiding multi-MB JS string copies on cache hits. |
+| `linkFiles` / `linkFilesAsync` | `(files: VirtualFile[], options?: LinkerOptions) => LinkResult[] \| Promise<LinkResult[]>` | Links batches in parallel across all CPU cores via Rayon LPT work-stealing. |
 
-All builders work identically whether invoked via `npx ngrs <cmd>` or `npx ng <cmd>`:
+---
 
-- **`@ngrs/build:application`** — Full browser + SSR (`@angular/ssr` manifest injection) + static SSG prerendering (`prerender: true` or `routesFile`), budgets enforcement, service worker (`ngsw-config.json`), and Rust critical CSS inlining.
-- **`@ngrs/build:browser-esbuild` & `@ngrs/build:browser`** — Drop-in compatibility facades accepting legacy `main` and `browserTarget` options.
-- **`@ngrs/build:dev-server`** — Instant Vite 8 dev server with WebSocket Component HMR, SCSS `@use` graph invalidation, HTTPS (`--ssl`), and `proxy.conf.json` / `.mjs`.
-- **`@ngrs/build:unit-test`** — Runs specs in Vitest 4 (`happy-dom` / `jsdom`) or `bun test` with V8 coverageparity.
-- **`@ngrs/build:ng-packagr`** — Compiles Angular libraries with secondary entry points into Angular Package Format (APF `fesm2022` + `.d.ts`).
-- **`@ngrs/build:extract-i18n`** — High-speed `$localize` and template `i18n` attribute extractor.
+## 4. Styling, Sass (`grass_compiler`) & Critical CSS Functions
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `compileSass` / `compileSassString` | `(pathOrSrc: string, loadPaths?: string[], minify?: boolean) => string` | Compiles `.scss` / `.sass` file or inline string to CSS in pure Rust. |
+| `compileSassWithDeps` / `compileSassSourceWithDeps` | `(...) => { css: string, loadedFiles: string[], warnings: NgrsDiagnostic[] }` | Compiles Sass and returns every resolved `@use` / `@forward` partial path for HMR graph invalidation. |
+| `bundleGlobalStyle` | `(files: string[], options: GlobalStyleBundleOptions) => SassResult` | Bundles global `.scss`/`.css` arrays, rebases relative `url(...)` assets, and minifies. |
+| `shimStyles` | `(css: string, contentAttr: string, hostAttr: string) => string` | Applies Angular `ViewEncapsulation.Emulated` attribute scoping (`ShadowCss`). |
+| `inlineCriticalCss` | `(html: string, options: InlineCriticalCssOptions) => string` | Extracts above-the-fold CSS rules into `<style>` and rewrites `<link>` tags to non-blocking `media="print"` with `<noscript>` fallbacks and CSP nonce support. |
+
+---
+
+## 5. Linter, Formatter, Codemod, i18n & Cache Functions
+
+- **Linter**: `lintProject(options?: { workspaceRoot?, project?, fix?, cache?, maxWarnings?, rules? }): NapiLintReport`
+- **Formatter**: `formatAngularTemplate(source, options?)`, `formatAngularFile(filePath, source, options?)`, `formatWorkspace(options?)` (`{ printWidth?: 100, tabWidth?: 2, useTabs?: false, singleAttributePerLine?: false }`)
+- **Codemod Migrator**: `migrateProject({ schematic: 'control-flow' | 'signal-inputs' | 'signal-queries' | 'inject' | 'self-closing-tags' | 'all', workspaceRoot?, project?, dryRun? }): NapiMigrateReport`
+- **i18n & Localize**: `extractI18nFromTemplate(html, format?, locale?)`, `extractI18nForProject(tsconfigPath, options?)`, `translateLocalizeCode(code, translations)`, `translateLocalizeBundles(files, locales)`
+- **Language Server**: `runLspStdio(): number` — runs the full LSP 3.17 Angular Language Server over `stdio`.
+- **Disk & Memory Cache**: `diskCacheStats(root)`, `diskCacheCompact(root)`, `diskCacheClear(root, namespace?)`, `dtsSkeletonCacheStats()`, `purgeMemory()`.
+
+---
+
+## 6. `@ngrs/build` Programmatic Node API
+
+```ts
+import { buildApplication, serveApplication, initWorkspaceWithNgrsBuild } from '@ngrs/build';
+
+// 1. Migrate an Angular workspace programmatically
+await initWorkspaceWithNgrsBuild({ workspaceRoot: '/path/to/app', dryRun: false });
+
+// 2. Run a production build (AsyncGenerator<ApplicationBuildOutput>)
+for await (const output of buildApplication({ workspaceRoot: '/path/to/app', project: 'app', optimization: true })) {
+  console.log('Success:', output.success, 'Browser dir:', output.browserOutputPath);
+}
+
+// 3. Launch live Vite 8 dev-server with HMR
+for await (const srv of serveApplication({ workspaceRoot: '/path/to/app', project: 'app', port: 4200, hmr: true })) {
+  console.log('Listening on:', srv.baseUrl);
+}
+```
 
 ---
 Source: https://ngrs.dev/docs/vite-and-bun
@@ -267,73 +694,363 @@ Section: Integrations
 
 # Vite 8 & Bun Tooling
 
-`ngrs` gives you first-class integrations for both **Vite 8 (Rolldown)** and **Bun**, sharing the exact same Rust Ivy compiler and linker.
+`ngrs` provides first-class integrations for both **Vite 8 (Rolldown + Oxc + LightningCSS)** and **Bun (`Bun.build` + `Bun.serve` + `bun test`)**, sharing the exact same in-process Rust `@ngrs/compiler` engine.
 
-## `@ngrs/vite` (Vite 8 + Rolldown)
+---
 
-Add the Angular plugin to `vite.config.ts`:
+## `@ngrs/vite` — Vite 8 & Rolldown Plugin
 
 ```ts
 import { defineConfig } from 'vite';
 import { angular } from '@ngrs/vite';
 
 export default defineConfig({
-  plugins: [angular()],
+  plugins: [
+    angular({
+      tsconfig: 'tsconfig.app.json',
+      inlineStyleLanguage: 'scss',
+      hmr: true,
+      typeCheck: true,
+      deferTypecheck: true,
+    }),
+  ],
 });
 ```
 
-- Resolves workspace `.d.ts` path mappings cleanly to runtime `fesm2022` bundles.
-- Links Partial-Ivy `node_modules` libraries in Rust during Rolldown/esbuild pre-bundling.
-- Sends `angular:component-update` HMR payloads over WebSocket with zero full-page reload on `.html` and `.scss` edits.
-- Includes `@ngrs/vite/storybook` (`withNgrsStorybook`) and `@ngrs/vite/testing` (`shallowComponent`, `TurboTestBed`).
+### `angular(options?: AngularVitePluginOptions): Plugin[]`
 
-## `@ngrs/bun` (Bundler, SSR & `bun test`)
+Returns the coordinated `ngrs:angular-compiler` and `ngrs:ivy-linker` plugin pair.
 
-Use `runner: "bun"` or `bundler: "bun"` in `angular.json`, or import `@ngrs/bun` directly:
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `tsconfig` | `string` | `"tsconfig.app.json"` | Path to `tsconfig.app.json` (falls back to `tsconfig.json`). |
+| `workspaceRoot` | `string` | `process.cwd()` | Workspace root directory used to resolve relative paths and `.angular/cache`. |
+| `hmr` | `boolean` | `true` *(dev)* / `false` *(build)* | Emits live Angular Component HMR modules (`angular:component-update`) and CSS hot-swapping. |
+| `inlineStyleLanguage` | `"css" \| "scss" \| "sass" \| "less"` | `"css"` | Language for `@Component({ styles: [...] })` inline style strings. |
+| `stylePreprocessorOptions` | `{ includePaths?: string[], sass?: object }` | `{}` | Additional Sass `@use` / `@import` lookup paths passed to Rust `grass_compiler`. |
+| `fileReplacements` | `Array<{ replace: string, with: string }>` | `[]` | Build-time source file substitutions (e.g. `environment.ts` -> `environment.prod.ts`). |
+| `typeCheck` | `boolean` | `true` | Runs TypeScript semantic + Angular template TCB validation (`false` skips `.ngtypecheck.ts`). |
+| `deferTypecheck` | `boolean` | `true` *(build)* | Runs TCB type-checking on a background 64 MiB Rust thread concurrently with Rolldown bundling. |
+| `sourceMap` | `boolean` | `true` *(dev)* / `false` *(build)* | Emits V3 source maps for compiled `.ts` components. |
+| `vendorSourceMap` | `boolean` | `false` | Flattens 2-hop `.mjs.map -> .ts` source maps when linking `node_modules` FESM bundles. |
+| `compilationMode` | `"full" \| "partial" \| "experimental-local"` | `"full"` | Angular output mode (`"partial"` emits APF `ɵɵngDeclare*` library output). |
+| `jit` | `boolean` | `false` | Retains `NgModule` `exports` metadata in linked packages (`linkerJitMode`). |
+| `optimizeForBundling` | `boolean` | `true` *(prod)* | Wraps linked Partial-Ivy definitions in `/* @__PURE__ */` IIFEs for aggressive tree-shaking. |
+| `stripStyles` | `boolean` | `false` | Skips component stylesheet loading/compilation in unit tests for maximum speed. |
+| `ignoreDiagnostics` | `boolean` | `false` | Continues bundling even when TypeScript/Angular diagnostics report errors. |
+| `onDiagnostics` | `(diags: NgrsDiagnostic[]) => void` | `undefined` | Observer callback invoked after every initial build or watch rebuild. |
 
-```json
-{
-  "test": {
-    "builder": "@ngrs/build:unit-test",
-    "options": {
-      "runner": "bun",
-      "tsConfig": "tsconfig.spec.json",
-      "setupFiles": ["src/test-setup.ts"]
-    }
-  }
-}
+### Low-Level Linker & Storybook Helpers
+
+- **`createRolldownLinkerPlugin(options?: AngularLinkerOptions)`** & **`createEsbuildLinkerPlugin(options?: AngularLinkerOptions)`**: Standalone Partial-Ivy linker plugins for custom Rolldown or esbuild pipelines (`{ sourceMapping?, linkerJitMode?, unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error', optimizeForBundling?, cacheDir? }`).
+- **`withNgrsStorybook(config, options?)`** (`@ngrs/vite/storybook`): Wires `@ngrs/vite` into `.storybook/main.ts` `viteFinal`:
+
+```ts
+import { withNgrsStorybook } from '@ngrs/vite/storybook';
+
+export default {
+  framework: '@storybook/angular',
+  viteFinal: (config) => withNgrsStorybook(config, { tsconfig: '.storybook/tsconfig.json' }),
+};
 ```
 
-- Provides Vitest `vi.*` compatibility, cross-spec `vi.mock()` isolation, `happy-dom` / `jsdom` DOM parity, and `ɵflushModuleScopingQueueAsMuchAsPossible` for sequential NgModule specs under `isolate: false`.
-- Tested end-to-end against real Angular 21 `@angular/material` (`MatDialog`, `MatMenu`, `MatCard`, `MatFormField`, `MatCheckbox`) and `@angular/cdk` (`OverlayContainer`, `LiveAnnouncer`).
+---
+
+## `@ngrs/vite/testing` — Vitest 4 & Turbo `TestBed`
+
+```ts
+import { defineConfig } from 'vitest/config';
+import { angularTesting } from '@ngrs/vite/testing';
+
+export default defineConfig({
+  plugins: [
+    angularTesting({
+      tsconfig: 'tsconfig.spec.json',
+      environment: 'happy-dom',
+      setupFiles: ['src/test-setup.ts'],
+      stripStyles: false,
+    }),
+  ],
+});
+```
+
+### `angularTesting(options?: AngularTestingPluginOptions)` Parameters
+
+Inherits all `AngularVitePluginOptions` plus:
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `environment` | `"happy-dom" \| "node"` | `"happy-dom"` | Vitest DOM environment (`jsdom` is also supported). |
+| `polyfills` | `string[]` | `[]` | Polyfills loaded before `TestBed` (`"zone.js"` automatically appends `"zone.js/testing"`). |
+| `setupFiles` | `string[]` | `[]` | Custom setup modules executed after `TestBed` initialization. |
+| `providersFile` | `string` | `undefined` | File default-exporting global `Provider[]` registered in `TestBed`. |
+| `initTestBed` | `boolean` | `true` | Automatically initializes `BrowserTestingModule` + **Turbo `TestBed`**. |
+| `teardown` | `boolean` | `true` | Destroys Angular fixtures after each test (`destroyAfterEach: true`). |
+| `isolate` | `boolean` | `false` | Per-file worker environment isolation (`false` shares `TView` caches for 2x–3x speed). |
+| `pool` / `maxWorkers` | `string / number` | `"threads"` / auto | Vitest worker pool strategy and concurrency limit. |
+| `browsers` | `string[]` | `undefined` | Enables Vitest Browser Mode with Playwright (e.g. `["chromium"]`). |
+
+---
+
+## `@ngrs/bun` — Native `Bun.build`, Zero-Disk Dev-Server, SSR & `bun test`
+
+### 1. Programmatic `buildAngularWithBun(options)`
+
+```ts
+import { buildAngularWithBun } from '@ngrs/bun';
+
+const result = await buildAngularWithBun({
+  workspaceRoot: process.cwd(),
+  tsconfig: 'tsconfig.app.json',
+  entrypoints: ['src/main.ts'],
+  outdir: 'dist/browser',
+  minify: true,
+  splitting: true,
+  sourcemap: false,
+  styleIncludePaths: ['src/styles'],
+});
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `workspaceRoot` | `string` | `process.cwd()` | Project root directory. |
+| `tsconfig` | `string` | `"tsconfig.app.json"` | TypeScript configuration (resolves multi-level `extends` `paths` aliases). |
+| `entrypoints` | `string[]` | `["src/main.ts"]` | Application entry files passed to `Bun.build()`. |
+| `outdir` | `string` | `"dist/browser"` | Output directory for bundled chunks. |
+| `minify` | `boolean` | `true` | Enables native Bun minification and sets `ngDevMode: false, ngJitMode: false`. |
+| `splitting` | `boolean` | `true` | Enables ESM code-splitting for lazy routes and `@defer` blocks. |
+| `sourcemap` | `boolean` | `false` | Emits external source maps. |
+| `typeCheck` | `boolean` | `true` | Runs concurrent background TCB type-checking (`deferTypecheck`). |
+| `fileReplacements` | `FileReplacement[]` | `[]` | Build-time file replacements. |
+| `styleIncludePaths` | `string[]` | `[]` | Sass `@use` lookup directories. |
+| `external` / `define` | `string[] / Record<string, string>` | `[] / {}` | Externalized imports and compile-time constants. |
+
+### 2. Pure-Bun Zero-Disk Dev-Server (`@ngrs/bun/dev-server`)
+
+Serves compiled bundles directly from in-memory `Blob`s over `Bun.serve()` (`ngrs serve --bun`):
+
+```ts
+import { serveAngularWithBun } from '@ngrs/bun/dev-server';
+
+const handle = await serveAngularWithBun({
+  root: process.cwd(),
+  browser: 'src/main.ts',
+  tsconfig: 'tsconfig.app.json',
+  styles: ['src/styles.scss'],
+  port: 4200,
+});
+```
+
+### 3. Zero-Copy `Bun.serve` SSR (`@ngrs/bun/ssr`)
+
+Serves hashed static assets via OS `sendfile` (`Bun.file()`) with `max-age=31536000, immutable`, pre-rendered `<route>/index.html` pages when present, and dynamic SSR routes via Web Standard `Request` -> `Response`:
+
+```ts
+import { createBunSsrFetchHandler, serveAngularSsrWithBun } from '@ngrs/bun/ssr';
+
+// Option A: Start standalone Bun HTTP server
+await serveAngularSsrWithBun({
+  distDir: './dist/my-app',
+  port: 4000,
+});
+
+// Option B: Embed fetch(req) handler into an existing Bun.serve() / Hono / Elysia app
+const ssrFetch = await createBunSsrFetchHandler({
+  browserDistDir: './dist/my-app/browser',
+  serverEntryPath: './dist/my-app/server/server.mjs',
+  immutableCacheMaxAge: 31536000,
+});
+```
+
+### 4. Parallel `bun test` (`@ngrs/bun/preload` & `@ngrs/bun/testing`)
+
+Configure `bunfig.toml` (generated automatically by `npx ngrs init --bun`):
+
+```toml
+[test]
+preload = ["@ngrs/bun/preload"]
+```
+
+Run specs across all CPU cores:
+
+```bash
+bun test --parallel=4 --no-isolate   # Shared TView fast mode
+bun test --parallel --isolate        # Strict per-file globalThis isolation
+```
 
 ---
 Source: https://ngrs.dev/docs/nx-and-federation
 Section: Integrations
 
-# Nx & Native Federation
+# Nx Monorepos & Native Federation
 
-## `@ngrs/nx` Monorepo Plugin
+`ngrs` scales cleanly from single-project repositories to multi-hundred-project **Nx Monorepos** (`@ngrs/nx`) and **Zero-Webpack Micro Frontends** (`@ngrs/module-federation`).
 
-Register `@ngrs/nx` in `nx.json` to infer build, serve, test, lint, and package targets with automatic computation caching (`createNodesV2`):
+---
 
-```json
-{
-  "plugins": [
-    "@ngrs/nx/plugin"
-  ]
-}
+## `@ngrs/nx` — Nx Monorepo Plugin
+
+### One-Command Setup
+
+```bash
+npx nx add @ngrs/nx
+# Or offline / zero-prompt CLI:
+npx ngrs-nx init
 ```
 
-- Includes `batchPackageExecutor` and `batchLintExecutor` (`computeTaskGraphWaves`) for parallel DAG wave execution across monorepo libraries.
-- Provides generators for `application`, `library`, `host`, and auto-wired `remote` MFEs.
+Registers `@ngrs/nx/plugin` (`createNodesV2`) in `nx.json`, inferring `cache: true` and exact `outputs` for all Angular applications, libraries, and federated remotes while migrating `project.json` targets.
 
-## `@ngrs/module-federation` (Native Federation)
+### Available `@ngrs/nx` Executors
 
-Build and serve Angular Micro Frontends with **ESM Import Maps** instead of Webpack runtime boilerplate:
+| Executor | Replaces | Description |
+| :--- | :--- | :--- |
+| `@ngrs/nx:application` | `@nx/angular:application`, `@angular/build:application` | Production browser, SSR, and SSG builds via Rust `NgrsProgram` + Rolldown / Bun. |
+| `@ngrs/nx:dev-server` | `@nx/angular:dev-server`, `@angular/build:dev-server` | Vite 8 or Bun dev-server with 30–180 ms Component HMR. |
+| `@ngrs/nx:package` | `@nx/angular:package`, `@nx/angular:ng-packagr-lite` | Builds Angular libraries + secondary entry points into APF (`fesm2022` + `.d.ts`). |
+| `@ngrs/nx:unit-test` | `@nx/jest:jest`, `@angular/build:unit-test` | Runs unit tests via Vitest or `bun test` with V8 coverage. |
+| `@ngrs/nx:extract-i18n` | `@angular/build:extract-i18n` | Fast Rust i18n message extraction. |
+| `@ngrs/nx:browser` / `browser-esbuild` | `@nx/angular:browser-esbuild` | Legacy browser schema compatibility facades. |
 
-- Supports both Vite 8 (Rolldown) and Pure-Bun MFE builds.
-- Emits `remoteEntry.json`, shared singleton chunk deduplication (`@angular/core`, `@angular/common`, `@angular/router`), `eager: true` `modulepreload`, and Node SSR hydration support.
+### Nx Generators & Flags
+
+```bash
+# Migrate existing Nx projects (with optional Karma/Jest/ESLint/Bun upgrades)
+npx nx g @ngrs/nx:init --migrate-karma --migrate-jest --migrate-lint --bun
+
+# Generate new standalone applications, buildable APF libraries, and MFE Hosts/Remotes
+npx nx g @ngrs/nx:application shop --ssr --style scss --bun
+npx nx g @ngrs/nx:library shared-ui --buildable
+npx nx g @ngrs/nx:host shell --remotes orders,billing
+npx nx g @ngrs/nx:remote checkout --host shell --port 4203
+```
+
+---
+
+## `@ngrs/module-federation` — Zero-Webpack Native Federation
+
+Implements **Native Federation** (100% standard ESM + `<script type="importmap">` + `remoteEntry.json`) wire-compatible with `@angular-architects/native-federation` — powered by Rust AOT, Rust Partial-Ivy Linker, and Rolldown.
+
+### 1. Scaffolding (`ngrs-mf init`)
+
+```bash
+npx ngrs-mf init --type remote --port 4201
+npx ngrs-mf init --type shell --port 4200 --remotes mfe-orders=http://localhost:4201/remoteEntry.json
+```
+
+### 2. Configuration API (`@ngrs/module-federation/config`)
+
+```js
+// federation.config.mjs
+import { withNativeFederation, shareAll, share } from '@ngrs/module-federation/config';
+
+export default withNativeFederation({
+  name: 'mfe-orders',
+  exposes: {
+    './Routes': './src/app/orders.routes.ts',
+    './OrderCard': './src/app/order-card.component.ts',
+  },
+  shared: {
+    ...shareAll({
+      singleton: true,
+      strictVersion: true,
+      requiredVersion: 'auto',
+      includeSecondaries: true,
+    }),
+    // Opt-in Nx workspace singleton TS libraries (resolved from tsconfig.base.json#paths):
+    ...share({
+      '@myorg/auth': { singleton: true, strictVersion: true },
+      '@myorg/core': { singleton: true },
+    }),
+  },
+  skip: ['rxjs/ajax', 'rxjs/fetch', 'rxjs/testing', 'rxjs/webSocket'],
+  features: {
+    ignoreUnusedDeps: true,
+  },
+});
+```
+
+#### `withNativeFederation(config)` Parameters
+
+| Property | Type | Description |
+| :--- | :--- | :--- |
+| `name` | `string` | Unique federated application/remote identifier emitted in `remoteEntry.json`. |
+| `exposes` | `Record<string, string>` | Map of public exposed keys (`"./Routes"`) to local TypeScript entry files. |
+| `shared` | `Record<string, SharedConfig>` | Shared npm packages and opt-in Nx `tsconfig.base.json#paths` workspace libraries. |
+| `skip` | `string[] \| (pkg: string) => boolean` | Package names or secondary entry points excluded from `shareAll`. |
+| `sharedMappings` | `string[]` | Explicit Nx workspace library names to share as singletons across Host and Remotes. |
+| `features.ignoreUnusedDeps` | `boolean` | Skips bundling `package.json` dependencies that are never imported in the application graph. |
+
+#### `SharedConfig` Properties (`share` & `shareAll`)
+
+- `singleton?: boolean` (`true`) — Negotiates a single shared module instance across Host and all Remotes.
+- `strictVersion?: boolean` (`true`) — Throws/warns when Host and Remote `requiredVersion` ranges are incompatible.
+- `requiredVersion?: string` (`"auto"`) — Semver range read automatically from `package.json`.
+- `includeSecondaries?: boolean` (`true`) — Automatically discovers APF secondary entry points (`@angular/common/http`, `@angular/material/*`).
+- `eager?: boolean` (`false`) — Emits `<link rel="modulepreload">` hints for critical shared singletons.
+
+---
+
+### 3. Browser & SSR Runtime API (`@ngrs/module-federation/runtime`)
+
+The zero-dependency runtime (~2.5 KB) handles fault-tolerant manifest loading, semver singleton negotiation, `importmap.scopes` isolation, **Node/Bun HTTP SSR staging**, and **live Cross-Origin Component HMR**:
+
+```ts
+// src/main.ts (Host / Shell)
+import {
+  initFederation,
+  getFederationHealth,
+} from '@ngrs/module-federation/runtime';
+
+await initFederation('/federation.manifest.json', {
+  timeoutMs: 4000,
+  onRemoteUpdate: (event) => {
+    console.info('Remote hot-updated:', event.remoteName, event.exposedModule);
+  },
+});
+
+console.log('Federation health:', getFederationHealth());
+await import('./bootstrap');
+```
+
+```ts
+// src/app/app.routes.ts
+import { Routes } from '@angular/router';
+import { loadRemoteModule } from '@ngrs/module-federation/runtime';
+import { OfflineFallbackComponent } from './offline-fallback.component';
+
+export const routes: Routes = [
+  {
+    path: 'orders',
+    loadChildren: () =>
+      loadRemoteModule({
+        remoteName: 'mfe-orders',
+        exposedModule: './Routes',
+        fallback: [],
+      }).then((m) => m.ORDERS_ROUTES ?? m),
+  },
+  {
+    path: 'card',
+    loadComponent: () =>
+      loadRemoteModule({
+        remoteName: 'mfe-orders',
+        exposedModule: './OrderCard',
+        fallback: { OrderCardComponent: OfflineFallbackComponent },
+      }).then((m) => m.OrderCardComponent),
+  },
+];
+```
+
+| Runtime Function | Signature & Behavior |
+| :--- | :--- |
+| `initFederation(remotesOrUrl, options?)` | Accepts `Record<string, string>` or a manifest URL string. Options: `{ timeoutMs?: number, cacheTag?: string, liveReload?: boolean, onRemoteUpdate?: (ev) => void }`. Uses `Promise.allSettled` so an offline remote never crashes the Host Shell! |
+| `loadRemoteModule(optsOrRemote, exposed?)` | Dynamically loads an exposed remote module via native `import()`. If the remote was unreachable during `initFederation` and `fallback` is supplied, returns `fallback` gracefully. |
+| `getFederationHealth()` | Returns `{ status: 'healthy' \| 'degraded', onlineRemotes: string[], failedRemotes: Array<{ name: string, url: string, error: string }> }`. |
+| `resetFederationState()` | Resets cached manifests and import maps between unit test runs. |
+
+### 4. True Cross-Origin Component HMR (`/@ngrs/mf-hmr`) & Multi-Locale i18n
+
+- **Cross-Origin Component HMR**: When running `@ngrs/module-federation:dev-server`, editing `.html` or `.scss` inside a Remote MFE broadcasts `event: mfe-hmr` over `/@ngrs/mf-hmr` SSE and serves updated metadata from `/@ng/component`, hot-patching the live component inside the Shell (`port 4200`) with **zero full-page reload and zero Signal state loss**.
+- **Multi-Locale MFE Builds**: When `localize` + `i18n` are enabled in `angular.json`, `@ngrs/module-federation:build` pre-bundles shared ESM once, translates `$localize` across all `exposed-*.js` chunks per locale, and emits per-locale `browser/<locale>/remoteEntry.json`.
 
 ---
 Source: https://ngrs.dev/docs/editor-extensions
@@ -398,111 +1115,293 @@ Configure Zed's `lsp` entry (or install the Zed extension under `editors/zed`):
 Source: https://ngrs.dev/docs/browser-sandbox-wasm
 Section: Integrations
 
-# Browser Sandbox & `ngrs_wasm`
+# Browser Sandbox & `ngrs_wasm` SDK
 
-The live **[ngrs Sandbox](/sandbox)** compiles, links, serves, and hot-reloads multi-route Angular 21+ applications (including full `@angular/material` & `@angular/cdk` packages) **100% client-side in your browser** — with zero backend build containers.
+The live **[ngrs Sandbox](/sandbox)** compiles, links, formats, unit-tests, serves, and hot-reloads multi-route Angular 21+ applications (including real `@angular/material` & `@angular/cdk` packages) **100% client-side in your browser** — with zero backend build servers.
 
-## How It Works
-
-The browser sandbox combines four WebAssembly and Web Platform layers:
+## Four-Layer Browser Architecture
 
 | Layer | Role |
 | :--- | :--- |
-| **`ngrs_wasm` (`wasm32-unknown-unknown`)** | Compiles TypeScript + HTML templates + SCSS (`grass_compiler`) to pure Angular Ivy AOT ESM, links Partial-Ivy `node_modules` FESM2022 bundles, unpacks `.tgz` npm tarballs, and powers `.html` -> `.ts` template Go-to-Definition & completions |
-| **Dockrs Rust/WASM Micro-Kernel** | Runs an isolated POSIX-like VFS, virtual shell, and HTTP server worker inside the browser |
-| **Service Worker Virtual Localhost (`dockrs-sw.js`)** | Bridges `/__dockrs_preview__/3000/*` requests from the preview `<iframe>` directly to the in-browser container server with sub-50ms Component HMR |
-| **Cloudflare R2 + Isolated Preview Subdomains** | Persists workspace snapshots (`Save R2`) and publishes standalone zero-JIT apps to isolated origin subdomains (`https://p-<id>.ngrs.dev`) |
+| **`ngrs_wasm` (`wasm32-unknown-unknown`)** | Compiles TypeScript + HTML templates + SCSS (`grass_compiler`) to pure Angular Ivy AOT ESM, links Partial-Ivy `node_modules` FESM2022 bundles, formats `.html` control-flow templates, unpacks `.tgz` npm tarballs (`flate2 + tar`), and resolves `.html` -> `.ts` template targets & completions. |
+| **Dockrs Rust/WASM Micro-Kernel** | Provides an isolated in-browser POSIX VFS, virtual shell, and `node:http` container server over `SharedArrayBuffer`. |
+| **Service Worker Virtual Localhost (`dockrs-sw.js`)** | Bridges `/__dockrs_preview__/3000/*` HTTP requests from the preview `<iframe>` directly to the container server with sub-50ms Component HMR. |
+| **Cloudflare R2 + Isolated Subdomains** | Persists shareable workspace snapshots (`Save R2` -> `/sandbox?id=<id>`) and deploys standalone zero-JIT apps to isolated subdomains (`https://p-<id>.ngrs.dev`). |
 
-## Key Sandbox Features
+## Interactive IDE Features on `/sandbox`
 
-- **Real npm Tarball Hydration (`npm i` / `ng add`)**: Run `npm i @angular/material` or `ng add @angular/material` in the integrated terminal. The sandbox resolves recursive dependency trees from `registry.npmjs.org`, unpacks `.tgz` tarballs in Rust WASM, caches packages in IndexedDB, links Partial-Ivy declarations (`ɵɵngDeclare*`), and feeds authentic `.d.ts` typings into Monaco.
-- **Save-Driven Component HMR (`Cmd/Ctrl + S`)**: Editing files marks tabs with an unsaved indicator; pressing `Cmd/Ctrl + S` compiles in ~15–40ms and patches live component metadata via `ɵɵreplaceMetadata` without losing signal state.
-- **Angular HTML -> TypeScript Navigation & Live Template Diagnostics**: `Cmd/Ctrl + Click` (or `F12`) on component tags (`<app-card>`), bindings (`[data]="items()"`), or methods in `.html` jumps straight to the `.ts` declaration, while compiler diagnostics render inline red squiggles on `.html` and `.ts` models.
-- **Starter Presets & Zero-Dep ZIP Export**: Switch between starter templates (*Minimal Signals*, *Router + Guard*, *Angular Material Dashboard*, or the *40-File Enterprise Benchmark*), reset local drafts, or download the entire workspace as a standard Angular CLI `.zip` project.
+- **Real npm Tarball Hydration (`npm i`, `npm uninstall`, `ng add`)**: Fetches recursive dependency trees from `registry.npmjs.org`, unpacks `.tgz` tarballs in Rust WASM, caches packages in IndexedDB, links Partial-Ivy declarations, and maps `package.json` `exports` / `types` into Monaco.
+- **In-Browser Pure-AOT Unit Test Runner (`ngrs test` / `npm test`)**: Compiles `*.spec.ts` files with `ngrs_wasm` and executes `TestBed` (`@angular/core/testing`) + `describe` / `it` / `expect` inside an isolated browser sandbox in ~50–100 ms.
+- **`TERMINAL`, `PROBLEMS` & Runtime `CONSOLE` Panels**: Live compiler & template diagnostics render red squiggles on `.html` / `.ts` / `.scss` models and populate the click-to-jump `PROBLEMS` tab, while runtime `console.*` logs and uncaught exceptions from the preview stream into the `CONSOLE` tab.
+- **VS Code Shortcuts, ZIP Import/Export & Iframe Embed Mode**:
+  - `Cmd/Ctrl + S` — Save to VFS & apply `ɵɵreplaceMetadata` Component HMR
+  - `Cmd/Ctrl + P` — Quick Open workspace file switcher
+  - `Shift + Alt + F` — Format `.html` templates via Rust `ngrs_ngtsc::fmt`
+  - `Cmd/Ctrl + Click` / `F12` — Cross-file Go to Definition (`.html` -> `.ts` & `node_modules/**/*.d.ts`)
+  - `?embed=1` — Compact chrome-free iframe embed mode (`<iframe src="https://ngrs.dev/sandbox?id=vohkecby&embed=1" ...>`)
 
-## Embedding `ngrs_wasm` Programmatically
+---
 
-You can embed the `ngrs_wasm` compiler directly in custom interactive tutorials, internal design-system playgrounds, or browser IDEs:
+## `ngrs_wasm` Exported Functions Reference
+
+You can embed `ngrs_wasm` directly into custom tutorials, internal design-system playgrounds, or browser IDEs:
 
 ```ts
 import initNgrsWasm, {
   compile_workspace,
+  compile_playground,
   link_angular_js,
+  format_angular_html,
+  unpack_npm_tgz,
   resolve_angular_template_target,
+  get_angular_template_completions,
+  resolve_global_styles,
+  get_builtin_angular_dts,
 } from '/wasm/ngrs_wasm.js';
 
 await initNgrsWasm('/wasm/ngrs_wasm_bg.wasm');
-
-const rawJson = compile_workspace(
-  JSON.stringify({
-    hmr: true,
-    files: {
-      '/src/main.ts': `import { bootstrapApplication } from '@angular/platform-browser'; ...`,
-      '/src/app/app.component.ts': `...`,
-      '/src/app/app.component.html': `<h1>Hello {{ title() }}</h1>`,
-    },
-  }),
-);
-
-const result = JSON.parse(rawJson);
-// result.emittedFiles -> AOT Ivy ESM modules
-// result.diagnostics  -> Structured TS + Angular template diagnostics
 ```
+
+| WASM Function | Parameters | Return JSON / String |
+| :--- | :--- | :--- |
+| `compile_workspace(inputJson)` | `JSON.stringify({ hmr?: boolean, files: Record<string, string> })` | `{ emittedFiles: Record<string, string>, hmrUpdates: Record<string, string>, styles: Record<string, string>, diagnostics: WorkspaceDiagnostic[] }` |
+| `compile_playground(inputJson)` | `JSON.stringify({ ts: string, html?: string, scss?: string })` | `{ js: string, css: string, diagnostics: Array<{ code, category, message }> }` |
+| `link_angular_js(fileName, code)` | `fileName: string`, `code: string` (Partial-Ivy ESM) | `{ linked: boolean, code: string, diagnostics: string[] }` |
+| `format_angular_html(source)` | Raw Angular `.html` template string | Formatted HTML string with normalized `@if` / `@for` / `@switch` indentation |
+| `unpack_npm_tgz(pkgName, bytes)` | `pkgName: string`, `tgzBytes: Uint8Array` | `{ files: Record<string, string>, linkedCount: number, fileCount: number }` |
+| `resolve_angular_template_target(filesJson, htmlPath, line, col)` | Workspace `filesJson`, `.html` path, 1-based cursor `line` & `col` | `{ path: string, line: number, col: number, lineText: string }` or `null` |
+| `get_angular_template_completions(filesJson, htmlPath)` | Workspace `filesJson`, `.html` path | `{ members: Array<{ name, line, col, isMethod, detail }>, selectors: Array<{ selector, path, className }> }` |
+| `resolve_global_styles(filesJson, nmJson, compiledJson)` | Workspace files, `/node_modules` CSS files, compiled SCSS map | Concatenated global CSS string honoring `angular.json` `styles` order |
+| `get_builtin_angular_dts()` | *(none)* | JSON map of built-in `@angular/{core,common,router,forms,platform-browser}` `.d.ts` stubs |
 
 ---
 Source: https://ngrs.dev/docs/benchmarks
 Section: Performance
 
-# Benchmarks
+# Benchmarks & Methodology
 
-All measurements were recorded on **Apple M2 (8 cores, 16 GiB RAM)** using **Angular `21.2.26`**, `strict: true`, and `strictTemplates: true` across identical projects.
+Every benchmark in the `ngrs` repository compares **`ngrs`** head-to-head against the **official TypeScript Angular toolchain** on **100% identical Angular source code** with strict compiler settings enabled (`strict: true`, `strictTemplates: true`, `strictInjectionParameters: true`, `strictInputAccessModifiers: true`).
 
-## Enterprise Production Build & Dev-Server
+## Test Environment & Toolchain Versions
 
-| Enterprise Workload | `@ngrs/build` | `@angular/build` | Speedup | Peak RSS Reduction |
+- **Hardware**: Apple M2 (8-core CPU: 4 performance + 4 efficiency cores, 16 GiB unified RAM, macOS)
+- **Angular Application Runtime**: Angular `21.2.26` (`@angular/core`, `@angular/common`, `@angular/router`, `@angular/forms`, `@angular/material`, `@angular/cdk`)
+- **`ngrs` Stack**: `rustc 1.100.0` (`opt-level = 3`, `lto = "fat"`, `mimalloc-safe` v3), `tsrs 7.1.0-beta.tsrs9`, `grass_compiler` (Rust Sass), Vite `8.3.8`, Rolldown `1.2.19`, Oxc + LightningCSS, Bun `1.2+`
+- **Official Baseline Stack**: `@angular/build@21.2.31`, `@angular/compiler-cli@21.2.26`, `typescript@5.9.3`, `@babel/core@7.29.13`, `sass` (Dart Sass), `esbuild`
+- **Memory Accounting**: Kernel-reported **Peak Resident Set Size (Peak RSS)** captured via `/usr/bin/time -l` across clean subprocesses (accounting for both V8 heap and native Rust allocations).
+
+---
+
+## Suite 1: Enterprise CLI Production Builds, Dev-Server & HMR
+
+Evaluates three realistic enterprise architectures (`benchmarks/bench-ngmodule.mjs`, `benchmarks/bench-dev-and-build.mjs`, `benchmarks/bench-material-enterprise.mjs`):
+
+1. **NgModule Enterprise (620 components)**: 120 shared UI components/directives/pipes in `SharedModule` (`CommonModule`, `FormsModule`, `ReactiveFormsModule`, `RouterModule`) imported across 50 lazy-loaded Feature `NgModule`s with `RxJS` streams and component SCSS.
+2. **Standalone Mega-App (2,000 components, ~260,000 LOC)**: 2,000 standalone OnPush Signal components split across 200 lazy-loaded feature routes with SCSS `@use` partials.
+3. **Angular Material Enterprise (600 components)**: Imports 19 `@angular/material` modules (`MatTableModule`, `MatDialogModule`, `MatMenuModule`, `MatSelectModule`, `MatDatepickerModule`, `MatPaginatorModule`, etc.), `@angular/cdk`, Material M3 SCSS theme (`@use '@angular/material' as mat`), `moment`, and `lodash`.
+
+| Enterprise Workload | `@ngrs/build` | `@angular/build` (Official) | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **NgModule Prod Build (620 cmps)** | **0.46s** | 9.42s | **20.63x** | 563 MiB vs 2,023 MiB (**3.59x lower**) |
-| **Standalone Prod Build (2,000 cmps)** | **0.86s** | 16.97s | **19.78x** | 1,046 MiB vs 1,736 MiB (**1.66x lower**) |
-| **Angular Material Prod Build (600 cmps)** | **1.13s** | 15.46s | **13.72x** | 915 MiB vs 2,690 MiB (**2.94x lower**) |
-| **Dev-Server Ready (2,000 cmps)** | **1.63s–1.87s** | 19.89s | **10.6x–12.2x** | 1,815 MiB vs 2,649 MiB (**1.46x lower**) |
-| **Component HMR (`.html` edit)** | **31ms – 180ms** | 6.65s – 13.55s | **75x – 347x** | Flat steady RSS |
+| **NgModule Prod Build (620 cmps — Warm)** | **0.46 s** | 9.42 s | **20.63x** | **563 MiB** vs 2,023 MiB (**3.59x lower**) |
+| **NgModule Prod Build (620 cmps — Cold)** | **0.56 s** | 9.01 s | **16.10x** | **563 MiB** vs 2,023 MiB (**3.59x lower**) |
+| **Standalone Prod Build (2,000 cmps — Warm)** | **0.86 s** | 16.97 s | **19.78x** | **1,046 MiB** vs 1,736 MiB (**1.66x lower**) |
+| **Standalone Prod Build (2,000 cmps — Cold)** | **1.21 s** | 18.16 s | **15.00x** | **1,046 MiB** vs 1,736 MiB (**1.66x lower**) |
+| **Angular Material Prod Build (600 cmps — Warm)** | **1.13 s** | 15.46 s | **13.72x** | **915 MiB** vs 2,690 MiB (**2.94x lower**) |
+| **Angular Material Prod Build (600 cmps — Cold)** | **1.41 s** | 15.31 s | **10.88x** | **915 MiB** vs 2,690 MiB (**2.94x lower**) |
+| **NgModule Dev-Server Ready (620 cmps)** | **1.33 s – 1.81 s** | 9.36 s | **5.2x – 7.0x** | **1,109 MiB** vs 1,907 MiB (**1.72x lower**) |
+| **Standalone Dev-Server Ready (2,000 cmps)** | **1.63 s – 1.87 s** | 19.89 s | **10.6x – 12.2x** | **1,815 MiB** vs 2,649 MiB (**1.46x lower**) |
+| **Angular Material Dev-Server Ready (600 cmps)** | **1.70 s – 1.98 s** | 13.79 s | **7.0x – 8.1x** | **1,605 MiB** vs 2,671 MiB (**1.66x lower**) |
+| **Live Component HMR (`.html` template edit)** | **31 ms – 180 ms** | 6.65 s – 13.55 s | **75x – 347x** | Flat steady RSS (no GC spikes) |
 
-## Core Compiler & Linker Microbenchmarks
+---
 
-| Microbenchmark Workload | `ngrs` (Rust) | Official TS | Speedup | Peak RSS |
+## Suite 2: Direct AOT Compilation + Strict TCB Type-Checking (`ngrs` vs `ngc`)
+
+Compiles standalone Angular 21 applications using `input()`, `output()`, `signal()`, `computed()`, `inject()`, `@if`, `@for`, `@switch`, `@defer (on viewport)`, custom pipes, host directives, external `.html` templates, and `.css` encapsulation (`benchmarks/run-benchmarks.mjs`), emitting both `.js` and `.d.ts`:
+
+| App Scale | Source Size | `ngrs` (Rust Multi-Core) | Official `ngc` (TS) | Speedup | Peak RSS (`ngrs` vs `ngc`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Small (25 cmps)** | 3,255 LOC | **43.08 ms** *(min 42.09 ms)* | 1,125.99 ms | **26.14x** | **66.6 MiB** vs 427.2 MiB (**6.42x lower**) |
+| **Medium (150 cmps)** | 19,469 LOC | **89.19 ms** *(min 88.10 ms)* | 2,503.64 ms | **28.07x** | **110.9 MiB** vs 590.5 MiB (**5.32x lower**) |
+| **Large (500 cmps)** | 64,864 LOC | **215.38 ms** *(min 211.18 ms)* | 6,077.68 ms | **28.22x** | **208.3 MiB** vs 888.1 MiB (**4.26x lower**) |
+| **Enterprise (1,000 cmps)** | 129,714 LOC | **410.11 ms** *(min 386.23 ms)* | 10,974.52 ms | **26.76x** | **332.1 MiB** vs 1,436.3 MiB (**-1.08 GiB**) |
+
+---
+
+## Suite 3: Partial-Ivy Linker, SCSS Graph & Incremental Rebuilds
+
+| Specific Engine Workload | `ngrs` (Rust) | Official Baseline | Speedup | Peak RSS (`ngrs` vs Official) |
 | :--- | ---: | ---: | ---: | ---: |
-| **AOT + Strict TCB (25 cmps)** | **43.08 ms** | 1,125.99 ms | **26.14x** | 66.6 MiB vs 427.2 MiB |
-| **AOT + Strict TCB (150 cmps)** | **89.19 ms** | 2,503.64 ms | **28.07x** | 110.9 MiB vs 590.5 MiB |
-| **AOT + Strict TCB (500 cmps)** | **215.38 ms** | 6,077.68 ms | **28.22x** | 208.3 MiB vs 888.1 MiB |
-| **AOT + Strict TCB (1,000 cmps)** | **410.11 ms** | 10,974.52 ms | **26.76x** | 332.1 MiB vs 1,436.3 MiB |
-| **Partial-Ivy Linker (40 FESM2022)** | **10.19 ms** | 318.27 ms | **31.23x** | 127.3 MiB vs 399.1 MiB |
-| **Incremental `.html` Rebuild (150 cmps)** | **2.04 ms** | 442.64 ms | **216.98x** | 193.4 MiB vs 650.3 MiB |
+| **Partial-Ivy Linker — 40 `@angular/*` FESM2022 (`sourceMapping: false`)** | **10.19 ms** *(min 9.98 ms)* | 318.27 ms (`@babel/core`) | **31.23x** | **127.3 MiB** vs 399.1 MiB (**3.13x lower**) |
+| **Partial-Ivy Linker — 40 FESM2022 (`sourceMapping: true`, 273 `.ts` sources flattened)** | **14.27 ms** *(min 13.58 ms)* | 344.88 ms (`@babel/core`) | **24.17x** | **127.3 MiB** vs 399.1 MiB (**3.13x lower**) |
+| **Monolithic 112-Component UI Library FESM Bundle Link** | **~190 ms** | 12,000 – 20,000 ms | **63x – 100x** | **215 MiB** vs 8,000+ MiB |
+| **In-Memory Dev Cold Open (`NgrsProgram` — 150 cmps)** | **91.29 ms** | 2,382.05 ms (`NgtscProgram`) | **26.09x** | **193.4 MiB** vs 650.3 MiB (**3.36x lower**) |
+| **Incremental `.html` Template Edit (150 cmps)** | **2.04 ms** *(min 1.92 ms)* | 442.64 ms | **216.98x** | **193.4 MiB** vs 650.3 MiB |
+| **Incremental `.ts` Component Class Edit (150 cmps)** | **8.29 ms** *(min 8.05 ms)* | 420.25 ms | **50.69x** | **193.4 MiB** vs 650.3 MiB |
+| **Prod CLI Build — 100 CSS Components (10 lazy routes)** | **288.69 ms** *(313 ms cold)* | 3,373.28 ms | **11.68x** | **339.1 MiB** vs 1,518.9 MiB (**4.48x lower**) |
+| **Prod CLI Build — 250 SCSS `@use` Components (25 lazy routes)** | **349.84 ms** *(388 ms cold)* | 5,215.84 ms | **14.91x** | **433.0 MiB** vs 1,904.8 MiB (**-1.44 GiB**) |
+
+---
+
+## Suite 4: Unit-Test Execution & Pure-Bun Dev-Server
+
+- **`@ngrs/bun` Parallel Unit Testing (`benchmarks/bench-unit-test.mjs`, 50 SCSS + DI `TestBed` components)**:
+  - Runs existing Angular `.spec.ts` suites **3.1x – 7.3x faster** than Node + Vitest (`@angular/build:unit-test`), with **Turbo `TestBed`** accelerating `TestBed.configureTestingModule` + `createComponent` by **2.2x – 10.9x** and `shallowComponent()` accelerating shallow rendering by **7.6x – 10.8x** over JIT `TestBed.overrideComponent`.
+- **Pure-Bun Zero-Disk Dev-Server (`ngrs serve --bun`)**:
+  - **1.2x – 1.8x faster** server startup, **18x – 33x faster** initial browser HTTP load (~2.3 ms over C++ uWebSockets), **2.0x – 3.4x faster** Component HMR, and **30% – 34% lower** Peak RSS compared to Node + Vite 8.
+
+---
+
+## Why `ngrs` Is Faster at Every Phase
+
+1. **Zero V8 JIT Warmup & Zero AST Re-Serialization**: TypeScript parsing, Angular decorator reflection, TCB type-checking, Sass compilation, `ShadowCss`, and Ivy JS emission happen in one shared native address space without converting ASTs between `tsc`, Babel, and esbuild.
+2. **`NGRSNAP2` `.d.ts` Skeleton Cache**: Compacts `node_modules/**/*.d.ts` once into binary skeletons in `.angular/cache/ngrs-cache.bin`, eliminating repetitive library parsing on subsequent runs and sibling monorepo targets.
+3. **Single Bulk N-API Crossing (`getAllEmittedModules`) & Overlapped TCB**: Bundlers fetch all emitted JS modules in a single FFI call while `startDeferredTypecheck()` verifies template types in parallel on a separate 64 MiB Rust thread.
+4. **Resource-Only Incremental Rebuilds (`2.04 ms`)**: Editing an external `.html` or `.scss` file skips TypeScript program recreation entirely — re-running only `TemplatePipeline` + `grass_compiler` for the owning component and serving a surgical `ɵɵreplaceMetadata` HMR module.
+
+---
+
+## Reproducing All Benchmarks Locally
+
+All benchmark generators and runners live in `benchmarks/` with zero hidden fixtures:
+
+```bash
+# 1. Build release-optimized Rust CLI & N-API addon (lto = "fat")
+npm install
+cargo build --release -p ngrs
+npm run build:napi
+
+# 2. Install isolated official @angular/build + Babel baseline in benchmarks/
+npm --prefix benchmarks install --no-package-lock
+
+# 3. Quick verification pass (Suites 1–4) or full multi-iteration run (-> benchmarks/results.json)
+node benchmarks/run-benchmarks.mjs --quick
+node benchmarks/run-benchmarks.mjs
+
+# 4. Enterprise Standalone (2,000 cmps), NgModule (620 cmps) & Material (600 cmps) suites
+BENCH_COMPONENTS=2000 node benchmarks/bench-dev-and-build.mjs
+node benchmarks/bench-ngmodule.mjs
+node benchmarks/bench-material-enterprise.mjs
+
+# 5. Unit-Test runner benchmark (Official Vitest vs @ngrs Vitest vs @ngrs Bun)
+BENCH_UNIT_COMPONENTS=50 node benchmarks/bench-unit-test.mjs
+```
 
 ---
 Source: https://ngrs.dev/docs/deploy-cloudflare
 Section: Deployment
 
-# Deploy to Cloudflare Pages
+# Deploy to Cloudflare, Node & Bun
 
-This documentation site itself is compiled by **`@ngrs/build:application`** with **SSG prerendering** (`prerender: { discoverRoutes: false, routesFile: "routes.txt" }`) and outputs ready-to-serve static HTML, hashed JS bundles, and critical CSS into `docs/dist/docs/browser/`.
+`@ngrs/build:application` emits standard static HTML, content-hashed ESM chunks, and self-contained SSR server bundles ready for **Cloudflare Pages / Workers**, **Node.js**, **Bun**, **Vercel**, **Netlify**, or **Docker**.
 
-## Build Locally
+---
 
-```bash
-npm run build:docs
+## 1. Static SSG Deployment on Cloudflare Pages
+
+This documentation site (`https://ngrs.dev`) is compiled and prerendered by `@ngrs/build:application` with static route prerendering (`prerender: { discoverRoutes: false, routesFile: "routes.txt" }`).
+
+### `angular.json` SSG Configuration
+
+```json
+{
+  "architect": {
+    "build": {
+      "builder": "@ngrs/build:application",
+      "options": {
+        "outputPath": "dist/docs",
+        "index": "src/index.html",
+        "browser": "src/main.ts",
+        "server": "src/main.server.ts",
+        "tsConfig": "tsconfig.app.json",
+        "prerender": {
+          "discoverRoutes": false,
+          "routesFile": "routes.txt"
+        },
+        "optimization": true,
+        "outputHashing": "all"
+      }
+    }
+  }
+}
 ```
 
-This runs two steps:
-
-1. `node docs/scripts/build-docs.mjs` — Compiles `docs/content/*.md` into typed Angular data (`docs/src/app/data/docs.generated.ts`) and updates `docs/routes.txt`.
-2. `@ngrs/build` `buildApplication` — Compiles the Angular 21 standalone app + prerenders every docs route into static `index.html` files inside `docs/dist/docs/browser/`.
-
-## Deploy via Wrangler CLI
+Build and deploy:
 
 ```bash
-npx wrangler pages deploy docs/dist/docs/browser --project-name=ngrs-docs
+npx ngrs build
+npx wrangler pages deploy dist/docs/browser --project-name=my-angular-site
 ```
 
-## Caching & Security Headers (`_headers`)
+---
 
-`docs/public/_headers` is copied automatically into the output directory so Cloudflare Edge caches hashed JS/CSS bundles immutably (`max-age=31536000, immutable`) while keeping HTML routes fresh (`max-age=0, must-revalidate`).
+## 2. Optimal Cloudflare `_headers` (Immutable Assets + WASM COOP/COEP)
+
+Place a `public/_headers` file in your project so Cloudflare Edge caches hashed JS/CSS bundles immutably (`max-age=31536000, immutable`) while keeping prerendered HTML routes fresh.
+
+If your application embeds **`ngrs_wasm`** or `SharedArrayBuffer` workers (like `/sandbox`), enable `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: credentialless` on that route:
+
+```text
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/*.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/*.css
+  Cache-Control: public, max-age=31536000, immutable
+
+/*.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/sandbox*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+```
+
+> [!IMPORTANT]
+> If you register a Service Worker (e.g. `/dockrs-sw.js`) alongside wildcard `/*.js` immutable caching rules in Cloudflare Pages `_headers`, explicitly reset its cache header using `! Cache-Control` followed by `Cache-Control: no-cache, no-store, must-revalidate` so browsers always pick up Service Worker updates immediately.
+
+---
+
+## 3. Isolated Preview Subdomains with Cloudflare R2 (`p-<id>.ngrs.dev`)
+
+When hosting user-generated previews (like `/sandbox`'s **Publish** button), serve untrusted HTML from a dedicated wildcard subdomain (`p-*.example.com`) backed by Cloudflare R2:
+
+- Workspace JSON snapshots are stored at `workspaces/<id>.json` with SHA-256 edit tokens (`workspaces/<id>.meta.json`).
+- Self-contained zero-JIT HTML apps are stored at `previews/<id>.html` and served only on `https://p-<id>.example.com` so published user code never shares cookies, `IndexedDB`, or Service Worker scope with the main IDE origin.
+
+---
+
+## 4. Node.js Express SSR Deployment
+
+When `server: "src/main.server.ts"` and `ssr: { entry: "src/server.ts" }` are configured, `npx ngrs build` emits a ready-to-run Node server at `dist/<project>/server/server.mjs`:
+
+```bash
+npx ngrs build --configuration production
+PORT=4000 node dist/my-app/server/server.mjs
+```
+
+---
+
+## 5. High-Throughput `Bun.serve` Zero-Copy SSR Deployment
+
+For maximum SSR throughput and lowest memory footprint in containers, run the emitted SSR build under Bun using `@ngrs/bun/ssr`:
+
+```ts
+// server.bun.mjs
+import { serveAngularSsrWithBun } from '@ngrs/bun/ssr';
+
+const server = await serveAngularSsrWithBun({
+  distDir: './dist/my-app',
+  port: Number(process.env.PORT || 4000),
+});
+
+console.log(`Angular Bun SSR listening on http://0.0.0.0:${server.port}`);
+```
+
+```bash
+bun run server.bun.mjs
+```
