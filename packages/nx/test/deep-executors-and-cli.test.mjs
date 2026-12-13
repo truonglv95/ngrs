@@ -316,7 +316,7 @@ test('toArchitectContext interpolates {projectRoot}/{projectName}/{workspaceRoot
     adapted.logger.info('hello-nx');
     assert.deepEqual(infoLogs, ['hello-nx']);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -411,7 +411,7 @@ test('@ngrs/nx packageExecutor (Vite & Pure-Bun), unitTestExecutor (Nx option al
     assert.equal(helpCli.status, 0);
     assert.match(helpCli.stdout, /ngrs-nx/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -518,6 +518,6 @@ test('createNodes & createNodesV2 (ESM + CJS) infer cache & outputs across objec
     assert.equal(migratedShop.targets.build.executor, '@ngrs/module-federation:build');
     assert.equal(migratedShop.targets.serve.executor, '@ngrs/module-federation:dev-server');
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

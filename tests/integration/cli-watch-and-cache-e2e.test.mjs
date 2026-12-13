@@ -147,7 +147,7 @@ test('angular-cli/e2e [build/rebuild-dot-dirname, rebuild-symlink, unix-rebuild-
       },
     );
   } finally {
-    await fs.rm(extDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(extDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
   }
 });
 

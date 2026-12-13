@@ -275,7 +275,7 @@ console.log('REQUIRED_FAIL_OK');
     assert.match(run.stdout, /FANCY_STATUS:proxy-ok/);
     assert.match(run.stdout, /REQUIRED_FAIL_OK/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -391,7 +391,7 @@ await import(res.outputs[0].path);
     assert.equal(run.status, 0, `Dedup build failed:\n${run.stderr}\n${run.stdout}`);
     assert.match(run.stdout, /SAME_CORE_INSTANCE:true/);
   } finally {
-    await fs.rm(baseDir, { recursive: true, force: true });
+    await fs.rm(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -501,7 +501,7 @@ try {
     assert.equal(run.status, 0, `SSR suite failed:\n${run.stderr}\n${run.stdout}`);
     assert.match(run.stdout, /SSR_SUITE_OK/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -656,7 +656,7 @@ try {
     assert.equal(run.status, 0, `Dev-server advanced test failed:\n${run.stderr}\n${run.stdout}`);
     assert.match(run.stdout, /DEV_ADV_OK/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -745,7 +745,7 @@ console.log('SHALLOW_API_OK');
     assert.equal(shallowRun.status, 0, `${shallowRun.stderr}\n${shallowRun.stdout}`);
     assert.match(shallowRun.stdout, /SHALLOW_API_OK/);
   } finally {
-    await fs.rm(tmpShallow, { recursive: true, force: true });
+    await fs.rm(tmpShallow, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 
   // Part B: If real Angular + zone.js are installed in benchmarks/node_modules, verify `bun test --parallel --isolate` with fakeAsync/tick!
@@ -842,7 +842,7 @@ describe('Zone Isolate Suite ${i}', () => {
       `bun test --parallel --isolate with zone.js failed:\n${zoneRun.stderr}\n${zoneRun.stdout}`,
     );
   } finally {
-    await fs.rm(tmpZone, { recursive: true, force: true });
+    await fs.rm(tmpZone, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1014,7 +1014,7 @@ describe('useDefineForClassFields: false + hoisted vi.mock(importOriginal)', () 
       `bun test failed for useDefineForClassFields: false + vi.mock:\n${run.stderr}\n${run.stdout}`,
     );
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1339,7 +1339,7 @@ await import(path.join(root, 'dist-bun/main.js'));
     );
     assert.ok(bunRun.stdout.includes('BUN_DTS_PATHS_E2E_OK true'));
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1585,7 +1585,7 @@ describe('Card spec ${i} under CI=1', () => {
       `Expected .angular/cache to contain strictly ['ngrs-cache.bin'], got: ${cacheEntries.join(', ')}`,
     );
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1725,7 +1725,7 @@ test('@ngrs/bun supports custom project preloads in bunfig.toml AND angular.json
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1969,7 +1969,7 @@ describe('HttpClientTesting + vi.mock non-leakage under isolate:false', () => {
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -2083,7 +2083,7 @@ describe('Second spec', () => {
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -2222,6 +2222,6 @@ describe('enterprise bun/happy-dom parity fixes', () => {
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

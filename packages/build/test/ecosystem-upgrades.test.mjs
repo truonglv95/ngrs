@@ -40,7 +40,7 @@ test('discoverStaticRoutesFromSource extracts static routes and respects RenderM
     assert.equal(discovered.includes('/admin'), false);
     assert.equal(discovered.some((r) => r.includes(':')), false);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -88,7 +88,7 @@ test('generateAngularArtifact scaffolds modern standalone OnPush components, ser
     const intTs = await fs.readFile(path.join(tmpDir, 'src/app/token.interceptor.ts'), 'utf8');
     assert.equal(intTs.includes('export const tokenInterceptor: HttpInterceptorFn'), true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -171,7 +171,7 @@ test('emitAngularSsrManifests, dynamic getPrerenderParams(), and appShell work 1
     const rootShellHtml = await fs.readFile(path.join(browserDir, 'index.html'), 'utf8');
     assert.equal(rootShellHtml.includes('SSR:/app-shell'), true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -210,7 +210,7 @@ test('inlineExternalFontsInHtml inlines Google Fonts CSS and caches on disk for 
     });
     assert.equal(second.content, first.content);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -258,7 +258,7 @@ test('i18n supports .arb Application Resource Bundles and duplicateTranslation e
     assert.equal(i18nRes.errors.length, 1);
     assert.equal(i18nRes.errors[0].includes('welcomeTitle'), true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -288,7 +288,7 @@ test('createNewAngularWorkspace (ngrs new) scaffolds standalone SSR + zoneless w
     );
     assert.equal(appConfig.includes('provideZonelessChangeDetection()'), true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -422,7 +422,7 @@ test('ngrs init --bun --lint migrates angular.json builders, bundler/runner opti
       /preload = \["@ngrs\/bun\/preload", "\.\/src\/project-custom-preload\.ts"\]/,
     );
   } finally {
-    await fs.rm(tmpInitDir, { recursive: true, force: true });
+    await fs.rm(tmpInitDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -611,7 +611,7 @@ console.log(AppComponent);
     assert.match(mainJs, /font-weight:\s*700/);
   } finally {
     clearPostCssWorkspaceCache(tmpDir);
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -796,7 +796,7 @@ export class KitBadgeComponent { theme = KIT_THEME; }
     const parsedClean = JSON.parse(cleanOut.stdout);
     assert.equal(parsedClean.action, 'clean');
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -905,7 +905,7 @@ FakeCmp.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "21.0
     assert.ok(stats.namespaces.some((n) => n.namespace === 'linker-v2'));
     assert.deepEqual(await fs.readdir(cacheDir), ['ngrs-cache.bin']);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1025,7 +1025,7 @@ export async function renderRoute(url: string, indexHtml: string): Promise<strin
     const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular/cache'));
     assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1200,7 +1200,7 @@ console.log(AppComponent);
     assert.match(statsHtml, /"gzip":\d+/);
     assert.match(statsHtml, /"brotli":\d+/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1302,7 +1302,7 @@ console.log(RootCmp);
     const cacheEntries = await fs.readdir(path.join(wsDir, '.angular/cache'));
     assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
   } finally {
-    await fs.rm(wsDir, { recursive: true, force: true });
+    await fs.rm(wsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1391,7 +1391,7 @@ const msg2 = $localize([":@@orderSummary:Order ", ":COUNT: for ", ":USER:!"], it
     assert.ok(!frMain.includes('$localize'), `Expected $localize stripped in fr/main.js:\n${frMain}`);
     assert.match(frMain, /Commande /);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1480,7 +1480,7 @@ export { $ɵ, $aɵb, $localiɵ, $emoji🎉, tplWithEsc, badge };
     assert.match(enChunk, /Hello \$\{userName\}!/);
     assert.match(enChunk, /Items: \$\{items\.length\}/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1551,7 +1551,7 @@ test('Hierarchical SSG route discovery (children + loadChildren + wildcard Serve
     const flashHtml = await fs.readFile(path.join(browserDir, 'shop/deals/flash/index.html'), 'utf8');
     assert.match(flashHtml, /SSR \/shop\/deals\/flash/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1646,6 +1646,6 @@ export class AppCmp {
     assert.ok(modules[0].path.endsWith('src/app.ts'));
     assert.match(modules[0].code, /debugName:\s*"profileResource"/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

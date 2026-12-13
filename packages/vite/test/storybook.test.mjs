@@ -215,7 +215,7 @@ export const Primary = {
     assert.match(bundleCode, /#224488/);
     assert.match(bundleCode, /Launch Rocket/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -390,6 +390,6 @@ export class AppComponent {}
     assert.match(ng200LibJs, /ɵɵelementStart/);
     assert.equal(ng200LibJs.includes('ɵɵdomElementStart'), false);
   } finally {
-    await fs.rm(outerDir, { recursive: true, force: true });
+    await fs.rm(outerDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -452,7 +452,7 @@ test('enterprise repo with legacy moduleResolution:node, .d.ts paths overrides i
     const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular/cache'));
     assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -525,7 +525,7 @@ test('executeDevServerBuilder honors direct Nx ExecutorContext (serve-ngrs -> bu
     }
   } finally {
     if (activeClose) await activeClose();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -639,6 +639,6 @@ export class AppModule {}
     assert.equal(globalThis.__WORKER_CMP_VERIFY__?.bsConfig?.containerClass, 'theme-green');
     delete globalThis.__WORKER_CMP_VERIFY__;
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

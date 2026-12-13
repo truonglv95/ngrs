@@ -214,7 +214,7 @@ test('prepareBundlerTsconfig handles clean no-op, multi-level & array extends, J
       './libs/feature/src/index.ts',
     ]);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -428,6 +428,6 @@ export const instance = new ViteRootComponent();
     assert.equal(transformed.code.includes('ngx-bootstrap-datepicker.d.ts'), false);
   } finally {
     if (server) await server.close();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

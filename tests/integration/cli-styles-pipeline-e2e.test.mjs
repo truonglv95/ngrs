@@ -178,6 +178,6 @@ test('angular-cli/e2e [build/css-urls & styles/symlinked-global]: fingerprints &
       },
     );
   } finally {
-    await fs.rm(extDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(extDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
   }
 });

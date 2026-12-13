@@ -389,7 +389,7 @@ test('@ngrs/language-server full Angular LSP protocol over stdio: diagnostics, c
     const inlineHover = byId(15)?.result?.contents?.value || '';
     assert.match(inlineHover, /label/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -481,6 +481,6 @@ test('@ngrs/language-server updates diagnostics live on textDocument/didChange w
       `Expected 0 diagnostics after fix, got: ${JSON.stringify(lastDiag.params.diagnostics)}`,
     );
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

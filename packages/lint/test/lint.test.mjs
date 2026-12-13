@@ -170,7 +170,7 @@ export class CardComponent {
     );
     assert.match(fixedCardHtml, /<app-badge \/>/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -314,7 +314,7 @@ export class HeroComponent {}
     );
     assert.equal(archRes.success, true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -384,7 +384,7 @@ export class ItemComponent {}
     );
     assert.equal(sarifDisk.version, '2.1.0');
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -475,7 +475,7 @@ export class ProfileComponent {
     assert.match(migratedHtml, /@if \(active\(\)\)/);
     assert.match(migratedHtml, /@for \(tag of tags; track /);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -647,6 +647,6 @@ export class LegacyModule {}
     assert.match(migratedMod, /declarations:\s*\[\]/);
     assert.match(migratedMod, /imports:\s*\[UsedPillComponent,\s*LegacyItemComponent\]/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -122,7 +122,7 @@ test('angular-cli/e2e [commands/add (ngrs init), cache info/enable/disable, new,
       assert.equal(buildNew.status, 0, `Building ngrs new workspace failed:\n${buildNew.stdout}\n${buildNew.stderr}`);
     }
   } finally {
-    await fs.rm(parentTmp, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(parentTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
   }
 
   // 2. `ngrs init` migrates `@angular/build:*` & `@angular-devkit/build-angular:karma` -> `@ngrs/build:*`

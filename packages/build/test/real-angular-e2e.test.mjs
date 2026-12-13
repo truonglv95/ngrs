@@ -211,7 +211,7 @@ bootstrapApplication(AppComponent, { providers: [provideRouter([])] }).catch(con
       await serveGen.return();
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -342,7 +342,7 @@ describe('Second spec imports @NgModule sequentially under isolate:false', () =>
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -476,7 +476,7 @@ bootstrapApplication(WidgetComponent).catch(console.error);
       await new Promise((resolve) => server.close(resolve));
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -636,7 +636,7 @@ export async function renderUrl(url: string): Promise<Response | null> {
       await new Promise((resolve) => httpServer.close(resolve));
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -765,7 +765,7 @@ bootstrapApplication(AppComponent, { providers: [provideZonelessChangeDetection(
     const cssContent = await fs.readFile(path.join(browserDir, stylesCss), 'utf8');
     assert.ok(cssContent.includes('--mat-'), 'Compiled Material theme CSS variables');
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -984,6 +984,6 @@ describe('@angular/material + @angular/cdk with @ngrs/bun', () => {
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -455,6 +455,6 @@ describe('DOM & Browser Web API Matrix (2,000+ cases)', () => {
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

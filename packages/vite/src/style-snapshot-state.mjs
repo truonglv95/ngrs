@@ -57,6 +57,7 @@ export function createCompilerPluginState(options = {}) {
     activeHmrUpdates: new Map(),
     fileContentSnapshots: new Map(),
     servedViaLoad: new Set(),
+    deferredTypecheckFinishPromise: null,
 
     withCompilerLock(fn) {
       const next = compilerMutex.then(fn, fn);
@@ -96,6 +97,7 @@ export function createCompilerPluginState(options = {}) {
       state.compiler = null;
       state.compilerReadyPromise = null;
       state.pendingDeferredTypecheck = false;
+      state.deferredTypecheckFinishPromise = null;
       state.pendingHandledComponentHtmlCount = 0;
       state.hasSeenHotUpdate = false;
     },

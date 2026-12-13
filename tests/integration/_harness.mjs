@@ -305,7 +305,7 @@ export async function withAngularWorkspace(files, optionsOrFn, maybeFn) {
 
     return await fn(ws);
   } finally {
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
   }
 }
 

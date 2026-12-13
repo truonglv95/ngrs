@@ -14,7 +14,7 @@ const CLI_BIN = path.resolve(__dirname, '..', 'bin', 'create-ngrs.mjs');
 
 test('create-ngrs scaffolds zoneless Angular 21 + @ngrs/build workspace and supports --ssr --bun', async (t) => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'create-ngrs-test-'));
-  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   assert.equal(detectPackageManager('bun/1.2.5 npm/?'), 'bun');
   assert.equal(detectPackageManager('pnpm/10.0.0'), 'pnpm');

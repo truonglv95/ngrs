@@ -48,7 +48,7 @@ export class BadgeDirective {
     });
     assert.equal(linked2, linked1);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -272,7 +272,7 @@ try {
     });
     assert.equal(run.status, 0, `Bun E2E failed:\n${run.stderr}\n${run.stdout}`);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -360,7 +360,7 @@ describe('DOM & Global Isolation ${i}', () => {
       else process.env.BUN_BIN = prevBunBin;
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -601,7 +601,7 @@ assert.equal(testRes.success, true);
     assert.equal(stats.entryCount > 0, true, 'expected ngrs-cache.bin entryCount > 0');
     assert.equal(stats.fileSizeBytes > 16, true, 'expected ngrs-cache.bin fileSizeBytes > 16');
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -810,7 +810,7 @@ try {
     });
     assert.equal(run.status, 0, `Bun dev-server E2E failed:\n${run.stderr}\n${run.stdout}`);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1226,7 +1226,7 @@ try {
     });
     assert.equal(run.status, 0, `Full Bun parity E2E failed:\n${run.stderr}\n${run.stdout}`);
   } finally {
-    await fs.rm(outerDir, { recursive: true, force: true });
+    await fs.rm(outerDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1488,6 +1488,6 @@ try {
     });
     assert.equal(run.status, 0, `Bun MFE E2E failed:\n${run.stderr}\n${run.stdout}`);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

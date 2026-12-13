@@ -98,7 +98,7 @@ module.exports = withNativeFederation({
     assert.equal(loadedCjs.config.name, 'cjs-portal');
     assert.deepEqual(loadedCjs.config.remotes, ['orders']);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -265,7 +265,7 @@ console.log(AppComponent);
     assert.equal(sharedNames.includes('@acme/ui-kit/button'), true);
     assert.equal(sharedNames.includes('@acme/ui-kit/webgl-canvas'), false);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -558,7 +558,7 @@ console.log(AppComponent);
     assert.match(builtHtml, /"@angular\/core":"\.\//);
   } finally {
     resetFederationState();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -659,7 +659,7 @@ export class NxWelcome {
       false,
     );
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -842,7 +842,7 @@ runInInjectionContext(ref.injector, () => { takeUntilDestroyed(); });
     const cacheEntries = await fs.readdir(path.join(tmpDir, '.angular/cache'));
     assert.deepEqual(cacheEntries, ['ngrs-cache.bin']);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1095,7 +1095,7 @@ export default withNativeFederation({
     assert.ok(remoteEntry.shared.some((s) => s.packageName === '@angular/common/http'));
     assert.ok(remoteEntry.shared.some((s) => s.packageName === '@tcb/shared-ui'));
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1404,6 +1404,6 @@ export default withNativeFederation({
     }
   } finally {
     if (closeServer) await closeServer();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

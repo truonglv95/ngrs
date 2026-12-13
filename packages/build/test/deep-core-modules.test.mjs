@@ -270,10 +270,10 @@ test('@ngrs/build:extract-i18n builder & ngrs xi18n CLI extract XLF 1.2, XLF 2.0
       );
       assert.equal(badRes.success, false);
     } finally {
-      await fs.rm(badDir, { recursive: true, force: true });
+      await fs.rm(badDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -378,7 +378,7 @@ test('proxy.mjs normalizes JSONC, CJS, async MJS, array contexts, glob URL regex
     }
   } finally {
     await new Promise((resolve) => apiServer.close(resolve));
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -444,7 +444,7 @@ test('index-html.mjs handles baseHref, deployUrl, SHA-384 SRI integrity, crossOr
     assert.match(inlined, /media="print"/);
     assert.match(inlined, /<noscript><link rel="stylesheet" href="styles\.css"><\/noscript>/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -606,6 +606,6 @@ export class DemoDir {
     assert.match(builtHtml, /integrity="sha384-/);
     assert.equal(fsSync.existsSync(path.join(tmpDir, 'dist/demo/stats.json')), true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

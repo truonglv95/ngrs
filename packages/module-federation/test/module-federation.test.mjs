@@ -268,7 +268,7 @@ test('config: shareAll + secondary entry point discovery + skip list', async () 
     assert.equal(resolved['zone.js'], undefined, 'should skip zone.js by default');
     assert.equal(resolved['@ngrs/build'], undefined, 'should skip @ngrs/* by default');
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -462,7 +462,7 @@ test('buildFederation: builds real Angular 21 remote with remoteEntry.json, shar
       'main bundle MUST keep @angular/core external for browser Import Map sharing',
     );
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -527,7 +527,7 @@ test('serveFederation: serves CORS-enabled /remoteEntry.json, /@ngrs/shared/* an
     if (handle?.close) {
       await handle.close().catch(() => {});
     }
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -597,7 +597,7 @@ test('CLI: ngrs-mf init scaffolds federation.config.mjs, splits main.ts -> boots
     assert.match(angularJson, /@ngrs\/module-federation:dev-server/);
     assert.match(angularJson, /"port":\s*4205/);
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -883,7 +883,7 @@ test('Nx Monorepo: build executor shares tsconfig.base.json TS libs (@myorg/auth
     assert.match(exposedCode, /from\s*['"]@myorg\/auth['"]/);
     assert.match(exposedCode, /from\s*['"]@myorg\/ui['"]/);
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -945,7 +945,7 @@ export class AuthService {
     if (handle?.close) {
       await handle.close().catch(() => {});
     }
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1003,7 +1003,7 @@ test('CLI: ngrs-mf init supports pure Nx monorepo (nx.json + project.json + shar
     assert.match(projJson, /@ngrs\/module-federation:dev-server/);
     assert.match(projJson, /"port":\s*4202/);
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1083,10 +1083,10 @@ export default withNativeFederation({
       );
       assert.equal(manifest['mfe-orders'], 'http://localhost:4201/remoteEntry.json');
     } finally {
-      await rm(shellDir, { recursive: true, force: true });
+      await rm(shellDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1139,7 +1139,7 @@ test('config: wildcard tsconfig.base.json paths only resolve Nx libs explicitly 
       '@myorg/heavy-feature MUST NOT be shared when not declared in shared',
     );
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1216,7 +1216,7 @@ export class RemoteWidgetComponent {}
   } finally {
     if (sseController) sseController.abort();
     if (handle?.close) await handle.close().catch(() => {});
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1301,7 +1301,7 @@ export class RemoteWidgetComponent {}
   } finally {
     if (sseController) sseController.abort();
     if (handle?.close) await handle.close().catch(() => {});
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1375,6 +1375,6 @@ export class RemoteWidgetComponent {
     assert.match(viExposed, /Bảng Điều Khiển Đơn Hàng/);
     assert.ok(enManifest.shared.some((s) => s.packageName === '@angular/core'));
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -470,10 +470,15 @@ export function angularCompilerPlugin(options = {}) {
           state.pendingDeferredTypecheck = true;
           options.onDeferredTypecheckReady?.(async () => {
             if (!state.compiler || !state.pendingDeferredTypecheck) {
+              if (state.deferredTypecheckFinishPromise) {
+                await state.deferredTypecheckFinishPromise.catch(() => {});
+              }
               return { warnings: [], errors: [] };
             }
             state.pendingDeferredTypecheck = false;
-            const diags = await state.compiler.finishDeferredTypecheckAsync();
+            const p = state.compiler.finishDeferredTypecheckAsync();
+            state.deferredTypecheckFinishPromise = p;
+            const diags = await p;
             return state.surfaceDiagnostics(diags, null, null);
           });
         } else {
@@ -502,7 +507,9 @@ export function angularCompilerPlugin(options = {}) {
       }
       if (state.compiler && state.pendingDeferredTypecheck) {
         state.pendingDeferredTypecheck = false;
-        const diags = await state.compiler.finishDeferredTypecheckAsync();
+        const p = state.compiler.finishDeferredTypecheckAsync();
+        state.deferredTypecheckFinishPromise = p;
+        const diags = await p;
         state.surfaceDiagnostics(diags, this, null);
       }
     },
@@ -518,12 +525,30 @@ export function angularCompilerPlugin(options = {}) {
       if (state.compiler && state.pendingDeferredTypecheck) {
         if (err) {
           state.pendingDeferredTypecheck = false;
-          await state.compiler.finishDeferredTypecheckAsync().catch(() => {});
+          const p = state.compiler.finishDeferredTypecheckAsync();
+          state.deferredTypecheckFinishPromise = p;
+          await p.catch(() => {});
         } else if (state.isOneShotTestRun()) {
           state.pendingDeferredTypecheck = false;
-          const diags = await state.compiler.finishDeferredTypecheckAsync();
+          const p = state.compiler.finishDeferredTypecheckAsync();
+          state.deferredTypecheckFinishPromise = p;
+          const diags = await p;
           state.surfaceDiagnostics(diags, this, null);
         }
+      }
+    },
+
+    async closeBundle() {
+      if (!state.compiler && state.compilerReadyPromise) {
+        await state.compilerReadyPromise.catch(() => {});
+      }
+      if (state.compiler && state.pendingDeferredTypecheck) {
+        state.pendingDeferredTypecheck = false;
+        const p = state.compiler.finishDeferredTypecheckAsync();
+        state.deferredTypecheckFinishPromise = p;
+        await p.catch(() => {});
+      } else if (state.deferredTypecheckFinishPromise) {
+        await state.deferredTypecheckFinishPromise.catch(() => {});
       }
     },
 

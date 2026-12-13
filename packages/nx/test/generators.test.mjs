@@ -86,6 +86,6 @@ test('createNodesV2 infers cache: true for @ngrs/lint:lint targets', async () =>
     const res = await handler(['apps/web/project.json'], {}, { workspaceRoot: tmpDir });
     assert.equal(res[0][1].projects['apps/web'].targets.lint.cache, true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

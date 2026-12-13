@@ -157,7 +157,7 @@ export class AcmeButtonComponent {}
       'secondary .d.ts should be emitted',
     );
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -249,7 +249,7 @@ console.log(AppComponent);
     assert.ok(ngswJson.hashTable['/main.js'], 'hashTable should contain SHA-1 hash for /main.js');
     assert.ok(fs.existsSync(path.join(browserDir, 'ngsw-worker.js')), 'ngsw-worker.js should be copied');
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -355,7 +355,7 @@ console.log(greeting);
     assert.match(viHtml, /<html lang="vi"/);
     assert.match(viHtml, /<base href="\/vi\/"/);
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -438,7 +438,7 @@ console.log(AppComponent);
     );
     assert.match(aboutHtml, /Prerendered route: \/about/);
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -519,6 +519,6 @@ console.log(w);
     const mainCode = await readFile(path.join(browserDir, 'main.js'), 'utf8');
     assert.match(mainCode, /\.\/app\.worker\.js/);
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

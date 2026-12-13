@@ -208,7 +208,7 @@ test('single-file ngrs-cache.bin consolidates namespaces and persists NgrsProgra
     diskCacheSet(tmpDir, 'custom', 'ping', 'pong');
     assert.equal(diskCacheGet(tmpDir, 'custom', 'ping'), 'pong');
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -301,6 +301,6 @@ test('programs with template/TS errors are never cached as clean, and oneShot wa
     assert.equal(parsed.diagCount, 0);
     assert.equal(parsed.hasJs, true);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

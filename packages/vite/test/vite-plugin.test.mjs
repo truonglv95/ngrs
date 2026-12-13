@@ -243,7 +243,7 @@ test('Vite 8 Rolldown engine check & @ngrs/vite Rolldown + esbuild fallback link
   assert.equal(isRolldownVite, true);
 
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   const plugins = angular({
     tsconfig: 'tsconfig.app.json',
@@ -343,7 +343,7 @@ test('Vite 8 Rolldown engine check & @ngrs/vite Rolldown + esbuild fallback link
 
 test('@ngrs/vite Vite 8 dev server pre-bundles Partial-Ivy deps with Rolldown, serves live HMR, and incrementally rebuilds on HTTP fetch', async (t) => {
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   const server = await createServer({
     configFile: false,
@@ -431,7 +431,7 @@ test('@ngrs/vite Vite 8 dev server pre-bundles Partial-Ivy deps with Rolldown, s
 
 test('@ngrs/vite handleHotUpdate sends angular:component-update with zero full-reload on watched .html, .scss, and partial edits', async (t) => {
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   const server = await createServer({
     configFile: false,
@@ -510,7 +510,7 @@ test('@ngrs/vite handleHotUpdate sends angular:component-update with zero full-r
 
 test('Standalone @ngrs/vite compiles global .scss, ?direct, ?inline, .module.scss, node_modules @use, additionalData, and subdirectory url() without sass or sass-embedded installed', async (t) => {
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   // Confirm neither `sass` nor `sass-embedded` is installed in the test workspace
   const tempReq = createRequire(path.join(dir, 'package.json'));
@@ -611,7 +611,7 @@ test('Standalone @ngrs/vite compiles global .scss, ?direct, ?inline, .module.scs
 
 test('Dev server handles @use with explicit .css/.scss extensions, tsconfig baseUrl, and emitOnError for non-fatal TS diagnostics', async (t) => {
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await mkdir(path.join(dir, 'node_modules', 'primeicons', 'fonts'), { recursive: true });
   await writeFile(path.join(dir, 'node_modules', 'primeicons', 'fonts', 'primeicons.woff2'), 'FAKEWOFF2');
@@ -688,7 +688,7 @@ test('Dev server handles @use with explicit .css/.scss extensions, tsconfig base
 test('stripJsoncForTsconfig & tsconfig paths preserve /* inside JSON strings alongside **/* globs (Issue #2)', async (t) => {
   const { stripJsoncForTsconfig } = await import('../src/index.mjs');
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await mkdir(path.join(dir, 'src', 'assets'), { recursive: true });
   await writeFile(path.join(dir, 'src', 'assets', 'brand.ts'), `export const BRAND = 'ngrs';\n`);
@@ -750,11 +750,11 @@ test('angularTesting uses non-\\0 setup paths for isolate:false invalidation, pa
   const { angularLinkerPlugin } = await import('../src/index.mjs');
 
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   // 1. Verify jsdom auto-detection when happy-dom is absent in isolated dir
   const jsdomOnlyDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-jsdom-detect-'));
-  t.after(() => rm(jsdomOnlyDir, { recursive: true, force: true }));
+  t.after(() => rm(jsdomOnlyDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await writeFile(path.join(jsdomOnlyDir, 'package.json'), JSON.stringify({ name: 'jsdom-only' }));
   await mkdir(path.join(jsdomOnlyDir, 'node_modules', 'jsdom'), { recursive: true });
   await writeFile(
@@ -819,6 +819,7 @@ test('angularTesting uses non-\\0 setup paths for isolate:false invalidation, pa
     plugins: [],
   });
   await compilerPlugin.buildStart.call({ meta: { rolldownVersion: '1.0.0' } });
+  t.after(() => compilerPlugin.closeBundle?.());
   const fallbackLoaded = await compilerPlugin.transform.handler.call(
     { addWatchFile() {} },
     '',
@@ -848,7 +849,7 @@ test('angularTesting handles circular NgModule imports (#6), cooperative TestBed
   const { createServer } = await import('vite');
 
   const dir = await createTempAngularFixture();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   // Extend @angular/core stub with NgModule, forwardRef, ɵɵdefineNgModule, ɵɵdefineInjector, ɵɵsetNgModuleScope
   await writeFile(
@@ -1024,7 +1025,7 @@ test('angularTesting defaults test.isolate to false (@angular/build parity), use
   const { angular, discoverLocalLinkedPackages } = await import('../src/index.mjs');
 
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-linked-pkg-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   // 1. Default `isolate` is `false` + `pool: 'threads'` (1:1 parity with `@angular/build:unit-test`),
   // while explicit `isolate: true` (via options or user vite config) and adaptive `maxWorkers` are respected
@@ -1179,7 +1180,7 @@ export class CardComponent {}`,
 
   // 2. Project open with stripStyles skips broken SCSS file I/O + exposes fingerprint & NGRSNAP2 snapshot read
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-test-opt-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await mkdir(path.join(dir, 'src'), { recursive: true });
   await writeFile(
     path.join(dir, 'tsconfig.json'),
@@ -1253,6 +1254,7 @@ console.log(WidgetComponent);`,
   ngComp.config(testCfg, { command: 'serve', mode: 'test' });
   ngComp.configResolved(testCfg);
   await ngComp.buildStart();
+  t.after(() => ngComp.closeBundle?.());
   const emitted =
     (typeof ngComp.load === 'function'
       ? await ngComp.load(widgetAbs)
@@ -1265,7 +1267,7 @@ console.log(WidgetComponent);`,
 
 test('Dev SSR auto-discovers non-@angular/* Partial-Ivy APF packages in ssr.noExternal', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-vite-ssr-noext-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await mkdir(path.join(dir, 'node_modules/@acme/ui-kit/fesm2022'), { recursive: true });
   await mkdir(path.join(dir, 'node_modules/ngx-thirdparty'), { recursive: true });

@@ -456,7 +456,7 @@ test('Vite 8 Rolldown engine check & angular.json workspace resolution (modern a
   assert.equal(extractI18nBuilder[BuilderSymbol], true);
 
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-build-ws-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await createAngularWorkspaceFixture(dir);
 
   const { workspace, workspaceRoot } = await loadWorkspace(dir);
@@ -544,7 +544,7 @@ test('Vite 8 Rolldown engine check & angular.json workspace resolution (modern a
 
 test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) compiles multi-component @if/@for app, links my-ng-lib, shims :host SCSS, copies assets & enforces budgets', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-build-e2e-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await createAngularWorkspaceFixture(dir);
 
   // 1. Programmatic `buildApplication` with non-minified output first so we can inspect exact Ivy & Rolldown output
@@ -716,7 +716,7 @@ test('Real Vite 8 Rolldown production build (buildApplication & bins/ngrs CLI) c
 
 test('Live Vite 8 Dev-Server (serveApplication) serves SPA HTML, live Ivy compilation, Rust Ivy linking, and incremental template rebuilds cleanly', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-serve-e2e-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await createAngularWorkspaceFixture(dir);
 
   // Test JSONC & MJS proxy configurations
@@ -999,7 +999,7 @@ test('checkBudgets computes initial, bundle, anyScript, and anyComponentStyle th
 
 test('Production buildApplication surfaces Angular template type errors (NG9 / TS2339) cleanly under concurrent deferred type-checking', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-build-typeerr-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await createAngularWorkspaceFixture(dir);
 
   // Enable strictTemplates and introduce a template property error in AppComponent's template
@@ -1049,7 +1049,7 @@ test('Upstream sync script (`./scripts/upstream-sync.sh ensure`) succeeds with e
 
 test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json while preserving JSONC comments', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-ng-add-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   const jsoncWithComments = `{
   // Top-level workspace comment preserved by jsonc-parser
@@ -1183,7 +1183,7 @@ test('`ng add @ngrs/build` schematic & `ngrs-build init` migrate angular.json wh
 
 test('`executeUnitTestBuilder` ignores empty arrays injected by Angular CLI `addUndefinedDefaults` (`reporters: []`, `polyfills: []`, `include: []`)', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-unit-test-defaults-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await mkdir(path.join(dir, 'src', 'app'), { recursive: true });
   await mkdir(path.join(dir, 'node_modules', 'vitest'), { recursive: true });
@@ -1319,7 +1319,7 @@ test(
     if (activeClose) {
       await activeClose().catch(() => {});
     }
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   await createAngularWorkspaceFixture(dir);
@@ -1670,7 +1670,7 @@ export class AppComponent {
 test('Production build & unit-test regression suite: JSDoc-typed .mjs linking, CSS @import + media/ url() bundling, inject:false names, modulepreload, 3rdpartylicenses.txt, vitest-base.config.ts, and optional happy-dom/jsdom peers (Issues #1, #4, #6, #7, #9, #12)', async (t) => {
   const { findExternalVitestConfig } = await import('../src/builders/unit-test/index.mjs');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-prod-regressions-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await createAngularWorkspaceFixture(dir);
 
@@ -1845,7 +1845,7 @@ export class DropdownLoaderDirective {
 
   // 4. Issue #6: Verify `findExternalVitestConfig` prioritizes `vitest-base.config.*` over `vitest.config.*`
   const cfgDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-vitest-base-cfg-'));
-  t.after(() => rm(cfgDir, { recursive: true, force: true }));
+  t.after(() => rm(cfgDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await writeFile(path.join(cfgDir, 'vitest.config.ts'), 'export default {};\n');
   await writeFile(path.join(cfgDir, 'vitest-base.config.ts'), 'export default {};\n');
   assert.equal(findExternalVitestConfig([cfgDir]), path.join(cfgDir, 'vitest-base.config.ts'));
@@ -1902,7 +1902,7 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
 
   // 2. DOM environment prefers `jsdom` declared in project's `package.json` even when leftover `happy-dom` exists in `node_modules`
   const domPrefDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-dom-pref-'));
-  t.after(() => rm(domPrefDir, { recursive: true, force: true }));
+  t.after(() => rm(domPrefDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await mkdir(path.join(domPrefDir, 'node_modules', 'happy-dom'), { recursive: true });
   await mkdir(path.join(domPrefDir, 'node_modules', 'jsdom'), { recursive: true });
   await writeFile(
@@ -1927,7 +1927,7 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
 
   // 3. Production `index.html` critical-CSS inlining (native Rust `inlineCriticalCss` + `bundleGlobalStyle`) + `style.scss` `@use 'global'` (`_global.scss`) + nested `@import`
   const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-critical-css-'));
-  t.after(() => rm(appDir, { recursive: true, force: true }));
+  t.after(() => rm(appDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await createAngularWorkspaceFixture(appDir);
   await writeFile(
     path.join(appDir, 'src', 'tokens.css'),
@@ -1971,7 +1971,7 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
   if (fs.existsSync(ngModPath)) {
     const ng = await import(pathToFileURL(ngModPath).href);
     const covDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-v8-cov-parity-'));
-    t.after(() => rm(covDir, { recursive: true, force: true }));
+    t.after(() => rm(covDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
     const benchNodeModules = path.resolve(path.dirname(ngModPath), '../../..');
     fs.symlinkSync(
@@ -2168,7 +2168,7 @@ test('v0.3.8 regressions: V8 coverage parity vs @angular/compiler-cli, native Ru
 
 test('Dev-server & buildApplication serve global styles at /styles.css (zero /@fs/) with @use global.scss (_global.scss) + angular.json assets/style.css', async (t) => {
   const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-dev-global-assets-'));
-  t.after(() => rm(appDir, { recursive: true, force: true }));
+  t.after(() => rm(appDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await createAngularWorkspaceFixture(appDir);
   await mkdir(path.join(appDir, 'public', 'assets', 'images'), { recursive: true });
@@ -2258,7 +2258,7 @@ test('Dev-server & buildApplication serve global styles at /styles.css (zero /@f
 
 test('Component styles, [style.--*] bindings, and linked Partial-Ivy libraries preserve CSS custom properties without %NS% on Angular <= 21', async (t) => {
   const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-css-vars-no-ns-'));
-  t.after(() => rm(appDir, { recursive: true, force: true }));
+  t.after(() => rm(appDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await createAngularWorkspaceFixture(appDir);
 
@@ -2366,7 +2366,7 @@ export class AppComponent {
 
 test('Dev-server bundles eager app TS into /@ngrs/entry.js, splits lazy routes into /@ngrs/chunk-*.js, supports prebundle.include, and pre-bundles folder-linked CJS packages ("packages/ckeditor")', async (t) => {
   const appDir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-dev-bundled-'));
-  t.after(() => rm(appDir, { recursive: true, force: true }));
+  t.after(() => rm(appDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await createAngularWorkspaceFixture(appDir);
 

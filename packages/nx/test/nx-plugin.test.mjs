@@ -307,7 +307,7 @@ export class ShopAppComponent {}
 
 test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library), applicationExecutor & devServerExecutor work end-to-end on a pure Nx monorepo (zero angular.json)', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-nx-e2e-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await createNxMonorepoFixture(dir);
 
   assert.equal(fs.existsSync(path.join(dir, 'angular.json')), false, 'Must have no angular.json');
@@ -502,7 +502,7 @@ test('@ngrs/nx initGenerator, createNodesV2 plugin, packageExecutor (APF library
 
 test('@ngrs/nx createNodesV2 infers computation cache & outputs for @ngrs/module-federation:build targets', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-nx-mf-plugin-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await mkdir(path.join(dir, 'apps', 'mfe-orders'), { recursive: true });
   await writeFile(
@@ -554,7 +554,7 @@ test('Nx batchImplementation executors (@ngrs/nx batchPackageExecutor + computeT
 
   // 2. Real multi-library Nx batch execution (`batchPackageExecutor` + `batchLintExecutor`) in a shared worker process!
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ngrs-nx-batch-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   await mkdir(path.join(dir, 'node_modules', '@angular', 'core'), { recursive: true });
   await writeFile(
