@@ -1,4 +1,4 @@
-# ngrs (v0.3.31)
+# ngrs (v0.3.32)
 
 > End-to-end 100% Rust Angular Ivy compiler, Babel-free Partial-Ivy linker, Language Server (ngrs lsp), linter, formatter, Vite 8 (Rolldown) & Bun bundler, Nx monorepo plugin, Native Federation, and browser WASM IDE.
 

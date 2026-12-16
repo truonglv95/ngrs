@@ -28,7 +28,7 @@ const NOT_FOUND_HTML = `<!doctype html>
   <div class="card">
     <h1>Preview not found</h1>
     <p>This published playground snapshot does not exist or may have expired.</p>
-    <a href="https://ngrs.dev/playground">Open ngrs Playground</a>
+    <a href="https://ngrs.dev/sandbox">Open ngrs Sandbox</a>
   </div>
 </body>
 </html>`;

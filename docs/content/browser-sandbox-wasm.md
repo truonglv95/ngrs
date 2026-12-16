@@ -16,7 +16,7 @@ The live **[ngrs Sandbox](/sandbox)** compiles, links, formats, unit-tests, serv
 | **`ngrs_wasm` (`wasm32-unknown-unknown`)** | Compiles TypeScript + HTML templates + SCSS (`grass_compiler`) to pure Angular Ivy AOT ESM, links Partial-Ivy `node_modules` FESM2022 bundles, formats `.html` control-flow templates, unpacks `.tgz` npm tarballs (`flate2 + tar`), and resolves `.html` -> `.ts` template targets & completions. |
 | **Dockrs Rust/WASM Micro-Kernel** | Provides an isolated in-browser POSIX VFS, virtual shell, and `node:http` container server over `SharedArrayBuffer`. |
 | **Service Worker Virtual Localhost (`dockrs-sw.js`)** | Bridges `/__dockrs_preview__/3000/*` HTTP requests from the preview `<iframe>` directly to the container server with sub-50ms Component HMR. |
-| **Cloudflare R2 + Isolated Subdomains** | Persists shareable workspace snapshots (`Save R2` -> `/sandbox?id=<id>`) and deploys standalone zero-JIT apps to isolated subdomains (`https://p-<id>.ngrs.dev`). |
+| **Cloudflare R2 + Isolated Subdomains** | Persists shareable workspace snapshots (`Save R2` -> `/sandbox?id=<id>`) and deploys standalone zero-JIT apps to isolated subdomains (`https://p-<id>.preview.ngrs.dev`). |
 
 ## Interactive IDE Features on `/sandbox`
 

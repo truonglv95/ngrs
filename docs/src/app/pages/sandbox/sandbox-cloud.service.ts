@@ -106,6 +106,14 @@ export class SandboxCloudService {
 
       const draft = await this.idbGet<SandboxDraftState>('draft');
       if (draft?.files && Object.keys(draft.files).length > 0) {
+        if (
+          draft.publishedId &&
+          draft.publishedUrl &&
+          !window.location.hostname.includes('localhost') &&
+          !window.location.hostname.includes('127.0.0.1')
+        ) {
+          draft.publishedUrl = `https://p-${draft.publishedId}.preview.ngrs.dev`;
+        }
         return draft;
       }
     } catch {}
@@ -203,10 +211,15 @@ export class SandboxCloudService {
         tokens[data.id] = data.editToken;
         await this.idbSet('tokens', tokens);
       }
+      const isLocal =
+        typeof window !== 'undefined' &&
+        (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+      const id = data.id;
+      const previewUrl = isLocal ? data.previewUrl : `https://p-${id}.preview.ngrs.dev`;
       return {
-        id: data.id,
-        previewUrl: data.previewUrl,
-        status: `Published p-${data.id}.ngrs.dev`,
+        id,
+        previewUrl,
+        status: `Published p-${id}.preview.ngrs.dev`,
       };
     }
     return { status: 'Publish failed' };

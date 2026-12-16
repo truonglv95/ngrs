@@ -1,6 +1,6 @@
 /**
  * Cloudflare Pages Function backed by R2 (`NGRS_PLAYGROUND_R2`) for publishing
- * pre-compiled Playground HTML snapshots served at `https://p-<id>.ngrs.dev`.
+ * pre-compiled Playground HTML snapshots served at `https://p-<id>.preview.ngrs.dev`.
  */
 
 import {
@@ -30,11 +30,15 @@ interface PreviewMetaRecord {
 }
 
 function previewUrlForId(id: string, env: Env | undefined, fallbackOrigin: string): string {
-  const domain = (env?.PLAYGROUND_PREVIEW_DOMAIN || 'ngrs.dev').trim().replace(/^\.+/, '');
   if (fallbackOrigin.includes('localhost') || fallbackOrigin.includes('127.0.0.1')) {
     return `${fallbackOrigin}/api/publish/${id}`;
   }
-  return `https://p-${id}.${domain}`;
+  const customDomain = (env?.PLAYGROUND_PREVIEW_DOMAIN || '').trim().replace(/^\.+/, '');
+  if (customDomain && customDomain !== 'ngrs.dev' && customDomain !== 'preview.ngrs.dev') {
+    return `https://p-${id}.${customDomain}`;
+  }
+  const previewUrl = `https://p-${id}.preview.ngrs.dev`;
+  return previewUrl;
 }
 
 export async function onRequest(context: PagesContext<Env>): Promise<Response> {

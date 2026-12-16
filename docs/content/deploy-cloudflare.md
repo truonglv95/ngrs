@@ -80,7 +80,7 @@ If your application embeds **`ngrs_wasm`** or `SharedArrayBuffer` workers (like 
 
 ---
 
-## 3. Isolated Preview Subdomains with Cloudflare R2 (`p-<id>.ngrs.dev`)
+## 3. Isolated Preview Subdomains with Cloudflare R2 (`p-<id>.preview.ngrs.dev`)
 
 When hosting user-generated previews (like `/sandbox`'s **Publish** button), serve untrusted HTML from a dedicated wildcard subdomain (`p-*.example.com`) backed by Cloudflare R2:
 
