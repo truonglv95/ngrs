@@ -73,7 +73,7 @@ jobs:
           workingDirectory: docs
           command: pages deploy dist/docs/browser --project-name=ngrs-docs --branch=main
 
-      - name: Deploy p-<id>.preview.ngrs.dev Preview Worker
+      - name: Deploy ngrs-preview Worker (/p/<id>)
         continue-on-error: true
         uses: cloudflare/wrangler-action@v3
         with:

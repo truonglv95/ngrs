@@ -31,6 +31,7 @@ export interface Env {
   PLAYGROUND_GET_CACHE_TTL?: string;
   PLAYGROUND_WRITES_DISABLED?: string;
   PLAYGROUND_PREVIEW_DOMAIN?: string;
+  PLAYGROUND_PREVIEW_BASE_URL?: string;
 }
 
 export interface PagesContext<E = Env> {

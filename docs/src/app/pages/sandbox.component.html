@@ -10,7 +10,7 @@
       }
       @if (publishedUrl()) {
         <a class="cm-badge preview-link" [href]="publishedUrl()" target="_blank" rel="noopener" title="Open published standalone preview">
-          p-{{ publishedId() || cloudId() }}.preview.ngrs.dev ↗
+          ngrs-preview/p/{{ publishedId() || cloudId() }} ↗
         </a>
       }
       @if (diagCount() > 0) {
@@ -527,7 +527,7 @@
           <button type="button" class="icon-btn" title="Close" (click)="publishModalOpen.set(false)">×</button>
         </div>
         <p class="pub-modal-desc">
-          Pre-compiled Angular app deployed to R2. Runs directly on an isolated subdomain without loading WASM or Monaco Editor.
+          Pre-compiled Angular app deployed to R2. Runs directly on an isolated Cloudflare Worker origin without loading WASM or Monaco Editor.
         </p>
         <div class="pub-url-bar">
           <input
@@ -620,7 +620,7 @@
       <h3>4. R2 Save, Subdomain Publish &amp; ZIP</h3>
       <p>
         Save workspaces to Cloudflare R2, export a standard Angular CLI <code>.zip</code> archive, or click
-        <strong>Publish</strong> to deploy a self-contained app to <code>p-&lt;id&gt;.preview.ngrs.dev</code>.
+        <strong>Publish</strong> to deploy a self-contained app to <code>ngrs-preview.anhtruonglavm2.workers.dev/p/&lt;id&gt;</code>.
       </p>
     </article>
   </div>

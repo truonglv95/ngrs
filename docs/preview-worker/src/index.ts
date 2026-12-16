@@ -33,9 +33,25 @@ const NOT_FOUND_HTML = `<!doctype html>
 </body>
 </html>`;
 
-function extractPreviewId(hostname: string): string | null {
-  const match = /^p-([a-z0-9_-]{4,32})\./i.exec(hostname);
-  return match ? match[1].toLowerCase() : null;
+function extractPreviewRoute(url: URL): { id: string; baseHref: string | null } | null {
+  const pathMatch = /^\/p\/([a-z0-9_-]{4,32})(?:\/|$)/i.exec(url.pathname);
+  if (pathMatch) {
+    const id = pathMatch[1].toLowerCase();
+    return { id, baseHref: `/p/${id}/` };
+  }
+  const hostMatch = /^p-([a-z0-9_-]{4,32})\./i.exec(url.hostname);
+  if (hostMatch) {
+    return { id: hostMatch[1].toLowerCase(), baseHref: null };
+  }
+  return null;
+}
+
+function injectBaseHref(html: string, baseHref: string | null): string {
+  if (!baseHref) return html;
+  if (/<base\s/i.test(html)) {
+    return html.replace(/<base\s[^>]*>/i, `<base href="${baseHref}" />`);
+  }
+  return html.replace(/<head[^>]*>/i, (m) => `${m}\n  <base href="${baseHref}" />`);
 }
 
 export default {
@@ -45,14 +61,30 @@ export default {
     }
 
     const url = new URL(request.url);
-    const id = extractPreviewId(url.hostname);
-    if (!id) {
-      // Pass through any non-preview subdomain (e.g. www.ngrs.dev) to origin
+    const route = extractPreviewRoute(url);
+    if (!route) {
+      if (url.hostname.endsWith('.workers.dev')) {
+        if (url.pathname === '/' || url.pathname === '') {
+          return Response.redirect('https://ngrs.dev/sandbox', 302);
+        }
+        return new Response(NOT_FOUND_HTML, {
+          status: 404,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=30',
+          },
+        });
+      }
+      // Pass through any non-preview subdomain on custom domain (e.g. www.ngrs.dev) to origin
       return fetch(request);
     }
 
+    const { id, baseHref } = route;
     const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
-    const cacheKey = new Request(`https://${url.hostname}/__preview/${id}`, { method: 'GET' });
+    const cacheKey = new Request(
+      `https://${url.hostname}/__preview/${id}?base=${encodeURIComponent(baseHref || '/')}`,
+      { method: 'GET' },
+    );
     if (cache) {
       const hit = await cache.match(cacheKey);
       if (hit) return hit;
@@ -69,7 +101,8 @@ export default {
       });
     }
 
-    const html = await obj.text();
+    const rawHtml = await obj.text();
+    const html = injectBaseHref(rawHtml, baseHref);
     const response = new Response(html, {
       status: 200,
       headers: {

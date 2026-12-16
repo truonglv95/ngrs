@@ -1,6 +1,7 @@
 /**
  * Cloudflare Pages Function backed by R2 (`NGRS_PLAYGROUND_R2`) for publishing
- * pre-compiled Playground HTML snapshots served at `https://p-<id>.preview.ngrs.dev`.
+ * pre-compiled Playground HTML snapshots served at
+ * `https://ngrs-preview.anhtruonglavm2.workers.dev/p/<id>`.
  */
 
 import {
@@ -33,11 +34,12 @@ function previewUrlForId(id: string, env: Env | undefined, fallbackOrigin: strin
   if (fallbackOrigin.includes('localhost') || fallbackOrigin.includes('127.0.0.1')) {
     return `${fallbackOrigin}/api/publish/${id}`;
   }
-  const customDomain = (env?.PLAYGROUND_PREVIEW_DOMAIN || '').trim().replace(/^\.+/, '');
-  if (customDomain && customDomain !== 'ngrs.dev' && customDomain !== 'preview.ngrs.dev') {
-    return `https://p-${id}.${customDomain}`;
-  }
-  const previewUrl = `https://p-${id}.preview.ngrs.dev`;
+  const baseUrl = (
+    env?.PLAYGROUND_PREVIEW_BASE_URL || 'https://ngrs-preview.anhtruonglavm2.workers.dev/p'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const previewUrl = `${baseUrl}/${id}`;
   return previewUrl;
 }
 
@@ -70,7 +72,10 @@ export async function onRequest(context: PagesContext<Env>): Promise<Response> {
     if (!id) return json({ error: 'Invalid preview id.' }, 400);
     const obj = await bucket.get(`previews/${id}.html`);
     if (!obj) return new Response('Preview not found.', { status: 404 });
-    const html = await obj.text();
+    let html = await obj.text();
+    if (!/<base\s/i.test(html)) {
+      html = html.replace(/<head[^>]*>/i, (m) => `${m}\n  <base href="/api/publish/${id}/" />`);
+    }
     return new Response(html, {
       status: 200,
       headers: {

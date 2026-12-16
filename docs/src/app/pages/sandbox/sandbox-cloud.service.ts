@@ -112,7 +112,7 @@ export class SandboxCloudService {
           !window.location.hostname.includes('localhost') &&
           !window.location.hostname.includes('127.0.0.1')
         ) {
-          draft.publishedUrl = `https://p-${draft.publishedId}.preview.ngrs.dev`;
+          draft.publishedUrl = `https://ngrs-preview.anhtruonglavm2.workers.dev/p/${draft.publishedId}`;
         }
         return draft;
       }
@@ -215,11 +215,13 @@ export class SandboxCloudService {
         typeof window !== 'undefined' &&
         (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
       const id = data.id;
-      const previewUrl = isLocal ? data.previewUrl : `https://p-${id}.preview.ngrs.dev`;
+      const previewUrl = isLocal
+        ? data.previewUrl
+        : `https://ngrs-preview.anhtruonglavm2.workers.dev/p/${id}`;
       return {
         id,
         previewUrl,
-        status: `Published p-${id}.preview.ngrs.dev`,
+        status: `Published ngrs-preview.../p/${id}`,
       };
     }
     return { status: 'Publish failed' };
